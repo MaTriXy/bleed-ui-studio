@@ -24,6 +24,11 @@ priv const UI_MOD_REPEAT: u32 = 16u32
 /// Room for the window buttons above the left dock.
 pub const TITLE_STRIP_H: f32 = 28.0
 priv const DOUBLE_CLICK_NS: u64 = 400_000_000u64
+/// How long the pointer rests on a control before its tooltip opens, and how long the next one needs no wait.
+priv const TIP_REST_NS: u64 = 500_000_000u64
+priv const TIP_WARM_NS: u64 = 400_000_000u64
+/// How much of a long list is drawn beyond each end of what shows.
+pub const KT_LIST_SPARE: f32 = 192.0
 
 pub struct CliOpts {
     pub sample: str = "showcase"
@@ -138,6 +143,16 @@ pub enum DesktopMsg {
     FieldCancel
     FieldStep(f32)
     FieldClear(editor.Msg)
+    /// A key that a field hands to the list it steers.
+    FieldKey { msg: editor.Msg, key: str }
+    AreaFocus { id: str, text: str }
+    AreaBlur { id: str }
+    AreaSelect { id: str, text: str, anchor: u64, caret: u64, top: u64, drag: bool }
+    AreaRelease
+    AreaScroll { id: str, text: str, top: u64 }
+    AreaEdit { id: str, msg: editor.Msg, text: str, caret: u64, top: u64, typed: bool }
+    AreaUndo { id: str, msg: editor.Msg, redo: bool }
+    AreaClip(KtClipAsk)
     /// A scrub or a panel edge. start is the message that begins it.
     Drag { start: editor.Msg, ev: ui.DragEvent }
     /// A press on a layer's row: a click, or a drag to another place in the tree.
@@ -150,6 +165,18 @@ pub enum DesktopMsg {
     /// Opens or closes a group of settings that only this window folds.
     Fold(u32)
     Quit
+}
+
+/// The tooltip: the control under the pointer, and its name once it has rested there.
+pub struct KtTip {
+    pub id: ui.Id = ui.Id.none()
+    pub since_ns: u64 = 0u64
+    /// Shown, pressed or found to have no name: nothing more until the pointer leaves.
+    pub spent: bool = false
+    pub open: bool = false
+    pub text: str = ""
+    pub keys: str = ""
+    pub at: ui.Rect = ui.Rect.zero()
 }
 
 pub struct DesktopApp {
@@ -186,6 +213,20 @@ pub struct DesktopApp {
     pub drag_y: f32 = 0.0
     pub layer_dragging: bool = false
     pub tree: ui.Rect = ui.Rect.zero()
+    /// Where the app's own pictures and font lists are.
+    pub assets_dir: str = ""
+    pub area: KtArea = KtArea {}
+    pub clip: Option<KtClipAsk> = .None
+    pub tip: KtTip = KtTip {}
+    pub tip_shut_ns: u64 = 0u64
+    /// The long list on screen and the offset its last draw was made for.
+    pub list_id: ui.Id = ui.Id.none()
+    pub list_top: f32 = 0.0
+    /// The arrow keys moved the marked row, so the list goes after it.
+    pub list_follow: bool = false
+    /// The field that last took the focus as it appeared, so it takes it only once.
+    pub focus_asked: ui.Id = ui.Id.none()
+    pub fonts_asked: bool = false
 }
 
 pub fn DesktopApp.folded(s: DesktopApp, bit: u32) -> bool { ((s.folds >> bit) & 1u64) == 0u64 }
@@ -206,6 +247,43 @@ priv fn as_draft_commit(mut s: DesktopApp) {
             s.pending_msgs.push(.EdText { msg: send.msg, kind: web.EVENT_CHANGE, text: s.draft.field.value.clone() })
         } else if send.cancel is .Some(c) {
             s.pending_msgs.push(.EdText { msg: c, kind: web.EVENT_BLUR, text: "" })
+        }
+    }
+}
+
+/// Puts an edit into the text box being typed in and sends it on.
+priv fn as_area_edit(mut s: DesktopApp, id: str, msg: editor.Msg, text: str, caret: u64, top: u64, typed: bool) {
+    if s.area.id != id { s.area = KtArea { id: id.clone(), live: true } }
+    if s.area.text == text { return }
+    // Typing goes into one undo step up to the next space, press or other kind of edit.
+    if !(typed && s.area.typed) {
+        s.area.undo.push((s.area.text.clone(), s.area.caret))
+        if s.area.undo.len() > 100u64 { let _ = s.area.undo.try_remove(0u64) }
+    }
+    s.area.redo.clear()
+    s.area.text = text.clone()
+    s.area.caret = caret
+    s.area.anchor = caret
+    s.area.top = top
+    s.area.follow = true
+    s.area.typed = typed && !(caret > 0u64 && text.byte(caret - 1u64) == ' ')
+    s.pending_msgs.push(.EdText { msg, kind: web.EVENT_INPUT, text: text.clone() })
+}
+
+/// Runs the copy, cut or paste a text box asked for.
+priv fn as_clip(mut s: DesktopApp, sh: ui.Window) needs { ui.WindowHost } {
+    let ask = std.mem.replace(mut s.clip, .None)
+    let .Some(c) = ask else { return }
+    match c.op {
+        .Copy => { let _ = sh.clipboard_write(c.text[c.lo..c.hi]) }
+        .Cut => {
+            let _ = sh.clipboard_write(c.text[c.lo..c.hi])
+            as_area_edit(mut s, c.id, c.msg, kt_splice(c.text, c.lo, c.hi, ""), c.lo, c.top, false)
+        }
+        .Paste => {
+            let .Some(raw) = sh.clipboard_read() else { return }
+            let put = raw.replace("\r\n", "\n").replace("\r", "\n")
+            as_area_edit(mut s, c.id, c.msg, kt_splice(c.text, c.lo, c.hi, put), c.lo + put.len(), c.top, false)
         }
     }
 }
@@ -246,6 +324,7 @@ pub fn on_shell_msg(mut s: DesktopApp, move msg: DesktopMsg, move cmds: ui.Cmds<
             if s.draft.id.is_empty() { return move cmds }
             if s.draft.send.enter is .Some(m) {
                 // The field stays, emptied, for the next one.
+                as_draft_commit(mut s)
                 s.pending_msgs.push(.Ed(m))
                 s.draft.held = false
             } else {
@@ -277,6 +356,48 @@ pub fn on_shell_msg(mut s: DesktopApp, move msg: DesktopMsg, move cmds: ui.Cmds<
             s.draft = KtDraft {}
             s.pending_msgs.push(.EdText { msg: m, kind: web.EVENT_INPUT, text: "" })
         }
+        .FieldKey { msg: m, key } => {
+            s.list_follow = true
+            s.pending_msgs.push(.EdText { msg: m, kind: web.EVENT_KEYDOWN, text: "$key\t$key\t0\t0" })
+        }
+        .AreaFocus { id, text } => {
+            if s.area.id != id || !s.area.live { s.area = KtArea { id: id.clone(), text: text.clone(), anchor: text.len(), caret: text.len(), live: true } }
+        }
+        .AreaBlur { id } => { if s.area.id == id { s.area.live = false } }
+        .AreaSelect { id, text, anchor, caret, top, drag } => {
+            if s.area.id != id { s.area = KtArea { id: id.clone() } }
+            s.area.text = text.clone()
+            s.area.anchor = anchor
+            s.area.caret = caret
+            s.area.top = top
+            s.area.drag = drag
+            s.area.follow = true
+            s.area.live = true
+            s.area.typed = false
+        }
+        .AreaRelease => { s.area.drag = false }
+        .AreaScroll { id, text, top } => {
+            if s.area.id != id { s.area = KtArea { id: id.clone(), text: text.clone() } }
+            s.area.top = top
+            s.area.follow = false
+        }
+        .AreaEdit { id, msg: m, text, caret, top, typed } => as_area_edit(mut s, id, m, text, caret, top, typed),
+        .AreaUndo { id, msg: m, redo } => {
+            if s.area.id != id { return move cmds }
+            let from = if redo { std.mem.replace(mut s.area.redo, []) } else { std.mem.replace(mut s.area.undo, []) }
+            if (try from.pop()) is .Ok(step) {
+                let now = (s.area.text.clone(), s.area.caret)
+                if redo { s.area.undo.push(now) } else { s.area.redo.push(now) }
+                s.area.text = step.0.clone()
+                s.area.caret = step.1
+                s.area.anchor = step.1
+                s.area.follow = true
+                s.area.typed = false
+                s.pending_msgs.push(.EdText { msg: m, kind: web.EVENT_INPUT, text: step.0.clone() })
+            }
+            if redo { s.area.redo = move from } else { s.area.undo = move from }
+        }
+        .AreaClip(ask) => { s.clip = .Some(ask.clone()) }
         .OpenSelect(sel) => {
             let same = match s.select { .Some(now) => now.id == sel.id, .None => false }
             s.select = if same { .None } else {
@@ -307,6 +428,7 @@ priv fn as_click_msg(mut s: DesktopApp, m: editor.Msg, now_ns: u64) -> editor.Ms
         return match m {
             .SelectLayer(id) => .LayerContext(id),
             .SelectPage(id) => .PageContext(id),
+            .CloseOverlays => m,
             .SetTool(t) => match editor.desktop_tool_slot(s.snap.mode, t) { .Some(slot) => .OpenMenu(.ToolFlyout { slot }), .None => .Noop },
             _ => .Noop,
         }
@@ -408,28 +530,121 @@ pub fn sync_shell(mut s: DesktopApp) -> bool needs { editor.BdHost } {
     true
 }
 
-/// Runs one frame of the panels: draws, uploads the icons the draw asked for and draws again, then
-/// notes where the floating bars and the layers tree ended up.
-pub fn step_shell(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: IconAtlas, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost } {
+/// Opens the tooltip of the control the pointer rests on, and closes it when the pointer leaves or
+/// presses. Right after one has closed the next opens at once.
+priv fn as_tip(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, now: u64) {
+    let over = w.hovered()
+    if over != s.tip.id {
+        if s.tip.open {
+            s.tip_shut_ns = now
+            w.invalidate()
+        }
+        s.tip = KtTip { id: over, since_ns: now }
+    }
+    if s.ui_captured {
+        if s.tip.open { w.invalidate() }
+        s.tip.open = false
+        s.tip.spent = true
+    }
+    if over.is_none() || s.tip.spent { return }
+    let rest = if s.tip_shut_ns > 0u64 && now < s.tip_shut_ns + TIP_WARM_NS { 0u64 } else { TIP_REST_NS }
+    if now < s.tip.since_ns + rest { return }
+    s.tip.spent = true
+    let .Some((text, keys)) = kt_tip_of(s.reg, over) else { return }
+    let .Some(r) = w.rect_of(over) else { return }
+    s.tip.text = text
+    s.tip.keys = keys
+    s.tip.at = r
+    s.tip.open = true
+    w.invalidate()
+}
+
+/// Reads the font lists from the app's files the first time the fonts are opened.
+priv fn as_fonts(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>) needs { std.sys.Fs, editor.BdHost } {
+    if s.fonts_asked || !s.snap.fonts_open { return }
+    s.fonts_asked = true
+    let .Ok(names) = (try std.sys.Fs.read("${s.assets_dir}/data/fonts-catalog.json")) else { return }
+    let .Ok(looks) = (try std.sys.Fs.read("${s.assets_dir}/data/fonts-vibe.bin")) else { return }
+    if editor.desktop_load_catalog(s.editor_h, names.view_of(), looks.view_of()) {
+        s.snap = editor.desktop_snapshot(s.editor_h)
+        w.invalidate()
+    }
+}
+
+/// Follows the long list on screen: which part of it to draw, and its marked row after an arrow key.
+/// True when the last draw was for another part.
+priv fn as_list(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>) -> bool needs { ui.WindowHost } {
+    let (id, row) = kt_watched(s.reg)
+    s.list_id = id
+    if id.is_none() {
+        s.list_top = 0.0
+        s.list_follow = false
+        return false
+    }
+    if s.list_follow && row >= 0.0 {
+        s.list_follow = false
+        let dy = row - w.scroll_of(id)
+        if (dy > 0.5 || dy < -0.5) && w.rect_of(id) is .Some(r) {
+            kt_showing(s.reg, false)
+            w.input_with(mut s, .Wheel { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5, dy, precise: true }, draw_shell, on_shell_msg)
+            kt_showing(s.reg, true)
+        }
+    }
+    let top = w.scroll_of(id)
+    if std.f32.abs(top - s.list_top) < KT_LIST_SPARE * 0.5 { return false }
+    s.list_top = top
+    true
+}
+
+/// Runs one frame of the panels: draws, uploads the icons and pictures the draw asked for and draws
+/// again, then notes where the floating bars and the layers tree ended up.
+pub fn step_shell(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: IconAtlas, mut sh: ui.Window) -> ui.engine.FrameKind
+    needs { ui.WindowHost, editor.BdHost, HostBridge, C2dHost, std.sys.Fs, std.sys.Env }
+{
+    if s.assets_dir.is_empty() { s.assets_dir = find_assets_dir("") }
     s.k = Kit.new(s.snap.dark, s.has_inter_face, s.has_mono_face)
+    as_clip(mut s, sh)
+    as_fonts(mut s, mut w)
+    if editor.desktop_photo_resume(s.editor_h) && sync_shell(mut s) { w.invalidate() }
+    as_tip(mut s, mut w, HostBridge.mono_ns())
     kt_showing(s.reg, true)
     let kind = w.step_host_with(s, mut sh, draw_shell)
-    for _round in 0u32..4u32 {
-        if !kt_load_icons(s.reg, mut atlas, mut sh, s.dpr) { break }
+    for _round in 0u32..6u32 {
+        let more = kt_load_icons(s.reg, mut atlas, mut sh, s.dpr)
+        if kt_load_pics(s.reg, mut sh, s.assets_dir, s.dpr) { more = true }
+        if kt_load_faces(s.reg, mut sh, s.editor_h, s.assets_dir) { more = true }
+        if as_list(mut s, mut w) { more = true }
+        if !more { break }
         w.invalidate()
         kind = kind.join(w.step_host_with(s, mut sh, draw_shell))
     }
     kt_showing(s.reg, false)
     if kind is ui.engine.FrameKind.Idle { return kind }
+    let wants = kt_take_wants(s.reg)
+    if !wants.is_empty() { editor.desktop_want_fonts(s.editor_h, wants.view_of()) }
     s.hits.clear()
     for i in 0u64..VS_FLOATS.len() {
         if w.rect_of(vs_float_id(VS_FLOATS[i])) is .Some(r) { s.hits.push(r) }
     }
+    if s.snap.screen is .Present {
+        for i in 0u64..256u64 {
+            let .Some(r) = w.rect_of(vs_float_id("spot$i")) else { break }
+            s.hits.push(r)
+        }
+    }
     s.tree = w.rect_of(vs_tree_id()) ?? ui.Rect.zero()
+    // What was being typed goes with the field it was typed in.
+    if w.focused().is_none() || w.rect_of(w.focused()) is .None {
+        if !s.draft.id.is_empty() { s.draft = KtDraft {} }
+        if s.area.live { s.area = KtArea {} }
+    }
     let want = kt_take_autofocus(s.reg)
-    if !want.is_none() && w.focused() != want {
-        w.input_with(mut s, .Focus { id: want }, draw_shell, on_shell_msg)
-        kind = kind.join(w.step_host_with(s, mut sh, draw_shell))
+    if want != s.focus_asked {
+        s.focus_asked = want
+        if !want.is_none() && w.focused() != want {
+            w.input_with(mut s, .Focus { id: want }, draw_shell, on_shell_msg)
+            kind = kind.join(w.step_host_with(s, mut sh, draw_shell))
+        }
     }
     kind
 }
@@ -459,14 +674,40 @@ priv fn as_script_msg(verb: str, rest: str) -> editor.Msg {
         "ui" => match lo { "minimized" => .SetUiChrome(.Minimized), "canvas" => .SetUiChrome(.CanvasOnly), "floating" => .ToggleFloatingPanels, _ => .SetUiChrome(.Full) },
         "assets" => match lo { "shaders" => .SetAssetsSubTab(.Shaders), "templates" => .SetAssetsSubTab(.Templates), _ => .SetAssetsSubTab(.Components) },
         "tools" => match lo { "lint" => .SetToolsSubTab(.Lint), "history" => .SetToolsSubTab(.History), "comments" => .SetToolsSubTab(.Comments), _ => .SetToolsSubTab(.Find) },
+        "screen" => match lo { "home" => .SetScreen(.Home), "present" => .StartPresent, _ => .SetScreen(.Editor) },
+        "menu" => .OpenMenu(match lo {
+            "file" => .File, "zoom" => .Zoom, "context" => .Context, "type" => .NodeType, "more" => .NodeMore, "blend" => .BlendMode,
+            "effect" => .AddEffect, "adjust" => .AddAdjust, "filter" => .AddFilter, "style" => .AddStyle, "variable" => .AddVar,
+            "varmode" => .VarMode, "boolean" => .Boolean, "present" => .Present, "people" => .Peers, "help" => .Help, _ => .Main,
+        }),
+        "sub" => .SetMenuSub((std.num.parse_u64(lo) catch { _ => 0u64 }).to_u32()),
+        "pop" => match lo {
+            "color" => .OpenColorPicker(.Fill { idx: 0u32 }),
+            "fonts" => .OpenPopover(.FontPicker), "effect" => .OpenPopover(.EffectSettings { idx: 0u32 }), "stroke" => .OpenPopover(.StrokeSettings { idx: 0u32 }),
+            "corners" => .OpenPopover(.CornerSmooth), "constraints" => .OpenPopover(.Constraints), "bind" => .OpenPopover(.VarBind { target: 0u32, idx: 0u32 }),
+            "shader" => .OpenPopover(.ShaderEditor { fill_idx: 0u32 }), "comment" => .OpenPopover(.CommentNew), "brush" => .OpenPopover(.BrushTips),
+            "range" => .OpenPopover(.ColorRange), "grid" => .OpenPopover(.GridSettings { idx: 0u32 }), "interaction" => .OpenPopover(.InteractionEdit { idx: 0u32 }),
+            "sizes" => .OpenPopover(.FramePresets), "image" => .OpenPopover(.ImageAdjust { fill_idx: 0u32 }), "file" => .OpenPopover(.LocalFile),
+            "blend" => .OpenPopover(.BlendIf), "looks" => .OpenPopover(.LutPicker), _ => .OpenPopover(.Share),
+        },
+        "dialog" => .OpenModal(match lo {
+            "shortcuts" => .Shortcuts, "fonts" => .MissingFonts, "rename" => .BatchRename, "html" => .ImportHtml, "export" => .ExportModal,
+            "tokens" => .ImportTokens, "range" => .ColorRangeModal, "new" => .NewProject, "image" => .ImageSize, "canvas" => .CanvasSize,
+            "warp" => .PhotoWarp, "match" => .MatchColor, "alpha" => .ColorToAlpha, "stroke" => .StrokeSelection, "feedback" => .Feedback, _ => .QuickActions,
+        }),
+        "studio" => .ToggleFontStudio,
+        "fonttab" => .SetFontTab((std.num.parse_u64(lo) catch { _ => 0u64 }).to_u32()),
+        "fill" => .SetFillKind(match lo { "linear" => .Linear, "radial" => .Radial, "angular" => .Angular, "diamond" => .Diamond, "image" => .Image, "shader" => .Shader, _ => .Solid }),
         _ => .Noop,
     }
 }
 
 /// Runs steps separated by semicolons through the same routes as live input, so a capture can
 /// show any state: select NAME, mode code, rail agents, click X,Y, drag X,Y,X2,Y2, wheel X,Y,DY,
-/// type TEXT, key Enter, lights, print.
-pub fn run_script(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: IconAtlas, mut sh: ui.Window, script: str) needs { ui.WindowHost, editor.BdHost, std.sys.Stdio } {
+/// type TEXT, key Enter, hover X,Y, screen home, menu file, pop color, dialog export, lights, print.
+pub fn run_script(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: IconAtlas, mut sh: ui.Window, script: str)
+    needs { ui.WindowHost, editor.BdHost, HostBridge, C2dHost, std.sys.Stdio, std.sys.Fs, std.sys.Env }
+{
     let ns: u64 = 1_000_000_000u64
     let steps = script.split(";")
     for i in 0u64..steps.len() {
@@ -511,6 +752,13 @@ pub fn run_script(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: Ico
                 }
                 w.input_with(mut s, .Up { x: x2, y: y2 }, draw_shell, on_shell_msg)
             }
+            "hover" => {
+                let (x, y) = as_two(rest)
+                w.input_with(mut s, .Move { x, y }, draw_shell, on_shell_msg)
+                let _ = step_shell(mut s, mut w, mut atlas, mut sh)
+                // As if the pointer had rested there.
+                s.tip.since_ns = 0u64
+            }
             "wheel" => {
                 let p = rest.split(",")
                 let (x, y) = as_two(rest)
@@ -522,8 +770,14 @@ pub fn run_script(mut s: DesktopApp, mut w: ui.Scene<DesktopMsg>, mut atlas: Ico
                 for k in 0u64..rest.len() { w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: rest.byte(k).to_u32() } }, draw_shell, on_shell_msg) }
             }
             "key" => {
-                let k: ui.KeyIn = match rest { "Enter" => .Enter, "Escape" => .Escape, "Up" => .Up, "Down" => .Down, "Tab" => .Tab, _ => .Backspace }
-                w.input_with(mut s, .Key { key: k }, draw_shell, on_shell_msg)
+                let k: ui.KeyIn = match rest {
+                    "Enter" => .Enter, "Escape" => .Escape, "Up" => .Up, "Down" => .Down, "Left" => .Left, "Right" => .Right,
+                    "PageDown" => .PageDown, "PageUp" => .PageUp, "Tab" => .Tab, _ => .Backspace,
+                }
+                let typing = shell_typing(w)
+                if typing { w.input_with(mut s, .Key { key: k }, draw_shell, on_shell_msg) }
+                let name = match rest { "Up" | "Down" | "Left" | "Right" => "Arrow$rest", _ => rest.clone() }
+                let _ = editor.desktop_key(s.editor_h, false, "$name\t$name\t0\t0\t${if typing { 1u32 } else { 0u32 }}\t0")
             }
             "print" => std.sys.Stdio.eprintln("bleed: field=\"${s.draft.id}\" text=\"${s.draft.field.value}\" typing=${shell_typing(w)} ${editor.desktop_describe_selection(s.editor_h)}"),
             _ => { let _ = editor.desktop_dispatch(s.editor_h, as_script_msg(verb, rest)) }
