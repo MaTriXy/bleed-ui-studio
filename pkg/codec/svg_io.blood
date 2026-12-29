@@ -1081,6 +1081,29 @@ pub fn export_svg(d: doc.Doc, ids: [geom.NodeId]) -> str {
 // Two-pass SVG Import (via official `pkg/xml`)
 // ============================================================================
 
+/// Result of importing an SVG document together with any decoded embedded raster `data:` images.
+pub struct SvgImportResult {
+    pub root_id: geom.NodeId
+    pub assets: Vec<ImportedAsset>
+}
+
+priv const SVG_MAX_XML_TOKEN_BYTES: u64 = 67_108_864u64
+priv const SVG_MAX_IMAGE_B64_BYTES: u64 = 90_000_000u64
+priv const SVG_MAX_IMAGE_BYTES: u64 = 67_108_864u64
+priv const SVG_MAX_ASSETS_TOTAL: u64 = 134_217_728u64
+
+priv struct SvgAssetAcc {
+    pub assets: Vec<ImportedAsset> = []
+    pub seen: Set<str> = Set.new()
+    pub total_bytes: u64 = 0u64
+}
+
+priv fn svg_xml_options() -> xml.Options {
+    let opts = xml.Options.standard()
+    opts.max_token_bytes = SVG_MAX_XML_TOKEN_BYTES
+    opts
+}
+
 priv struct SvgGradDef {
     pub is_radial: bool = false
     pub user_space: bool = false
@@ -1155,6 +1178,7 @@ priv struct SvgLocal {
     pub filter_id: str = ""
     pub display_none: bool = false
     pub overflow_visible: bool = false
+    pub non_scaling_stroke: bool = false
 }
 
 priv struct SvgAttr {
@@ -1185,6 +1209,163 @@ priv fn svg_attr_or(attrs: [SvgAttr], name: str, fb: str) -> str {
         if attrs[i].name == name { return attrs[i].val.clone() }
     }
     fb.clone()
+}
+
+/// Returns the first non-empty `href` (or `xlink:href`, already stripped to local name `href`).
+priv fn svg_href(attrs: [SvgAttr]) -> str {
+    for i in 0u64..attrs.len() {
+        if attrs[i].name == "href" && !attrs[i].val.trim().is_empty() {
+            return attrs[i].val.clone()
+        }
+    }
+    ""
+}
+
+priv fn svg_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn svg_is_data_uri(hr: str) -> bool {
+    let t = hr.trim()
+    t.len() >= 5u64 && std.text.eq_ignore_ascii_case(t[0u64..5u64], "data:")
+}
+
+priv fn svg_decode_b64_payload(payload: str) -> Option<Vec<u8>> {
+    if payload.is_empty() || payload.len() > SVG_MAX_IMAGE_B64_BYTES { return .None }
+    let needs_clean = false
+    let n = payload.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = payload.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '%' {
+            needs_clean = true
+            break
+        }
+        i += 1u64
+    }
+    if !needs_clean {
+        if (try std.enc.base64_decode_vec(payload, .Standard)) is .Ok(v) { return .Some(move v) }
+        if (n & 3u64) != 0u64 {
+            if (try std.enc.base64_decode_vec(payload, .StandardNoPad)) is .Ok(v) { return .Some(move v) }
+        }
+        return .None
+    }
+    let clean = Vec.with_capacity_u8(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b = payload.byte(j)
+        if b == '%' && j + 2u64 < n {
+            if svg_hex_nibble(payload.byte(j + 1u64)) is .Some(hi)
+                && svg_hex_nibble(payload.byte(j + 2u64)) is .Some(lo)
+            {
+                let dec = (hi << 4u8) | lo
+                if dec != ' ' && dec != '\t' && dec != '\r' && dec != '\n' {
+                    clean.push_byte(dec)
+                }
+                j += 3u64
+                continue
+            }
+        }
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            clean.push_byte(b)
+        }
+        j += 1u64
+    }
+    if clean.is_empty() { return .None }
+    if (try std.enc.base64_decode_vec(clean.view_of(), .Standard)) is .Ok(v) { return .Some(move v) }
+    if (clean.len() & 3u64) != 0u64 {
+        if (try std.enc.base64_decode_vec(clean.view_of(), .StandardNoPad)) is .Ok(v) { return .Some(move v) }
+    }
+    .None
+}
+
+priv fn svg_is_avif_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 12u64 { return false }
+    if bytes[4u64] != 'f' || bytes[5u64] != 't' || bytes[6u64] != 'y' || bytes[7u64] != 'p' { return false }
+    bytes[8u64] == 'a' && bytes[9u64] == 'v' && bytes[10u64] == 'i'
+        && (bytes[11u64] == 'f' || bytes[11u64] == 's')
+}
+
+/// Decodes a raster `data:image/*;base64,...` URI into a content-addressed SHA-256 asset,
+/// registering `AssetMeta` on `d` and appending a deduplicated `ImportedAsset` to `acc`.
+/// Rejects `image/svg+xml`, non-raster payloads, and oversized inputs.
+priv fn svg_decode_data_image(
+    hr: str,
+    mut d: doc.Doc,
+    mut acc: SvgAssetAcc,
+    id_name: str,
+) -> Option<(str, u32, u32)> {
+    let t = hr.trim()
+    let comma = std.text.find_from(t, ",", 0u64) catch { NotFound {} => return .None }
+    if comma > 128u64 || comma < 12u64 { return .None }
+    let hdr_buf = std.bytes.Bytes.with_capacity(comma)
+    for i in 0u64..comma {
+        let b = t.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            hdr_buf.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        }
+    }
+    let hdr = std.bytes.Bytes.into_str_lossy(move hdr_buf)
+    if !hdr.starts_with("data:image/") || !hdr.ends_with(";base64") { return .None }
+    let semi = std.text.find_from(hdr, ";", 5u64) catch { NotFound {} => return .None }
+    let decl_mime = hdr[5u64..semi].clone()
+    let allowed_decl = match decl_mime {
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+        | "image/gif" | "image/bmp" | "image/avif" => true,
+        _ => false,
+    }
+    if !allowed_decl { return .None }
+
+    let payload = t[comma + 1u64..t.len()]
+    let .Some(bytes) = svg_decode_b64_payload(payload) else { return .None }
+    if bytes.is_empty() || bytes.len() > SVG_MAX_IMAGE_BYTES { return .None }
+
+    let (sext, smime, pw, ph) = fig_sniff_image(bytes.view_of())
+    let (ext, mime) = if smime == "image/png" || smime == "image/jpeg" || smime == "image/webp"
+        || smime == "image/gif" || smime == "image/bmp"
+    {
+        (sext, smime)
+    } else if decl_mime == "image/avif" && svg_is_avif_magic(bytes.view_of()) {
+        ("avif", "image/avif")
+    } else if decl_mime == "image/bmp" && bytes.len() >= 2u64 && bytes[0u64] == 'B' && bytes[1u64] == 'M' {
+        ("bmp", "image/bmp")
+    } else {
+        return .None
+    }
+
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    if acc.seen.contains(hash) {
+        return .Some((hash, pw, ph))
+    }
+    let blen = bytes.len()
+    if acc.total_bytes + blen > SVG_MAX_ASSETS_TOTAL { return .None }
+    let base_name = if !id_name.is_empty() {
+        "${id_name}.$ext"
+    } else {
+        "svg_${hash[0u64..8u64]}.$ext"
+    }
+    d.put_asset(doc.AssetMeta {
+        hash: hash.clone(),
+        name: base_name.clone(),
+        mime: mime.clone(),
+        ext: ext.clone(),
+        width: pw,
+        height: ph,
+        bytes_len: blen,
+    })
+    let _ = acc.seen.insert(hash.clone())
+    acc.total_bytes += blen
+    acc.assets.push(ImportedAsset {
+        hash: hash.clone(),
+        name: base_name,
+        ext,
+        mime,
+        bytes: move bytes,
+    })
+    .Some((hash, pw, ph))
 }
 
 priv fn svg_parse_url_id(s: str) -> str {
@@ -1350,6 +1531,8 @@ priv fn svg_apply_prop(mut st: SvgStyle, mut loc: SvgLocal, k: str, v_in: str) {
         st.visible = !(lo == "hidden" || lo == "collapse")
     } else if k == "overflow" {
         loc.overflow_visible = lo == "visible"
+    } else if k == "vector-effect" {
+        loc.non_scaling_stroke = lo.contains("non-scaling-stroke")
     } else if k == "font-family" {
         st.font_family = svg_clean_font_family(v)
     } else if k == "font-size" {
@@ -1535,6 +1718,7 @@ priv fn svg_apply_appearance(
     defs: SvgDefs,
     local_bb: geom.Rect,
     stroke_scale: f64,
+    dash_scale: f64,
     allow_fill: bool,
 ) {
     n.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
@@ -1547,10 +1731,23 @@ priv fn svg_apply_appearance(
     }
     if st.stroke_width > 0.0 {
         if svg_make_paint(st.stroke, st.stroke_opacity, st.color, defs, local_bb) is .Some(sp) {
-            let sc = if stroke_scale > 1.0e-6 && std.f64.is_finite(stroke_scale) { stroke_scale } else { 1.0 }
+            let sc = if loc.non_scaling_stroke {
+                1.0
+            } else if stroke_scale > 1.0e-6 && std.f64.is_finite(stroke_scale) {
+                stroke_scale
+            } else {
+                1.0
+            }
+            let dsc = if loc.non_scaling_stroke {
+                1.0
+            } else if dash_scale > 1.0e-6 && std.f64.is_finite(dash_scale) {
+                dash_scale
+            } else {
+                sc
+            }
             let dash: Vec<f64> = Vec.with_capacity(st.stroke_dash.len())
             for i in 0u64..st.stroke_dash.len() {
-                dash.push(st.stroke_dash[i] * sc)
+                dash.push(st.stroke_dash[i] * dsc)
             }
             let sw = st.stroke_width * sc
             n.strokes.push(doc.Stroke {
@@ -1563,7 +1760,7 @@ priv fn svg_apply_appearance(
                 join: st.stroke_join,
                 miter_limit: st.stroke_miter,
                 dash: move dash,
-                dash_offset: st.stroke_dash_off * sc,
+                dash_offset: st.stroke_dash_off * dsc,
             })
         }
     }
@@ -1615,13 +1812,157 @@ priv fn svg_decompose_no_shear(m: geom.Affine) -> Option<(f64, f64, f64, bool)> 
 
 priv fn svg_stroke_scale(m: geom.Affine) -> f64 {
     let ad = std.f64.abs(m.det())
-    if ad > 1.0e-12 { std.f64.sqrt(ad) } else { geom.max_f64(m.scale_x(), m.scale_y()) }
+    if ad > 1.0e-12 { std.f64.sqrt(ad) } else { geom.min_f64(m.scale_x(), m.scale_y()) }
+}
+
+priv fn svg_is_uniform_xf(m: geom.Affine) -> bool {
+    let sx = m.scale_x()
+    let sy = m.scale_y()
+    let mx = geom.max_f64(sx, sy)
+    if mx <= 1.0e-9 { return true }
+    std.f64.abs(sx - sy) <= 1.0e-4 * mx && std.f64.abs(m.a * m.c + m.b * m.d) <= 1.0e-4 * sx * sy
+}
+
+/// Returns `(width_scale, dash_scale)` for a stroke whose local and transformed arc lengths are
+/// `l_loc` and `l_w`. Under affine `m`, a ribbon of local width `w` along tangent `t` has exact
+/// perpendicular width `w * |det(m)| / |m * t|`; integrating over a path yields `|det(m)| * l_loc / l_w`.
+priv fn svg_scales_from_lengths(m: geom.Affine, l_loc: f64, l_w: f64) -> (f64, f64) {
+    let ad = std.f64.abs(m.det())
+    if ad > 1.0e-12 && l_loc > 1.0e-9 && l_w > 1.0e-9 {
+        return (ad * l_loc / l_w, l_w / l_loc)
+    }
+    if ad <= 1.0e-12 {
+        return (geom.min_f64(m.scale_x(), m.scale_y()), geom.max_f64(m.scale_x(), m.scale_y()))
+    }
+    let s = svg_stroke_scale(m)
+    (s, s)
+}
+
+priv fn svg_accum_seg(m: geom.Affine, dx: f64, dy: f64, mut l_loc: f64, mut l_w: f64) {
+    let dl = std.f64.hypot(dx, dy)
+    if dl <= 1.0e-12 { return }
+    let wx = m.a * dx + m.c * dy
+    let wy = m.b * dx + m.d * dy
+    l_loc += dl
+    l_w += std.f64.hypot(wx, wy)
+}
+
+priv fn svg_seg_stroke_scales(dx: f64, dy: f64, m: geom.Affine) -> (f64, f64) {
+    if svg_is_uniform_xf(m) {
+        let s = svg_stroke_scale(m)
+        return (s, s)
+    }
+    let l_loc = 0.0
+    let l_w = 0.0
+    svg_accum_seg(m, dx, dy, mut l_loc, mut l_w)
+    svg_scales_from_lengths(m, l_loc, l_w)
+}
+
+priv fn svg_rect_stroke_scales(rw: f64, rh: f64, sx: f64, sy: f64, m: geom.Affine) -> (f64, f64) {
+    if svg_is_uniform_xf(m) {
+        let s = svg_stroke_scale(m)
+        return (s, s)
+    }
+    svg_scales_from_lengths(m, rw + rh, rw * sx + rh * sy)
+}
+
+priv fn svg_ellipse_perim(rx: f64, ry: f64) -> f64 {
+    let a = geom.max_f64(rx, 0.0)
+    let b = geom.max_f64(ry, 0.0)
+    let s = a + b
+    if s <= 1.0e-12 { return 0.0 }
+    let h = ((a - b) * (a - b)) / (s * s)
+    std.f64.PI * s * (1.0 + (3.0 * h) / (10.0 + std.f64.sqrt(4.0 - 3.0 * h)))
+}
+
+priv fn svg_ellipse_stroke_scales(rx: f64, ry: f64, sx: f64, sy: f64, m: geom.Affine) -> (f64, f64) {
+    if svg_is_uniform_xf(m) {
+        let s = svg_stroke_scale(m)
+        return (s, s)
+    }
+    svg_scales_from_lengths(m, svg_ellipse_perim(rx, ry), svg_ellipse_perim(rx * sx, ry * sy))
+}
+
+priv fn svg_path_stroke_scales(vd: doc.VectorData, m: geom.Affine) -> (f64, f64) {
+    if svg_is_uniform_xf(m) {
+        let s = svg_stroke_scale(m)
+        return (s, s)
+    }
+    let l_loc = 0.0
+    let l_w = 0.0
+    let pi: u64 = 0u64
+    let plen = vd.pts.len()
+    let cur = geom.Pt.new(0.0, 0.0)
+    let start = geom.Pt.new(0.0, 0.0)
+    let has_cur = false
+    for vi in 0u64..vd.verbs.len() {
+        let vb = vd.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= plen { break }
+            cur = vd.pts[pi]; start = cur; has_cur = true; pi += 1u64
+        } else if vb == doc.VERB_LINE {
+            if pi >= plen { break }
+            let p = vd.pts[pi]; pi += 1u64
+            if has_cur { svg_accum_seg(m, p.x - cur.x, p.y - cur.y, mut l_loc, mut l_w) }
+            cur = p; has_cur = true
+        } else if vb == doc.VERB_QUAD {
+            if pi + 1u64 >= plen { break }
+            let c = vd.pts[pi]; let p = vd.pts[pi + 1u64]; pi += 2u64
+            if has_cur {
+                let prev = cur
+                for k in 1u32..5u32 {
+                    let t = k.to_f64() * 0.25
+                    let u = 1.0 - t
+                    let nx = u * u * cur.x + 2.0 * u * t * c.x + t * t * p.x
+                    let ny = u * u * cur.y + 2.0 * u * t * c.y + t * t * p.y
+                    svg_accum_seg(m, nx - prev.x, ny - prev.y, mut l_loc, mut l_w)
+                    prev = geom.Pt.new(nx, ny)
+                }
+            }
+            cur = p; has_cur = true
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 2u64 >= plen { break }
+            let c1 = vd.pts[pi]; let c2 = vd.pts[pi + 1u64]; let p = vd.pts[pi + 2u64]; pi += 3u64
+            if has_cur {
+                let prev = cur
+                for k in 1u32..9u32 {
+                    let t = k.to_f64() * 0.125
+                    let u = 1.0 - t
+                    let uu = u * u; let tt = t * t
+                    let nx = uu * u * cur.x + 3.0 * uu * t * c1.x + 3.0 * u * tt * c2.x + tt * t * p.x
+                    let ny = uu * u * cur.y + 3.0 * uu * t * c1.y + 3.0 * u * tt * c2.y + tt * t * p.y
+                    svg_accum_seg(m, nx - prev.x, ny - prev.y, mut l_loc, mut l_w)
+                    prev = geom.Pt.new(nx, ny)
+                }
+            }
+            cur = p; has_cur = true
+        } else if vb == doc.VERB_CLOSE {
+            if has_cur {
+                svg_accum_seg(m, start.x - cur.x, start.y - cur.y, mut l_loc, mut l_w)
+                cur = start
+            }
+        }
+    }
+    svg_scales_from_lengths(m, l_loc, l_w)
+}
+
+/// Maps an `SvgClipRect` through an axis-aligned positive-scale `ctm` (e.g. translation or `viewBox` scale).
+priv fn svg_map_clip_rect(cr: SvgClipRect, ctm: geom.Affine) -> Option<SvgClipRect> {
+    if std.f64.abs(ctm.b) > 1.0e-6 || std.f64.abs(ctm.c) > 1.0e-6 { return .None }
+    if ctm.a <= 1.0e-9 || ctm.d <= 1.0e-9 { return .None }
+    if cr.rx > 0.0 && std.f64.abs(ctm.a - ctm.d) > 1.0e-3 * geom.max_f64(ctm.a, ctm.d) { return .None }
+    .Some(SvgClipRect {
+        x: ctm.tx + cr.x * ctm.a,
+        y: ctm.ty + cr.y * ctm.d,
+        w: cr.w * ctm.a,
+        h: cr.h * ctm.d,
+        rx: cr.rx * ctm.a,
+    })
 }
 
 priv fn svg_pass1_collect(src: str) -> Result<SvgDefs, str> {
     let defs = SvgDefs {}
-    let opts = xml.Options.standard()
-    let sc = xml.Scanner.with_options(opts)
+    let sc = xml.Scanner.with_options(svg_xml_options())
     sc.push(src)
     sc.finish()
 
@@ -1718,14 +2059,23 @@ priv fn svg_pass1_collect(src: str) -> Result<SvgDefs, str> {
                 cur_clip_count = 0u32
             } else if in_clip {
                 cur_clip_count += 1u32
-                if tag == "rect" && cur_clip_count == 1u32 && svg_attr(attrs, "transform").is_none() {
-                    let rx0 = cc_parse_css_len(svg_attr_or(attrs, "x", "0"), 0.0, 16.0) ?? 0.0
-                    let ry0 = cc_parse_css_len(svg_attr_or(attrs, "y", "0"), 0.0, 16.0) ?? 0.0
-                    let rw = cc_parse_css_len(svg_attr_or(attrs, "width", "0"), 0.0, 16.0) ?? 0.0
-                    let rh = cc_parse_css_len(svg_attr_or(attrs, "height", "0"), 0.0, 16.0) ?? 0.0
-                    let rr = cc_parse_css_len(svg_attr_or(attrs, "rx", svg_attr_or(attrs, "ry", "0")), rw, 16.0) ?? 0.0
-                    if rw > 0.0 && rh > 0.0 {
-                        cur_clip_rect = .Some(SvgClipRect { x: rx0, y: ry0, w: rw, h: rh, rx: geom.max_f64(0.0, rr) })
+                if cur_clip_count == 1u32 && svg_attr(attrs, "transform").is_none() {
+                    if tag == "rect" {
+                        let rx0 = cc_parse_css_len(svg_attr_or(attrs, "x", "0"), 0.0, 16.0) ?? 0.0
+                        let ry0 = cc_parse_css_len(svg_attr_or(attrs, "y", "0"), 0.0, 16.0) ?? 0.0
+                        let rw = cc_parse_css_len(svg_attr_or(attrs, "width", "0"), 0.0, 16.0) ?? 0.0
+                        let rh = cc_parse_css_len(svg_attr_or(attrs, "height", "0"), 0.0, 16.0) ?? 0.0
+                        let rr = cc_parse_css_len(svg_attr_or(attrs, "rx", svg_attr_or(attrs, "ry", "0")), rw, 16.0) ?? 0.0
+                        if rw > 0.0 && rh > 0.0 {
+                            cur_clip_rect = .Some(SvgClipRect { x: rx0, y: ry0, w: rw, h: rh, rx: geom.max_f64(0.0, rr) })
+                        }
+                    } else if tag == "circle" {
+                        let cx = cc_parse_css_len(svg_attr_or(attrs, "cx", "0"), 0.0, 16.0) ?? 0.0
+                        let cy = cc_parse_css_len(svg_attr_or(attrs, "cy", "0"), 0.0, 16.0) ?? 0.0
+                        let cr = cc_parse_css_len(svg_attr_or(attrs, "r", "0"), 0.0, 16.0) ?? 0.0
+                        if cr > 0.0 {
+                            cur_clip_rect = .Some(SvgClipRect { x: cx - cr, y: cy - cr, w: cr * 2.0, h: cr * 2.0, rx: cr })
+                        }
                     }
                 }
             } else if tag == "filter" && !is_empty {
@@ -1870,7 +2220,8 @@ priv fn svg_emit_imported_vector(
     vd_out.fill_rule = st.fill_rule
     node.vector = .Some(move vd_out)
     let lbb = if local_bb.is_valid() { local_bb } else { geom.Rect.new(0.0, 0.0, bb.w, bb.h) }
-    svg_apply_appearance(mut node, st, loc, defs, lbb, svg_stroke_scale(ctm), true)
+    let (w_sc, d_sc) = svg_path_stroke_scales(raw_vd, ctm)
+    svg_apply_appearance(mut node, st, loc, defs, lbb, w_sc, d_sc, true)
     let _ = d.add_node(parent, move node)
     budget += 1u32
 }
@@ -1906,8 +2257,9 @@ priv fn svg_scan_fragment(
     use_depth: u32,
     mut active_uses: Vec<str>,
     mut budget: u32,
+    mut assets: SvgAssetAcc,
 ) -> Result<Option<geom.NodeId>, str> {
-    let sc = xml.Scanner.new()
+    let sc = xml.Scanner.with_options(svg_xml_options())
     sc.push(frag)
     sc.finish()
 
@@ -2055,15 +2407,19 @@ priv fn svg_scan_fragment(
                     continue
                 }
                 let gname = if id_name.is_empty() { "Group" } else { id_name }
-                // Promote `<g clip-path="url(#rectClip)">` with pure translation to a clipped Frame.
-                let clip_rect: Option<SvgClipRect> = if !loc.clip_id.is_empty() && ctm.is_translation() {
-                    defs.clips.lookup(loc.clip_id)
+                // Promote `<g clip-path="url(#clip)">` (rect/circle, axis-aligned positive scale) to a clipped Frame.
+                let clip_rect: Option<SvgClipRect> = if !loc.clip_id.is_empty() {
+                    if defs.clips.lookup(loc.clip_id) is .Some(raw_cr) {
+                        svg_map_clip_rect(raw_cr, ctm)
+                    } else {
+                        Option.None
+                    }
                 } else {
                     Option.None
                 }
                 if clip_rect is .Some(cr) {
                     let node = doc.Node.new(geom.NodeId.none(), .Frame, gname)
-                    node.x = ctm.tx + cr.x; node.y = ctm.ty + cr.y; node.w = cr.w; node.h = cr.h
+                    node.x = cr.x; node.y = cr.y; node.w = cr.w; node.h = cr.h
                     node.clip_content = true
                     if cr.rx > 0.0 { node.radii = geom.Radii.all(cr.rx) }
                     node.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
@@ -2078,7 +2434,8 @@ priv fn svg_scan_fragment(
                     budget += 1u32
                     if root_id.is_none() { root_id = .Some(nid) }
                     if !is_empty {
-                        stack.push(SvgFrame { node_id: nid, is_group: false, ctm: geom.Affine.translate(-cr.x, -cr.y), style: move st, tag })
+                        let child_ctm = geom.Affine.translate(-cr.x, -cr.y).mul(ctm)
+                        stack.push(SvgFrame { node_id: nid, is_group: false, ctm: child_ctm, style: move st, tag })
                     }
                 } else {
                     let node = doc.Node.new(geom.NodeId.none(), .Group, gname)
@@ -2122,7 +2479,8 @@ priv fn svg_scan_fragment(
                         node.x = center.x - sw * 0.5; node.y = center.y - sh * 0.5
                         node.w = sw; node.h = sh; node.rotation = rot; node.flip_x = fx
                         if crx_c > 0.0 { node.radii = geom.Radii.all(crx_c * sx) }
-                        svg_apply_appearance(mut node, st, loc, defs, local_bb, svg_stroke_scale(ctm), true)
+                        let (w_sc, d_sc) = svg_rect_stroke_scales(rw, rh, sx, sy, ctm)
+                        svg_apply_appearance(mut node, st, loc, defs, local_bb, w_sc, d_sc, true)
                         let nid = d.add_node(cur_parent, move node)
                         budget += 1u32
                         if root_id.is_none() { root_id = .Some(nid) }
@@ -2153,7 +2511,8 @@ priv fn svg_scan_fragment(
                         let node = doc.Node.new(geom.NodeId.none(), .Ellipse, nm)
                         node.x = center.x - sw * 0.5; node.y = center.y - sh * 0.5
                         node.w = sw; node.h = sh; node.rotation = rot; node.flip_x = fx
-                        svg_apply_appearance(mut node, st, loc, defs, local_bb, svg_stroke_scale(ctm), true)
+                        let (w_sc, d_sc) = svg_ellipse_stroke_scales(erx, ery, sx, sy, ctm)
+                        svg_apply_appearance(mut node, st, loc, defs, local_bb, w_sc, d_sc, true)
                         let nid = d.add_node(cur_parent, move node)
                         budget += 1u32
                         if root_id.is_none() { root_id = .Some(nid) }
@@ -2183,7 +2542,8 @@ priv fn svg_scan_fragment(
                     node.rotation = geom.norm_deg(std.f64.atan2(dy, dx) * geom.RAD_TO_DEG)
                 }
                 let local_bb = geom.Rect.from_points(geom.Pt.new(x1, y1), geom.Pt.new(x2, y2))
-                svg_apply_appearance(mut node, st, loc, defs, local_bb, svg_stroke_scale(ctm), false)
+                let (w_sc, d_sc) = svg_seg_stroke_scales(x2 - x1, y2 - y1, ctm)
+                svg_apply_appearance(mut node, st, loc, defs, local_bb, w_sc, d_sc, false)
                 let nid = d.add_node(cur_parent, move node)
                 budget += 1u32
                 if root_id.is_none() { root_id = .Some(nid) }
@@ -2218,7 +2578,7 @@ priv fn svg_scan_fragment(
                     }
                 }
             } else if tag == "use" {
-                let hr = svg_attr_or(attrs, "href", "")
+                let hr = svg_href(attrs)
                 if hr.starts_with("#") && hr.len() > 1u64 && use_depth < SVG_MAX_USE_DEPTH {
                     let tid = hr[1u64..hr.len()].clone()
                     if !active_uses.contains(tid) {
@@ -2233,7 +2593,7 @@ priv fn svg_scan_fragment(
                             let _ = svg_scan_fragment(
                                 mut d, full_src, sub, defs, cur_parent, uctm, st,
                                 0.0, 0.0, false, uw, uh, use_depth + 1u32,
-                                mut active_uses, mut budget,
+                                mut active_uses, mut budget, mut assets,
                             )?
                             if !active_uses.is_empty() {
                                 active_uses.truncate(active_uses.len() - 1u64)
@@ -2243,23 +2603,99 @@ priv fn svg_scan_fragment(
                 }
                 if !is_empty { skip_depth = 1u32 }
             } else if tag == "image" {
-                let hr = svg_attr_or(attrs, "href", "")
+                let hr = svg_href(attrs)
                 let ix = cc_parse_css_len(svg_attr_or(attrs, "x", "0"), 100.0, st.font_size) ?? 0.0
                 let iy = cc_parse_css_len(svg_attr_or(attrs, "y", "0"), 100.0, st.font_size) ?? 0.0
-                let iw = cc_parse_css_len(svg_attr_or(attrs, "width", "0"), 100.0, st.font_size) ?? 0.0
-                let ih = cc_parse_css_len(svg_attr_or(attrs, "height", "0"), 100.0, st.font_size) ?? 0.0
-                if iw > 0.0 && ih > 0.0 && cc_is_safe_url(hr) {
-                    let p0 = ctm.apply(geom.Pt.new(ix, iy))
-                    let sw = iw * ctm.scale_x(); let sh = ih * ctm.scale_y()
-                    let node = doc.Node.new(geom.NodeId.none(), .Rect, if id_name.is_empty() { "Image" } else { id_name })
-                    node.x = p0.x; node.y = p0.y; node.w = sw; node.h = sh
-                    let par = svg_attr_or(attrs, "preserveAspectRatio", "")
-                    let mode: doc.ImageScaleMode = if par.contains("meet") { .Fit } else if par == "none" { .Stretch } else { .Fill }
-                    node.fills.push(doc.Paint.image(hr, sw.to_u32_sat(), sh.to_u32_sat(), mode))
-                    node.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
-                    node.visible = st.visible && !loc.display_none
-                    let _ = d.add_node(cur_parent, move node)
-                    budget += 1u32
+                let iw_in = cc_parse_css_len(svg_attr_or(attrs, "width", "0"), 100.0, st.font_size) ?? 0.0
+                let ih_in = cc_parse_css_len(svg_attr_or(attrs, "height", "0"), 100.0, st.font_size) ?? 0.0
+                let resolved: Option<(str, u32, u32)> = if svg_is_data_uri(hr) {
+                    svg_decode_data_image(hr, mut d, mut assets, id_name)
+                } else if !hr.is_empty() && cc_is_safe_url(hr) {
+                    .Some((hr.clone(), 0u32, 0u32))
+                } else {
+                    .None
+                }
+                if resolved is .Some((asset_key, pw, ph)) {
+                    let iw = if iw_in > 0.0 {
+                        iw_in
+                    } else if ih_in > 0.0 && pw > 0u32 && ph > 0u32 {
+                        ih_in * (pw.to_f64() / ph.to_f64())
+                    } else if pw > 0u32 {
+                        pw.to_f64()
+                    } else {
+                        0.0
+                    }
+                    let ih = if ih_in > 0.0 {
+                        ih_in
+                    } else if iw_in > 0.0 && pw > 0u32 && ph > 0u32 {
+                        iw_in * (ph.to_f64() / pw.to_f64())
+                    } else if ph > 0u32 {
+                        ph.to_f64()
+                    } else {
+                        0.0
+                    }
+                    if iw > 0.0 && ih > 0.0 {
+                        let nm = if id_name.is_empty() { "Image" } else { id_name.clone() }
+                        let node = doc.Node.new(geom.NodeId.none(), .Rect, nm.clone())
+                        let (sw, sh) = if svg_decompose_no_shear(ctm) is .Some((sx, sy, rot, fx)) {
+                            let w_s = iw * sx; let h_s = ih * sy
+                            let center = ctm.apply(geom.Pt.new(ix + iw * 0.5, iy + ih * 0.5))
+                            node.x = center.x - w_s * 0.5; node.y = center.y - h_s * 0.5
+                            node.w = w_s; node.h = h_s; node.rotation = rot; node.flip_x = fx
+                            (w_s, h_s)
+                        } else {
+                            let p0 = ctm.apply(geom.Pt.new(ix, iy))
+                            let w_s = iw * ctm.scale_x(); let h_s = ih * ctm.scale_y()
+                            node.x = p0.x; node.y = p0.y; node.w = w_s; node.h = h_s
+                            (w_s, h_s)
+                        }
+                        let par = std.text.ascii_lower_str(svg_attr_or(attrs, "preserveAspectRatio", "").trim())
+                        let mode: doc.ImageScaleMode = if par == "none" { .Stretch } else if par.contains("slice") { .Fill } else { .Fit }
+                        let aw = if pw > 0u32 { pw } else { sw.to_u32_sat() }
+                        let ah = if ph > 0u32 { ph } else { sh.to_u32_sat() }
+                        node.fills.push(doc.Paint.image(asset_key, aw, ah, mode))
+                        let img_clip: Option<SvgClipRect> = if !loc.clip_id.is_empty() && budget + 1u32 < SVG_MAX_NODES {
+                            if defs.clips.lookup(loc.clip_id) is .Some(raw_cr) {
+                                svg_map_clip_rect(raw_cr, ctm)
+                            } else {
+                                Option.None
+                            }
+                        } else {
+                            Option.None
+                        }
+                        if img_clip is .Some(cr) {
+                            let wrap = doc.Node.new(geom.NodeId.none(), .Frame, nm)
+                            wrap.x = cr.x; wrap.y = cr.y; wrap.w = cr.w; wrap.h = cr.h
+                            wrap.clip_content = true
+                            if cr.rx > 0.0 { wrap.radii = geom.Radii.all(cr.rx) }
+                            wrap.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
+                            wrap.blend = loc.blend
+                            wrap.visible = st.visible && !loc.display_none
+                            if !loc.filter_id.is_empty() {
+                                if defs.filters.get_view(loc.filter_id) is .Some(efs) {
+                                    for ei in 0u64..efs.len() { wrap.effects.push(efs[ei]) }
+                                }
+                            }
+                            let wid = d.add_node(cur_parent, move wrap)
+                            node.x = node.x - cr.x
+                            node.y = node.y - cr.y
+                            let _ = d.add_node(wid, move node)
+                            budget += 2u32
+                            if root_id.is_none() { root_id = .Some(wid) }
+                        } else {
+                            node.opacity = geom.clamp_f64(loc.opacity, 0.0, 1.0).to_f32()
+                            node.blend = loc.blend
+                            node.visible = st.visible && !loc.display_none
+                            if !loc.filter_id.is_empty() {
+                                if defs.filters.get_view(loc.filter_id) is .Some(efs) {
+                                    for ei in 0u64..efs.len() { node.effects.push(efs[ei]) }
+                                }
+                            }
+                            let nid = d.add_node(cur_parent, move node)
+                            budget += 1u32
+                            if root_id.is_none() { root_id = .Some(nid) }
+                        }
+                    }
                 }
                 if !is_empty { skip_depth = 1u32 }
             } else if !is_empty {
@@ -2325,7 +2761,8 @@ priv fn svg_scan_fragment(
                         }
                         node.text = .Some(move td)
                         let lbb = geom.Rect.new(tacc.x, tacc.y - tacc.base_style.font_size * 0.8, est_w / sc_y, est_h / sc_y)
-                        svg_apply_appearance(mut node, tacc.base_style, tacc.loc, defs, lbb, svg_stroke_scale(tacc.ctm), true)
+                        let tsc = svg_stroke_scale(tacc.ctm)
+                        svg_apply_appearance(mut node, tacc.base_style, tacc.loc, defs, lbb, tsc, tsc, true)
                         let cur_parent = if stack.is_empty() { init_parent } else { stack[stack.len() - 1u64].node_id }
                         let _ = d.add_node(cur_parent, move node)
                         budget += 1u32
@@ -2354,6 +2791,13 @@ priv fn svg_scan_fragment(
 /// preserving editable frames, groups, rects, ellipses, lines, vectors, text/tspans, gradients,
 /// transforms, `<use>` references, `currentColor`, and CSS named colors.
 pub fn import_svg(mut d: doc.Doc, parent: geom.NodeId, svg_src: str, x: f64, y: f64) -> Result<geom.NodeId, str> {
+    let res = import_svg_with_assets(mut d, parent, svg_src, x, y)?
+    .Ok(res.root_id)
+}
+
+/// Like `import_svg`, and also returns decoded embedded raster `data:image/*;base64,...` assets
+/// (already registered in `d.assets` under their lowercase SHA-256 hash) for the host to store.
+pub fn import_svg_with_assets(mut d: doc.Doc, parent: geom.NodeId, svg_src: str, x: f64, y: f64) -> Result<SvgImportResult, str> {
     let clean = cc_strip_bom(svg_src)
     if clean.trim().is_empty() {
         return .Err("empty SVG input")
@@ -2361,16 +2805,17 @@ pub fn import_svg(mut d: doc.Doc, parent: geom.NodeId, svg_src: str, x: f64, y: 
     let defs = svg_pass1_collect(clean)?
     let active_uses: Vec<str> = []
     let budget: u32 = 0u32
+    let assets = SvgAssetAcc {}
     let init_style = SvgStyle {}
     let res = svg_scan_fragment(
         mut d, clean, clean, defs, parent, geom.Affine.identity(), init_style,
-        x, y, true, 0.0, 0.0, 0u32, mut active_uses, mut budget,
+        x, y, true, 0.0, 0.0, 0u32, mut active_uses, mut budget, mut assets,
     )?
     let .Some(rid) = res else {
         return .Err("no <svg> root element found")
     }
     d.recompute_subtree_transforms(rid)
-    .Ok(rid)
+    .Ok(SvgImportResult { root_id: rid, assets: move assets.assets })
 }
 
 // ============================================================================
@@ -2497,4 +2942,76 @@ test "svg import handles use, currentColor, named colors, and transforms" {
         }
     }
     assert saw_purple_rect && saw_poly
+}
+
+test "svg import extracts data URI images, keeps image blend mode, and scales uneven strokes" {
+    // Valid 1x1 opaque red PNG (67 bytes), split across whitespace to test wrapped base64.
+    let png_b64_a = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJ"
+    let png_b64_b = "AAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    let sb = std.bytes.Bytes.with_capacity(1024u64)
+    sb.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"400\" height=\"400\" viewBox=\"0 0 200 200\">")
+    sb.push_str("<defs><clipPath id=\"disc\"><circle cx=\"50\" cy=\"50\" r=\"40\"/></clipPath></defs>")
+    sb.push_str("<image id=\"photo1\" x=\"10\" y=\"10\" width=\"80\" height=\"80\" style=\"mix-blend-mode:multiply\" href=\"data:image/png;base64,$png_b64_a\n  $png_b64_b\"/>")
+    sb.push_str("<image id=\"photo2\" x=\"10\" y=\"10\" width=\"80\" height=\"80\" clip-path=\"url(#disc)\" style=\"mix-blend-mode:screen\" xlink:href=\"data:image/png;base64,$png_b64_a$png_b64_b\"/>")
+    sb.push_str("<image id=\"badsvg\" x=\"0\" y=\"0\" width=\"10\" height=\"10\" href=\"data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=\"/>")
+    sb.push_str("<image id=\"badpng\" x=\"0\" y=\"0\" width=\"10\" height=\"10\" href=\"data:image/png;base64,bm90YXBuZw==\"/>")
+    sb.push_str("<path id=\"hline\" d=\"M 0 0 L 10 0\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\" stroke-dasharray=\"1 2\" transform=\"scale(10, 1)\"/>")
+    sb.push_str("<path id=\"vline\" d=\"M 0 0 L 0 10\" fill=\"none\" stroke=\"#000\" stroke-width=\"2\" transform=\"scale(10, 1)\"/>")
+    sb.push_str("<line id=\"lhoriz\" x1=\"0\" y1=\"0\" x2=\"10\" y2=\"0\" stroke=\"#000\" stroke-width=\"2\" transform=\"scale(5, 0.5)\"/>")
+    sb.push_str("<path id=\"nonscale\" d=\"M 0 0 L 10 0\" fill=\"none\" stroke=\"#000\" stroke-width=\"3\" vector-effect=\"non-scaling-stroke\" transform=\"scale(10, 4)\"/>")
+    sb.push_str("</svg>")
+    let src = std.bytes.Bytes.into_str_lossy(move sb)
+    let d = doc.Doc.new("svg4", "Poster", 1u64)
+    let res = match import_svg_with_assets(mut d, d.pages[0u64], src, 0.0, 0.0) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    // Identical PNG embedded twice is deduplicated into 1 SHA-256 asset; invalid/svg+xml skipped.
+    assert res.assets.len() == 1u64
+    let ia = res.assets[0u64]
+    assert ia.hash.len() == 64u64 && ia.ext == "png" && ia.mime == "image/png"
+    assert ia.hash == std.enc.hex_32(std.crypto.sha256(ia.bytes.view_of()))
+    assert d.assets.get_view(ia.hash) is .Some(_)
+
+    let saw_p1 = false
+    let saw_p2_wrap = false
+    let saw_h = false
+    let saw_v = false
+    let saw_lh = false
+    let saw_ns = false
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        assert n.name != "badsvg" && n.name != "badpng"
+        if n.name == "photo1" && n.kind is .Rect {
+            assert n.blend is .Multiply
+            assert n.fills.len() == 1u64 && n.fills[0u64].asset_hash == ia.hash
+            assert !n.fills[0u64].asset_hash.starts_with("data:")
+            assert n.fills[0u64].asset_w == 1u32 && n.fills[0u64].asset_h == 1u32
+            assert n.fills[0u64].scale_mode is .Fit
+            saw_p1 = true
+        } else if n.name == "photo2" && n.kind is .Frame {
+            // viewBox 200->400 (2x): circle cx=50,cy=50,r=40 -> frame (20,20,160,160) rx=80
+            assert n.clip_content && n.blend is .Screen
+            assert geom.approx_eq(n.x, 20.0, 0.01) && geom.approx_eq(n.w, 160.0, 0.01)
+            assert geom.approx_eq(n.radii.tl, 80.0, 0.01)
+            saw_p2_wrap = true
+        } else if n.name == "hline" {
+            // viewBox 2x * scale(10, 1) => effective scale(20, 2); horizontal stroke width = 2 * 2 = 4 (not 2*sqrt(40)=12.65).
+            assert n.strokes.len() == 1u64 && geom.approx_eq(n.strokes[0u64].weight, 4.0, 0.01)
+            assert n.strokes[0u64].dash.len() == 2u64 && geom.approx_eq(n.strokes[0u64].dash[0u64], 20.0, 0.01)
+            saw_h = true
+        } else if n.name == "vline" {
+            // Vertical stroke under effective scale(20, 2) => 2 * 20 = 40.
+            assert n.strokes.len() == 1u64 && geom.approx_eq(n.strokes[0u64].weight, 40.0, 0.01)
+            saw_v = true
+        } else if n.name == "lhoriz" {
+            // viewBox 2x * scale(5, 0.5) => effective scale(10, 1); horizontal line width = 2 * 1 = 2.
+            assert n.strokes.len() == 1u64 && geom.approx_eq(n.strokes[0u64].weight, 2.0, 0.01)
+            saw_lh = true
+        } else if n.name == "nonscale" {
+            assert n.strokes.len() == 1u64 && geom.approx_eq(n.strokes[0u64].weight, 3.0, 0.01)
+            saw_ns = true
+        }
+    }
+    assert saw_p1 && saw_p2_wrap && saw_h && saw_v && saw_lh && saw_ns
 }
