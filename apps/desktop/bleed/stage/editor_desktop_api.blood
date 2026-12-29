@@ -31,6 +31,16 @@ pub struct DesktopSnapshot {
     pub backend_tag: str = ""
     pub shader_error: str = ""
     pub chrome_dirty: bool = false
+    // What the native shell lays its docks out from.
+    pub ui_chrome: UiChrome = .Full
+    pub floating_panels: bool = false
+    pub left_w: f64 = 240.0
+    pub right_w: f64 = 240.0
+    /// A menu, popover or dialog is open, so presses outside it are not the canvas's.
+    pub overlay_open: bool = false
+    /// The stage the camera has now.
+    pub stage_x: f64 = 0.0
+    pub stage_w: f64 = 0.0
 }
 
 /// Opens an `EditorRuntime` for the native desktop shell, marks `is_desktop = true`
@@ -352,8 +362,143 @@ pub fn desktop_snapshot(handle: u64) -> DesktopSnapshot {
         backend_tag: bx.host.state.app.backend_tag.clone(),
         shader_error: bx.host.state.app.shader_error.clone(),
         chrome_dirty: bx.host.state.app.chrome_dirty,
+        ui_chrome: bx.host.state.app.ui_chrome,
+        floating_panels: bx.host.state.app.floating_panels,
+        left_w: bx.host.state.app.left_w,
+        right_w: bx.host.state.app.right_w,
+        overlay_open: !(bx.host.state.app.menu is .None) || !(bx.host.state.app.popover is .None) || !(bx.host.state.app.modal is .None),
+        stage_x: bx.host.state.app.cam.stage_x,
+        stage_w: bx.host.state.app.cam.stage_w,
     }
     bx.host.state.app.chrome_dirty = false
     let _ = std.hot.try_box_put<MnBox>(handle, move bx)
     snap
+}
+
+// ---- Native panels: drags, the layers tree and view helpers ------------------
+
+/// Moves or ends the drag that StartScrub, StartResizePanel and the plot messages begin.
+pub fn desktop_ui_drag(handle: u64, x: f64, y: f64, dx: f64, dy: f64, mods: u32, ended: bool) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let reqs: Vec<SideReq> = []
+        let d = handle_ui_drag(mut bx.host.state.app, x, y, dx, dy, mods, ended, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if d { mn_prepare_chrome(mut bx.host.state.app) }
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// The layer drawn at a height inside the layers tree, counted from the top of its viewport.
+pub fn desktop_layer_at(handle: u64, y: f64) -> Option<geom.NodeId> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return .None }
+    let row = (geom.max_f64(y + bx.host.state.app.layers_scroll_top, 0.0) / 32.0).to_u64()
+    let hit: Option<geom.NodeId> = if row < bx.host.state.app.flat_layers.len() { .Some(bx.host.state.app.flat_layers[row].id) } else { .None }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    hit
+}
+
+/// Scrolls the layers tree, whose viewport is view_h tall, and keeps it inside its content.
+pub fn desktop_scroll_layers(handle: u64, dy: f64, view_h: f64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let most = geom.max_f64(0.0, bx.host.state.app.flat_layers.len().to_f64() * 32.0 + 22.0 - view_h)
+    bx.host.state.app.layers_scroll_top = geom.clamp_f64(bx.host.state.app.layers_scroll_top + dy, 0.0, most)
+    bx.host.state.app.layers_view_h = view_h
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+/// Selects the first layer on the page with this name.
+pub fn desktop_select_named(handle: u64, name: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let hit = geom.NodeId.none()
+    for i in 0u64..bx.host.state.app.d.nodes.len() {
+        let id = bx.host.state.app.d.nodes[i].id
+        if !bx.host.state.app.d.nodes[i].deleted && bx.host.state.app.d.nodes[i].name == name && bx.host.state.app.d.is_ancestor(bx.host.state.app.page_id, id) {
+            hit = id
+            break
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    hit.is_some() && desktop_dispatch(handle, .SelectLayer(hit))
+}
+
+/// One line about the first selected layer, for scripted captures.
+pub fn desktop_describe_selection(handle: u64) -> str {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return "" }
+    let out = match bx.host.state.app.first_selected() {
+        .Some(i) => "selected=\"${bx.host.state.app.d.nodes[i].name}\" x=${bx.host.state.app.d.nodes[i].x} y=${bx.host.state.app.d.nodes[i].y} w=${bx.host.state.app.d.nodes[i].w} h=${bx.host.state.app.d.nodes[i].h} opacity=${bx.host.state.app.d.nodes[i].opacity}",
+        .None => "selected=none",
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+/// The flyout a tool belongs to in a mode, or none for a tool without one.
+pub fn desktop_tool_slot(mode: EditorMode, t: Tool) -> Option<u32> {
+    let (from, to) = if mode is .Draw { (12u32, 17u32) } else { (0u32, 12u32) }
+    for slot in from..to {
+        if tool_flyout_tools(slot).contains(t) { return .Some(slot) }
+    }
+    if tool_flyout_tools(2u32).contains(t) { .Some(2u32) } else { .None }
+}
+
+// The web views' own rules, so the native ones never restate them.
+
+pub fn desktop_ready_frames(a: App) -> (u32, u32) { vs_ready_frames(a) }
+pub fn desktop_all_shapes(a: App) -> bool { vs_all_shapes(a) }
+pub fn desktop_image_picked(a: App) -> bool { vs_image_picked(a) }
+pub fn desktop_peer_name(a: App, id: u64) -> str { vs_peer_name(a, id) }
+pub fn desktop_unit_inside(f: NumField, unit: str) -> bool { vs_unit_inside(f, unit) }
+pub fn desktop_brush_of(s: doc.Stroke) -> u32 { vr_brush_of(s) }
+pub fn desktop_choices(k: doc.AdjustKind, param: u32) -> Vec<str> { vr_choices(k, param) }
+pub fn desktop_flag(k: doc.AdjustKind, param: u32) -> str { vr_flag(k, param) }
+pub fn desktop_idle(j: doc.Adjustment, param: u32) -> bool { vr_idle(j, param) }
+pub fn desktop_axis_value(axes: str, tag: str) -> Option<f64> { vr_axis_value(axes, tag) }
+pub fn desktop_axis_range(tag: str) -> (str, f64, f64, f64) { vr_axis_range(tag) }
+pub fn desktop_target_name(a: App, it: doc.Interaction) -> str { vr_target_name(a, it) }
+pub fn desktop_first_variant(a: App, set: u64) -> geom.NodeId { vr_first_variant(a, set) }
+pub fn desktop_lut_name(a: App, j: doc.Adjustment) -> str { vo_lut_name(a, j) }
+pub fn desktop_active_fill(a: App) -> u64 { up_active_fill_idx(a) }
+pub fn desktop_json_num(s: str, key: str) -> Option<u64> { vl_json_num(s, key) }
+
+/// A stretch of code in one color: "key", "name", "str", "num", "com", "punc", or "" for plain.
+@derive(Eq, Show)
+pub struct DesktopCodeRun {
+    pub kind: str
+    pub text: str
+}
+
+/// The Code panel's snippet, colored by the web view's own rules and read back from its markup.
+pub fn desktop_code_runs(code: str, lang: CodeLang) -> Vec<DesktopCodeRun> {
+    let scratch = web.View.new<Msg>()
+    vr_code_text(mut scratch, code, lang)
+    let html = scratch.render_html(.Static)
+    let out: Vec<DesktopCodeRun> = []
+    let kind = ""
+    let i: u64 = 0u64
+    while i < html.len() {
+        let next = html[i..html.len()].find("<") ?? (html.len() - i)
+        if next > 0u64 {
+            out.push(DesktopCodeRun { kind: kind.clone(), text: desktop_unescape(html[i..i + next].clone()) })
+            i += next
+            continue
+        }
+        let close = html[i..html.len()].find(">") ?? break
+        let tag = html[i..i + close]
+        let at = tag.find("data-t=\"") ?? tag.len()
+        kind = if at + 8u64 <= tag.len() {
+            let from = at + 8u64
+            let to = tag[from..tag.len()].find("\"") ?? 0u64
+            tag[from..from + to].clone()
+        } else { "" }
+        i += close + 1u64
+    }
+    out
+}
+
+priv fn desktop_unescape(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
 }
