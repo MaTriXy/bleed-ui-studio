@@ -1,0 +1,1181 @@
+/// Freestanding `wasm32-unknown-unknown` entry point for Bleed (`apps/editor`).
+/// Owns the 7-import `BdHost` v2 `extern service`, `WasmTextMeasure`, `EditorRuntime`
+/// (stored in `std.hot` inside `web.IslandHost<EditorRuntime, Msg>`), and all `bw_*` / `bd_*`
+/// `@export`s. Zero rendering, layout, protocol, or UI logic lives in JS.
+namespace editor
+
+// Return bitmask shared with `web/host/bd-boot.js` and `apps/editor/tools.blood`.
+priv const MN_RET_FRAME: u32 = 1u32
+priv const MN_RET_CHROME: u32 = 2u32
+priv const MN_RET_RAF: u32 = 8u32
+priv const MN_RET_COALESCE: u32 = 16u32
+priv const MN_CURSOR_SHIFT: u32 = 16u32
+priv const MN_ROOT_MAGIC: u32 = 0x4257_4f50u32
+
+// Canvas 2D presentation targets for `bd_c2d_present`.
+priv const MN_C2D_OVERLAY: u32 = 0u32
+priv const MN_C2D_RULER_X: u32 = 1u32
+priv const MN_C2D_RULER_Y: u32 = 2u32
+
+/// Exact 7-symbol `env.*` syscall surface enforced by `site_build --check-wasm`.
+extern service BdHost {
+    fn rhi_submit(cmds: [u8], ubo_ring: [u8]) = "bd_rhi_submit"
+    fn rhi_upload_buf(slot: u32, data: [u8]) = "bd_rhi_upload_buf"
+    fn rhi_upload_tex(tex_id: u32, fmt: u32, x: u32, y: u32, w: u32, h: u32, data: [u8]) = "bd_rhi_upload_tex"
+    fn c2d_present(target_id: u32, bwc2: [u8]) = "bd_c2d_present"
+    fn measure_run(font_css: [u8], text: [u8], letter_spacing: f32, mut out: [u8]) -> u32 = "bd_measure_run"
+    fn now_ms() -> f64 = "bd_now_ms"
+    fn rand_u64() -> u64 = "bd_rand_u64"
+}
+
+/// Bridges `render.TextMeasureHost` to the browser's 2D `measureText` via `bd_measure_run`.
+priv layer WasmTextMeasure: render.TextMeasureHost needs { BdHost } {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> render.RunMetrics {
+        let out: [u8; 12] = [0u8; 12]
+        let n = BdHost.measure_run(font_css, text, letter_spacing, mut out)
+        if n < 12u32 {
+            return render.estimate_run(font_css, text, letter_spacing)
+        }
+        let w = std.f32.from_bits(std.bytes.load_u32_le(out, 0u64))
+        let a = std.f32.from_bits(std.bytes.load_u32_le(out, 4u64))
+        let d = std.f32.from_bits(std.bytes.load_u32_le(out, 8u64))
+        if !std.f32.is_finite(w) || !std.f32.is_finite(a) || !std.f32.is_finite(d) {
+            return render.estimate_run(font_css, text, letter_spacing)
+        }
+        render.RunMetrics { width: w, ascent: a, descent: d }
+    }
+}
+
+/// Full `std.Storable` editor runtime stored inside `web.IslandHost<EditorRuntime, Msg>`.
+pub struct EditorRuntime {
+    pub app: App
+    pub synced_doc_gen: u64 = 1u64
+    pub ts: ToolSession = ToolSession.new()
+    pub gpu: render.GpuRenderer = render.GpuRenderer.new()
+    pub ov: render.OverlayRenderer = render.OverlayRenderer.new()
+    pub images: render.ImageCache = render.ImageCache.new(render.IMG_DEFAULT_VRAM_BYTES)
+    pub text: render.TextCache = render.TextCache.new(render.DEFAULT_TEXT_CACHE_BYTES)
+    pub sessions: agent.SessionStore = agent.SessionStore.new()
+    pub mcp: agent.McpBridge = agent.McpBridge.new()
+    pub library: codec.LibraryIndex = codec.LibraryIndex.new()
+    pub dir_sync: codec.DirSyncTracker = codec.DirSyncTracker.new()
+    pub reassembler: crdt.AssetReassembler = crdt.AssetReassembler.new()
+
+    pub boot_reqs: Vec<SideReq> = []
+    pub pending_exports: Vec<PendingExport> = []
+    pub pending_rpc_out: Vec<u8> = []
+    pub pending_agent_ws: Map<u32, str> = Map.new<u32, str>()
+    pub agent_owner_tokens: Map<str, str> = Map.new<str, str>()
+    // RAM-only agent encryption state, never shown, stored or sent. Wiped when a session ends.
+    pub agent_e2ee_keys: Map<str, [u8; 32]> = Map.new<str, [u8; 32]>()
+    pub agent_e2ee_locked: Set<str> = Set.new<str>()
+    pub agent_e2ee_nonces: Map<str, Set<str>> = Map.new<str, Set<str>>() // every nonce a session used; never evicted
+    pub pending_e2ee_replies: Map<str, (str, str, str)> = Map.new<str, (str, str, str)>() // "ws_id:req_id" -> (sid, kind, nonce)
+    pub agent_ws_live: Set<str> = Set.new<str>()
+    pub agent_ws_reconnect: Map<str, (u32, u64)> = Map.new<str, (u32, u64)>() // sid -> (attempt, due_ms; 0 = in flight)
+    pub pending_pair_claims: Map<str, (str, str, str, str, bool)> = Map.new<str, (str, str, str, str, bool)>() // sid -> (pair_id, cap, doc_id, name, from_browser)
+    pub pending_pair_sids: Map<str, (str, bool)> = Map.new<str, (str, bool)>() // pair_id -> (sid, from_browser)
+    pub pending_browser_replies: Map<str, (u32, str, str, str)> = Map.new<str, (u32, str, str, str)>() // sid -> (ws_id, req_id, doc_id, name)
+    pub pending_agent_prompt: Option<PendingAgentPrompt> = .None
+    pub pending_open_for_agent: Option<PendingOpenForAgent> = .None
+    pub pending_drop: Option<PendingDrop> = .None
+    pub browser_pair_bid: str = ""
+    pub browser_pair_code: str = ""
+    pub browser_pair_token_sha256: str = ""
+    pub browser_pair_owner_token: str = ""
+    pub browser_revoking_bid: str = "" // unpaired here, waiting for the relay to confirm
+    pub browser_revoke_retry: Option<(str, str, str, u32, u64)> = .None // (bid, owner, token_sha, attempt, due_ms)
+    pub pending_auto_open_checks: Map<u32, PendingAutoOpenCheck> = Map.new<u32, PendingAutoOpenCheck>()
+    pub pending_browser_cmds: Map<u32, (u32, str, str, str)> = Map.new<u32, (u32, str, str, str)>()
+    pub browser_ws_id: u32 = 0u32
+    pub browser_ws_ready: bool = false
+    pub browser_reconnect_attempt: u32 = 0u32
+    pub browser_reconnect_due_ms: u64 = 0u64
+    pub is_desktop: bool = false
+    pub win_focused: bool = false
+    pub pending_qa_agent: Map<str, str> = Map.new<str, str>()
+    pub pending_storage: Map<u32, PendingStorage> = Map.new<u32, PendingStorage>()
+    pub pending_aes: Map<u32, PendingAes> = Map.new<u32, PendingAes>()
+    pub pending_font_css: Map<u32, (str, u16, bool)> = Map.new<u32, (str, u16, bool)>()
+    pub pending_raster: Map<u32, (geom.NodeId, u64)> = Map.new<u32, (geom.NodeId, u64)>()
+    pub pending_raster_rpc: Vec<PendingExport> = []
+    pub pending_bleed: Vec<PendingBleed> = []
+    pub pending_seg: Vec<PendingSeg> = []
+    pub pending_ml_rpc: Vec<PendingMlRpc> = []
+    pub last_agent_raster_req: u32 = 0u32
+    pub last_agent_seg_req: u32 = 0u32
+    pub last_agent_bleed_export: bool = false
+    pub last_agent_bleed_include_history: bool = false
+    pub last_agent_auth_sid: str = ""
+    pub linked_dir_doc_id: str = ""
+    pub linked_dir_doc_gen: u64 = 0u64
+    pub linked_dir_seq: u64 = 0u64
+    pub latest_dir_read_req: u32 = 0u32
+    pub pending_dir_reads: Map<u32, (u64, u64, str)> = Map.new<u32, (u64, u64, str)>()
+    pub pending_dir_pick_req: u32 = 0u32
+    pub pending_dir_pick_gen: u64 = 0u64
+    pub pending_dir_pick_id: str = ""
+    pub pending_load_req_id: u32 = 0u32
+    pub requested_fonts: Set<str> = Set.new<str>()
+    pub deferred_fonts: Vec<(str, u16, bool)> = []
+    pub pending_font_favs: Vec<str> = []
+    pub catalog_loaded: bool = false
+    pub fonts_ensure_sent: bool = false
+
+    pub bc_doc_id: str = ""
+    pub bc_peers: Set<u64> = Set.new<u64>()
+    pub last_broadcast_rev: u64 = 0u64
+    pub room_ws_id: u32 = 0u32
+    pub room_key_id: u32 = 0u32
+    pub room_ws_open: bool = false
+    pub room_ws_authed: bool = false
+    pub room_key_ready: bool = false
+    pub room_is_host: bool = false
+    pub room_synced: bool = false
+    pub room_from_link: bool = false
+    pub room_snap_requested: bool = false
+    pub room_local_doc_id: str = ""
+    pub room_doc_gen: u64 = 0u64
+    pub room_tx_epoch: u64 = 0u64
+    pub room_tx_seq_sync: u64 = 0u64
+    pub room_tx_seq_sig: u64 = 0u64
+    pub room_tx_seq_cur: u64 = 0u64
+    pub room_replay: crdt.RelayReplayGuard = crdt.RelayReplayGuard.new()
+    pub room_joined_ms: u64 = 0u64
+    pub room_reconnect_attempt: u32 = 0u32
+    pub room_reconnect_due_ms: u64 = 0u64
+    pub rtc_active_id: u32 = 0u32
+    pub rtc_local_sdp: str = ""
+    pub rtc_remote_sdp: str = ""
+    pub rtc_open_ids: Vec<u32> = []
+
+    pub text_edit_orig: str = ""
+    pub text_edit_before: Vec<doc.Node> = []
+    pub last_text_edit_style: str = ""
+
+    pub next_ws_id: u32 = 1u32
+    pub next_req_id: u32 = 1u32
+    pub last_save_check_ms: u64 = 0u64
+    pub last_tick_ms: u64 = 0u64
+    pub last_presence_ms: u64 = 0u64
+    pub last_stats_json: str = ""
+    pub last_only_node: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub last_present_frame: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub pending_hash: str = ""
+    pub gpu_ready: bool = false
+    pub first_frame_done: bool = false
+    pub did_initial_fit: bool = false
+    pub fonts_loaded_once: bool = false
+    pub timer_on: bool = false
+
+    // Low-BW CRDT delta sync, auto WebRTC P2P, and ephemeral E2EE blob relay
+    pub delta: crdt.DocDeltaTracker = crdt.DocDeltaTracker.new()
+    pub coalescer: crdt.SyncCoalescer = crdt.SyncCoalescer.new(.Normal)
+    pub presence_gate: crdt.PresenceGate = crdt.PresenceGate.new(.Normal)
+    pub last_meta_sig: u64 = 0u64
+    pub room_cap: str = ""
+    pub room_relay_url: str = ""
+    pub room_peers: Set<u64> = Set.new<u64>()
+    pub rtc_peer_to_id: Map<u64, u32> = Map.new<u64, u32>()
+    pub rtc_id_to_peer: Map<u32, u64> = Map.new<u32, u64>()
+    pub rtc_doc_gen: Map<u32, u64> = Map.new<u32, u64>()
+    pub rtc_doc_id: Map<u32, str> = Map.new<u32, str>()
+    pub blob_inflight: Set<str> = Set.new<str>()
+    pub blob_uploading: Set<str> = Set.new<str>()
+    pub blob_wanted: Set<str> = Set.new<str>()
+    pub blob_have_local: Set<str> = Set.new<str>()
+    pub blob_upload_allowed: Set<str> = Set.new<str>()
+    pub last_spot_x: f64 = 0.0
+    pub last_spot_y: f64 = 0.0
+    pub last_spot_zoom: f64 = 1.0
+    pub was_present: bool = false
+    pub last_present_scale: u32 = 0u32
+
+    // Persistent cross-call AgentCtx fields
+    pub agent_pixel_clip: Option<agent.PixelClip> = .None
+    pub agent_touched_ids: Vec<geom.NodeId> = []
+    pub agent_rendered_since_edit: bool = false
+    pub agent_active_turn_id: u64 = 0u64
+}
+
+priv struct MnBox {
+    pub host: web.IslandHost<EditorRuntime, Msg>
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn mn_copy_out(src: [u8], mut out: [u8]) -> u32 {
+    let n = src.len()
+    if out.len() < n { return n.to_u32() }
+    for i in 0u64..n { out[i] = src[i] }
+    n.to_u32()
+}
+
+priv fn mn_pack_ret(bits: u32, cursor: u32) -> u32 {
+    (bits & 0xffffu32) | ((cursor & 0xffu32) << MN_CURSOR_SHIFT)
+}
+
+priv fn mn_fit_present_frame(mut a: App) {
+    let ww = geom.max_f64(1.0, a.cam.win_w)
+    let wh = geom.max_f64(1.0, a.cam.win_h)
+    a.cam.set_viewport(ww, wh, 0.0, 0.0, ww, wh, a.cam.dpr, false)
+    apply_present_scale(mut a)
+    if a.cam.maybe_reanchor() {
+        a.scene_dirty = true
+    }
+}
+
+/// Pushes dirty scene buffers and 256x256 photo/mask tiles zero-copy, then submits `BDGP` v1.
+pub fn mn_flush_rhi(mut gpu: render.GpuRenderer, fb: scene.FrameBuf, store: photo.PhotoStore) needs { BdHost } {
+    for i in 0u64..gpu.rhi.dirty_bufs.len() {
+        let slot = gpu.rhi.dirty_bufs[i].slot
+        if slot == render.BUF_SHAPES {
+            if !fb.shapes.is_empty() { BdHost.rhi_upload_buf(slot, fb.shapes.view_of()) }
+        } else if slot == render.BUF_CLIPS {
+            if !fb.clips.is_empty() { BdHost.rhi_upload_buf(slot, fb.clips.view_of()) }
+        } else if slot == render.BUF_STOPS {
+            if !fb.stops.is_empty() { BdHost.rhi_upload_buf(slot, fb.stops.view_of()) }
+        } else if slot == render.BUF_VERTS {
+            if !fb.verts.is_empty() { BdHost.rhi_upload_buf(slot, fb.verts.view_of()) }
+        } else if slot == render.BUF_INDICES {
+            if !fb.indices.is_empty() { BdHost.rhi_upload_buf(slot, fb.indices.view_of()) }
+        }
+    }
+    gpu.rhi.dirty_bufs.clear()
+
+    let ts = photo.TILE_SIZE
+    for i in 0u64..gpu.rhi.dirty_tiles.len() {
+        let tr = gpu.rhi.dirty_tiles[i]
+        if tr.tex_id == 0u32 { continue }
+        if tr.is_mask {
+            if store.mask_idx(tr.surface_id) is .Some(mi) {
+                if store.masks[mi].tile_idx(tr.tx, tr.ty) is .Some(ti) {
+                    BdHost.rhi_upload_tex(tr.tex_id, render.TEX_FMT_R8.to_u32(), 0u32, 0u32, ts, ts, store.masks[mi].tiles[ti].view_of())
+                }
+            }
+        } else {
+            if store.surface_idx(tr.surface_id) is .Some(si) {
+                if store.surfaces[si].tile_idx(tr.tx, tr.ty) is .Some(ti) {
+                    BdHost.rhi_upload_tex(tr.tex_id, render.TEX_FMT_RGBA8.to_u32(), 0u32, 0u32, ts, ts, store.surfaces[si].tiles[ti].view_of())
+                }
+            }
+        }
+    }
+    gpu.rhi.dirty_tiles.clear()
+
+    if gpu.rhi.framed.len() >= 16u64 {
+        BdHost.rhi_submit(gpu.rhi.framed.view_of(), gpu.rhi.ubo.view_of())
+    }
+}
+
+priv fn mn_prepare_chrome(mut a: App) {
+    if a.flat_layers_rev != a.d.rev {
+        a.rebuild_flat_layers()
+    }
+    if a.mode is .Dev {
+        refresh_dev_code(mut a)
+    }
+    a.chrome_dirty = false
+}
+
+priv fn mn_drain_queued(mut h: web.IslandHost<EditorRuntime, Msg>, mut dirty: bool) needs { BdHost } {
+    for _round in 0u32..16u32 {
+        if h.cmds.queued.is_empty() { break }
+        let q = h.take_queued()
+        let reqs: Vec<SideReq> = []
+        for i in 0u64..q.len() {
+            let m = q[i]
+            if handle_msg(mut h.state.app, mut h.state.ts, m, web.Event.empty(), mut h.cmds, mut reqs) {
+                dirty = true
+            }
+        }
+        flush_side_reqs(mut h.state, mut reqs, mut h.cmds)
+    }
+}
+
+priv fn mn_commit_or_cmds(mut h: web.IslandHost<EditorRuntime, Msg>, dirty: bool, mut out: [u8]) -> u32 needs { BdHost } {
+    let d = dirty || h.state.app.chrome_dirty
+    mn_drain_queued(mut h, mut d)
+    if h.state.app.font_favs_dirty {
+        hi_flush_font_favs(mut h.state, mut h.cmds)
+    }
+    hi_sync_timer(mut h.state, mut h.cmds)
+    if d || h.state.app.chrome_dirty {
+        mn_prepare_chrome(mut h.state.app)
+        let v = web.View.new<Msg>()
+        draw_app(h.state.app, mut v)
+        h.commit(move v, mut out)
+    } else if !h.cmds.is_empty() {
+        h.emit_cmds_only(mut out)
+    } else {
+        0u32
+    }
+}
+
+priv fn mn_has_room_hash(hash: str) -> bool {
+    let t = hash.trim()
+    if t.is_empty() { return false }
+    if crdt.parse_room_hash(t) is .Some(_) { return true }
+    let lo = std.text.ascii_lower_str(t)
+    lo.contains("#room=") || lo.contains("&room=") || lo.starts_with("room=")
+}
+
+priv fn mn_has_room_or_share_hash(hash: str) -> bool {
+    !hash.trim().is_empty() && (crdt.has_any_remote_hash(hash) || mn_has_room_hash(hash))
+}
+
+priv fn mn_strip_doc_from_search(raw_search: str) -> str {
+    let qs = if raw_search.starts_with("?") { raw_search[1u64..raw_search.len()].clone() } else { raw_search.clone() }
+    let out = std.bytes.Bytes.with_capacity(qs.len() + 8u64)
+    out.push_byte('?')
+    let first = true
+    if !qs.is_empty() {
+        let parts = qs.split("&")
+        for i in 0u64..parts.len() {
+            let part = parts[i].trim()
+            if part.is_empty() { continue }
+            let eq = std.text.find(part, "=") catch { _ => part.len() }
+            let k = std.text.ascii_lower_str(up_pct_decode(part[0u64..eq].clone()))
+            if k == "doc" || k == "sample" || k == "new" { continue }
+            if !first { out.push_byte('&') }
+            out.push_str(part)
+            first = false
+        }
+    }
+    if !first { out.push_byte('&') }
+    out.push_str("new=1")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strips `?doc=`/`?sample=` and forces a fresh blank doc (`new=true`) when booting
+/// with a `#room=`, `#s=bdz1_`, `#drop=` or `#pair=` fragment, preserving all other boot metadata.
+priv fn mn_strip_doc_for_remote_hash(init_json: str) -> str {
+    let t = init_json.trim()
+    if t.starts_with("{") && t.ends_with("}") {
+        if (try std.json.Doc.parse(t)) is .Ok(jd) {
+            let root = jd.root()
+            if root.is_object() {
+                let clean_search = mn_strip_doc_from_search(hi_j_str(root, "search"))
+                let inner: view str = t[0u64..(t.len() - 1u64)]
+                let has_fields = inner.trim().len() > 1u64
+                let b = std.bytes.Bytes.with_capacity(t.len() + clean_search.len() + 64u64)
+                b.push_str(inner)
+                if has_fields { b.push_byte(',') }
+                b.push_str("\"doc\":\"\",\"sample\":\"\",\"new\":true,\"search\":")
+                doc.push_json_str(mut b, clean_search)
+                b.push_byte('}')
+                return std.bytes.Bytes.into_str_lossy(move b)
+            }
+        }
+    }
+    if t.starts_with("?") || t.contains("=") {
+        return mn_strip_doc_from_search(t)
+    }
+    init_json.clone()
+}
+
+priv fn mn_extract_boot_fields(init_json: str) -> (u64, str) {
+    let peer: u64 = 0u64
+    let hash = ""
+    let t = init_json.trim()
+    if !t.is_empty() && t.starts_with("{") {
+        if (try std.json.Doc.parse(t)) is .Ok(jd) {
+            let root = jd.root()
+            if root.is_object() {
+                let ph = hi_j_str(root, "peerHex")
+                if !ph.is_empty() {
+                    peer = crdt.parse_peer_hex(ph) ?? 0u64
+                }
+                hash = hi_j_str(root, "hash")
+            }
+        }
+    }
+    (peer, hash)
+}
+
+priv fn mn_on_fonts_ready(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    if !rt.fonts_loaded_once {
+        rt.fonts_loaded_once = true
+        if rt.gpu_ready && rt.app.fb.frame_seq > 0u64 {
+            let tmp = render.RhiBuf.new()
+            rt.text.bump_font_gen(mut tmp)
+            hi_submit_rhi_free_buf(true, mut tmp)
+            rt.ov.invalidate()
+            hi_emit_frame(mut cmds, false)
+        }
+    }
+}
+
+priv fn mn_build_stats_json(rt: EditorRuntime) -> str {
+    let st = rt.gpu.stats(rt.images, rt.text)
+    let dig = compute_doc_digest(rt.app)
+    let nc = rt.app.d.live_count()
+    let b = std.bytes.Bytes.with_capacity(224u64)
+    b.push_str("{\"drawCalls\":")
+    b.push_u64(st.draw_calls.to_u64())
+    b.push_str(",\"shapes\":")
+    b.push_u64(st.shapes.to_u64())
+    b.push_str(",\"gpuBytes\":")
+    b.push_u64(st.gpu_bytes)
+    b.push_str(",\"vramTiles\":")
+    b.push_u64(st.vram_tiles.to_u64())
+    b.push_str(",\"tilesResident\":")
+    b.push_u64(rt.images.resident_tiles().to_u64())
+    b.push_str(",\"imagesPending\":")
+    b.push_str(if rt.images.has_pending() { "true" } else { "false" })
+    b.push_str(",\"rtCount\":")
+    b.push_u64(st.rt_count.to_u64())
+    b.push_str(",\"renderPasses\":")
+    b.push_u64(st.render_passes.to_u64())
+    b.push_str(",\"textEntries\":")
+    b.push_u64(st.text_entries.to_u64())
+    b.push_str(",\"textBytes\":")
+    b.push_u64(st.text_bytes)
+    b.push_str(",\"textRasters\":")
+    b.push_u64(st.text_rasters.to_u64())
+    b.push_str(",\"textEvictions\":")
+    b.push_u64(st.text_evictions.to_u64())
+    b.push_str(",\"textDeferred\":")
+    b.push_str(if st.text_deferred { "true" } else { "false" })
+    b.push_str(",\"imgBytes\":")
+    b.push_u64(st.img_bytes)
+    b.push_str(",\"imgUploads\":")
+    b.push_u64(st.img_uploads.to_u64())
+    b.push_str(",\"imgEvictions\":")
+    b.push_u64(st.img_evictions.to_u64())
+    b.push_str(",\"imgCancels\":")
+    b.push_u64(st.img_cancels.to_u64())
+    b.push_str(",\"nodeCount\":")
+    b.push_u64(nc)
+    b.push_str(",\"digest\":")
+    doc.push_json_str(mut b, dig)
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// ---------------------------------------------------------------------------
+// blood-dom (`bw_*`) WASM exports
+// ---------------------------------------------------------------------------
+
+@export("bw_open")
+pub fn bw_open(state_bytes: [u8]) -> u64 {
+    provide { BdHost } {
+        let init_json = std.text.from_utf8_lossy(state_bytes)
+        let (parsed_peer, pending_hash) = mn_extract_boot_fields(init_json)
+        let peer_id = if parsed_peer != 0u64 {
+            parsed_peer
+        } else {
+            let r = BdHost.rand_u64()
+            if r == 0u64 { 1u64 } else { r }
+        }
+        let now = hi_now_u64()
+        let seed_doc = doc.Doc.new("doc-init", "Untitled", peer_id)
+        let app = App.new(peer_id, move seed_doc)
+        app.now_ms = now
+
+        let has_remote_frag = mn_has_room_or_share_hash(pending_hash)
+        let safe_init = if has_remote_frag { mn_strip_doc_for_remote_hash(init_json) } else { init_json }
+        let boot_reqs: Vec<SideReq> = []
+        parse_query_and_init(mut app, safe_init, mut boot_reqs)
+        if has_remote_frag {
+            // Never load a private `?doc=<id>` or default sample alongside `#room=` or `#s=bdz1_`.
+            boot_reqs.retain({ r => !(r is .LoadProject(_)) })
+            if !hi_doc_is_blank(app.d) {
+                let r = BdHost.rand_u64()
+                let blank = doc.Doc.new("room-${crdt.format_peer_hex(r)}", "Untitled", peer_id)
+                let drop_reqs: Vec<SideReq> = []
+                up_adopt_doc(mut app, move blank, 0u64, "", mut drop_reqs)
+                app.is_pristine_sample = false
+            }
+        }
+        if app.qa_mode { app.time_sec = 1.25f32 }
+        // Hold `data-ready="true"` until the first GPU frame finishes.
+        app.booting = true
+        app.ready = false
+        app.chrome_dirty = true
+
+        let last_rev = app.d.rev
+        let init_gen = app.doc_gen
+        let init_id = app.d.id.clone()
+        let rt = EditorRuntime {
+            app: move app,
+            synced_doc_gen: init_gen,
+            boot_reqs: move boot_reqs,
+            room_from_link: mn_has_room_hash(pending_hash),
+            pending_hash,
+            last_broadcast_rev: last_rev,
+        }
+        rt.sessions.set_doc_scope(init_gen, init_id)
+        hi_register_doc_assets(mut rt, !has_remote_frag)
+        let host = web.IslandHost.new<EditorRuntime, Msg>(move rt)
+        std.hot.box_new<MnBox>(MnBox { host: move host })
+    }
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<MnBox>(handle) { 1u32 } else { 0u32 }
+}
+
+priv fn mn_mount_common(mut h: web.IslandHost<EditorRuntime, Msg>, is_resume: bool, mut out: [u8]) -> u32 needs { BdHost } {
+    h.cmds.subscribe(1u32, "keydown")
+    h.cmds.subscribe(2u32, "keyup")
+    h.cmds.subscribe(3u32, "blur")
+    h.cmds.fonts_ready(4u32)
+
+    let ph = std.mem.replace(mut h.state.pending_hash, "")
+    let has_remote_frag = mn_has_room_or_share_hash(ph)
+    let reqs = std.mem.replace(mut h.state.boot_reqs, [])
+    if has_remote_frag {
+        reqs.retain({ r => !(r is .LoadProject(_)) })
+    }
+    let loading_proj = false
+    for i in 0u64..reqs.len() {
+        if reqs[i] is .LoadProject(_) { loading_proj = true }
+    }
+    let _ = hi_emit_sto_read(mut h.state, mut h.cmds, codec.library_index_path(), HI_STO_LIBRARY, "", "")
+    let _ = hi_emit_sto_read(mut h.state, mut h.cmds, HI_FONT_FAVS_PATH, HI_STO_FONT_FAVS, "", "")
+    let _ = hi_emit_sto_read(mut h.state, mut h.cmds, HI_BROWSER_PAIR_PATH, HI_STO_BROWSER_PAIR, "", "")
+    flush_side_reqs(mut h.state, mut reqs, mut h.cmds)
+
+    if !ph.is_empty() {
+        if crdt.has_share_fragment(ph) {
+            let _ = hi_open_share_hash(mut h.state, ph, mut h.cmds)
+        }
+        if crdt.parse_room_hash(ph) is .Some(link) {
+            hi_join_room_from_link(mut h.state, link, mut h.cmds)
+        } else if h.state.room_ws_id == 0u32 {
+            h.state.room_from_link = false
+        }
+        let _ = hi_open_link_hash(mut h.state, ph, mut h.cmds)
+    }
+    if !loading_proj {
+        hi_ensure_bc(mut h.state, mut h.cmds)
+    }
+    hi_sync_timer(mut h.state, mut h.cmds)
+
+    mn_prepare_chrome(mut h.state.app)
+    let v = web.View.new<Msg>()
+    draw_app(h.state.app, mut v)
+    if is_resume { h.resume(move v, mut out) } else { h.mount(move v, mut out) }
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } { mn_mount_common(mut bx.host, false, mut out) }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } { mn_mount_common(mut bx.host, true, mut out) }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot_idx: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let dirty = false
+        if bx.host.binding_at(slot_idx) is .Some((msg, kind)) {
+            let val = std.text.from_utf8_lossy(payload)
+            let ev = web.Event.text(kind, val)
+            let reqs: Vec<SideReq> = []
+            dirty = handle_msg(mut bx.host.state.app, mut bx.host.state.ts, msg, ev, mut bx.host.cmds, mut reqs)
+            flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+            let grant_sample = bx.host.state.app.is_pristine_sample
+            hi_register_doc_assets(mut bx.host.state, grant_sample)
+        }
+        mn_commit_or_cmds(mut bx.host, dirty, mut out)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bw_notify")
+pub fn bw_notify(handle: u64, kind: u32, _req_id: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let dirty = false
+        let k = (kind & 0xffu32).to_u8()
+        if k == web.HOST_EXT_BIN {
+            dirty = handle_host_bin(mut bx.host.state, payload, mut bx.host.cmds)
+        } else if k == web.HOST_EXT {
+            let s = std.text.from_utf8_lossy(payload)
+            dirty = handle_host_ext(mut bx.host.state, s, mut bx.host.cmds)
+        } else if k == web.HOST_WINDOW_KEY || k == web.HOST_WINDOW_KEYUP {
+            let s = std.text.from_utf8_lossy(payload)
+            let reqs: Vec<SideReq> = []
+            dirty = handle_key(mut bx.host.state.app, mut bx.host.state.ts, k == web.HOST_WINDOW_KEYUP, s, mut bx.host.cmds, mut reqs)
+            flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        } else if k == web.HOST_WINDOW_BLUR {
+            bx.host.state.win_focused = false
+            let ch = bx.host.state.app.space_pan || bx.host.state.app.alt_held || bx.host.state.app.drop_hover || bx.host.state.app.tooltip.open
+            bx.host.state.app.space_pan = false
+            bx.host.state.app.alt_held = false
+            bx.host.state.app.drop_hover = false
+            bx.host.state.app.tooltip.open = false
+            bx.host.state.app.measures.clear()
+            bx.host.state.app.cursor_id = tl_cursor_for_tool(bx.host.state.app.tool, false)
+            if ch {
+                bx.host.state.app.overlay_dirty = true
+                hi_emit_frame(mut bx.host.cmds, false)
+                dirty = true
+            }
+        } else if k == web.HOST_FONTS_READY {
+            mn_on_fonts_ready(mut bx.host.state, mut bx.host.cmds)
+        } else if k == web.HOST_TIMEOUT {
+            dirty = hi_housekeep(mut bx.host.state, now, mut bx.host.cmds)
+            hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        }
+        mn_commit_or_cmds(mut bx.host, dirty, mut out)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = bx.host.flush(mut out)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Bleed hot-path (`bd_*`) WASM exports
+// ---------------------------------------------------------------------------
+
+@export("bd_init_gpu")
+pub fn bd_init_gpu(handle: u64, backend: u32, max_tex_dim: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let be = render.GpuBackend.from_u32(backend)
+    bx.host.state.gpu.init_backend(be, max_tex_dim)
+    bx.host.state.gpu_ready = !(be is .None)
+    let tag = be.tag()
+    if bx.host.state.app.backend_tag != tag {
+        bx.host.state.app.backend_tag = tag
+        bx.host.state.app.chrome_dirty = true
+    }
+    bx.host.state.app.scene_dirty = true
+    bx.host.state.app.overlay_dirty = true
+    let ret = if bx.host.state.gpu_ready { MN_RET_FRAME | MN_RET_CHROME } else { 0u32 }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ret
+}
+
+@export("bd_resize")
+pub fn bd_resize(handle: u64, win_w: f32, win_h: f32, sx: f32, sy: f32, sw: f32, sh: f32, dpr: f32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let ww = win_w.to_f64()
+    let wh = win_h.to_f64()
+    let fsx = sx.to_f64()
+    let fsy = sy.to_f64()
+    let fsw = sw.to_f64()
+    let fsh = sh.to_f64()
+    let fdpr = dpr.to_f64()
+    let first_valid = !bx.host.state.did_initial_fit && fsw > 0.0 && fsh > 0.0
+    let old_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
+    let is_present = bx.host.state.app.screen is .Present
+    let (vsx, vsy, vsw, vsh) = if is_present {
+        (0.0f64, 0.0f64, ww, wh)
+    } else {
+        (fsx, fsy, fsw, fsh)
+    }
+    bx.host.state.app.cam.set_viewport(ww, wh, vsx, vsy, vsw, vsh, fdpr, !first_valid && !is_present)
+    if is_present && bx.host.state.app.player.current_frame.is_some() {
+        if first_valid { bx.host.state.did_initial_fit = true }
+        apply_present_scale(mut bx.host.state.app)
+        if bx.host.state.app.cam.maybe_reanchor() {
+            bx.host.state.app.scene_dirty = true
+        }
+    } else if first_valid {
+        bx.host.state.did_initial_fit = true
+        let pb = bx.host.state.app.d.page_bounds(bx.host.state.app.page_id)
+        if pb.is_valid() && !pb.is_empty() {
+            bx.host.state.app.cam.fit_rect(pb, 64.0, false)
+        }
+        if bx.host.state.app.cam.maybe_reanchor() {
+            bx.host.state.app.scene_dirty = true
+        }
+    }
+    let new_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
+    bx.host.state.app.overlay_dirty = true
+    let bits = MN_RET_FRAME
+    if first_valid || new_pct != old_pct || is_present {
+        bx.host.state.app.chrome_dirty = true
+        bits = bits | MN_RET_CHROME
+    }
+    let cur = bx.host.state.app.cursor_id
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    mn_pack_ret(bits, cur)
+}
+
+@export("bd_pointer")
+pub fn bd_pointer(
+    handle: u64,
+    kind: u32,
+    sx: f64,
+    sy: f64,
+    pressure: f32,
+    button: u32,
+    buttons: u32,
+    mods: u32,
+    pid: u32,
+    ptype: u32,
+) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let ret = provide { BdHost } {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let reqs: Vec<SideReq> = []
+        let r = handle_pointer(mut bx.host.state.app, mut bx.host.state.ts, kind, sx, sy, pressure, button, buttons, mods, pid, ptype, mut reqs)
+        if bx.host.state.app.photo_before_after && po_target_node(bx.host.state.app) != bx.host.state.app.before_after_node {
+            if po_restore_before_after(mut bx.host.state.app) { reqs.push(.RequestFrame(true)); r = r | MN_RET_CHROME | MN_RET_FRAME }
+        }
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if kind == scene.PTR_MOVE {
+            hi_maybe_send_presence(mut bx.host.state, mut bx.host.cmds)
+        } else if kind == scene.PTR_UP {
+            hi_maybe_broadcast_doc(mut bx.host.state, mut bx.host.cmds)
+        }
+        if (r & MN_RET_CHROME) != 0u32 { bx.host.state.app.chrome_dirty = true }
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        if !bx.host.cmds.is_empty() || bx.host.state.app.chrome_dirty {
+            r = r | MN_RET_CHROME
+        }
+        if is_stroke_tool(bx.host.state.app.tool) {
+            r = r | MN_RET_COALESCE
+        }
+        r
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ret
+}
+
+@export("bd_wheel")
+pub fn bd_wheel(handle: u64, sx: f64, sy: f64, dx: f64, dy: f64, mode: u32, mods: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let ret = provide { BdHost } {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let r = handle_wheel(mut bx.host.state.app, sx, sy, dx, dy, mode, mods)
+        if (r & MN_RET_CHROME) != 0u32 { bx.host.state.app.chrome_dirty = true }
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        if !bx.host.cmds.is_empty() { r = r | MN_RET_CHROME }
+        r
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ret
+}
+
+@export("bd_frame")
+pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let ret = provide { BdHost } {
+        let force = force_scene != 0u32
+        let now_u = if std.f64.is_finite(now_ms) && now_ms > 0.0 { std.f64.floor(now_ms).to_u64() } else { hi_now_u64() }
+        if now_u > 0u64 { bx.host.state.app.now_ms = now_u }
+        let dt = if std.f32.is_finite(dt_ms) {
+            if dt_ms < 0.0f32 { 0.0f32 } else if dt_ms > 100.0f32 { 100.0f32 } else { dt_ms }
+        } else {
+            16.67f32
+        }
+        let dt_sec = (dt * 0.001f32).to_f64()
+
+        if bx.host.state.app.qa_mode {
+            bx.host.state.app.time_sec = 1.25f32
+        } else {
+            bx.host.state.app.time_sec += dt * 0.001f32
+        }
+
+        let old_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
+        let rm = bx.host.state.app.reduced_motion || bx.host.state.app.qa_mode
+        let cam_moved = bx.host.state.app.cam.step(dt_sec, rm)
+        let new_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
+        if new_pct != old_pct { bx.host.state.app.chrome_dirty = true }
+
+        let peers_moving = bx.host.state.app.peers.step(dt_sec)
+        if peers_moving { bx.host.state.app.overlay_dirty = true }
+
+        let is_present = bx.host.state.app.screen is .Present
+        let p_changed = false
+        if is_present {
+            let was_flashing = bx.host.state.app.player.hotspot_flash_ms > 0.0
+            let prev_cf = bx.host.state.app.player.current_frame
+            let fresh_present = !bx.host.state.was_present || bx.host.state.app.present_reset_dt || prev_cf != bx.host.state.last_present_frame
+            if fresh_present {
+                bx.host.state.app.present_reset_dt = false
+                bx.host.state.app.hovered = geom.NodeId.none()
+            }
+            let p_dt = if fresh_present { 0.0 } else { dt.to_f64() }
+            p_changed = bx.host.state.app.player.step(bx.host.state.app.d, p_dt)
+            let flash_ended = was_flashing && bx.host.state.app.player.hotspot_flash_ms <= 0.0
+            if p_changed { let _ = up_sync_present_vars(mut bx.host.state.app) }
+            if p_changed || flash_ended || bx.host.state.app.player.current_frame != prev_cf {
+                bx.host.state.app.scene_dirty = true
+                bx.host.state.app.overlay_dirty = true
+                bx.host.state.app.chrome_dirty = true
+            }
+            let cf = bx.host.state.app.player.current_frame
+            let sm = bx.host.state.app.player.scale_mode
+            if cf.is_some() && (!bx.host.state.was_present || cf != bx.host.state.last_present_frame || sm != bx.host.state.last_present_scale) {
+                bx.host.state.last_present_frame = cf
+                bx.host.state.last_present_scale = sm
+                mn_fit_present_frame(mut bx.host.state.app)
+                bx.host.state.app.overlay_dirty = true
+                bx.host.state.app.chrome_dirty = true
+            }
+        } else {
+            bx.host.state.last_present_frame = geom.NodeId.none()
+        }
+        bx.host.state.was_present = is_present
+
+        let _ = hi_housekeep(mut bx.host.state, now_u, mut bx.host.cmds)
+        hi_flush_coalescer(mut bx.host.state, false, mut bx.host.cmds)
+        hi_maybe_send_presence(mut bx.host.state, mut bx.host.cmds)
+
+        // Layout if stale.
+        if bx.host.state.app.d.layout_rev != bx.host.state.app.last_layout_rev {
+            let pid = bx.host.state.app.page_id
+            layout.layout_page(mut bx.host.state.app.d, pid)
+            bx.host.state.app.last_layout_rev = bx.host.state.app.d.layout_rev
+            bx.host.state.app.scene_dirty = true
+            bx.host.state.app.overlay_dirty = true
+        }
+
+        let only_node = if is_present { bx.host.state.app.player.current_frame } else { geom.NodeId.none() }
+        let reanchored = bx.host.state.app.cam.maybe_reanchor()
+        let need_scene = bx.host.state.app.scene_dirty
+            || force
+            || reanchored
+            || bx.host.state.app.d.rev != bx.host.state.app.last_encoded_rev
+            || bx.host.state.app.page_id != bx.host.state.app.last_encoded_page
+            || bx.host.state.app.outline_mode != bx.host.state.app.last_outline
+            || bx.host.state.app.editing_text != bx.host.state.app.last_editing_text
+            || only_node != bx.host.state.last_only_node
+
+        let scene_rebuilt = false
+        if need_scene {
+            let opts = scene.EncodeOpts {
+                anchor_x: bx.host.state.app.cam.anchor_x,
+                anchor_y: bx.host.state.app.cam.anchor_y,
+                only_node,
+                editing_text: bx.host.state.app.editing_text,
+                outline: bx.host.state.app.outline_mode,
+                is_export: false,
+                zoom: bx.host.state.app.cam.zoom,
+            }
+            let pid = bx.host.state.app.page_id
+            if is_present && bx.host.state.app.player.transition is .Some(tr) && !(tr.kind is .Instant) {
+                scene.encode_transition(
+                    bx.host.state.app.d,
+                    tr.from_frame, tr.to_frame, tr.kind, tr.dir, tr.progress,
+                    opts, mut bx.host.state.app.fb,
+                )
+            } else {
+                scene.encode_page(bx.host.state.app.d, pid, opts, mut bx.host.state.app.fb)
+            }
+            bx.host.state.app.scene_dirty = false
+            bx.host.state.app.last_encoded_rev = bx.host.state.app.d.rev
+            bx.host.state.app.last_encoded_page = pid
+            bx.host.state.app.last_outline = bx.host.state.app.outline_mode
+            bx.host.state.app.last_editing_text = bx.host.state.app.editing_text
+            bx.host.state.last_only_node = only_node
+            scene_rebuilt = true
+        }
+
+        let ov_rebuilt = false
+        if bx.host.state.app.overlay_dirty || scene_rebuilt || cam_moved {
+            if is_present {
+                bx.host.state.app.fb.clear_overlays()
+            } else {
+                let inp = build_overlay_input(bx.host.state.app, bx.host.state.ts)
+                let pid = bx.host.state.app.page_id
+                let cam = bx.host.state.app.cam
+                scene.encode_overlays(bx.host.state.app.d, pid, cam, inp, mut bx.host.state.app.fb)
+            }
+            bx.host.state.app.overlay_dirty = false
+            ov_rebuilt = true
+        }
+
+        bx.host.state.app.fb.frame_seq = bx.host.state.app.fb.frame_seq.wrapping_add(1u64)
+        let hflags = (if scene_rebuilt { scene.FF_SCENE_DIRTY } else { 0u32 })
+            | (if ov_rebuilt { scene.FF_OVERLAY_DIRTY } else { 0u32 })
+        let hdr = build_frame_header(bx.host.state.app, hflags)
+        let chan_mask_inv = false
+        if hdr.channel_view == 5u32 && hdr.sel_mask_id == 0u64 && bx.host.state.app.selection.len() == 1u64 {
+            let sid = bx.host.state.app.selection[0u64]
+            if bx.host.state.app.d.idx_of(sid) is .Some(ni) && !bx.host.state.app.d.nodes[ni].deleted {
+                if bx.host.state.app.d.nodes[ni].pixel is .Some(px) && px.mask_enabled && px.mask_surface_id != 0u64 {
+                    let wb = bx.host.state.app.d.nodes[ni].world_bounds
+                    let mr = if wb.w > 0.0 && wb.h > 0.0 {
+                        wb
+                    } else {
+                        let n = bx.host.state.app.d.nodes[ni]
+                        geom.Rect.new(n.x, n.y, n.w, n.h)
+                    }
+                    hdr.sel_mask_id = px.mask_surface_id
+                    hdr.sel_mask_x = (mr.x - hdr.anchor_x).to_f32()
+                    hdr.sel_mask_y = (mr.y - hdr.anchor_y).to_f32()
+                    hdr.sel_mask_w = mr.w.to_f32()
+                    hdr.sel_mask_h = mr.h.to_f32()
+                    chan_mask_inv = px.mask_inverted
+                }
+            }
+        }
+
+        if bx.host.state.gpu_ready {
+            bx.host.state.gpu.sync_photo_tiles(mut bx.host.state.app.photo)
+            bx.host.state.gpu.sync_luts(bx.host.state.ts.luts)
+            bx.host.state.gpu.set_channel_mask_invert(chan_mask_inv)
+            bx.host.state.text.set_allow_defer(!bx.host.state.app.qa_mode)
+            provide { WasmTextMeasure } {
+                bx.host.state.gpu.render_frame(
+                    bx.host.state.app.fb,
+                    hdr,
+                    mut bx.host.state.images,
+                    mut bx.host.state.text,
+                    force,
+                )
+            }
+            mn_flush_rhi(mut bx.host.state.gpu, bx.host.state.app.fb, bx.host.state.app.photo)
+        }
+
+        let ov_out = bx.host.state.ov.render(
+            hdr,
+            bx.host.state.app.fb.overlays.view_of(),
+            bx.host.state.app.fb.strings.view_of(),
+            force,
+        )
+        if ov_out.overlay_dirty && !ov_out.overlay_bwc2.is_empty() {
+            BdHost.c2d_present(MN_C2D_OVERLAY, ov_out.overlay_bwc2.view_of())
+        }
+        if ov_out.ruler_x_dirty && !ov_out.ruler_x_bwc2.is_empty() {
+            BdHost.c2d_present(MN_C2D_RULER_X, ov_out.ruler_x_bwc2.view_of())
+        }
+        if ov_out.ruler_y_dirty && !ov_out.ruler_y_bwc2.is_empty() {
+            BdHost.c2d_present(MN_C2D_RULER_Y, ov_out.ruler_y_bwc2.view_of())
+        }
+
+        hi_drain_media_requests(mut bx.host.state, mut bx.host.cmds)
+        hi_sync_inline_editor(mut bx.host.state, mut bx.host.cmds)
+
+        if !bx.host.state.first_frame_done && bx.host.state.gpu_ready {
+            bx.host.state.first_frame_done = true
+            bx.host.state.app.booting = false
+            bx.host.state.app.ready = true
+            bx.host.state.app.chrome_dirty = true
+            let tag = bx.host.state.app.backend_tag.clone()
+            bx.host.cmds.ext(0u32, "{\"op\":\"ready\",\"backend\":${doc.json_escape(tag)}}")
+        }
+
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+
+        let live_shader = bx.host.state.app.fb.has_live_shader && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode
+        let ants = bx.host.state.app.has_pixel_selection() && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode
+        let wants_raf = bx.host.state.app.cam.animating
+            || live_shader
+            || ants
+            || (is_present && (p_changed || (bx.host.state.app.player.transition is .Some(_)) || bx.host.state.app.player.hotspot_flash_ms > 0.0))
+            || peers_moving
+            || (bx.host.state.coalescer.pending_len() > 0u64 && !(bx.host.state.app.bw_mode is .OfflineOnly))
+        let needs_frame = bx.host.state.images.has_deferred_uploads()
+            || bx.host.state.text.has_deferred()
+        let needs_chrome = bx.host.state.app.chrome_dirty || !bx.host.cmds.is_empty()
+        let bits = (if needs_frame { MN_RET_FRAME } else { 0u32 })
+            | (if needs_chrome { MN_RET_CHROME } else { 0u32 })
+            | (if wants_raf { MN_RET_RAF } else { 0u32 })
+            | (if is_stroke_tool(bx.host.state.app.tool) { MN_RET_COALESCE } else { 0u32 })
+        mn_pack_ret(bits, bx.host.state.app.cursor_id)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ret
+}
+
+@export("bd_sync_chrome")
+pub fn bd_sync_chrome(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } {
+        mn_commit_or_cmds(mut bx.host, false, mut out)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bd_img_decoded")
+pub fn bd_img_decoded(handle: u64, req_id: u32, bmp_id: u32, w: u32, h: u32) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    bx.host.state.images.on_tile_decoded(req_id, bmp_id, w, h)
+    let ret = if bmp_id != 0u32 || hi_has_waiting_export(bx.host.state) { MN_RET_FRAME } else { 0u32 }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ret
+}
+
+@export("bd_load_fonts_catalog")
+pub fn bd_load_fonts_catalog(handle: u64, json: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let _cnt = bx.host.state.app.fonts.load_json(json)
+    bx.host.state.catalog_loaded = true
+    hi_flush_pending_font_favs(mut bx.host.state)
+    bx.host.state.app.refresh_missing_fonts()
+    up_refresh_font_results(mut bx.host.state.app)
+    if (bx.host.state.app.popover is .FontPicker) || bx.host.state.app.font_studio_open {
+        bx.host.state.app.chrome_dirty = true
+    }
+    hi_flush_deferred_fonts(mut bx.host.state, mut bx.host.cmds)
+    let bits = if bx.host.state.app.chrome_dirty || !bx.host.cmds.is_empty() { MN_RET_CHROME } else { 0u32 }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    bits
+}
+
+@export("bd_load_fonts_vibe")
+pub fn bd_load_fonts_vibe(handle: u64, bin: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let ok = bx.host.state.app.font_vibe.load_bin(bin) is .Ok(_)
+    let _ = bx.host.state.sessions.load_vibe_bin(bin)
+    if ok {
+        up_refresh_font_results(mut bx.host.state.app)
+        up_refresh_font_pairings(mut bx.host.state.app)
+        if bx.host.state.app.font_tab == 2u32 || bx.host.state.app.font_studio_open {
+            up_refresh_font_map(mut bx.host.state.app)
+        }
+        if (bx.host.state.app.popover is .FontPicker) || bx.host.state.app.font_studio_open {
+            bx.host.state.app.chrome_dirty = true
+        }
+    }
+    let bits = if bx.host.state.app.chrome_dirty || !bx.host.cmds.is_empty() { MN_RET_CHROME } else { 0u32 }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    bits
+}
+
+@export("bd_agent_rpc")
+pub fn bd_agent_rpc(handle: u64, req_json: [u8], mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = provide { BdHost } {
+        let env_str = std.text.from_utf8_lossy(req_json)
+        let kind = "rpc"
+        if (try std.json.Doc.parse(env_str)) is .Ok(jd) {
+            let k = ascii_lower(hi_j_str(jd.root(), "__bd_kind"))
+            if k == "mcp" { kind = "mcp" }
+        }
+        let (reply, pending_render) = hi_run_agent_envelope(mut bx.host.state, env_str, mut bx.host.cmds)
+        let auth_sid = bx.host.state.last_agent_auth_sid.clone()
+        let cur_gen = bx.host.state.app.doc_gen
+        let final_str = reply
+        if pending_render is .Some(rr) {
+            let rid = hi_next_req(mut bx.host.state)
+            let pe = PendingExport {
+                req_id: rid,
+                kind: HI_EXP_AGENT_LOCAL,
+                rpc_kind: kind,
+                reply_json: final_str.clone(),
+                agent_sid: auth_sid,
+                doc_gen: cur_gen,
+            }
+            if hi_submit_agent_render(mut bx.host.state, rr, move pe, mut bx.host.cmds) {
+                final_str = "{\"__bd_pending_req\":$rid}"
+            }
+        } else if bx.host.state.last_agent_raster_req != 0u32 {
+            let rid = bx.host.state.last_agent_raster_req
+            bx.host.state.last_agent_raster_req = 0u32
+            bx.host.state.pending_raster_rpc.push(PendingExport {
+                req_id: rid,
+                kind: HI_EXP_AGENT_LOCAL,
+                rpc_kind: kind,
+                reply_json: final_str.clone(),
+                agent_sid: auth_sid,
+                doc_gen: cur_gen,
+            })
+            final_str = "{\"__bd_pending_req\":$rid}"
+        } else if bx.host.state.last_agent_seg_req != 0u32 {
+            let rid = bx.host.state.last_agent_seg_req
+            bx.host.state.last_agent_seg_req = 0u32
+            if hi_bind_pending_seg_reply(mut bx.host.state, rid, HI_EXP_AGENT_LOCAL, 0u32, "", kind) {
+                final_str = "{\"__bd_pending_req\":$rid}"
+            }
+        } else if bx.host.state.last_agent_bleed_export {
+            bx.host.state.last_agent_bleed_export = false
+            let inc_hist = bx.host.state.last_agent_bleed_include_history
+            bx.host.state.last_agent_bleed_include_history = false
+            let jid = hi_next_req(mut bx.host.state)
+            let pb = PendingBleed {
+                job_id: jid,
+                kind: HI_EXP_AGENT_LOCAL,
+                rpc_kind: kind,
+                reply_json: final_str.clone(),
+                include_history: inc_hist,
+                created_ms: bx.host.state.app.now_ms,
+                agent_sid: auth_sid,
+                doc_gen: cur_gen,
+            }
+            if hi_start_bleed_export(mut bx.host.state, move pb, mut bx.host.cmds) {
+                final_str = "{\"__bd_pending_req\":$jid}"
+            }
+        }
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        let b = std.bytes.Bytes.with_capacity(final_str.len())
+        b.push_str(final_str)
+        bx.host.state.pending_rpc_out = std.bytes.Bytes.into_vec(move b)
+        mn_copy_out(bx.host.state.pending_rpc_out.view_of(), mut out)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bd_rpc_flush")
+pub fn bd_rpc_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let n = mn_copy_out(bx.host.state.pending_rpc_out.view_of(), mut out)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+@export("bd_stats_json")
+pub fn bd_stats_json(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
+    let s = mn_build_stats_json(bx.host.state)
+    bx.host.state.last_stats_json = s.clone()
+    let n = mn_copy_out(s, mut out)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    n
+}
+
+/// Entry anchor keeping every `bw_*` and `bd_*` export reachable under `blood build editor.root`.
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == MN_ROOT_MAGIC {
+        let empty: [u8; 1] = [0u8]
+        let scratch: [u8; 64] = [0u8; 64]
+        let h = bw_open(empty)
+        let _ = bw_mount(h, mut scratch)
+        let _ = bw_resume(h, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch)
+        let _ = bw_notify(h, 0u32, 0u32, empty, mut scratch)
+        let _ = bw_flush(h, mut scratch)
+        let _ = bd_init_gpu(h, 0u32, 4096u32)
+        let _ = bd_resize(h, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32)
+        let _ = bd_pointer(h, 0u32, 0.0, 0.0, 0.0f32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        let _ = bd_wheel(h, 0.0, 0.0, 0.0, 0.0, 0u32, 0u32)
+        let _ = bd_frame(h, 0.0, 16.0f32, 0u32)
+        let _ = bd_sync_chrome(h, mut scratch)
+        let _ = bd_img_decoded(h, 0u32, 0u32, 0u32, 0u32)
+        let _ = bd_load_fonts_catalog(h, empty)
+        let _ = bd_load_fonts_vibe(h, empty)
+        let _ = bd_agent_rpc(h, empty, mut scratch)
+        let _ = bd_rpc_flush(h, mut scratch)
+        let _ = bd_stats_json(h, mut scratch)
+        let _ = bw_close(h)
+    }
+    MN_ROOT_MAGIC
+}

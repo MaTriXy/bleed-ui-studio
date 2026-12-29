@@ -1,0 +1,950 @@
+/// Universal Streamable HTTP gateway. The HTTP reactor authorizes and admits
+/// bodies; only the WS reactor owns deferred completions. All session/pair
+/// transitions are serialized with publisher state under the hub mutex.
+namespace server
+
+priv const MG_MAX_SESSIONS: u64 = 8_192u64
+priv const MG_MAX_SESSIONS_PER_IP: u64 = 128u64
+priv const MG_MAX_PAIRS: u64 = 2_048u64
+priv const MG_MAX_PAIRS_PER_IP: u64 = 32u64
+priv const MG_PAIR_TTL_MS: u64 = 600_000u64
+priv const MG_MAX_WAITS: u64 = 64u64
+priv const MG_MAX_WAITS_PER_IP: u64 = 4u64
+priv const MG_LIST: u8 = 1u8
+priv const MG_CREATE: u8 = 2u8
+priv const MG_OPEN: u8 = 3u8
+priv const MG_WAIT: u8 = 4u8
+priv const MG_INVALID_CODE: str = "Invalid, expired, or offline project code."
+priv const MG_ENDED: str = "The connected Bleed session ended (closed, expired, or revoked). Call project_connect with a new code, or project_create."
+priv const MG_OFFLINE: str = "No paired Bleed browser tab is online. Open bleed.build/app (or call project_connect with a bdp_ code, or use local `bleed mcp` to open files from disk)."
+
+priv struct McpGatewaySession {
+    pub sid_hash: str = ""
+    pub creator_ip: str = ""
+    pub last_seen_ms: u64 = 0u64
+    pub expires_ms: u64 = 0u64
+    pub bound_sid: str = ""
+    pub bound_token: str = ""
+    pub bound_e2ee_key: Option<[u8; 32]> = .None
+    pub bound_bid: str = ""
+    pub bound_pair_token: str = ""
+    pub pending_pair_id: str = ""
+    pub pending_pair_url: str = ""
+    pub last_pair_state: str = ""
+    pub last_doc_name: str = ""
+    pub doc_id: str = ""
+}
+
+priv struct PairSlot {
+    pub bid: str = ""
+    pub pair_cap_sha256: str
+    pub mcp_sid_hash: str
+    pub name: str
+    pub creator_ip: str
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub state: u8 = 0u8 // pending, claimed, denied
+    pub sid: str = ""
+    pub doc_id: str = ""
+}
+
+priv struct McpGateway {
+    pub sessions: Map<str, McpGatewaySession> = Map.new()
+    pub pairs: Map<str, PairSlot> = Map.new()
+    pub rates: Map<str, MgRate> = Map.new()
+}
+
+/// Sliding one-minute windows, bounded both by key count and by the maximum
+/// admitted events per key. A full table refuses new keys until the next sweep.
+priv struct MgRate {
+    pub times: Vec<u64> = []
+}
+
+priv fn mg_rate_allowed(rates: Map<str, MgRate>, key: str, limit: u32, now_ms: u64) -> bool {
+    let .Some(rate) = rates.get_view_str(key) else { return rates.len() < 32_768u64 }
+    let used = 0u32
+    for i in 0u64..rate.times.len() {
+        if sat_add_u64(rate.times[i], 60_000u64) > now_ms { used += 1u32 }
+    }
+    used < limit
+}
+
+priv fn mg_rate_record(mut rates: Map<str, MgRate>, key: str, now_ms: u64) {
+    let rate = rates.remove(key) ?? MgRate {}
+    let i = 0u64
+    while i < rate.times.len() {
+        if sat_add_u64(rate.times[i], 60_000u64) <= now_ms {
+            let _ = try std.Vec.swap_remove(mut rate.times, i)
+        } else { i += 1u64 }
+    }
+    rate.times.push(now_ms)
+    rates.insert(key.clone(), move rate)
+}
+
+priv fn mg_prune_rates(mut rates: Map<str, MgRate>, now_ms: u64) {
+    let stale: Vec<str> = []
+    let keys = rates.keys_view()
+    let vals = rates.values_view()
+    for i in 0u64..keys.len() {
+        let n = vals[i].times.len()
+        if n == 0u64 || sat_add_u64(vals[i].times[n - 1u64], 60_000u64) <= now_ms { stale.push(keys[i].clone()) }
+    }
+    for key in stale { let _ = rates.remove(key) }
+}
+
+priv fn mg_limited() -> http.Response {
+    http.Response.with_header(json_error_response(429u16, "rate_limited", "Too many requests"), "Retry-After", "60")
+}
+
+priv fn mg_fail_allowed(gw: McpGateway, ip: str, now_ms: u64) -> bool {
+    mg_rate_allowed(gw.rates, "fail:$ip", 10u32, now_ms) && mg_rate_allowed(gw.rates, "fail", 200u32, now_ms)
+}
+
+priv fn mg_failure(mut gw: McpGateway, ip: str, now_ms: u64) -> http.Response {
+    if !mg_fail_allowed(gw, ip, now_ms) { return mg_limited() }
+    mg_rate_record(mut gw.rates, "fail:$ip", now_ms)
+    mg_rate_record(mut gw.rates, "fail", now_ms)
+    json_error_response(401u16, "unauthorized", "Invalid or missing credentials")
+}
+
+priv fn mg_forget_pair(mut gw: McpGateway, mut s: McpGatewaySession) {
+    if !s.pending_pair_id.is_empty() { let _ = gw.pairs.remove(s.pending_pair_id) }
+    s.pending_pair_id = ""
+    s.pending_pair_url = ""
+}
+
+priv fn mg_remove_session(mut gw: McpGateway, hash: str, now_ms: u64) -> bool {
+    let .Some(s) = gw.sessions.remove(hash) else { return false }
+    mg_forget_pair(mut gw, mut s)
+    s.expires_ms > now_ms
+}
+
+priv fn mg_refresh(gw: McpGateway, mut s: McpGatewaySession, now_ms: u64) {
+    if s.pending_pair_id.is_empty() { return }
+    if gw.pairs.get_view_str(s.pending_pair_id) is .Some(p) && p.state == 0u8 && now_ms < p.expires_ms { return }
+    s.pending_pair_id = ""
+    s.pending_pair_url = ""
+    s.last_pair_state = "expired"
+}
+
+priv fn mg_prune(mut gw: McpGateway, now_ms: u64) {
+    mg_prune_rates(mut gw.rates, now_ms)
+    let stale: Vec<str> = []
+    let sessions = gw.sessions.values_view()
+    for i in 0u64..sessions.len() {
+        if sessions[i].expires_ms <= now_ms { stale.push(sessions[i].sid_hash.clone()) }
+    }
+    for hash in stale { let _ = mg_remove_session(mut gw, hash, now_ms) }
+    let expired: Vec<str> = []
+    let keys = gw.pairs.keys_view()
+    let slots = gw.pairs.values_view()
+    for i in 0u64..keys.len() {
+        if slots[i].expires_ms <= now_ms { expired.push(keys[i].clone()) }
+    }
+    for id in expired {
+        if gw.pairs.remove(id) is .Some(slot) && gw.sessions.index_of_str_opt(slot.mcp_sid_hash) is .Some(idx) {
+            std.Map.with_value_mut(mut gw.sessions, idx) { mut s =>
+                if s.pending_pair_id == id {
+                    s.pending_pair_id = ""
+                    s.pending_pair_url = ""
+                    s.last_pair_state = "expired"
+                }
+            }
+        }
+    }
+}
+
+priv fn mg_session_hash(req: http.Request) -> str {
+    let hdr = (req.header("Mcp-Session-Id") ?? "").trim()
+    if hdr.is_empty() { "" } else { agent.hash_token_hex(hdr) }
+}
+
+/// Retain only derived credentials. Project codes explicitly authorize the
+/// gateway to encrypt calls; browser keys never carry a project key.
+priv struct MgAuth {
+    pub e2ee_key: Option<[u8; 32]> = .None
+    pub supplied: bool = false
+    pub sid: str = ""
+    pub token: str = ""
+    pub bid: str = ""
+    pub pair_token: str = ""
+}
+
+priv fn mg_parse_code(code: str) -> MgAuth {
+    if crdt.parse_agent_code(code) is .Some(ac) {
+        return MgAuth { supplied: true, sid: move ac.sid, token: move ac.relay_token, e2ee_key: .Some(ac.e2ee_key) }
+    }
+    if crdt.parse_browser_key(code) is .Some(bk) {
+        return MgAuth { supplied: true, bid: move bk.bid, pair_token: move bk.pair_token }
+    }
+    MgAuth { supplied: true }
+}
+
+priv fn mg_auth(req: http.Request) -> MgAuth {
+    if (req.header("Authorization") ?? "").trim().is_empty() { return MgAuth {} }
+    mg_parse_code(extract_agent_token(req))
+}
+
+priv fn mg_agent(st: HubState, sid: str, token: str, now_ms: u64) -> Option<AgentRecord> {
+    if sid.is_empty() || token.is_empty() || token.starts_with("bdp_") || token.starts_with("bdk_") { return .None }
+    let .Some(rec) = st.agents.lookup_str(sid) else { return .None }
+    if rec.expires_ms <= now_ms || !agent.verify_token(token, rec.token_sha256) { return .None }
+    .Some(move rec)
+}
+
+/// Until registration, an offline key cannot prove ownership of a bid. Check
+/// the publisher digest both here and at delivery before routing a command.
+priv fn mg_browser_valid(st: HubState, bid: str, token: str, now_ms: u64) -> bool {
+    if !br_valid_room_id(bid) || !token.starts_with("bdt_") { return false }
+    if st.browsers.get_view_str(bid) is .Some(rec) { return agent.verify_token(token, rec.token_sha256) }
+    if st.bid_reservations.get_view_str(bid) is .Some(res) && res.keep_until_ms > now_ms {
+        return !res.revoked && agent.verify_token(token, res.token_sha256)
+    }
+    true
+}
+
+priv fn mg_online(st: HubState, s: McpGatewaySession) -> bool {
+    let .Some(rec) = st.browsers.get_view_str(s.bound_bid) else { return false }
+    !rec.tabs.is_empty() && agent.verify_token(s.bound_pair_token, rec.token_sha256)
+}
+
+priv fn mg_authorize(mut st: HubState, auth: MgAuth, hash: str, ip: str, now_ms: u64) -> Result<Option<AgentRecord>, http.Response> {
+    if !auth.sid.is_empty() {
+        if mg_agent(st, auth.sid, auth.token, now_ms) is .Some(rec) { return .Ok(.Some(move rec)) }
+        return .Err(mg_failure(mut st.gateway, ip, now_ms))
+    }
+    if auth.supplied && !mg_browser_valid(st, auth.bid, auth.pair_token, now_ms) {
+        return .Err(mg_failure(mut st.gateway, ip, now_ms))
+    }
+    if st.gateway.sessions.get_view_str(hash) is .Some(s) && s.expires_ms > now_ms {
+        return .Ok(mg_agent(st, s.bound_sid, s.bound_token, now_ms))
+    }
+    .Ok(.None)
+}
+
+priv fn mg_clean_name(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(84u64)
+    let i = 0u64
+    while i < raw.len() {
+        if out.len() >= 80u64 && std.text.is_char_boundary(raw, i) { break }
+        let b = raw.byte(i)
+        if b == 0xc2u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) <= 0x9fu8 { i += 2u64; continue }
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    truncate_utf8(std.bytes.Bytes.into_str_lossy(move out).trim(), 80u64).trim()
+}
+
+priv fn mg_public_base(allowed: [str], trust_proxy: bool, host: str) -> str {
+    if !allowed.is_empty() && !allowed[0].is_empty() {
+        let base = allowed[0]
+        let end = base.len()
+        while end > 0u64 && base.byte(end - 1u64) == '/' { end -= 1u64 }
+        return base[0u64..end].clone()
+    }
+    let value = host.trim()
+    let end = value.len()
+    while end > 0u64 && value.byte(end - 1u64) == '/' { end -= 1u64 }
+    let h = value[0u64..end]
+    if h.is_empty() || h.len() > 255u64 { return "" }
+    for i in 0u64..h.len() {
+        let b = h.byte(i)
+        if !br_is_token_byte(b) && b != '.' && b != ':' && b != '[' && b != ']' { return "" }
+    }
+    let scheme = if trust_proxy { "https" } else { "http" }
+    "$scheme://$h"
+}
+
+priv fn mg_bind(mut s: McpGatewaySession, sid: str, token: str, doc_id: str, name: str, e2ee_key: Option<[u8; 32]> = .None) {
+    s.bound_sid = sid.clone()
+    s.bound_token = token.clone()
+    s.bound_e2ee_key = e2ee_key
+    s.doc_id = truncate_utf8(doc_id, MAX_ID_BYTES)
+    s.last_doc_name = mg_clean_name(name)
+    s.pending_pair_id = ""
+    s.pending_pair_url = ""
+    s.last_pair_state = "connected"
+}
+
+priv fn mg_ok(id: str, text: str, json: str) -> http.Response {
+    json_response(200u16, agent.format_mcp_tool_ok_structured(id, text, json))
+}
+
+priv fn mg_error(id: str, message: str) -> http.Response {
+    json_response(200u16, agent.format_mcp_tool_err(id, message))
+}
+
+priv fn mg_missing() -> http.Response {
+    json_error_response(404u16, "session_not_found", "MCP session not found")
+}
+
+priv fn mg_status(st: HubState, s: McpGatewaySession, id: str, now_ms: u64) -> http.Response {
+    let rec = mg_agent(st, s.bound_sid, s.bound_token, now_ms)
+    let w = std.json.Writer.with_capacity(320u64)
+    w.begin_object()
+    w.field_bool("connected", rec is .Some(_))
+    if rec is .Some(r) {
+        w.field_str("sid", r.sid)
+        w.field_str("scope", r.scope)
+        w.field_str("name", if s.last_doc_name.is_empty() { r.name } else { s.last_doc_name })
+        w.field_u64("expires_ms", r.expires_ms)
+        if !s.doc_id.is_empty() { w.field_str("doc_id", s.doc_id) }
+    } else {
+        w.field_str("sid", "")
+        w.field_str("scope", "")
+        w.field_str("name", s.last_doc_name)
+        w.field_u64("expires_ms", 0u64)
+    }
+    w.field_bool("browser_paired", !s.bound_bid.is_empty() && mg_browser_valid(st, s.bound_bid, s.bound_pair_token, now_ms))
+    w.field_bool("browser_online", mg_online(st, s))
+    w.field_str("pending_pair_url", s.pending_pair_url)
+    w.field_str("last_pair_state", s.last_pair_state)
+    w.end_object()
+    let json = w.finish()
+    mg_ok(id, json, json)
+}
+
+/// Parse the bounded set of gateway arguments before locking the hub. Document
+/// calls keep their original JSON bytes, including opaque encrypted envelopes.
+priv struct MgInput {
+    pub method: str
+    pub id: str = "null"
+    pub tool: str = ""
+    pub code: MgAuth = MgAuth {}
+    pub name: str = ""
+    pub sample: str = ""
+    pub project_id: str = ""
+    pub wait_secs: u64 = 0u64
+    pub public_base: str = ""
+    pub new_sid: str = ""
+    pub pair_random: Vec<u8> = []
+}
+
+priv fn mg_input(raw: str) -> Option<MgInput> {
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else { return .None }
+    let root = jd.root()
+    if !root.is_object() { return .None }
+    if crdt.is_e2ee_agent_envelope(root) { return .Some(MgInput { method: "" }) }
+    let msg = MgInput { method: jdoc_str(root, "method") ?? "" }
+    if root.get("id") is .Some(iv) {
+        if !iv.is_str() && !iv.is_number() && !iv.is_null() { return .None }
+        msg.id = (try std.bytes.to_str(iv.raw_bytes())).ok() ?? "null"
+    }
+    if msg.method == "tools/call" && root.get("params") is .Some(params) {
+        msg.tool = jdoc_str(params, "name") ?? ""
+        if agent.is_project_tool(msg.tool) && params.get("arguments") is .Some(args) {
+            if msg.tool == "project_connect" { msg.code = mg_parse_code(jdoc_str(args, "code") ?? "") }
+            msg.name = mg_clean_name(jdoc_str(args, "name") ?? "")
+            msg.sample = truncate_utf8(jdoc_str(args, "sample") ?? "", MAX_ID_BYTES)
+            msg.project_id = truncate_utf8(jdoc_str(args, "id") ?? "", MAX_ID_BYTES)
+            if args.get("wait_secs") is .Some(v) && v.as_f64() is .Some(secs) && secs > 0.0 {
+                msg.wait_secs = if secs >= 30.0 { 30u64 } else { clamp_u64(secs.to_u64(), 1u64, 30u64) }
+            }
+        }
+    }
+    .Some(move msg)
+}
+
+priv fn mg_can_mint(msg: MgInput, auth: MgAuth) -> bool {
+    msg.method == "initialize" || msg.tool == "project_connect" || msg.tool == "project_create"
+        || (msg.tool == "project_open" && !auth.bid.is_empty())
+}
+
+priv enum MgPlan {
+    Reply(http.Response)
+    Meta
+    Agent(AgentRecord, Option<[u8; 32]>)
+    Browser { bid: str, digest: str, body: str, mode: u8, pair_id: str }
+    Wait { pair_id: str, seconds: u64 }
+}
+
+priv fn mg_connect(mut st: HubState, mut s: McpGatewaySession, msg: MgInput, ip: str, now_ms: u64) -> http.Response {
+    let total = "connect:$ip"
+    if !mg_rate_allowed(st.gateway.rates, total, 30u32, now_ms) || !mg_rate_allowed(st.gateway.rates, "fail:$ip", 10u32, now_ms) {
+        return mg_limited()
+    }
+    mg_rate_record(mut st.gateway.rates, total, now_ms)
+    if mg_agent(st, msg.code.sid, msg.code.token, now_ms) is .Some(rec) {
+        mg_forget_pair(mut st.gateway, mut s)
+        mg_bind(mut s, rec.sid, msg.code.token, "", rec.name, msg.code.e2ee_key)
+        let w = std.json.Writer.with_capacity(200u64)
+        w.begin_object()
+        w.field_bool("connected", true)
+        w.field_str("sid", rec.sid)
+        w.field_str("name", rec.name)
+        w.field_str("scope", rec.scope)
+        w.field_u64("expires_ms", rec.expires_ms)
+        w.end_object()
+        return mg_ok(msg.id, "Connected to ${rec.name}.", w.finish())
+    }
+    if mg_browser_valid(st, msg.code.bid, msg.code.pair_token, now_ms) {
+        s.bound_bid = msg.code.bid.clone()
+        s.bound_pair_token = msg.code.pair_token.clone()
+        let online = mg_online(st, s)
+        let w = std.json.Writer.with_capacity(160u64)
+        w.begin_object()
+        w.field_bool("browser_paired", true)
+        w.field_bool("browser_online", online)
+        w.field_bool("connected", mg_agent(st, s.bound_sid, s.bound_token, now_ms) is .Some(_))
+        w.end_object()
+        return mg_ok(msg.id, if online { "Paired with Bleed." } else { "Browser paired. Open Bleed to access its projects." }, w.finish())
+    }
+    let fail_resp = mg_failure(mut st.gateway, ip, now_ms)
+    if fail_resp.status == 429u16 { return fail_resp }
+    let err = if msg.code.sid.is_empty() && msg.code.bid.is_empty() { "Expected a bdp_ project code or bdk_ browser key." } else { MG_INVALID_CODE }
+    mg_error(msg.id, err)
+}
+
+priv fn mg_pending(id: str, url: str, name: str, message: str) -> http.Response {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_bool("connected", false)
+    w.field_str("status", "pending")
+    if !url.is_empty() { w.field_str("pair_url", url) }
+    w.field_str("name", name)
+    w.field_str("message", message)
+    w.field_u64("expires_in_secs", 600u64)
+    w.end_object()
+    mg_ok(id, message, w.finish())
+}
+
+priv fn mg_browser_plan(s: McpGatewaySession, mode: u8, body: str, pair_id: str) -> MgPlan {
+    .Browser {
+        bid: s.bound_bid.clone(), digest: agent.hash_token_hex(s.bound_pair_token),
+        body: body.clone(), mode, pair_id: pair_id.clone(),
+    }
+}
+
+priv fn mg_start_pair(mut gw: McpGateway, mut s: McpGatewaySession, target: McpGatewaySession,
+    msg: MgInput, online: bool, ip: str, now_ms: u64) -> MgPlan {
+    let create = msg.tool == "project_create"
+    if !create && !online { return .Reply(mg_error(msg.id, MG_OFFLINE)) }
+    if s.sid_hash.is_empty() || msg.pair_random.len() != 32u64 { return .Reply(admission_error(.Global)) }
+    if create && msg.public_base.is_empty() { return .Reply(json_error_response(400u16, "bad_host", "Invalid server host")) }
+    let key = "pair:$ip"
+    if !mg_rate_allowed(gw.rates, key, 15u32, now_ms) { return .Reply(mg_limited()) }
+    let count = 0u64
+    for slot in gw.pairs.values_view() {
+        if slot.state == 0u8 && slot.creator_ip == ip && slot.expires_ms > now_ms { count += 1u64 }
+    }
+    if count >= MG_MAX_PAIRS_PER_IP { return .Reply(mg_limited()) }
+    if gw.pairs.len() >= MG_MAX_PAIRS { return .Reply(admission_error(.Global)) }
+    let (pair_id, cap, secret) = crdt.make_pair_credentials(msg.pair_random.view_of())
+    if gw.pairs.contains_str(pair_id) { return .Reply(admission_error(.Global)) }
+    let name = if create && msg.name.is_empty() { "Untitled" } else { msg.name.clone() }
+    let url = if create { "${msg.public_base}/app${crdt.format_pair_hash(pair_id, secret, name)}" } else { "" }
+    mg_rate_record(mut gw.rates, key, now_ms)
+    mg_forget_pair(mut gw, mut s)
+    gw.pairs.insert(pair_id.clone(), PairSlot {
+        bid: if online { target.bound_bid.clone() } else { "" },
+        pair_cap_sha256: agent.hash_token_hex(cap), mcp_sid_hash: s.sid_hash.clone(), name: name.clone(),
+        creator_ip: ip.clone(), created_ms: now_ms, expires_ms: sat_add_u64(now_ms, MG_PAIR_TTL_MS),
+    })
+    s.pending_pair_id = pair_id.clone()
+    s.pending_pair_url = url.clone()
+    s.last_pair_state = "pending"
+    if s.bound_sid.is_empty() { s.last_doc_name = name.clone() }
+    if !online {
+        return .Reply(mg_pending(msg.id, url, name, "Open this link in Bleed to create \"$name\" and connect: $url\nThen call project_status with wait_secs: 30 (or wait for the user to confirm)."))
+    }
+    let w = std.json.Writer.with_capacity(512u64)
+    w.begin_object()
+    w.field_str("cmd", if create { "browser.create" } else { "browser.open" })
+    w.field_str("name", name)
+    if create {
+        w.field_str("sample", msg.sample)
+        w.field_str("pair_url", url)
+    } else {
+        w.field_str("id", msg.project_id)
+    }
+    w.field_str("pair_id", pair_id)
+    w.field_str("pair_cap", cap)
+    w.end_object()
+    mg_browser_plan(target, if create { MG_CREATE } else { MG_OPEN }, w.finish(), pair_id)
+}
+
+priv fn mg_wait_admit(mut st: HubState, req_id: u64, ip: str, id_bytes: u64) -> bool {
+    let total = 0u64
+    let caller = 0u64
+    for res in st.http_reserves.values_view() {
+        if res.wait_pair {
+            total += 1u64
+            if res.client_ip == ip { caller += 1u64 }
+        }
+    }
+    if total >= MG_MAX_WAITS || caller >= MG_MAX_WAITS_PER_IP { return false }
+    let .Some(res) = st.http_reserves.remove(req_id) else { return false }
+    // Keep the retained JSON-RPC id charged while the client waits.
+    let retained = br_min_u64(res.bytes, id_bytes)
+    st.http_inflight_bytes -= res.bytes - retained
+    res.bytes = retained
+    res.wait_pair = true
+    st.http_reserves.insert(req_id, move res)
+    true
+}
+
+priv fn mg_dispatch(mut st: HubState, mut s: McpGatewaySession, msg: MgInput, auth: MgAuth,
+    ip: str, req_id: u64, now_ms: u64) -> MgPlan {
+    if msg.method == "initialize" || msg.method == "ping" || msg.method == "tools/list"
+        || msg.method == "server/discover" || msg.method.starts_with("notifications/") { return .Meta }
+    if msg.tool == "project_connect" { return .Reply(mg_connect(mut st, mut s, msg, ip, now_ms)) }
+    if msg.tool == "project_disconnect" {
+        mg_forget_pair(mut st.gateway, mut s)
+        s.bound_sid = ""
+        s.bound_token = ""
+        s.last_pair_state = ""
+        s.bound_e2ee_key = .None
+        s.last_doc_name = ""
+        s.doc_id = ""
+        return .Reply(mg_ok(msg.id, "Disconnected.", r#"{"connected":false}"#))
+    }
+
+    // An explicit bearer overrides only the corresponding binding for this
+    // request. It cannot silently overwrite the session's other credentials.
+    let target = s.clone()
+    if !auth.bid.is_empty() {
+        target.bound_bid = auth.bid.clone()
+        target.bound_pair_token = auth.pair_token.clone()
+    }
+    if !auth.sid.is_empty() {
+        if auth.sid != s.bound_sid {
+            target.last_doc_name = ""
+            target.doc_id = ""
+        }
+        target.bound_sid = auth.sid.clone()
+        target.bound_token = auth.token.clone()
+        target.bound_e2ee_key = auth.e2ee_key
+    }
+    let online = mg_online(st, target)
+    match msg.tool {
+        "project_status" => {
+            if msg.wait_secs > 0u64 && !s.pending_pair_id.is_empty() {
+                if !mg_wait_admit(mut st, req_id, ip, msg.id.len()) { return .Reply(admission_error(.Rpc)) }
+                return .Wait { pair_id: s.pending_pair_id.clone(), seconds: msg.wait_secs }
+            }
+            .Reply(mg_status(st, target, msg.id, now_ms))
+        }
+        "project_create" | "project_open" => mg_start_pair(mut st.gateway, mut s, target, msg, online, ip, now_ms),
+        "project_list" => {
+            if online { return mg_browser_plan(target, MG_LIST, r#"{"cmd":"browser.list"}"#, "") }
+            let w = std.json.Writer.with_capacity(160u64)
+            w.begin_object()
+            w.field_bool("browser_online", false)
+            w.key("projects")
+            w.begin_array()
+            w.end_array()
+            w.field_str("connected_sid", if mg_agent(st, target.bound_sid, target.bound_token, now_ms) is .Some(_) { target.bound_sid } else { "" })
+            w.end_object()
+            .Reply(mg_ok(msg.id, "Pair a browser in Bleed → Agents, or use local `bleed mcp` for files on disk.", w.finish()))
+        }
+        "project_share" => {
+            if mg_agent(st, target.bound_sid, target.bound_token, now_ms) is .None {
+                return .Reply(mg_error(msg.id, "No project connected."))
+            }
+            .Reply(mg_ok(msg.id, "This file is already open live in your browser. Use Share in the top bar to copy an encrypted live or snapshot link. Room keys stay in your browser.", r#"{"connected":true}"#))
+        }
+        _ => {
+            if target.bound_sid.is_empty() {
+                return .Reply(mg_error(msg.id, "No Bleed project connected. Call project_connect with a bdp_ code from Bleed (Agents → Connect agent), or call project_create to start a new file."))
+            }
+            let .Some(rec) = mg_agent(st, target.bound_sid, target.bound_token, now_ms) else {
+                s.bound_sid = ""
+                s.bound_token = ""
+                s.bound_e2ee_key = .None
+                return .Reply(mg_error(msg.id, MG_ENDED))
+            }
+            .Agent(move rec, target.bound_e2ee_key)
+        }
+    }
+}
+
+priv fn mg_plan(mut st: HubState, msg: MgInput, auth: MgAuth, hash: str, ip: str, req_id: u64, now_ms: u64) -> (MgPlan, str, str) {
+    let verified = match mg_authorize(mut st, auth, hash, ip, now_ms) {
+        .Err(err) => return (MgPlan.Reply(move err), "", ""),
+        .Ok(rec) => move rec,
+    }
+    let s = st.gateway.sessions.lookup_str(hash) ?? McpGatewaySession {}
+    if !s.sid_hash.is_empty() && s.expires_ms <= now_ms {
+        let _ = mg_remove_session(mut st.gateway, hash, now_ms)
+        s = McpGatewaySession {}
+    }
+    if s.sid_hash.is_empty() && !hash.is_empty() && !auth.supplied && msg.method != "initialize" {
+        return (MgPlan.Reply(mg_missing()), "", "")
+    }
+    let header = ""
+    if s.sid_hash.is_empty() && mg_can_mint(msg, auth) {
+        let rate = "session:$ip"
+        if !mg_rate_allowed(st.gateway.rates, rate, 60u32, now_ms) { return (MgPlan.Reply(mg_limited()), "", "") }
+        let count = 0u64
+        let oldest_hash = ""
+        let oldest_seen = std.u64.MAX
+        for other in st.gateway.sessions.values_view() {
+            if other.creator_ip == ip && other.expires_ms > now_ms {
+                count += 1u64
+                if other.last_seen_ms <= oldest_seen {
+                    oldest_seen = other.last_seen_ms
+                    oldest_hash = other.sid_hash.clone()
+                }
+            }
+        }
+        if count >= MG_MAX_SESSIONS_PER_IP && !oldest_hash.is_empty() {
+            let _ = mg_remove_session(mut st.gateway, oldest_hash, now_ms)
+        }
+        if st.gateway.sessions.len() >= MG_MAX_SESSIONS { return (MgPlan.Reply(mg_limited()), "", "") }
+        header = msg.new_sid.clone()
+        let digest = agent.hash_token_hex(header)
+        if header.is_empty() || st.gateway.sessions.contains_str(digest) { return (MgPlan.Reply(admission_error(.Global)), "", "") }
+        mg_rate_record(mut st.gateway.rates, rate, now_ms)
+        s = McpGatewaySession { sid_hash: move digest, creator_ip: ip.clone() }
+    }
+    if msg.method == "initialize" || !header.is_empty() {
+        if !auth.bid.is_empty() {
+            s.bound_bid = auth.bid.clone()
+            s.bound_pair_token = auth.pair_token.clone()
+        }
+        if !auth.sid.is_empty() && verified is .Some(rec) {
+            mg_forget_pair(mut st.gateway, mut s)
+            mg_bind(mut s, rec.sid, auth.token, "", rec.name, auth.e2ee_key)
+        }
+    }
+    // Never downgrade an ended encrypted binding to a plaintext request if
+    // its publisher comes back. Keep the SID for the next call's ended error.
+    if s.bound_e2ee_key is .Some(_) && auth.sid.is_empty() && verified is .None {
+        s.bound_e2ee_key = .None
+        s.bound_token = ""
+    }
+    mg_refresh(st.gateway, mut s, now_ms)
+    s.last_seen_ms = now_ms
+    s.expires_ms = sat_add_u64(now_ms, agent.MAX_TTL_MS)
+    let plan = mg_dispatch(mut st, mut s, msg, auth, ip, req_id, now_ms)
+    let sid_hash = s.sid_hash.clone()
+    if !sid_hash.is_empty() { st.gateway.sessions.insert(sid_hash.clone(), move s) }
+    (move plan, move sid_hash, move header)
+}
+
+priv fn mg_live_token(st: HubState, sid: str, token: str, now_ms: u64) -> Option<AgentRecord> {
+    let .Some(safe) = decode_safe_id(sid) else { return .None }
+    if safe != sid || token.len() > 128u64 { return .None }
+    mg_agent(st, sid, token, now_ms)
+}
+
+priv fn mg_pair_claim(mut st: HubState, pair_id: str, cap: str, raw: str, ip: str, now_ms: u64) -> http.Response {
+    if !br_valid_cap(cap) || !crdt.verify_room_cap(pair_id, cap) {
+        return mg_failure(mut st.gateway, ip, now_ms)
+    }
+    let .Some(slot) = st.gateway.pairs.lookup_str(pair_id) else {
+        return json_error_response(404u16, "pair_not_found", "Pair request not found")
+    }
+    if slot.expires_ms <= now_ms || slot.state != 0u8 || mg_browser_revoked(st, slot.bid, now_ms) {
+        return json_error_response(410u16, "pair_gone", "Pair request expired or already used")
+    }
+    if !agent.verify_token(cap, slot.pair_cap_sha256) { return mg_failure(mut st.gateway, ip, now_ms) }
+    let .Some(s) = st.gateway.sessions.lookup_str(slot.mcp_sid_hash) else { return mg_missing() }
+    if s.expires_ms <= now_ms || s.pending_pair_id != pair_id {
+        return json_error_response(410u16, "pair_gone", "Pair request expired or replaced")
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return json_error_response(400u16, "bad_json", "Expected a JSON object")
+    }
+    let root = jd.root()
+    if !root.is_object() { return json_error_response(400u16, "bad_json", "Expected a JSON object") }
+    let denied = root.get("denied") is .Some(v) && v.as_bool() == .Some(true)
+    if denied {
+        slot.state = 2u8
+        s.pending_pair_id = ""
+        s.pending_pair_url = ""
+        s.last_pair_state = "denied"
+    } else {
+        let sid = jdoc_str(root, "sid") ?? ""
+        let token = jdoc_str(root, "token") ?? ""
+        let .Some(rec) = mg_live_token(st, sid, token, now_ms) else {
+            return mg_failure(mut st.gateway, ip, now_ms)
+        }
+        slot.state = 1u8
+        slot.sid = rec.sid.clone()
+        slot.doc_id = truncate_utf8(jdoc_str(root, "doc_id") ?? "", MAX_ID_BYTES)
+        let name = mg_clean_name(jdoc_str(root, "name") ?? "")
+        mg_bind(mut s, rec.sid, token, slot.doc_id, if name.is_empty() { slot.name } else { name })
+    }
+    st.gateway.sessions.insert(slot.mcp_sid_hash.clone(), move s)
+    st.gateway.pairs.insert(pair_id.clone(), move slot)
+    json_response(200u16, if denied { r#"{"ok":true,"denied":true}"# } else { r#"{"ok":true}"# })
+}
+
+priv struct MgBrowserReply {
+    pub gone: bool = false
+    pub status: str = ""
+    pub sid: str = ""
+    pub token: str = ""
+    pub name: str = ""
+    pub doc_id: str = ""
+    pub message: str = ""
+    pub error: str = "Browser request failed"
+}
+
+priv fn mg_browser_reply(reply: RpcReply) -> MgBrowserReply {
+    if reply is .Gone { .. } { return MgBrowserReply { gone: true } }
+    let .Ok { body } = reply else { return MgBrowserReply {} }
+    let .Ok(jd) = (try std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return MgBrowserReply {}
+    }
+    let root = jd.root()
+    if root.get("ok") is .Some(ok) && ok.as_bool() == .Some(true) {
+        return MgBrowserReply {
+            status: jdoc_str(root, "status") ?? "", sid: jdoc_str(root, "sid") ?? "", token: jdoc_str(root, "token") ?? "",
+            name: mg_clean_name(jdoc_str(root, "name") ?? ""), doc_id: truncate_utf8(jdoc_str(root, "doc_id") ?? "", MAX_ID_BYTES),
+            message: truncate_utf8(jdoc_str(root, "message") ?? "", 1_024u64),
+        }
+    }
+    MgBrowserReply { error: truncate_utf8(jdoc_str(root, "error") ?? "Browser request failed", 1_024u64) }
+}
+
+priv fn mg_list_reply(id: str, reply: RpcReply) -> http.Response {
+    let .Ok { body } = reply else { return mg_error(id, MG_OFFLINE) }
+    if (try std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) is .Ok(jd) {
+        let root = jd.root()
+        if root.get("ok") is .Some(ok) && ok.as_bool() == .Some(true)
+            && root.get("projects") is .Some(projects) && projects.is_array() {
+            let data = "{\"ok\":true,\"projects\":${projects.encode()}}"
+            return mg_ok(id, data, data)
+        }
+        return mg_error(id, jdoc_str(root, "error") ?? "Browser request failed")
+    }
+    mg_error(id, "Browser request failed")
+}
+
+priv fn mg_finish_browser(mut st: HubState, call: PendingRpc, result: MgBrowserReply, now_ms: u64) -> http.Response {
+    let .Some(s) = st.gateway.sessions.lookup_str(call.gw_sid_hash) else { return mg_missing() }
+    if now_ms >= s.expires_ms { return mg_missing() }
+    mg_refresh(st.gateway, mut s, now_ms)
+    let id = call.gw_mcp_id_raw.clone()
+    if call.gw_mode != MG_WAIT && st.gateway.pairs.get_view_str(call.gw_pair_id) is .Some(slot)
+        && slot.state != 1u8 && mg_browser_revoked(st, slot.bid, now_ms) {
+        // A revocation normally cleared the session already. Never discard
+        // a replacement pair when its predecessor's callback arrives late.
+        if s.pending_pair_id == call.gw_pair_id {
+            mg_forget_pair(mut st.gateway, mut s)
+            s.last_pair_state = "revoked"
+            st.gateway.sessions.insert(call.gw_sid_hash.clone(), move s)
+        }
+        return mg_error(id, "Browser pairing was revoked.")
+    }
+    // The HTTP claim can win the race with a pending WS acknowledgement.
+    // Never let a late reply overwrite a newer project or consume its slot.
+    if call.gw_mode == MG_WAIT || s.pending_pair_id != call.gw_pair_id {
+        return mg_status(st, s, id, now_ms)
+    }
+    let .Some(slot) = st.gateway.pairs.get_view_str(call.gw_pair_id) else { return mg_error(id, "Pair request expired.") }
+    let name = if result.name.is_empty() { slot.name.clone() } else { result.name.clone() }
+    if result.gone && call.gw_mode == MG_CREATE {
+        return mg_pending(id, s.pending_pair_url, name, "No Bleed tab is open right now. Open this link to create and connect: ${s.pending_pair_url}")
+    }
+    if result.status == "pending" {
+        let message = if !result.message.is_empty() { result.message.clone() } else { "Approve the request in Bleed, then call project_status." }
+        return mg_pending(id, s.pending_pair_url, name, message)
+    }
+    mg_forget_pair(mut st.gateway, mut s)
+    if result.status == "connected" && mg_live_token(st, result.sid, result.token, now_ms) is .Some(rec) {
+        mg_bind(mut s, rec.sid, result.token, result.doc_id, name)
+        st.gateway.sessions.insert(call.gw_sid_hash.clone(), move s)
+        let w = std.json.Writer.with_capacity(256u64)
+        w.begin_object()
+        w.field_bool("connected", true)
+        w.field_str("status", "connected")
+        w.field_str("sid", rec.sid)
+        w.field_str("doc_id", result.doc_id)
+        w.field_str("name", name)
+        w.field_str("scope", rec.scope)
+        w.end_object()
+        return mg_ok(id, "Connected to $name.", w.finish())
+    }
+    s.last_pair_state = "failed"
+    st.gateway.sessions.insert(call.gw_sid_hash.clone(), move s)
+    mg_error(id, if result.gone { MG_OFFLINE } else { result.error })
+}
+
+priv fn mg_async_reply(state: std.sync.Shared<std.sync.Mutex<HubState>>, call: PendingRpc, reply: RpcReply, now_ms: u64) -> http.Response {
+    if call.gw_mode == MG_LIST { return mg_list_reply(call.gw_mcp_id_raw, reply) }
+    let result = if call.gw_mode == MG_WAIT { MgBrowserReply {} } else { mg_browser_reply(reply) }
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if !st.http_reserves.contains(call.req_id) { return mg_missing() }
+        mg_finish_browser(mut st, call, result, now_ms)
+    }
+}
+
+priv fn mg_meta(raw: str) -> http.Response {
+    let bridge = agent.McpBridge.new_with_project_tools(false)
+    let .Some(body) = bridge.handle_meta_json(raw) else { return json_error_response(400u16, "bad_json", "Invalid MCP request") }
+    if body.is_empty() { return http.Response.empty(202u16) }
+    json_response(200u16, move body)
+}
+
+priv fn mg_submit(meta: http.RequestMeta, req: http.Request, move job: http.OffloadJob<http.Outcome>, now_ms: u64)
+    needs { RelayHub, std.sys.Random }
+{
+    let req_id = meta.request_id
+    let raw = (try std.bytes.to_str(std.bytes.trim_ascii(req.body_bytes()))).ok() ?? ""
+    let .Some(msg) = mg_input(raw) else {
+        RelayHub.body_release(req_id)
+        let _ = job.complete(.Reply(apply_agent_cors(req, json_error_response(400u16, "bad_json", "Expected one JSON-RPC object"))))
+        return
+    }
+    let auth = mg_auth(req)
+    if mg_can_mint(msg, auth) {
+        if (try std.sys.Random.bytes(32u64)) is .Ok(bs) { msg.new_sid = crdt.to_base64url(bs.view_of()) }
+    }
+    if msg.tool == "project_create" || msg.tool == "project_open" {
+        if (try std.sys.Random.bytes(32u64)) is .Ok(bs) { msg.pair_random = move bs }
+        msg.public_base = RelayHub.mg_base(req.header("Host") ?? "")
+    }
+    let (plan, hash, header) = RelayHub.mg_request(msg, auth, mg_session_hash(req), request_client_ip(req), req_id, now_ms)
+    let call = PendingRpc {
+        req_id, peer_token: 0u64, deadline_ms: sat_add_u64(now_ms, RPC_TIMEOUT_MS), route_id: ROUTE_MCP_POST,
+        notification: false, origin: cors_origin(req), gw_sid_hash: move hash, gw_mcp_sid_hdr: move header,
+        gw_mcp_id_raw: move msg.id, job: move job,
+    }
+    match move plan {
+        .Reply(resp) => RelayHub.mg_reply(move call, move resp, now_ms),
+        .Meta => RelayHub.mg_reply(move call, mg_meta(raw), now_ms),
+        .Agent(rec, e2ee_key) => {
+            call.peer_token = rec.peer_token
+            call.e2ee_passthrough = crdt.looks_like_e2ee_agent_json(raw)
+            call.notification = !call.e2ee_passthrough && msg.method.starts_with("notifications/")
+            mg_forward_agent(move call, rec.sid, "mcp", raw, e2ee_key, now_ms)
+        }
+        .Browser { bid, digest, body, mode, pair_id } => {
+            call.gw_mode = mode
+            call.gw_browser_hash = move digest
+            call.gw_pair_id = move pair_id
+            let payload = build_ws_forward_envelope(req_id, "browser", body)
+            RelayHub.send_rpc(.SendBrowser { bid: move bid, payload: move payload, call: move call }, now_ms)
+        }
+        .Wait { pair_id, seconds } => {
+            call.gw_mode = MG_WAIT
+            call.gw_pair_id = pair_id.clone()
+            call.deadline_ms = sat_add_u64(now_ms, seconds * 1_000u64)
+            RelayHub.send_rpc(.WaitPair { pair_id: move pair_id, call: move call }, now_ms)
+        }
+    }
+}
+
+
+test "MCP connections store derived credentials only, rate-limit failure, and expire" {
+    let st = hub_state_new()
+    let (sid, code, token, digest, key) = agent.mint_code_credentials("abcdefghijkl", "0123456789abcdef0123456789abcdef")
+    assert hub_register_agent(mut st, AgentRecord {
+        sid: sid.clone(), owner_sha256: agent.hash_token_hex("owner"), token_sha256: digest, scope: "read",
+        name: "Test", peer_token: 12u64, expires_ms: 120_000u64, client_ip: "pub",
+    }, 1u64) is .Registered { .. }
+    let msg = MgInput { method: "tools/call", id: "4", tool: "project_connect", code: mg_parse_code(code), new_sid: "test-header" }
+    let (result, hash, header) = mg_plan(mut st, msg, MgAuth {}, "", "ip", 1u64, 1u64)
+    assert header == "test-header" && hash == agent.hash_token_hex(header)
+    let .Reply(r) = result else { assert false; return }
+    let body = std.text.from_utf8_lossy(r.body.as_bytes())
+    assert body.contains("\"connected\":true") && !body.contains(code) && !body.contains(token)
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_token == token && s.bound_e2ee_key == .Some(key)
+    let doc_call = MgInput { method: "tools/call", tool: "node_create" }
+    assert mg_plan(mut st, doc_call, MgAuth {}, hash, "ip", 2u64, 2u64).0 is .Agent(rec, k) && rec.sid == sid && k == .Some(key)
+    assert mg_plan(mut st, doc_call, MgAuth {}, "missing", "ip", 3u64, 2u64).0 is .Reply(missing) && missing.status == 404u16
+    assert mg_plan(mut st, doc_call, mg_parse_code(code), "missing", "ip", 3u64, 2u64).0 is .Agent(_, k) && k == .Some(key)
+    let (_, _, _, browser_key) = crdt.make_browser_credentials("abcdefghabcdefghabcdefghabcdefgh", "12345678901234567890123456789012")
+    msg.code = mg_parse_code(browser_key)
+    assert mg_plan(mut st, msg, MgAuth {}, hash, "ip", 4u64, 3u64).0 is .Reply(paired)
+        && std.text.from_utf8_lossy(paired.body.as_bytes()).contains("\"browser_online\":false")
+    let disconnect = MgInput { method: "tools/call", tool: "project_disconnect" }
+    let _ = mg_plan(mut st, disconnect, MgAuth {}, hash, "ip", 5u64, 3u64)
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && !s.bound_bid.is_empty() && s.bound_token.is_empty() && s.bound_e2ee_key is .None
+    let init = MgInput { method: "initialize" }
+    let _ = mg_plan(mut st, init, mg_parse_code(code), hash, "ip", 6u64, 3u64)
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_e2ee_key == .Some(key)
+    assert hub_remove_agent_if_peer(mut st, sid, 12u64, 4u64)
+    assert mg_plan(mut st, doc_call, MgAuth {}, hash, "ip", 7u64, 4u64).0 is .Reply(ended)
+        && std.text.from_utf8_lossy(ended.body.as_bytes()).contains("session ended")
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_e2ee_key is .None && s.bound_token.is_empty()
+    msg.code = mg_parse_code("invalid")
+    for i in 0u64..10u64 {
+        assert mg_plan(mut st, msg, MgAuth {}, hash, "ip", i, 4u64).0 is .Reply(bad) && bad.status == 200u16
+    }
+    assert mg_plan(mut st, msg, MgAuth {}, hash, "ip", 11u64, 4u64).0 is .Reply(busy) && busy.status == 429u16
+    assert mg_fail_allowed(st.gateway, "ip", 60_004u64)
+    mg_prune(mut st.gateway, 4u64 + agent.MAX_TTL_MS)
+    assert st.gateway.sessions.is_empty() && st.gateway.rates.is_empty()
+}
+
+test "pair claims are authenticated, one-use and tied to the current gateway session" {
+    let st = hub_state_new()
+    assert mg_public_base(["https://bleed.build/"], false, "untrusted") == "https://bleed.build"
+    assert mg_public_base([], true, "local:1234") == "https://local:1234"
+    assert mg_public_base([], false, "host@other") == ""
+    assert mg_input("[]") is .None
+    let .Some(msg) = mg_input(r#"{"id":"x","method":"tools/call","params":{"name":"project_create","arguments":{"name":" A\nB "}}}"#) else { assert false; return }
+    assert msg.name == "AB"
+    msg.public_base = "https://bleed.build"
+    msg.new_sid = "gateway"
+    msg.pair_random = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let (id, cap, _) = crdt.make_pair_credentials(msg.pair_random.view_of())
+    let (plan, hash, _) = mg_plan(mut st, msg, MgAuth {}, "", "ip", 1u64, 1u64)
+    assert plan is .Reply(r) && std.text.from_utf8_lossy(r.body.as_bytes()).contains("https://bleed.build/app#pair=$id.")
+    assert mg_pair_claim(mut st, id, "bad", "{}", "ip", 2u64).status == 401u16
+    let claim = r#"{"sid":"s1","token":"caller","doc_id":"doc1","name":"Project"}"#
+    assert mg_pair_claim(mut st, id, cap, claim, "ip", 2u64).status == 401u16
+    assert hub_register_agent(mut st, AgentRecord {
+        sid: "s1", owner_sha256: agent.hash_token_hex("owner"), token_sha256: agent.hash_token_hex("caller"),
+        scope: "edit", name: "Agent", peer_token: 2u64, expires_ms: 10_000u64, client_ip: "pub",
+    }, 3u64) is .Registered { .. }
+    assert mg_pair_claim(mut st, id, cap, claim, "ip", 4u64).status == 200u16
+    assert mg_pair_claim(mut st, id, cap, claim, "ip", 5u64).status == 410u16
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.doc_id == "doc1" && s.pending_pair_url.is_empty() && s.bound_sid == "s1"
+    msg.pair_random = std.bytes.of_str("abcdefghabcdefghabcdefghabcdefgh")
+    let (other, other_cap, _) = crdt.make_pair_credentials(msg.pair_random.view_of())
+    let _ = mg_plan(mut st, msg, MgAuth {}, hash, "ip", 2u64, 6u64)
+    assert mg_pair_claim(mut st, other, other_cap, r#"{"denied":true}"#, "ip", 7u64).status == 200u16
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.last_pair_state == "denied" && s.bound_sid == "s1"
+    mg_prune(mut st.gateway, MG_PAIR_TTL_MS + 6u64)
+    assert st.gateway.pairs.is_empty()
+    let _ = mg_plan(mut st, msg, MgAuth {}, hash, "ip", 3u64, MG_PAIR_TTL_MS + 7u64)
+    assert mg_remove_session(mut st.gateway, hash, MG_PAIR_TTL_MS + 8u64) && st.gateway.pairs.is_empty()
+}
+
+test "browser create replies bind a verified project, or preserve the link on disconnect" {
+    let st = hub_state_new()
+    let (bid, pair_token, owner, browser_key) = crdt.make_browser_credentials("abcdefghabcdefghabcdefghabcdefgh", "12345678901234567890123456789012")
+    let spec = RegisterSpec { owner_sha256: agent.hash_token_hex(owner), token_sha256: agent.hash_token_hex(pair_token), scope: "", name: "Tab", expires_ms: 0u64 }
+    assert mg_register_browser(mut st, bid, spec, 1u64, "ip", 1u64) is .Registered { .. }
+    let msg = MgInput { method: "tools/call", tool: "project_create", name: "File", new_sid: "header",
+        pair_random: std.bytes.of_str("0123456789abcdef0123456789abcdef"), public_base: "https://bleed.build" }
+    let (plan, hash, _) = mg_plan(mut st, msg, mg_parse_code(browser_key), "", "ip", 1u64, 1u64)
+    let .Browser { mode, pair_id, body, .. } = plan else { assert false; return }
+    assert mode == MG_CREATE && body.contains("browser.create") && body.contains("pair_cap")
+    let q = http.OffloadQueue.new<http.Outcome>(http.OffloadOptions { max_in_flight: 1u64 })
+    defer q.release()
+    let job = q.try_submit(http.ConnId { slot: 1u32, gen: 1u32 })?
+    let call = PendingRpc { req_id: 1u64, peer_token: 1u64, deadline_ms: 100u64, route_id: ROUTE_MCP_POST,
+        origin: "", notification: false, gw_mode: mode, gw_pair_id: pair_id, gw_sid_hash: hash.clone(), gw_mcp_id_raw: "1", job: move job }
+    let fallback = mg_finish_browser(mut st, call, MgBrowserReply { gone: true }, 2u64)
+    assert std.text.from_utf8_lossy(fallback.body.as_bytes()).contains("No Bleed tab is open")
+    assert st.gateway.pairs.len() == 1u64
+    assert hub_register_agent(mut st, AgentRecord {
+        sid: "s1", owner_sha256: agent.hash_token_hex("owner"), token_sha256: agent.hash_token_hex("private_token"),
+        scope: "edit", name: "Test", peer_token: 2u64, expires_ms: 10_000u64, client_ip: "ip",
+    }, 2u64) is .Registered { .. }
+    let result = mg_browser_reply(.Ok { body: r#"{"ok":true,"status":"connected","sid":"s1","token":"private_token","doc_id":"d1"}"# })
+    let resp = mg_finish_browser(mut st, call, result, 3u64)
+    let text = std.text.from_utf8_lossy(resp.body.as_bytes())
+    assert text.contains("\"doc_id\":\"d1\"") && !text.contains("private_token") && st.gateway.pairs.is_empty()
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_token == "private_token" && s.bound_e2ee_key is .None
+    // The owner can revoke with no WebSocket. A late connected reply may
+    // neither rebind the project nor reissue a pending link.
+    let _ = mg_plan(mut st, MgInput { method: "tools/call", tool: "project_disconnect" }, MgAuth {}, hash, "ip", 2u64, 4u64)
+    assert mg_plan(mut st, msg, MgAuth {}, hash, "ip", 3u64, 5u64).0 is .Browser { .. }
+    let _ = mg_remove_browser(mut st, bid, 1u64, 6u64)
+    assert mg_owner_revoke(mut st, bid, spec.token_sha256, "", "ip", 7u64) is .Err(bad) && bad.status == 401u16
+    assert mg_owner_revoke(mut st, bid, spec.owner_sha256, "", "ip", 8u64) is .Ok(ids) && ids.len() == 1u64
+    let late = mg_finish_browser(mut st, call, result, 9u64)
+    assert std.text.from_utf8_lossy(late.body.as_bytes()).contains("Browser pairing was revoked.")
+    assert st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_sid.is_empty() && s.last_pair_state == "revoked"
+    assert mg_owner_revoke(mut st, bid, spec.owner_sha256, "", "ip", 10u64) is .Ok(ids) && ids.is_empty()
+    assert st.bid_reservations.len() == 1u64
+    assert st.bid_reservations.get_view_str(bid) is .Some(res) && res.revoked && res.keep_until_ms == 10u64 + agent.MAX_TTL_MS
+    cancel_rpc_job(move call)
+}

@@ -1,0 +1,869 @@
+/// Sans-I/O MCP bridge backed by official `pkg/mcp` (`mcp.Session`, `mcp.Catalog`, `mcp.Tool`,
+/// `mcp.Schema`). Exposes focused high-value design/photo tools plus `exec` and `list_commands`
+/// for the full RPC catalog, and supports stateless HTTP `POST /mcp` and clients that skip
+/// `notifications/initialized` between `initialize` and `tools/list` / `tools/call`.
+namespace agent
+
+priv const MCP_SERVER_NAME: str = "bleed"
+priv const MCP_SERVER_VERSION: str = "0.1.0"
+priv const MCP_SYNTH_INIT: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stateless-http","version":"1.0"}}}"#
+priv const MCP_SYNTH_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+
+/// Stateful-or-stateless MCP JSON-RPC 2.0 adapter delegating every tool call to `dispatch_rpc`.
+pub struct McpBridge {
+    priv session: Option<mcp.Session>
+    priv init_error: str
+    priv tool_count: u64
+    priv include_project_tools: bool = false
+    priv is_local: bool = false
+}
+
+priv fn make_tool(
+    name: str,
+    title: str,
+    desc: str,
+    schema_json: str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    let ann = mcp.Tool.Annotations {
+        title: .Some(title.clone()),
+        read_only_hint: .Some(read_only),
+        destructive_hint: .Some(destructive),
+        idempotent_hint: .Some(idempotent),
+        open_world_hint: .Some(is_project_tool(name)),
+    }
+    let t = mcp.Tool.new(name.clone(), desc.clone(), move schema)
+    let t2 = mcp.Tool.with_title(move t, title.clone())
+    mcp.Tool.with_annotations(move t2, move ann)
+}
+
+/// Routed by the project host, independently of the current document's RPC scope.
+pub fn is_project_tool(name: str) -> bool {
+    match name {
+        "project_create" | "project_open" | "project_list" | "project_connect" |
+        "project_share" | "project_status" | "project_disconnect" => true,
+        _ => false,
+    }
+}
+
+priv fn build_mcp_catalog(include_project_tools: bool, is_local: bool) -> (mcp.Catalog, u64) fails { mcp.Error } {
+    let empty = r#"{"type":"object","properties":{}}"#
+    let tools: Vec<mcp.Tool> = Vec.with_capacity(96u64)
+
+    if include_project_tools {
+        let create = if is_local { "Create and open a new .bleed file or project folder." }
+            else { "Create a new file in your paired browser, or get a one-click #pair= link to open it in Bleed." }
+        let open = if is_local { "Open a local .bleed file or project folder." }
+            else { "Request opening a saved project in your paired browser." }
+        let list = if is_local { "List .bleed files and project folders in a directory." }
+            else { "List saved projects in your paired browser." }
+        tools.push(make_tool("project_create", "Create Project", create,
+            r#"{"type":"object","properties":{"name":{"type":"string"},"path":{"type":"string"},"format":{"type":"string","enum":["bleed","dir"]},"sample":{"type":"string"}}}"#, false, false, false)?)
+        tools.push(make_tool("project_open", "Open Project", open,
+            r#"{"type":"object","properties":{"path":{"type":"string"},"id":{"type":"string"},"name":{"type":"string"}}}"#, false, false, true)?)
+        tools.push(make_tool("project_list", "List Projects", list,
+            r#"{"type":"object","properties":{"dir":{"type":"string"}}}"#, true, false, true)?)
+        tools.push(make_tool("project_connect", "Connect to Bleed", "Connect to a live Bleed tab with a bdp_ code or pair a browser with a bdk_ key. Local bleed mcp uses E2EE automatically for bdp_ codes.",
+            r#"{"type":"object","properties":{"code":{"type":"string"},"url":{"type":"string"}},"required":["code"]}"#, false, false, true)?)
+        tools.push(make_tool("project_share", "Share Project", "Get a bleed.build link for the active project: #s= for tiny snapshots, E2EE burn-after-read #drop= for .bleed files up to 32 MiB, or live E2EE #room= for real-time collaboration.",
+            r#"{"type":"object","properties":{"mode":{"type":"string","enum":["auto","snapshot","drop","live"]},"open":{"type":"boolean"},"keep":{"type":"boolean"},"relay":{"type":"string"}}}"#, false, false, false)?)
+        tools.push(make_tool("project_status", "Project Status", "Show the active local or remote project, paired browser and pending #pair= link. On remote, set wait_secs to 1–30 to wait for a click or approval.",
+            r#"{"type":"object","properties":{"wait_secs":{"type":"integer","minimum":1,"maximum":30}}}"#, true, false, true)?)
+        tools.push(make_tool("project_disconnect", "Disconnect Project", "Disconnect the live tab, stop live hosting, or save and close the active local project.",
+            empty, false, false, true)?)
+    }
+
+    tools.push(make_tool("doc_info", "Document Info", "Get document metadata, pages, counts, active page, and deterministic SHA-256 digest.", empty, true, false, true)?)
+    tools.push(make_tool("tree_get", "Get Layer Tree", "Return a compact depth-limited JSON hierarchy from a node or the active page.", r#"{"type":"object","properties":{"id":{"type":"string"},"page_id":{"type":"string"},"depth":{"type":"integer"},"include_hidden":{"type":"boolean"}}}"#, true, false, true)?)
+    tools.push(make_tool("tree_find", "Find Nodes", "Search nodes by name, kind, text content, or fill hex color. Supports offset/cursor pagination and returns {matches, count, total, truncated, next_cursor, rev}.", r#"{"type":"object","properties":{"page_id":{"type":"string"},"within":{"type":"string"},"name":{"type":"string"},"kind":{"type":"string"},"text":{"type":"string"},"fill":{"type":"string"},"visible":{"type":"boolean"},"limit":{"type":"integer"},"offset":{"type":"integer"},"cursor":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("node_get", "Get Node", "Return full JSON for a single node including world bounds and children (IDs come from tree_get, tree_find, or create responses).", r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#, true, false, true)?)
+    tools.push(make_tool("node_create", "Create Node", "Create a single node (omit parent to place on the active page). For stacking/order, pass at most one of before (behind sibling ID), after (in front of sibling ID), or index (0 = back/bottom). Returns {id, kind, name, parent, index, order}. Prefer node_create_tree for nested layouts.", r#"{"type":"object","properties":{"kind":{"type":"string"},"parent":{"type":"string"},"index":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"},"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"rotation":{"type":"number"},"opacity":{"type":"number"},"fill":{},"stroke":{},"stroke_width":{"type":"number"},"radius":{},"text":{},"font_family":{"type":"string"},"font_size":{"type":"number"},"font_weight":{"type":"integer"},"layout":{},"shader":{},"d":{"type":"string"},"clip":{"type":"boolean"},"select":{"type":"boolean"}}}"#, false, false, false)?)
+    tools.push(make_tool("node_update", "Update Node", "Update geometry, appearance, text, layout, or metadata on an existing node.", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"rotation":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"fill":{},"stroke":{},"radius":{},"clip":{"type":"boolean"},"visible":{"type":"boolean"},"locked":{"type":"boolean"},"text":{},"layout":{},"alt_text":{"type":"string"},"notes":{"type":"string"}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("node_delete", "Delete Node", "Delete a node (or list of node IDs) and its descendants.", r#"{"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}}"#, false, true, true)?)
+    tools.push(make_tool("layout_set", "Set Auto-Layout", "Configure auto-layout/grid mode, gap, padding, alignment, sizing, wrap, and clip.", r#"{"type":"object","properties":{"id":{"type":"string"},"mode":{"type":"string","enum":["free","vertical","horizontal","wrap","grid"]},"gap":{"type":"number"},"cross_gap":{"type":"number"},"pad":{},"align_main":{"type":"string"},"align_cross":{"type":"string"},"sizing_w":{"type":"string"},"sizing_h":{"type":"string"},"grid_cols":{},"grid_rows":{},"wrap":{"type":"boolean"},"clip":{"type":"boolean"}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("style_set_fill", "Set Fill", "Replace all fills on a node (or clear when fill is null).", r#"{"type":"object","properties":{"id":{"type":"string"},"fill":{},"color":{},"opacity":{"type":"number"},"token":{"type":"string"}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("style_set_stroke", "Set Stroke", "Set or clear the stroke on a node.", r#"{"type":"object","properties":{"id":{"type":"string"},"stroke":{},"color":{},"weight":{"type":"number"},"align":{"type":"string"},"dash":{"type":"array","items":{"type":"number"}}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("text_set", "Set Text", "Set text content and optional typography on a text node.", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"font_family":{"type":"string"},"font_size":{"type":"number"},"font_weight":{"type":"integer"},"color":{}},"required":["id","text"]}"#, false, false, true)?)
+    tools.push(make_tool("text_style", "Style Text", "Update typography on a text node or character range [start, end).", r#"{"type":"object","properties":{"id":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"font_family":{"type":"string"},"font_weight":{"type":"integer"},"italic":{"type":"boolean"},"font_size":{"type":"number"},"line_height":{},"letter_spacing":{"type":"number"},"align_h":{"type":"string"},"color":{}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("token_set", "Set Design Token", "Create or update a design token/variable value (creates a default collection if needed).", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"collection":{"type":"string"},"kind":{"type":"string","enum":["color","number","string","bool"]},"value":{},"values":{"type":"object"},"mode":{"type":"string"},"description":{"type":"string"}}}"#, false, false, true)?)
+    tools.push(make_tool("token_list", "List Design Tokens", "List variable collections, modes, active modes, and design tokens.", r#"{"type":"object","properties":{"collection_id":{"type":"string"},"kind":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("shader_set", "Set Shader Fill", "Apply a built-in procedural shader preset or custom WGSL shader fill to a node.", r#"{"type":"object","properties":{"id":{"type":"string"},"shader":{"type":"string"},"code":{"type":"string"},"params":{"type":"object"},"append":{"type":"boolean"}},"required":["id"]}"#, false, false, true)?)
+    tools.push(make_tool("import_html", "Import HTML", "Import HTML/CSS markup into editable Bleed nodes.", r#"{"type":"object","properties":{"html":{"type":"string"},"parent":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"required":["html"]}"#, false, false, false)?)
+    tools.push(make_tool("import_svg", "Import SVG", "Import SVG markup into editable Bleed nodes.", r#"{"type":"object","properties":{"svg":{"type":"string"},"parent":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"}},"required":["svg"]}"#, false, false, false)?)
+    tools.push(make_tool("export_code", "Export Code", "Generate code for a node: css, html, tailwind, react, swiftui, blood, or tokens.", r#"{"type":"object","properties":{"id":{"type":"string"},"lang":{"type":"string","enum":["css","html","tailwind","react","swiftui","blood","tokens","dtcg"]}}}"#, true, false, true)?)
+    tools.push(make_tool("export_svg", "Export SVG", "Export one or more nodes (or the active page) as SVG markup.", r#"{"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}},"page_id":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("render_png", "Render PNG", "Render a node or page to PNG/JPEG/WebP and return the image plus JSON metadata {node_id, page_id, width, height, scale, rev, bounds, marks}. Pass som: true for numbered Set-of-Marks overlays mapped to node IDs in marks[].", r#"{"type":"object","properties":{"id":{"type":"string"},"node_id":{"type":"string"},"page_id":{"type":"string"},"scale":{"type":"number"},"som":{"type":"boolean"},"format":{"type":"string"},"quality":{"type":"integer"},"max_edge":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("select_subject", "Select Subject", "Automatically segment the salient foreground subject of a pixel layer using WebGPU neural segmentation (model: auto|fast|hd|ultra|classic) with optional guided-filter edge refinement.", r#"{"type":"object","properties":{"id":{"type":"string"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]},"model":{"type":"string","enum":["auto","fast","hd","ultra","classic"]},"refine":{"type":"boolean"}}}"#, false, false, true)?)
+    tools.push(make_tool("pixel_remove_bg", "Remove Background", "Remove the background of a pixel layer using WebGPU neural segmentation (model: auto|fast|hd|ultra|classic) with optional edge refinement and color decontamination (as_mask defaults to true, non-destructive).", r#"{"type":"object","properties":{"id":{"type":"string"},"decontaminate":{"description":"Boolean or 0..1 fringe decontamination strength (default false when as_mask is true, 0.7 when as_mask is false)."},"as_mask":{"type":"boolean"},"model":{"type":"string","enum":["auto","fast","hd","ultra","classic"]},"refine":{"type":"boolean"}}}"#, false, true, false)?)
+    tools.push(make_tool("pixel_brush", "Paint Brush Stroke", "Paint (or erase) a polyline brush stroke onto a pixel layer.", r#"{"type":"object","properties":{"id":{"type":"string"},"points":{"type":"array"},"color":{},"size":{"type":"number"},"hardness":{"type":"number"},"opacity":{"type":"number"},"flow":{"type":"number"},"tip":{"type":"string"},"erase":{"type":"boolean"}},"required":["points"]}"#, false, false, false)?)
+    tools.push(make_tool("adjust_add", "Add Adjustment", "Add a non-destructive adjustment or filter to a node. For kind 'vignette', positive params.amount (e.g. +0.25..+0.45, range -1..1) darkens corners and negative amount lightens corners.", r#"{"type":"object","properties":{"id":{"type":"string"},"kind":{"type":"string"},"opacity":{"type":"number"},"blend":{"type":"string"},"params":{"description":"Adjustment parameters. For vignette: positive amount (+0.25..+0.45) darkens corners, negative lightens corners."}},"required":["id","kind"]}"#, false, false, false)?)
+    tools.push(make_tool("lint_check", "Lint Design", "Run design lint rules (contrast, spacing, pixel alignment, naming, a11y) on a page.", r#"{"type":"object","properties":{"page_id":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("lint_fix", "Fix Lint Issues", "Apply a specific lint fix or all safe fixes on a page.", r#"{"type":"object","properties":{"page_id":{"type":"string"},"issue_id":{"type":"integer"},"rule":{"type":"string"},"node_id":{"type":"string"},"all":{"type":"boolean"}}}"#, false, false, true)?)
+    tools.push(make_tool("comment_create", "Create Comment", "Create a pinned or region comment attributed to this agent.", r#"{"type":"object","properties":{"text":{"type":"string"},"page_id":{"type":"string"},"node_id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"}},"required":["text"]}"#, false, false, false)?)
+    tools.push(make_tool("comment_list", "List Comments", "List comments on a page or document.", r#"{"type":"object","properties":{"page_id":{"type":"string"},"node_id":{"type":"string"},"include_resolved":{"type":"boolean"}}}"#, true, false, true)?)
+    tools.push(make_tool("fonts_search", "Search Fonts", "Search the free and local font catalog by query, category, or source.", r#"{"type":"object","properties":{"query":{"type":"string"},"category":{"type":"string"},"source":{"type":"string"},"variable_only":{"type":"boolean"},"limit":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("history_undo_turn", "Undo Agent Turn", "Undo an entire agent turn out of order by turn_id (defaults to latest active turn).", r#"{"type":"object","properties":{"turn_id":{"type":"integer"}}}"#, false, true, true)?)
+    tools.push(make_tool("node_create_tree", "Create Node Tree", r##"Atomically create a nested node tree in one undo entry (server mints IDs; omit parent to place on the active page), run layout, and return {id, root_id, created_count, refs, ids, lint}. Use 'as' on any node to read its minted ID at refs.<alias>; type/font/size/weight/color are accepted shorthands for kind/font_family/font_size/font_weight/fill on text. Example: {"kind":"frame","as":"card","name":"Card","x":0,"y":0,"w":480,"h":320,"fill":"#18181b","layout":{"mode":"vertical","gap":16,"pad":32},"children":[{"kind":"text","as":"title","name":"Title","text":"Hello","font":"Inter","size":32,"weight":600,"color":"#f4f4f5"}]}. After creating, inspect with render_png({"id": root_id, "som": true}) and close an open turn with exec({"cmd":"agent.turn_end"})."##, r#"{"type":"object","properties":{"parent":{"type":"string"},"tree":{"type":"object"},"kind":{"type":"string"},"name":{"type":"string"},"as":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"fill":{},"stroke":{},"radius":{},"smoothing":{"type":"number"},"opacity":{"type":"number"},"layout":{},"gap":{"type":"number"},"pad":{},"align_main":{"type":"string"},"align_cross":{"type":"string"},"sizing_w":{"type":"string"},"sizing_h":{"type":"string"},"clip":{"type":"boolean"},"text":{},"font":{"type":"string"},"size":{"type":"number"},"weight":{"type":"integer"},"color":{},"align":{"type":"string"},"shader":{},"shader_params":{"type":"object"},"path":{"type":"string"},"effects":{"type":"array"},"children":{"type":"array"},"select":{"type":"boolean"}}}"#, false, false, false)?)
+    tools.push(make_tool("node_align", "Align Nodes", "Align nodes to their union bounds (or a single node to its parent frame).", r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"}},"align":{"type":"string","enum":["left","hcenter","right","top","vcenter","bottom"]}},"required":["align"]}"#, false, false, true)?)
+    tools.push(make_tool("agent_handoff", "Agent Handoff", "One-call takeover briefing: doc, active page, selection, viewport, frames, open comments, tokens, styles, components, fonts, rules guide, and lint.", r#"{"type":"object","properties":{"page_id":{"type":"string"},"max_items":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("agent_schema", "Agent RPC Schema", r#"Return RPC command schemas (name, scope, summary, params_schema, count, matched, total, aliases). Filter to stay compact, e.g. {"cmd":"node.reorder"}, {"namespace":"component"}, or {"query":"mask","limit":10}; omit filters for the full catalog."#, r#"{"type":"object","properties":{"cmd":{"type":"string"},"name":{"type":"string"},"cmds":{"type":"array","items":{"type":"string"}},"names":{"type":"array","items":{"type":"string"}},"namespace":{"type":"string"},"prefix":{"type":"string"},"query":{"type":"string"},"scope":{"type":"string","enum":["read","comment","edit"]},"limit":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("render_rect", "Render Rect Crop", "Render an arbitrary world-space rectangle crop screenshot.", r#"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"page_id":{"type":"string"},"scale":{"type":"number"},"format":{"type":"string"},"quality":{"type":"integer"},"som":{"type":"boolean"},"bg":{"type":"string"},"max_edge":{"type":"integer"}},"required":["x","y","w","h"]}"#, true, false, true)?)
+    tools.push(make_tool("render_viewport", "Render Viewport", "Render the exact current viewport camera, optionally with editor overlays.", r#"{"type":"object","properties":{"scale":{"type":"number"},"with_overlays":{"type":"boolean"},"format":{"type":"string"},"quality":{"type":"integer"},"som":{"type":"boolean"},"w":{"type":"number"},"h":{"type":"number"}}}"#, true, false, true)?)
+    tools.push(make_tool("render_diff", "Render Diff", "Compute pixel diff stats for RGBA base64 pairs and/or queue a snapshot/node render diff.", r#"{"type":"object","properties":{"before_rgba_b64":{"type":"string"},"after_rgba_b64":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"snapshot_id":{"type":"string"},"node_id":{"type":"string"},"threshold":{"type":"integer"},"scale":{"type":"number"},"format":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("render_modes", "Render Variable Modes", "Render a frame/node across every (or selected) variable collection mode in one call.", r#"{"type":"object","properties":{"node_id":{"type":"string"},"id":{"type":"string"},"collection_id":{"type":"string"},"modes":{"type":"array","items":{"type":"string"}},"scale":{"type":"number"},"format":{"type":"string"},"quality":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("inspect_measure", "Measure Distance", "Measure exact horizontal/vertical distances, containment/overlap, and edge deltas between two nodes.", r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a","b"]}"#, true, false, true)?)
+    tools.push(make_tool("inspect_contrast", "Check Contrast", "Compute WCAG contrast ratio and AA/AAA grades for fg/bg colors or a node_id.", r#"{"type":"object","properties":{"fg":{},"bg":{},"node_id":{"type":"string"},"id":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("inspect_hit_test", "Hit Test Point", "Return top-to-bottom node IDs intersecting a world-space point (x, y).", r#"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"deep":{"type":"boolean"},"page_id":{"type":"string"},"include_hidden":{"type":"boolean"},"include_locked":{"type":"boolean"}},"required":["x","y"]}"#, true, false, true)?)
+    tools.push(make_tool("doc_changes_since", "Changes Since Rev", "Return current rev, digest, live nodes with rev > since, and recent history labels.", r#"{"type":"object","properties":{"rev":{"type":"integer"},"limit":{"type":"integer"}},"required":["rev"]}"#, true, false, true)?)
+    tools.push(make_tool("rules_get", "Get Design Rules", "Return active 3-tier RulesConfig, sha256, inferred document style profile, 157-rule tier counts, override budget, and current overrides.", r#"{"type":"object","properties":{"frame_id":{"type":"string"}}}"#, true, false, true)?)
+    tools.push(make_tool("rules_check", "Check Design Rules", "Run the 157-rule 3-tier design rules engine against node IDs, a frame, or the active page (supports optional overrides and RGBA bitmap).", r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"}},"frame_id":{"type":"string"},"node_id":{"type":"string"},"page_id":{"type":"string"},"overrides":{"type":"array"},"is_turn_end":{"type":"boolean"},"rgba_b64":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"bitmap_w":{"type":"integer"},"bitmap_h":{"type":"integer"},"max_items":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("rules_explain", "Explain Design Rule", "Explain a design rule by code (e.g. R001), canonical ID, or legacy alias, including default/effective tier, formula note, source, and auto_fixable.", r#"{"type":"object","properties":{"rule":{"type":"string"}},"required":["rule"]}"#, true, false, true)?)
+    tools.push(make_tool("rules_override", "Queue Rule Override", "Queue an override for a specific rule and node with a reason. Hard rules and wildcards are refused. Strict mode also checks justification quality and budgets.", r#"{"type":"object","properties":{"rule":{"type":"string"},"node_id":{"type":"string"},"category":{"type":"string"},"reason":{"type":"string"},"evidence":{"type":"string"},"overrides":{"type":"array"}}}"#, false, false, false)?)
+    tools.push(make_tool("fonts_vibe", "Search Fonts by Vibe", "Semantic/ML vibe search over the font catalog with role, tier, subclass, anchor, and 16-axis nudges.", r#"{"type":"object","properties":{"query":{"type":"string"},"role":{"type":"string"},"min_tier":{"type":"integer"},"category":{"type":"string"},"subclass":{"type":"string"},"variable_only":{"type":"boolean"},"exclude_overused":{"type":"boolean"},"anchor":{"type":"string"},"nudges":{},"limit":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("fonts_similar", "Find Similar Fonts", "Find fonts similar to a family (or paid font name), optionally shifted by 16-axis nudges.", r#"{"type":"object","properties":{"family":{"type":"string"},"nudges":{},"min_tier":{"type":"integer"},"limit":{"type":"integer"}},"required":["family"]}"#, true, false, true)?)
+    tools.push(make_tool("fonts_pair", "Pair Fonts", "Generate scored display + body + mono font pairings with pairing_clash diagnostics.", r#"{"type":"object","properties":{"display":{"type":"string"},"body":{"type":"string"},"mono":{"type":"string"},"vibe":{"type":"string"},"genre":{"type":"string"},"contrast":{"type":"number"},"seed":{"type":"integer"},"min_tier":{"type":"integer"},"limit":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("fonts_inspect", "Inspect Font", "Return full typographic and vibe inspection JSON for a font family.", r#"{"type":"object","properties":{"family":{"type":"string"}},"required":["family"]}"#, true, false, true)?)
+    tools.push(make_tool("fonts_match_frame", "Match Fonts to Frame", "Inspect a frame's visual cues (radii, dark/light bg, chroma, warmth, density, genre, existing fonts) and recommend matching fonts.", r#"{"type":"object","properties":{"frame_id":{"type":"string"},"role":{"type":"string"},"limit":{"type":"integer"}}}"#, true, false, true)?)
+    tools.push(make_tool("fonts_specimen", "Render Font Specimen", "Queue font loads, wait for requested faces in the browser, and render a specimen strip at the requested weight/italic. Returns the image plus per-family in_catalog, loaded, weights, requested_weight, resolved_weight, weight_exact, italic_available, fallback_possible, warnings, and inspect summaries.", r#"{"type":"object","properties":{"families":{"type":"array","items":{"type":"string"}},"text":{"type":"string"},"subtitle":{"type":"string"},"size":{"type":"number"},"weight":{"type":"integer"},"italic":{"type":"boolean"},"bg":{"type":"string"}},"required":["families"]}"#, true, false, true)?)
+    tools.push(make_tool("fonts_like_paid", "Free Font Alternatives", "Find curated free/open-source alternatives for a paid, commercial, or system typeface.", r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#, true, false, true)?)
+    tools.push(make_tool("pixel_rasterize", "Rasterize Layer", "Rasterize one or more nodes (id or ids[]) into pixel layers (queues __bd_rasterize for un-rasterized image fills in browser).", r#"{"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}}"#, false, false, true)?)
+    tools.push(make_tool("pixel_liquify", "Liquify Pixel Layer", "Apply liquify warp dabs (push, reconstruct, twirl_cw, twirl_ccw, pucker, bloat, smooth) to a pixel layer.", r#"{"type":"object","properties":{"id":{"type":"string"},"dabs":{"type":"array","items":{"type":"object","properties":{"mode":{"type":"string"},"x0":{"type":"number"},"y0":{"type":"number"},"x1":{"type":"number"},"y1":{"type":"number"},"radius":{"type":"number"},"strength":{"type":"number"}}}}},"required":["dabs"]}"#, false, false, false)?)
+    tools.push(make_tool("pixel_transform", "Transform Pixel Layer", "Transform a pixel layer via 4-corner perspective homography, affine matrix, or scale/rotate.", r#"{"type":"object","properties":{"id":{"type":"string"},"corners":{"type":"array"},"affine":{},"scale":{"type":"number"},"scale_x":{"type":"number"},"scale_y":{"type":"number"},"rotate":{"type":"number"},"tx":{"type":"number"},"ty":{"type":"number"},"out_w":{"type":"integer"},"out_h":{"type":"integer"},"bicubic":{"type":"boolean"}}}"#, false, false, false)?)
+    tools.push(make_tool("select_refine_edge", "Refine Selection Edge", "Refine the active selection mask edge and optionally decontaminate fringe colors.", r#"{"type":"object","properties":{"id":{"type":"string"},"radius":{"type":"number"},"smart_radius":{"type":"boolean"},"smooth":{"type":"number"},"feather":{"type":"number"},"contrast":{"type":"number"},"shift_edge":{"type":"number"},"decontaminate":{}}}"#, false, false, false)?)
+    tools.push(make_tool("asset_put_base64", "Upload Base64 Asset", "Store a base64 PNG/JPEG/WebP asset and optionally place it as an image node.", r#"{"type":"object","properties":{"data":{"type":"string"},"name":{"type":"string"},"mime":{"type":"string"},"ext":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"place":{"type":"boolean"},"parent":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"scale_mode":{"type":"string"}},"required":["data"]}"#, false, false, false)?)
+    tools.push(make_tool("export_bleed", "Export .bleed Archive", "Export the document, raster/mask tiles, rules, and optional history snapshots as a self-contained base64 .bleed archive.", r#"{"type":"object","properties":{"include_fonts":{"type":"boolean"},"include_history":{"type":"boolean"},"include_unused_surfaces":{"type":"boolean"}}}"#, true, false, true)?)
+    tools.push(make_tool("import_bleed", "Import .bleed Archive", "Import a base64 .bleed (or legacy .bd.zip) archive, remapping pixel/mask surface IDs and registering embedded assets.", r#"{"type":"object","properties":{"bleed_base64":{"type":"string"},"replace_doc":{"type":"boolean"}},"required":["bleed_base64"]}"#, false, true, false)?)
+    tools.push(make_tool("mask_from_path", "Mask From Bezier Path", "Create or update a node's raster MaskSurface from an SVG Bezier path 'd' (node_space: true by default scaling node.w x node.h to mask_w x mask_h; surface_space: true or node_space: false for native pixel-surface coords; normalized: true for 0..1).", r#"{"type":"object","properties":{"node_id":{"type":"string"},"d":{"type":"string"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]},"aa":{"type":"boolean"},"even_odd":{"type":"boolean"},"feather":{"type":"number"},"invert":{"type":"boolean"},"tol":{"type":"number"},"normalized":{"type":"boolean"},"node_space":{"type":"boolean"},"surface_space":{"type":"boolean"}},"required":["node_id","d"]}"#, false, false, false)?)
+    tools.push(make_tool("mask_gradient", "Mask Gradient Fade", "Paint a smooth linear, radial, or reflected gradient fade onto a node's MaskSurface (from/to in 0..255, default 255 -> 0; defaults to multiply if a mask exists, replace if new).", r#"{"type":"object","properties":{"node_id":{"type":"string"},"x0":{"type":"number"},"y0":{"type":"number"},"x1":{"type":"number"},"y1":{"type":"number"},"from":{"type":"number"},"to":{"type":"number"},"shape":{"type":"string","enum":["linear","radial","reflected"]},"op":{"type":"string","enum":["replace","multiply","add","subtract"]},"normalized":{"type":"boolean"}},"required":["node_id","x0","y0","x1","y1"]}"#, false, false, false)?)
+    tools.push(make_tool("mask_from_luminance", "Mask From Luminance", "Build or combine a node's MaskSurface from a pixel layer's luminance or RGB channel with optional op (default 'replace'), invert, and inline Levels choke.", r#"{"type":"object","properties":{"node_id":{"type":"string"},"source_node_id":{"type":"string"},"channel":{"type":"string","enum":["luma","r","g","b","max","min"]},"op":{"type":"string","enum":["replace","multiply","intersect","add","subtract"]},"invert":{"type":"boolean"},"in_black":{"type":"number"},"in_white":{"type":"number"},"gamma":{"type":"number"}},"required":["node_id"]}"#, false, false, false)?)
+    tools.push(make_tool("mask_levels", "Mask Levels", "Apply Levels (in_black, gamma, in_white, out_black, out_white) to choke or tighten a node's MaskSurface.", r#"{"type":"object","properties":{"node_id":{"type":"string"},"in_black":{"type":"number"},"gamma":{"type":"number"},"in_white":{"type":"number"},"out_black":{"type":"number"},"out_white":{"type":"number"}},"required":["node_id"]}"#, false, false, false)?)
+    tools.push(make_tool("mask_refine_edge", "Refine Mask Edge", "Run 6-stage Refine Edge (contrast 0..100, shift_edge -100..100) plus optional color decontamination on a node's MaskSurface.", r#"{"type":"object","properties":{"node_id":{"type":"string"},"radius":{"type":"number"},"smart_radius":{"type":"boolean"},"smooth":{"type":"number"},"feather":{"type":"number"},"contrast":{"type":"number"},"shift_edge":{"type":"number"},"decontaminate":{}},"required":["node_id"]}"#, false, false, false)?)
+    tools.push(make_tool("pixel_decontaminate", "Decontaminate Cutout Fringe", "Remove background fringe halos on a pixel layer using its MaskSurface (or active selection).", r#"{"type":"object","properties":{"node_id":{"type":"string"},"amount":{"type":"number"}},"required":["node_id"]}"#, false, false, false)?)
+    tools.push(make_tool("select_object", "Select Object", "Segment an object on a pixel layer from a bounding box (x, y, w, h) and/or fg/bg prompt points using WebGPU neural segmentation (model: auto|fast|hd|ultra|classic) with optional guided-filter edge refinement.", r#"{"type":"object","properties":{"id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"fg":{"type":"array"},"bg":{"type":"array"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]},"model":{"type":"string","enum":["auto","fast","hd","ultra","classic"]},"refine":{"type":"boolean"},"normalized":{"type":"boolean"},"node_space":{"type":"boolean"},"surface_space":{"type":"boolean"}}}"#, false, false, true)?)
+    tools.push(make_tool("ml_status", "ML Model Status", "Check local WebGPU neural background-removal support and cached/loaded model state (fast=U2-Netp, hd/ultra=BiRefNet-lite).", empty, true, false, true)?)
+    tools.push(make_tool("list_luts", "List Built-in LUTs & Duotones", "List all 12 built-in cinematic 3D LUT presets and 10 curated GradientMap duotone presets.", empty, true, false, true)?)
+    tools.push(make_tool("apply_lut", "Apply Built-in 3D LUT", "Apply a built-in cinematic 3D LUT preset as a non-destructive Lut3d adjustment (stored as a .cube asset in .bleed).", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string"},"strength":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"size":{"type":"integer"},"adjust_id":{"type":"integer"}},"required":["preset"]}"#, false, false, true)?)
+    tools.push(make_tool("apply_duotone", "Apply Duotone Preset", "Apply a curated 2- or 3-stop duotone preset as a non-destructive GradientMap adjustment.", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string"},"reverse":{"type":"boolean"},"opacity":{"type":"number"},"blend":{"type":"string"},"adjust_id":{"type":"integer"}},"required":["preset"]}"#, false, false, true)?)
+    tools.push(make_tool("match_color", "Match Color", "Match a pixel layer's OKLab luminance and color distribution to a source pixel layer.", r#"{"type":"object","properties":{"id":{"type":"string"},"source_id":{"type":"string"},"luminance":{"type":"number"},"color":{"type":"number"},"fade":{"type":"number"}},"required":["source_id"]}"#, false, false, false)?)
+    tools.push(make_tool("color_to_alpha", "Color to Alpha", "Unmix a key color into transparency on a pixel layer (default threshold 0.0, softness 1.0).", r#"{"type":"object","properties":{"id":{"type":"string"},"color":{},"threshold":{"type":"number"},"softness":{"type":"number"}},"required":["color"]}"#, false, false, false)?)
+    tools.push(make_tool("frequency_separation", "Frequency Separation", "Split a pixel layer non-destructively into Low (Normal) and High (Linear Light) layers inside a group, hiding the original.", r#"{"type":"object","properties":{"id":{"type":"string"},"radius":{"type":"number"}}}"#, false, false, false)?)
+    tools.push(make_tool("select_sky", "Select Sky", "Automatically select the sky region of a pixel layer.", r#"{"type":"object","properties":{"id":{"type":"string"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]}}}"#, false, false, true)?)
+    tools.push(make_tool("select_focus_area", "Select Focus Area", "Select the sharp in-focus region of a pixel layer (threshold 0..1, default 0.35).", r#"{"type":"object","properties":{"id":{"type":"string"},"threshold":{"type":"number"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]}}}"#, false, false, true)?)
+    tools.push(make_tool("pixel_warp", "Warp Pixel Layer", "Warp a pixel layer (and linked mask for presets) with a parametric preset or a 16-point normalized 0..1 4x4 Bezier mesh.", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string","enum":["arc","arch","bulge","shell_lower","shell_upper","flag","wave","fish","rise","squeeze","twist"]},"bend":{"type":"number"},"h_distort":{"type":"number"},"v_distort":{"type":"number"},"mesh":{"type":"array"}}}"#, false, false, false)?)
+    tools.push(make_tool("pixel_merge", "Merge Pixel Layers", "Merge pixel layers: mode 'down' (merge id into sibling below), 'visible' (merge visible children of parent_id), 'stamp' (stamp visible copy on top), or 'flatten' (flatten over bg).", r#"{"type":"object","properties":{"mode":{"type":"string","enum":["down","visible","stamp","flatten"]},"id":{"type":"string"},"parent_id":{"type":"string"},"stamp":{"type":"boolean"},"bg":{}}}"#, false, true, false)?)
+    tools.push(make_tool("extract_palette", "Extract Color Palette", "Extract dominant colors from a pixel layer (default count 6), optionally creating shared paint styles and/or color variables.", r#"{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"},"create_styles":{"type":"boolean"},"create_variables":{"type":"boolean"},"prefix":{"type":"string"},"collection":{"type":"string"}}}"#, false, false, false)?)
+    tools.push(make_tool("export_psd", "Export Layered PSD", "Export a node/frame (or active page) as a layered .psd (8BPS v1) encoded in base64.", r#"{"type":"object","properties":{"id":{"type":"string"},"max_dim":{"type":"integer"},"include_hidden":{"type":"boolean"},"rle":{"type":"boolean"}}}"#, true, false, true)?)
+    tools.push(make_tool("batch_run", "Run Atomic Batch", r##"Validate all inner command scopes up front and run them as one atomic undoable turn (supports "as" and "$ref" / "$ref.id" bindings). Example: {"atomic":true,"label":"Add card","commands":[{"cmd":"node.create","as":"box","params":{"kind":"frame","name":"Box","w":320,"h":160,"fill":"#18181b"}},{"cmd":"node.create","params":{"kind":"text","parent":"$box.id","text":"Hi","color":"#f4f4f5","font_size":24}}]}."##, r#"{"type":"object","properties":{"commands":{"type":"array","items":{"type":"object","properties":{"cmd":{"type":"string"},"as":{"type":"string"},"params":{"type":"object"}},"required":["cmd"]}},"atomic":{"type":"boolean"},"label":{"type":"string"}},"required":["commands"]}"#, false, false, false)?)
+    tools.push(make_tool("exec", "Execute RPC Command", r#"Execute any Bleed RPC command by name (look up exact params via agent_schema({"cmd":"..."})). Supports optional expect_digest (from doc_info, returns stale_digest on mismatch), dry_run (preview without mutating), and turn_id (must belong to this session). Common calls: agent.turn_begin, agent.turn_end, node.reorder (before/after/index/direction), node.move (parent/before/after), component.swap (preview/allow_drop_overrides)."#, r#"{"type":"object","properties":{"cmd":{"type":"string"},"params":{"type":"object"},"expect_digest":{"type":"string"},"dry_run":{"type":"boolean"},"turn_id":{"type":"integer"}},"required":["cmd"]}"#, false, false, false)?)
+    tools.push(make_tool("list_commands", "List RPC Commands", "List all Bleed RPC commands with required scope, summary, and JSON schema.", r#"{"type":"object","properties":{"namespace":{"type":"string"},"scope":{"type":"string"},"allowed_only":{"type":"boolean"}}}"#, true, false, true)?)
+
+    let cnt = tools.len()
+    let cat = mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+    (move cat, cnt)
+}
+
+priv fn make_mcp_session(include_project_tools: bool, is_local: bool) -> (mcp.Session, u64) fails { mcp.Error } {
+    let (cat, cnt) = build_mcp_catalog(include_project_tools, is_local)?
+    let cfg = mcp.Session.Config.new(MCP_SERVER_NAME.clone(), MCP_SERVER_VERSION.clone())
+    let start = if !include_project_tools { "" } else if is_local {
+        "Start with project_create, project_open, or project_connect (for a live tab's bdp_ code); use project_share to open a local file on bleed.build. "
+    } else {
+        "Call project_connect with a bdp_ code from Bleed (or bdk_ browser key), or project_create to open a new file. "
+    }
+    cfg.instructions = .Some("${start}Build with node_create_tree or batch_run (up to 500 commands; omit parent for active page; index 0 is back), and inspect with render_png (som: true adds numbered marks). Use agent_schema and exec for the full RPC catalog; agent.turn_begin/turn_end are optional for grouping edits into one undo.")
+    let sess = mcp.Session.new(move cfg, move cat)?
+    (move sess, cnt)
+}
+
+priv fn make_mcp_bridge(include_project_tools: bool, is_local: bool) -> McpBridge {
+    match try make_mcp_session(include_project_tools, is_local) {
+        .Ok((sess, cnt)) => McpBridge { session: .Some(move sess), init_error: "", tool_count: cnt, include_project_tools, is_local },
+        .Err(e) => McpBridge { session: .None, init_error: e.message.clone(), tool_count: 0u64, include_project_tools, is_local },
+    }
+}
+
+/// Per-tab endpoints expose only document tools.
+pub fn McpBridge.new() -> McpBridge {
+    make_mcp_bridge(false, false)
+}
+
+/// The universal HTTP and local stdio hosts also expose project lifecycle tools.
+pub fn McpBridge.new_with_project_tools(is_local: bool) -> McpBridge {
+    make_mcp_bridge(true, is_local)
+}
+
+/// Keep the host's catalog and instructions on reconnect.
+pub fn McpBridge.reset(mut b: McpBridge) {
+    b = make_mcp_bridge(b.include_project_tools, b.is_local)
+}
+
+/// Returns the number of registered MCP tools.
+pub fn McpBridge.tool_count(b: McpBridge) -> u64 {
+    b.tool_count
+}
+
+priv fn map_tool_to_cmd(name: str) -> Option<str> {
+    match name {
+        "doc_info" => .Some("doc.info"),
+        "tree_get" => .Some("tree.get"),
+        "tree_find" => .Some("tree.find"),
+        "node_get" => .Some("node.get"),
+        "node_create" => .Some("node.create"),
+        "node_update" => .Some("node.update"),
+        "node_delete" => .Some("node.delete"),
+        "layout_set" => .Some("layout.set"),
+        "style_set_fill" => .Some("style.set_fill"),
+        "style_set_stroke" => .Some("style.set_stroke"),
+        "text_set" => .Some("text.set"),
+        "text_style" => .Some("text.style"),
+        "token_set" => .Some("token.set"),
+        "token_list" => .Some("token.list"),
+        "shader_set" => .Some("shader.set"),
+        "import_html" => .Some("import.html"),
+        "import_svg" => .Some("import.svg"),
+        "export_code" => .Some("export.code"),
+        "export_svg" => .Some("export.svg"),
+        "render_png" => .Some("render.png"),
+        "select_subject" => .Some("select.subject"),
+        "pixel_remove_bg" => .Some("pixel.remove_bg"),
+        "pixel_brush" => .Some("pixel.brush"),
+        "adjust_add" => .Some("adjust.add"),
+        "lint_check" => .Some("lint.check"),
+        "lint_fix" => .Some("lint.fix"),
+        "comment_create" => .Some("comment.create"),
+        "comment_list" => .Some("comment.list"),
+        "fonts_search" => .Some("fonts.search"),
+        "history_undo_turn" => .Some("history.undo_turn"),
+        "node_create_tree" => .Some("node.create_tree"),
+        "node_align" => .Some("node.align"),
+        "agent_handoff" => .Some("agent.handoff"),
+        "agent_schema" => .Some("agent.schema"),
+        "render_rect" => .Some("render.rect"),
+        "render_viewport" => .Some("render.viewport"),
+        "render_diff" => .Some("render.diff"),
+        "render_modes" => .Some("render.modes"),
+        "inspect_measure" => .Some("inspect.measure"),
+        "inspect_contrast" => .Some("inspect.contrast"),
+        "inspect_hit_test" => .Some("inspect.hit_test"),
+        "doc_changes_since" => .Some("doc.changes_since"),
+        "rules_get" => .Some("rules.get"),
+        "rules_check" => .Some("rules.check"),
+        "rules_explain" => .Some("rules.explain"),
+        "rules_override" => .Some("rules.override"),
+        "fonts_vibe" => .Some("fonts.vibe"),
+        "fonts_similar" => .Some("fonts.similar"),
+        "fonts_pair" => .Some("fonts.pair"),
+        "fonts_inspect" => .Some("fonts.inspect"),
+        "fonts_match_frame" => .Some("fonts.match_frame"),
+        "fonts_specimen" => .Some("fonts.specimen"),
+        "fonts_like_paid" => .Some("fonts.like_paid"),
+        "pixel_rasterize" => .Some("pixel.rasterize"),
+        "pixel_liquify" => .Some("pixel.liquify"),
+        "pixel_transform" => .Some("pixel.transform"),
+        "select_refine_edge" => .Some("select.refine_edge"),
+        "asset_put_base64" => .Some("asset.put_base64"),
+        "export_bleed" => .Some("export.bleed_base64"),
+        "import_bleed" => .Some("import.bleed_base64"),
+        "mask_from_path" => .Some("mask.from_path"),
+        "mask_gradient" => .Some("mask.gradient"),
+        "mask_from_luminance" => .Some("mask.from_luminance"),
+        "mask_levels" => .Some("mask.levels"),
+        "mask_refine_edge" => .Some("mask.refine_edge"),
+        "pixel_decontaminate" => .Some("pixel.decontaminate"),
+        "select_object" => .Some("select.object"),
+        "ml_status" => .Some("ml.status"),
+        "list_luts" => .Some("adjust.list_luts"),
+        "apply_lut" => .Some("adjust.apply_lut"),
+        "apply_duotone" => .Some("adjust.apply_duotone"),
+        "match_color" => .Some("pixel.match_color"),
+        "color_to_alpha" => .Some("pixel.color_to_alpha"),
+        "frequency_separation" => .Some("pixel.frequency_separation"),
+        "select_sky" => .Some("select.sky"),
+        "select_focus_area" => .Some("select.focus_area"),
+        "pixel_warp" => .Some("pixel.warp"),
+        "extract_palette" => .Some("pixel.extract_palette"),
+        "export_psd" => .Some("export.psd_base64"),
+        "batch_run" => .Some("batch.run"),
+        "list_commands" => .Some("agent.commands"),
+        _ => .None,
+    }
+}
+
+priv fn peek_mcp_message(msg_json: str) -> (str, bool, str) {
+    let .Ok(jd) = (try std.json.Doc.parse_with(msg_json, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return ("", false, "null")
+    }
+    let root = jd.root()
+    if !root.is_object() { return ("", false, "null") }
+    let method = j_str(root, "method") ?? ""
+    let id_raw = if root.get("id") is .Some(iv) { iv.encode() } else { "null" }
+    let has_modern = if root.get("params") is .Some(pv) && pv.is_object() {
+        if pv.get("_meta") is .Some(mv) && mv.is_object() {
+            mv.get("io.modelcontextprotocol/protocolVersion") is .Some(_)
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    (method, has_modern, id_raw)
+}
+
+priv fn inject_top_level_render(reply_json: str, render_raw: str) -> str {
+    let t = reply_json.trim_end()
+    if t.len() < 2u64 || t.byte(t.len() - 1u64) != '}' { return reply_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(t.len() + render_raw.len() + 20u64)
+    out.push_str_range(t, 0u64, t.len() - 1u64)
+    out.push_str(",\"__bd_render\":")
+    out.push_str(render_raw)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_rpc_from_tool(name: str, args_raw: str) -> Result<str, str> {
+    let clean_args = if args_raw.trim().is_empty() { "{}" } else { args_raw.clone() }
+    if name == "exec" {
+        let .Ok(ad) = (try std.json.Doc.parse_with(clean_args, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+            return .Err("Invalid JSON arguments for exec")
+        }
+        let ar = ad.root()
+        let .Some(cmd) = j_str2(ar, "cmd", "method") else {
+            return .Err("exec requires a string 'cmd' argument")
+        }
+        let params_raw = if ar.get("params") is .Some(pv) && pv.is_object() {
+            pv.encode()
+        } else if ar.get("args") is .Some(av) && av.is_object() {
+            av.encode()
+        } else {
+            "{}"
+        }
+        let out = std.bytes.Bytes.with_capacity(params_raw.len() + cmd.len() + 128u64)
+        out.push_str("{\"v\":1,\"id\":1,\"cmd\":")
+        doc.push_json_str(mut out, cmd)
+        out.push_str(",\"params\":")
+        out.push_str(params_raw)
+        if j_str(ar, "expect_digest") is .Some(ed) && !ed.trim().is_empty() {
+            out.push_str(",\"expect_digest\":")
+            doc.push_json_str(mut out, ed)
+        }
+        if j_bool(ar, "dry_run") is .Some(dr) {
+            out.push_str(",\"dry_run\":")
+            push_bool_json(mut out, dr)
+        }
+        match j_opt_turn_id(ar, "turn_id") {
+            .Ok(.Some(tid)) => {
+                if tid != 0u64 {
+                    out.push_str(",\"turn_id\":")
+                    out.push_u64(tid)
+                }
+            }
+            .Ok(.None) => {}
+            .Err(e) => return .Err("bad_args: ${e.message}"),
+        }
+        out.push_byte('}')
+        return .Ok(std.bytes.Bytes.into_str_lossy(move out))
+    }
+    if name == "pixel_merge" {
+        let .Ok(ad) = (try std.json.Doc.parse_with(clean_args, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+            return .Err("Invalid JSON arguments for pixel_merge")
+        }
+        let ar = ad.root()
+        let mode = std.text.ascii_lower_str((j_str(ar, "mode") ?? "").trim())
+        let has_id = ar.get("id") is .Some(iv) && !iv.is_null()
+        if mode == "stamp" {
+            let pid = j_str2(ar, "parent_id", "parent") ?? ""
+            let pr = if pid.is_empty() { "{\"stamp\":true}" } else { "{\"parent_id\":${doc.json_escape(pid)},\"stamp\":true}" }
+            return .Ok("{\"v\":1,\"id\":1,\"cmd\":\"pixel.merge_visible\",\"params\":$pr}")
+        }
+        let cmd = if mode == "flatten" { "pixel.flatten" }
+            else if mode == "down" { "pixel.merge_down" }
+            else if mode == "visible" { "pixel.merge_visible" }
+            else if has_id { "pixel.merge_down" }
+            else { "pixel.merge_visible" }
+        return .Ok("{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(cmd)},\"params\":$clean_args}")
+    }
+    let .Some(cmd) = map_tool_to_cmd(name) else {
+        return .Err("Unknown MCP tool: $name")
+    }
+    .Ok("{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(cmd)},\"params\":$clean_args}")
+}
+
+/// Project results can include structured content alongside human-readable text.
+pub fn format_mcp_tool_ok_structured(id_raw: str, text: str, structured_json: str = "") -> str {
+    let w = std.json.Writer.with_capacity(128u64 + id_raw.len() + text.len() + structured_json.len())
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    if (try w.field_raw("id", id_raw)) is .Err(_) { w.field_null("id") }
+    w.key("result")
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", false)
+    if !structured_json.is_empty() { let _ = try w.field_raw("structuredContent", structured_json) }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn mcp_take_session(mut b: McpBridge, method: str, has_modern: bool, id_raw: str) -> Result<mcp.Session, str> {
+    if method == "initialize" { b.reset() }
+    let .Some(sess) = std.mem.replace<Option<mcp.Session>>(mut b.session, .None) else {
+        let msg = if b.init_error.is_empty() { "MCP session unavailable" } else { b.init_error.clone() }
+        return .Err(jsonrpc_err(id_raw, -32603i64, msg))
+    }
+
+    // Stateless HTTP clients may skip either or both legacy handshake messages.
+    if !method.is_empty() && !method.starts_with("notifications/") && !has_modern &&
+        method != "initialize" && method != "ping" && method != "server/discover" {
+        if sess.phase() is .Uninitialized {
+            let _ = sess.feed(MCP_SYNTH_INIT)
+            let _ = sess.take_outbound()
+        }
+        if sess.phase() is .Initializing {
+            let _ = sess.feed(MCP_SYNTH_INITIALIZED)
+            let _ = sess.take_outbound()
+        }
+    }
+    .Ok(move sess)
+}
+
+priv fn mcp_finish(mut b: McpBridge, move sess: mcp.Session) -> str {
+    let outbound = sess.take_outbound()
+    b.session = .Some(move sess)
+    let reply = ""
+    for i in 0u64..outbound.len() {
+        match outbound[i].kind {
+            .ImmediateReply | .Reply(_) => { reply = std.text.from_utf8_lossy(outbound[i].bytes.view_of()) },
+            _ => {},
+        }
+    }
+    reply
+}
+
+/// Handle discovery and handshake even when no project is open. Tool calls stay with the host.
+pub fn McpBridge.handle_meta_json(mut b: McpBridge, msg_json: str) -> Option<str> {
+    let (method, has_modern, id_raw) = peek_mcp_message(msg_json)
+    let note = method.starts_with("notifications/")
+    if !note && method != "initialize" && method != "ping" && method != "tools/list" && method != "server/discover" {
+        return .None
+    }
+    let sess = match mcp_take_session(mut b, method, has_modern, id_raw) {
+        .Ok(s) => s,
+        .Err(err) => return .Some(if note { "" } else { err }),
+    }
+    let _ = sess.feed(msg_json)
+    let reply = mcp_finish(mut b, move sess)
+    .Some(if note { "" } else { reply })
+}
+
+/// Processes one MCP JSON-RPC 2.0 message and returns the JSON response string,
+/// or `""` for pure notifications (such as `notifications/initialized`).
+///
+/// Automatically advances the session when a client sends `tools/list` or `tools/call`
+/// without `notifications/initialized` (or statelessly without `initialize`), and resets
+/// cleanly when a client sends a fresh `initialize`. In browser mode (`!ctx.is_headless`),
+/// attaches top-level `"__bd_render"` on render tool responses so the host injects the
+/// MCP `image` content block.
+pub fn McpBridge.handle_json(
+    mut b: McpBridge,
+    msg_json: str,
+    mut ctx: AgentCtx,
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+    mut hist: crdt.History,
+    mut snaps: crdt.SnapshotStore,
+    mut catalog: fonts.FontCatalog,
+    mut sessions: SessionStore,
+) -> str {
+    let (method, has_modern, id_raw) = peek_mcp_message(msg_json)
+    if msg_json.contains("\"cmd\"") || msg_json.contains("\\u") {
+        if (try std.json.Doc.parse_with(msg_json, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) is .Ok(md) {
+            if md.root().is_object() && (md.root().get("cmd") is .Some(_)) {
+                let safe_id = if md.root().get("id") is .Some(iv) { bounded_json_id_raw(iv) } else { "null" }
+                return jsonrpc_err(safe_id, -32600i64, "Conflicting RPC 'cmd' field in MCP request")
+            }
+        }
+    }
+
+    if !ctx.agent_sid.is_empty() && sessions.find_by_sid(ctx.agent_sid) is .Some(si) {
+        let ss = sessions.sessions[si]
+        if ss.paused && !ss.revoked && ctx.now_ms < ss.expires_ms {
+            return jsonrpc_err(id_raw, -32002i64, "session_paused: That file is not currently open in the tab. Ask the user to switch back to it.")
+        }
+        if ss.revoked || !session_matches_doc(ss, sessions.doc_gen, sessions.doc_id) {
+            return jsonrpc_err(id_raw, -32001i64, "session_revoked: Agent session has been revoked or is bound to a different document")
+        }
+    }
+
+    let sess = match mcp_take_session(mut b, method, has_modern, id_raw) {
+        .Ok(s) => s,
+        .Err(err) => return err,
+    }
+    let ev = sess.feed(msg_json)
+    let bd_render_raw = ""
+
+    if ev is .Some(.CallTool { call }) {
+        let call_id = call.id
+        let tool_name = call.name.clone()
+        let args_raw = call.arguments_raw.clone()
+        match build_rpc_from_tool(tool_name, args_raw) {
+            .Err(msg) => {
+                let _ = sess.reply_tool(call_id, mcp.Tool.Result.error(msg))
+            }
+            .Ok(rpc_req) => {
+                ctx.pending_render = .None
+                let rpc_reply = dispatch_rpc(rpc_req, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+                match try std.json.Doc.parse_with(rpc_reply, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }) {
+                    .Err(_) => {
+                        let _ = sess.reply_tool(call_id, mcp.Tool.Result.error("Internal RPC encoding error"))
+                    }
+                    .Ok(rd) => {
+                        let rr = rd.root()
+                        let ok = j_bool(rr, "ok") ?? false
+                        if ok {
+                            let res_raw = if rr.get("result") is .Some(rv) {
+                                if !ctx.is_headless && ctx.pending_render is .Some(_) && rv.is_object() {
+                                    if rv.get("__bd_render") is .Some(br) {
+                                        bd_render_raw = br.encode()
+                                    }
+                                }
+                                rv.encode()
+                            } else {
+                                "{}"
+                            }
+                            let tr = mcp.Tool.Result.text(res_raw.clone())
+                            if (try mcp.JsonObject.parse(res_raw)) is .Ok(jo) {
+                                tr.structured = .Some(move jo)
+                            }
+                            let _ = sess.reply_tool(call_id, move tr)
+                        } else {
+                            let (code, msg, at_s, hint_s, det) = if rr.get("error") is .Some(en) {
+                                let d_raw = if en.get("details") is .Some(dv) { dv.encode() } else { "" }
+                                (
+                                    j_str(en, "code") ?? "error",
+                                    j_str(en, "message") ?? "Command failed",
+                                    j_str(en, "at") ?? "",
+                                    j_str(en, "hint") ?? "",
+                                    d_raw,
+                                )
+                            } else {
+                                ("error", "Command failed", "", "", "")
+                            }
+                            let eb = std.bytes.Bytes.with_capacity(code.len() + msg.len() + at_s.len() + hint_s.len() + det.len() + 24u64)
+                            eb.push_str(code)
+                            eb.push_str(": ")
+                            eb.push_str(msg)
+                            if !at_s.is_empty() { eb.push_str("\nat: "); eb.push_str(at_s) }
+                            if !hint_s.is_empty() { eb.push_str("\nhint: "); eb.push_str(hint_s) }
+                            if !det.is_empty() { eb.push_byte('\n'); eb.push_str(det) }
+                            let _ = sess.reply_tool(call_id, mcp.Tool.Result.error(std.bytes.Bytes.into_str_lossy(move eb)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let reply = mcp_finish(mut b, move sess)
+    if reply.is_empty() {
+        return ""
+    }
+    if !bd_render_raw.is_empty() && !ctx.is_headless {
+        return inject_top_level_render(reply, bd_render_raw)
+    }
+    reply
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "MCP initialize + tools/list (without notifications/initialized) + tools/call + envelope auth" {
+    let d = doc.Doc.new("m1", "McpDoc", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let bridge = McpBridge.new()
+    assert bridge.tool_count() == 83u64
+
+    let ctx = AgentCtx { page_id: page, scope: .Edit, agent_peer: 77u64, agent_name: "MCP", now_ms: 10_000u64 }
+
+    // 1. initialize
+    let init_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ui-audit","version":"0.1.0"}}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert init_res.contains(r#""protocolVersion":"2025-11-25""#)
+    assert init_res.contains(r#""bleed""#)
+    assert init_res.contains("Build with node_create_tree") && !init_res.contains("project_connect")
+
+    // 2. tools/list WITHOUT notifications/initialized in between!
+    let list_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert list_res.contains(r#""doc_info""#)
+    assert list_res.contains(r#""render_png""#)
+    assert list_res.contains(r#""exec""#)
+    assert list_res.contains(r#""list_commands""#)
+    assert list_res.contains(r#""node_create_tree""#)
+    assert list_res.contains(r#""agent_handoff""#)
+    assert list_res.contains(r#""render_rect""#)
+    assert list_res.contains(r#""rules_get""#)
+    assert list_res.contains(r#""pixel_liquify""#)
+    assert list_res.contains(r#""asset_put_base64""#)
+    assert list_res.contains(r#""node_align""#)
+    assert list_res.contains(r#""export_bleed""#)
+    assert list_res.contains(r#""import_bleed""#)
+    assert list_res.contains(r#""mask_from_path""#)
+    assert list_res.contains(r#""mask_gradient""#)
+    assert list_res.contains(r#""mask_from_luminance""#)
+    assert list_res.contains(r#""mask_levels""#)
+    assert list_res.contains(r#""mask_refine_edge""#)
+    assert list_res.contains(r#""pixel_decontaminate""#)
+    assert list_res.contains(r#""select_object""#)
+    assert list_res.contains(r#""apply_lut""#)
+    assert list_res.contains(r#""export_psd""#)
+    assert list_res.contains(r#""ml_status""#)
+
+    // 3. Pure notification returns ""
+    let note_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert note_res.is_empty()
+
+    // 4. tools/call node_create + exec + render_png (attaches top-level __bd_render in browser mode)
+    let call_res = bridge.handle_json(
+        r##"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"node_create","arguments":{"kind":"frame","name":"Hero","w":400,"h":200,"fill":"#e12631"}}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert call_res.contains("Hero")
+    assert !call_res.contains(r#""isError":true"#)
+    assert d.live_count() == 2u64
+
+    let exec_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"doc.stats","params":{}}}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert exec_res.contains("live_nodes")
+
+    let ren_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"render_png","arguments":{"scale":1,"som":true}}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    let .Ok(ren_doc) = (try std.json.Doc.parse(ren_res)) else { assert false; return }
+    assert ren_doc.root().get("__bd_render") is .Some(_)
+
+    // 5. Stateless HTTP: brand-new McpBridge handles tools/list with NO initialize at all.
+    let stateless = McpBridge.new()
+    let sl_res = stateless.handle_json(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert sl_res.contains(r#""node_create""#)
+
+    // 6. dispatch_envelope auth via __bd_sid, __bd_token, and __bd_local_qa
+    let r_sid: Vec<u8> = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 11u8, 12u8]
+    let r_tok: Vec<u8> = []
+    for i in 0u64..32u64 { r_tok.push((i + 50u64).to_u8()) }
+    let (sid, tok, h) = mint_credentials(r_sid.view_of(), r_tok.view_of())
+    assert sessions.register(sid, "EnvBot", .Read, h, 88u64, 10_000u64, 70_000u64)
+
+    let ectx = AgentCtx { page_id: page, now_ms: 10_500u64 }
+    let env_ok = dispatch_envelope(
+        "{\"__bd_token\":${doc.json_escape(tok)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":\"e1\",\"cmd\":\"agent.whoami\",\"params\":{}}}",
+        mut ectx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert env_ok.contains("EnvBot")
+    assert env_ok.contains(r#""scope":"read""#)
+
+    let env_deny = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":\"e2\",\"cmd\":\"node.create\",\"params\":{\"kind\":\"rect\"}}}",
+        mut ectx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert env_deny.contains("forbidden_scope")
+
+    let env_bad = dispatch_envelope(
+        r#"{"__bd_token":"bda_nope","__bd_kind":"rpc","body":{"v":1,"id":"e3","cmd":"doc.info"}}"#,
+        mut ectx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert env_bad.contains("unauthorized")
+
+    assert sessions.revoke(sid)
+    let env_rev = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":\"e4\",\"cmd\":\"doc.info\"}}",
+        mut ectx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert env_rev.contains("session_revoked")
+
+    let env_qa = dispatch_envelope(
+        r#"{"__bd_sid":"","__bd_kind":"mcp","__bd_local_qa":true,"body":{"jsonrpc":"2.0","id":10,"method":"ping"}}"#,
+        mut ectx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert env_qa.contains(r#""result":{}"#)
+
+    // 7. MCP exec forwards expect_digest (with hint/details) and dry_run, and documented node_create_tree example runs cleanly.
+    let stale_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"node.create","params":{"kind":"rect","name":"Stale"},"expect_digest":"0000"}}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert stale_res.contains(r#""isError":true"#) && stale_res.contains("stale_digest") && stale_res.contains("hint: ") && stale_res.contains("at: expect_digest")
+    let before_dry = d.live_count()
+    let dry_res = bridge.handle_json(
+        r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"exec","arguments":{"cmd":"node.create","params":{"kind":"rect","name":"DryOnly"},"dry_run":true}}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert !dry_res.contains(r#""isError":true"#) && d.live_count() == before_dry
+    let ex_res = bridge.handle_json(
+        r##"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"node_create_tree","arguments":{"kind":"frame","as":"card","name":"Card","x":0,"y":0,"w":480,"h":320,"fill":"#18181b","layout":{"mode":"vertical","gap":16,"pad":32},"children":[{"kind":"text","as":"title","name":"Title","text":"Hello","font":"Inter","size":32,"weight":600,"color":"#f4f4f5"}]}}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert !ex_res.contains(r#""isError":true"#) && ex_res.contains("card") && ex_res.contains("title")
+
+    // 8. Concurrent registered agent sessions have isolated turns, touched_ids, repair_round, and turn_id ownership.
+    let sa_b: Vec<u8> = [1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8]
+    let sb_b: Vec<u8> = [2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8]
+    let ta_b: Vec<u8> = []
+    let tb_b: Vec<u8> = []
+    for i in 0u64..32u64 { ta_b.push((i + 1u64).to_u8()); tb_b.push((i + 101u64).to_u8()) }
+    let (sid_a, _tok_a, ha) = mint_credentials(sa_b.view_of(), ta_b.view_of())
+    let (sid_b, _tok_b, hb) = mint_credentials(sb_b.view_of(), tb_b.view_of())
+    assert sessions.register(sid_a, "AgentA", .Edit, ha, 91u64, 10_000u64, 70_000u64)
+    assert sessions.register(sid_b, "AgentB", .Edit, hb, 92u64, 10_000u64, 70_000u64)
+    sessions.rules_cfg.base.mode = .Strict
+    sessions.rules_cfg.max_repair_rounds = 3u32
+
+    // Reuse a single shared AgentCtx (simulating one browser tab's fallback state).
+    let shared_ctx = AgentCtx { page_id: page, now_ms: 11_000u64 }
+    let tba = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_a)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":1,\"cmd\":\"agent.turn_begin\",\"params\":{\"label\":\"A work\"}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert tba.contains(r#""ok":true"#) && !tba.contains("already_open")
+    let tid_a = shared_ctx.active_turn_id
+    assert tid_a != 0u64
+
+    let tbb = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":2,\"cmd\":\"agent.turn_begin\",\"params\":{\"label\":\"B work\"}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert tbb.contains(r#""ok":true"#) && !tbb.contains("already_open")
+    let tid_b = shared_ctx.active_turn_id
+    assert tid_b != 0u64 && tid_b != tid_a
+
+    // AgentB cannot write into or close AgentA's turn.
+    let hijack = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":3,\"turn_id\":$tid_a,\"cmd\":\"node.create\",\"params\":{\"kind\":\"rect\",\"name\":\"Hijack\"}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert hijack.contains("turn_owned_by_other")
+    let hijack_end = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":4,\"cmd\":\"agent.turn_end\",\"params\":{\"turn_id\":$tid_a}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert hijack_end.contains("turn_owned_by_other")
+
+    // AgentA makes a failing edit and gets blocked (repair_round = 1); AgentB's touched_ids & repair_round stay 0 and AgentB commits cleanly.
+    let a_bad = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_a)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":5,\"cmd\":\"node.create_tree\",\"params\":{\"kind\":\"frame\",\"name\":\"BadA\",\"x\":900,\"y\":0,\"w\":400,\"h\":200,\"fill\":\"#111111\",\"children\":[{\"kind\":\"text\",\"name\":\"Tiny\",\"x\":10,\"y\":10,\"w\":200,\"h\":20,\"text\":\"Hi\",\"size\":7,\"color\":\"#191919\"}]}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert a_bad.contains(r#""ok":true"#)
+    let a_end = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_a)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":6,\"cmd\":\"agent.turn_end\",\"params\":{}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert a_end.contains("design_rules_failed")
+    assert rr_repair_round(sessions, sid_a) == 1u32
+    assert rr_repair_round(sessions, sid_b) == 0u32
+    assert sessions.session_touched_ids(sid_b).is_empty()
+    let b_end = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":7,\"cmd\":\"agent.turn_end\",\"params\":{}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert b_end.contains(r#""ended":true"#) && b_end.contains(r#""touched_count":0"#)
+    // AgentB can also open a second turn, create a clean frame, render it, and commit while AgentA's BadA stays blocked.
+    let _ = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":8,\"cmd\":\"agent.turn_begin\",\"params\":{\"label\":\"B clean\"}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    let b_ok = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":9,\"cmd\":\"node.create\",\"params\":{\"kind\":\"frame\",\"name\":\"GoodB\",\"x\":1500,\"y\":0,\"w\":400,\"h\":300,\"fill\":\"#18181b\"}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert b_ok.contains(r#""ok":true"#)
+    let _ = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":10,\"cmd\":\"render.png\",\"params\":{\"scale\":1}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert sessions.session_rendered_since_edit(sid_b)
+    assert !sessions.session_rendered_since_edit(sid_a)
+    let b_end2 = dispatch_envelope(
+        "{\"__bd_sid\":${doc.json_escape(sid_b)},\"__bd_kind\":\"rpc\",\"body\":{\"v\":1,\"id\":11,\"cmd\":\"agent.turn_end\",\"params\":{}}}",
+        mut shared_ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge,
+    )
+    assert b_end2.contains(r#""ended":true"#) && b_end2.contains(r#""touched_count":1"#)
+    // AgentA's turn remains open with repair_round == 1 until revoked (which cleans turn_states).
+    let .Some(sia) = sessions.find_by_sid(sid_a) else { assert false; return }
+    assert sessions.sessions[sia].active_turn_id == tid_a && rr_repair_round(sessions, sid_a) == 1u32
+    assert sessions.revoke(sid_a)
+    assert sessions.find_turn_state(sid_a) is .None
+}
+
+test "universal MCP discovery lists project tools first, preserves the host on reset, and leaves calls to the host" {
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+    let bridge = McpBridge.new_with_project_tools(true)
+    assert bridge.tool_count() == 90u64
+    let .Some(raw) = bridge.handle_meta_json(list) else { assert false; return }
+    let .Ok(jd) = (try std.json.Doc.parse(raw)) else { assert false; return }
+    let .Some(result) = jd.root().get("result") else { assert false; return }
+    let .Some(tools) = result.get("tools") else { assert false; return }
+    let names: Vec<str> = ["project_create", "project_open", "project_list", "project_connect", "project_share", "project_status", "project_disconnect"]
+    assert tools.len() == 90u64
+    for i in 0u64..tools.len() {
+        let .Some(tool) = tools.at(i) else { assert false; return }
+        let name = j_str(tool, "name") ?? ""
+        assert is_project_tool(name) == (i < 7u64)
+        if i < 7u64 { assert name == names[i] }
+    }
+    assert raw.contains(r#""required":["code"]"#)
+    assert !is_project_tool("project_delete")
+    assert bridge.handle_meta_json(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_list"}}"#) is .None
+    assert bridge.handle_meta_json(r#"{"jsonrpc":"2.0","id":3,"method":"other"}"#) is .None
+    bridge.reset()
+    let .Some(init) = bridge.handle_meta_json(MCP_SYNTH_INIT) else { assert false; return }
+    assert init.contains("Start with project_create") && init.contains("up to 500 commands")
+    assert bridge.tool_count() == 90u64
+    assert bridge.handle_meta_json(list) == .Some(raw)
+    assert bridge.handle_meta_json(MCP_SYNTH_INITIALIZED) == .Some("")
+    assert bridge.handle_meta_json(r#"{"jsonrpc":"2.0","method":"notifications/other"}"#) == .Some("")
+    let .Some(pong) = bridge.handle_meta_json(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#) else { assert false; return }
+    assert pong.contains(r#""result":{}"#)
+    let remote = McpBridge.new_with_project_tools(false)
+    let .Some(discovery) = remote.handle_meta_json(r#"{"jsonrpc":"2.0","id":5,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#) else { assert false; return }
+    assert discovery.contains("supportedVersions") && discovery.contains("Call project_connect with a bdp_ code")
+    let .Some(remote_init) = remote.handle_meta_json(MCP_SYNTH_INIT) else { assert false; return }
+    assert remote_init.contains("bdk_ browser key") && remote.tool_count() == 90u64
+}
+
+test "MCP project tool results preserve IDs, escape text and omit invalid structured JSON" {
+    let ok = format_mcp_tool_ok_structured(r#""a""#, "OK\n", r#"{"ok":true}"#)
+    assert ok == r#"{"jsonrpc":"2.0","id":"a","result":{"content":[{"type":"text","text":"OK\n"}],"isError":false,"structuredContent":{"ok":true}}}"#
+    let bad = format_mcp_tool_ok_structured("2", "\"", "{")
+    assert !bad.contains("structuredContent") && (try std.json.Doc.parse(bad)) is .Ok(_)
+    let .Ok(err) = (try std.json.Doc.parse(format_mcp_tool_err("3", "oops"))) else { assert false; return }
+    let .Some(result) = err.root().get("result") else { assert false; return }
+    assert j_u64(err.root(), "id") == .Some(3u64) && j_bool(result, "isError") == .Some(true)
+}

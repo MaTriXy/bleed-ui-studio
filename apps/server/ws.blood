@@ -1,0 +1,2671 @@
+/// Shared relay hub state and dedicated single-thread `std.sys.Poll` WebSocket reactor
+/// serving stateless E2EE `/ws/room/{room_id}` broadcasts and live `/ws/agent/{sid}` and `/ws/browser/{bid}` bridges.
+namespace server
+
+priv const WS_WAKE_TOKEN: u64 = 0u64
+priv const WS_READ_CHUNK: u64 = 65_536u64
+priv const WS_CMD_QUEUE_CAP: u64 = 1_024u64
+priv const WS_CURSOR_DROP_TX_BYTES: u64 = 65_536u64
+priv const WS_RELAY_KIND_CURSOR: u8 = 3u8
+priv const WS_BLOB_PRUNE_INTERVAL_MS: u64 = 5_000u64
+
+@derive(Copy, Eq, Show)
+priv enum WsKind {
+    Room
+    Agent
+    Browser
+}
+
+/// Upgrade metadata correlated by `http.FlightId` between `Exchange.handle` and `on_upgrade`.
+@derive(Eq, Show)
+priv struct PendingUpgrade {
+    pub kind: WsKind
+    pub key: str
+    pub client_ip: str = ""
+    pub created_ms: u64
+}
+
+/// Zero-PII operational snapshot exported by `/healthz` and `/health`.
+@derive(Copy, Eq, Show)
+priv struct HubStats {
+    pub rooms: u64
+    pub ws_peers: u64
+    pub agent_sessions: u64
+    pub bytes_relayed: u64
+    pub cursors_dropped: u64
+}
+
+/// Admission result for an incoming WebSocket upgrade.
+@derive(Copy, Eq, Show)
+priv enum WsAdmit {
+    Ok { flight_id: u64 }
+    TooManyPending
+    TooManyPerIp
+    TooManyAgents
+}
+
+/// In-memory metadata for one registered live agent session (stores SHA-256 hash only, never raw token).
+@derive(Eq, Show)
+priv struct AgentRecord {
+    pub sid: str
+    pub owner_sha256: str
+    pub token_sha256: str
+    pub expires_ms: u64
+    pub scope: str
+    pub name: str
+    pub peer_token: u64
+    pub client_ip: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Admission {
+    Allowed
+    PerIp
+    Rpc
+    Global
+}
+
+/// One in-flight HTTP request-body reservation counted against `MAX_INFLIGHT_BYTES`.
+priv struct HttpBodyReserve {
+    pub client_ip: str
+    pub is_blob: bool
+    pub sid: str
+    pub pub_ip: str
+    pub bytes: u64
+    pub conn_slot: u32
+    pub has_conn: bool
+    pub expires_ms: u64
+    pub in_handler: bool
+    pub wait_pair: bool = false
+}
+
+/// Result of looking up an agent session in `HubState`.
+@derive(Eq, Show)
+priv enum AgentLookup {
+    Active(AgentRecord)
+    Gone
+    Missing
+}
+
+/// Outcome of attempting to register an agent session in `HubState`.
+@derive(Copy, Eq, Show)
+priv enum RegisterOutcome {
+    Registered { replaced_peer: u64, expires_ms: u64 }
+    Revoked
+    Expired
+    Conflict
+    AtCapacity
+}
+
+/// Shared, discardable relay state guarded by `Shared<Mutex<HubState>>`.
+/// Includes the bounded, short-lived response bodies of active HTTP downloads.
+priv struct HubState {
+    pub next_flight: u64 = 1u64
+    pub pending_upgrades: Map<u64, PendingUpgrade> = Map.new()
+    pub room_sizes: Map<str, u64> = Map.new()
+    pub ip_counts: Map<str, u64> = Map.new()
+    pub gateway: McpGateway = McpGateway {}
+    pub browsers: Map<str, BrowserRecord> = Map.new()
+    pub bid_reservations: Map<str, BidReservation> = Map.new()
+    pub recheck_browser_revokes: bool = false
+    pub agents: Map<str, AgentRecord> = Map.new()
+    pub sid_reservations: Map<str, SidReservation> = Map.new()
+    pub unauthenticated: u64 = 0u64
+    pub bytes_relayed: u64 = 0u64
+    pub cursors_dropped: u64 = 0u64
+    pub max_rooms: u64 = DEFAULT_MAX_ROOMS
+    pub max_ws_per_ip: u64 = DEFAULT_MAX_WS_PER_IP
+    pub http_reserves: Map<u64, HttpBodyReserve> = Map.new()
+    pub http_inflight_bytes: u64 = 0u64
+    pub ws_agent_bytes: u64 = 0u64
+    pub ws_bytes_by_ip: Map<str, u64> = Map.new()
+    pub agent_replies: Map<u64, AgentReplyStream> = Map.new()
+    pub agent_reply_bytes: u64 = 0u64
+}
+
+priv fn hub_state_new() -> HubState {
+    HubState {}
+}
+
+priv fn hub_state_with_limits(max_rooms: u64, max_ws_per_ip: u64) -> HubState {
+    HubState { max_rooms, max_ws_per_ip }
+}
+
+/// Reserve capacity at first registration. At either cap, decline new names
+/// instead of evicting any live, disconnected or revoked owner's reservation.
+priv struct SidReservation {
+    pub owner_sha256: str
+    pub token_sha256: str
+    pub scope: str
+    pub expires_ms: u64
+    pub keep_until_ms: u64
+    pub revoked: bool
+    pub creator_ip: str
+}
+
+priv fn hub_prune_sids(mut st: HubState, now_ms: u64) {
+    let stale: Vec<str> = []
+    let keys = st.sid_reservations.keys_view()
+    let vals = st.sid_reservations.values_view()
+    for i in 0u64..keys.len() {
+        if vals[i].keep_until_ms <= now_ms && !st.agents.contains_str(keys[i]) {
+            stale.push(keys[i].clone())
+        }
+    }
+    for sid in stale { let _ = st.sid_reservations.remove(sid) }
+}
+
+priv fn hub_record_gone(mut st: HubState, sid: str, now_ms: u64, revoked: bool = false) {
+    if st.sid_reservations.index_of_str_opt(sid) is .Some(idx) {
+        std.Map.with_value_mut(mut st.sid_reservations, idx) { mut res =>
+            res.revoked = res.revoked || revoked
+            let keep = sat_add_u64(now_ms, GONE_SID_TTL_MS)
+            if res.keep_until_ms < keep { res.keep_until_ms = keep }
+        }
+    }
+}
+
+priv fn hub_prune_upgrades(mut st: HubState, now_ms: u64) {
+    let stale: Vec<u64> = []
+    let keys = st.pending_upgrades.keys_view()
+    let vals = st.pending_upgrades.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if sat_add_u64(vals[i].created_ms, WS_REG_TIMEOUT_MS) <= now_ms {
+            stale.push(keys[i])
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < stale.len() {
+        let _ = st.pending_upgrades.remove(stale[j])
+        j += 1u64
+    }
+}
+
+priv fn hub_pending_for_ip(st: HubState, client_ip: str, now_ms: u64) -> u64 {
+    let n: u64 = 0u64
+    let vals = st.pending_upgrades.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i].client_ip == client_ip && sat_add_u64(vals[i].created_ms, WS_REG_TIMEOUT_MS) > now_ms {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn hub_prune_http_reserves(mut st: HubState, now_ms: u64, evict_slot: u32, has_evict_slot: bool) {
+    if st.http_reserves.is_empty() { return }
+    let stale: Vec<u64> = []
+    let keys = st.http_reserves.keys_view()
+    let vals = st.http_reserves.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let v: view HttpBodyReserve = vals[i]
+        let slot_reused = has_evict_slot && !v.in_handler && v.has_conn && v.conn_slot == evict_slot
+        if v.expires_ms <= now_ms || slot_reused {
+            stale.push(keys[i])
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < stale.len() {
+        if st.http_reserves.remove(stale[j]) is .Some(prev) {
+            st.http_inflight_bytes = br_sat_sub_u64(st.http_inflight_bytes, prev.bytes)
+        }
+        j += 1u64
+    }
+}
+
+priv fn hub_used_bytes(st: HubState) -> u64 {
+    st.http_inflight_bytes + st.ws_agent_bytes + st.agent_reply_bytes
+}
+
+/// One reservation covers both the body and RPC admission. A zero-byte render
+/// or already forwarded RPC still occupies its session, caller and publisher slots.
+priv fn hub_try_reserve_http_body(
+    mut st: HubState,
+    req_id: u64,
+    conn_slot: u32,
+    has_conn: bool,
+    bytes: u64,
+    now_ms: u64,
+    client_ip: str,
+    is_blob: bool,
+    sid: str = "",
+    pub_ip: str = "",
+) -> Admission {
+    hub_prune_http_reserves(mut st, now_ms, conn_slot, has_conn)
+    let blobs: u64 = 0u64
+    let blob_ip: u64 = 0u64
+    let agent_ip: u64 = 0u64
+    let puts: u64 = 0u64
+    let rpcs: u64 = 0u64
+    let session: u64 = 0u64
+    let caller: u64 = 0u64
+    let publisher: u64 = 0u64
+    for v in st.http_reserves.values_view() {
+        if v.is_blob {
+            blobs += v.bytes
+            if v.client_ip == client_ip { puts += 1u64; blob_ip += v.bytes }
+        } else {
+            rpcs += 1u64
+            if !sid.is_empty() && v.sid == sid { session += 1u64 }
+            if !pub_ip.is_empty() && v.pub_ip == pub_ip { publisher += 1u64 }
+            if v.client_ip == client_ip { caller += 1u64; agent_ip += v.bytes }
+        }
+    }
+    if !is_blob && (rpcs >= MAX_INFLIGHT_RPC || session >= MAX_INFLIGHT_RPC_PER_SID || caller >= MAX_INFLIGHT_RPC_PER_CALLER_IP
+        || publisher >= MAX_INFLIGHT_RPC_PER_PUB_IP) { return .Rpc }
+    if sat_add_u64(blob_ip + agent_ip, bytes) > MAX_INFLIGHT_BYTES_PER_IP
+        || (is_blob && (puts >= MAX_INFLIGHT_BLOB_PUTS_PER_IP || blob_ip + bytes > MAX_INFLIGHT_BLOB_BYTES_PER_IP))
+        || (!is_blob && agent_ip + bytes > MAX_INFLIGHT_AGENT_BYTES_PER_IP) { return .PerIp }
+    if hub_used_bytes(st) + bytes > MAX_INFLIGHT_BYTES
+        || (is_blob && blobs + bytes > MAX_INFLIGHT_BLOB_BYTES) { return .Global }
+    st.http_reserves.insert(req_id, HttpBodyReserve {
+        bytes, conn_slot, has_conn, is_blob,
+        client_ip: client_ip.clone(), sid: sid.clone(), pub_ip: pub_ip.clone(),
+        expires_ms: sat_add_u64(now_ms, HTTP_BODY_RESERVE_TTL_MS),
+        in_handler: false,
+    })
+    st.http_inflight_bytes += bytes
+    .Allowed
+}
+
+/// Shrink chunked bodies on entry; release forwarded bytes without losing the RPC slot.
+priv fn hub_enter_http_body(mut st: HubState, req_id: u64, actual_bytes: u64, now_ms: u64) -> bool {
+    let .Some(prev) = st.http_reserves.remove(req_id) else { return false }
+    st.http_inflight_bytes -= prev.bytes
+    if actual_bytes > prev.bytes || prev.expires_ms <= now_ms { return false }
+    prev.bytes = actual_bytes
+    prev.in_handler = true
+    prev.expires_ms = sat_add_u64(now_ms, RPC_TIMEOUT_MS + 10_000u64)
+    st.http_reserves.insert(req_id, move prev)
+    st.http_inflight_bytes += actual_bytes
+    true
+}
+
+priv fn hub_release_http_body(mut st: HubState, req_id: u64) {
+    if st.http_reserves.remove(req_id) is .Some(prev) {
+        st.http_inflight_bytes -= prev.bytes
+    }
+}
+
+priv fn hub_try_reserve_ws_bytes(mut st: HubState, ip: str, bytes: u64, now_ms: u64) -> bool {
+    if bytes == 0u64 { return true }
+    hub_prune_http_reserves(mut st, now_ms, 0u32, false)
+    let per_ip = st.ws_bytes_by_ip.lookup_str(ip) ?? 0u64
+    if sat_add_u64(per_ip, bytes) > MAX_WS_AGENT_BYTES_PER_IP
+        || sat_add_u64(hub_used_bytes(st), bytes) > MAX_INFLIGHT_BYTES { return false }
+    st.ws_agent_bytes += bytes
+    st.ws_bytes_by_ip.insert(ip.clone(), per_ip + bytes)
+    true
+}
+
+priv fn hub_release_ws_bytes(mut st: HubState, ip: str, bytes: u64) {
+    if bytes == 0u64 { return }
+    let cur = st.ws_bytes_by_ip.lookup_str(ip) ?? 0u64
+    let left = br_sat_sub_u64(cur, bytes)
+    st.ws_agent_bytes -= cur - left
+    if left == 0u64 {
+        let _ = st.ws_bytes_by_ip.remove(ip)
+    } else {
+        st.ws_bytes_by_ip.insert(ip.clone(), left)
+    }
+}
+
+priv fn hub_prune_expired_agents(mut st: HubState, now_ms: u64) {
+    if st.agents.is_empty() { return }
+    let expired: Vec<str> = []
+    let keys = st.agents.keys_view()
+    let vals = st.agents.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if vals[i].expires_ms <= now_ms {
+            expired.push(keys[i].clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < expired.len() {
+        let _ = st.agents.remove(expired[j])
+        hub_record_gone(mut st, expired[j], now_ms)
+        j += 1u64
+    }
+}
+
+priv fn hub_count_agents_for_ip(st: HubState, client_ip: str, now_ms: u64) -> u64 {
+    if client_ip.is_empty() { return 0u64 }
+    let n: u64 = 0u64
+    let vals = st.agents.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i].expires_ms > now_ms && vals[i].client_ip == client_ip {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn hub_try_admit_upgrade(mut st: HubState, kind: WsKind, key: str, client_ip: str, now_ms: u64) -> WsAdmit {
+    hub_prune_upgrades(mut st, now_ms)
+    if !client_ip.is_empty() {
+        let active_ip = st.ip_counts.lookup_str(client_ip) ?? 0u64
+        let pending_ip = hub_pending_for_ip(st, client_ip, now_ms)
+        if sat_add_u64(active_ip, pending_ip) >= st.max_ws_per_ip {
+            return .TooManyPerIp
+        }
+    }
+    if st.unauthenticated + st.pending_upgrades.len() >= MAX_PENDING_WS { return .TooManyPending }
+    if kind is .Agent {
+        let is_reconnect = match st.agents.get_view_str(key) {
+            .Some(existing) => existing.expires_ms > now_ms,
+            .None => false,
+        }
+        if !is_reconnect {
+            if st.agents.len() >= MAX_ACTIVE_AGENT_SESSIONS {
+                hub_prune_expired_agents(mut st, now_ms)
+            }
+            if st.agents.len() >= MAX_ACTIVE_AGENT_SESSIONS {
+                return .TooManyAgents
+            }
+            if !client_ip.is_empty() && hub_count_agents_for_ip(st, client_ip, now_ms) >= st.max_ws_per_ip {
+                return .TooManyPerIp
+            }
+        }
+    }
+    let id = st.next_flight
+    st.next_flight = if id == std.u64.MAX { 1u64 } else { id + 1u64 }
+    st.pending_upgrades.insert(id, PendingUpgrade {
+        kind,
+        key: key.clone(),
+        client_ip: client_ip.clone(),
+        created_ms: now_ms,
+    })
+    .Ok { flight_id: id }
+}
+
+/// Move an upgrade from the handshake queue to the registration count without
+/// a gap in either the global limit or the per-IP limit.
+priv fn hub_begin_registration(mut st: HubState, flight_id: u64, now_ms: u64) -> Option<PendingUpgrade> {
+    let .Some(pu) = st.pending_upgrades.remove(flight_id) else { return .None }
+    if now_ms >= sat_add_u64(pu.created_ms, WS_REG_TIMEOUT_MS) { return .None }
+    hub_inc_ip(mut st, pu.client_ip)
+    st.unauthenticated += 1u64
+    .Some(move pu)
+}
+
+priv fn hub_set_room_size(mut st: HubState, room_id: str, count: u64) {
+    if count == 0u64 {
+        let _ = st.room_sizes.remove(room_id)
+    } else {
+        st.room_sizes.insert(room_id.clone(), count)
+    }
+}
+
+priv fn hub_inc_ip(mut st: HubState, ip: str) {
+    if ip.is_empty() { return }
+    let cur = st.ip_counts.lookup_str(ip) ?? 0u64
+    st.ip_counts.insert(ip.clone(), sat_add_u64(cur, 1u64))
+}
+
+priv fn hub_dec_ip(mut st: HubState, ip: str) {
+    if ip.is_empty() { return }
+    let cur = st.ip_counts.lookup_str(ip) ?? 0u64
+    if cur <= 1u64 {
+        let _ = st.ip_counts.remove(ip)
+    } else {
+        st.ip_counts.insert(ip.clone(), cur - 1u64)
+    }
+}
+
+priv fn hub_add_relay_stats(mut st: HubState, bytes: u64, dropped: u64) {
+    st.bytes_relayed = sat_add_u64(st.bytes_relayed, bytes)
+    st.cursors_dropped = sat_add_u64(st.cursors_dropped, dropped)
+}
+
+priv fn hub_stats(st: HubState, now_ms: u64) -> HubStats {
+    let rooms = st.room_sizes.len()
+    let active: u64 = 0u64
+    let vals = st.agents.values_view()
+    let i: u64 = 0u64
+    while i < vals.len() {
+        if vals[i].expires_ms > now_ms {
+            active += 1u64
+        }
+        i += 1u64
+    }
+    let ws_peers = active
+    for browser in st.browsers.values_view() { ws_peers += browser.tabs.len() }
+    for count in st.room_sizes.values_view() { ws_peers += count }
+    HubStats {
+        rooms,
+        ws_peers,
+        agent_sessions: active,
+        bytes_relayed: st.bytes_relayed,
+        cursors_dropped: st.cursors_dropped,
+    }
+}
+
+priv fn hub_lookup_agent(mut st: HubState, sid: str, now_ms: u64) -> (AgentLookup, bool) {
+    if st.agents.lookup_str(sid) is .Some(rec) {
+        if rec.expires_ms <= now_ms {
+            let _ = st.agents.remove(sid)
+            hub_record_gone(mut st, sid, now_ms)
+            return (.Gone, true)
+        }
+        return (.Active(move rec), false)
+    }
+    if st.sid_reservations.get_view_str(sid) is .Some(res) && res.keep_until_ms > now_ms {
+        return (.Gone, false)
+    }
+    (.Missing, false)
+}
+
+priv fn hub_register_agent(mut st: HubState, move rec: AgentRecord, now_ms: u64) -> RegisterOutcome {
+    hub_prune_expired_agents(mut st, now_ms)
+    hub_prune_sids(mut st, now_ms)
+    if rec.expires_ms <= now_ms { return .Expired }
+    let replaced = match st.agents.get_view_str(rec.sid) {
+        .Some(old) => old.peer_token,
+        .None => 0u64,
+    }
+    let creator_ip = rec.client_ip.clone()
+    let keep_until_ms = rec.expires_ms
+    if st.sid_reservations.get_view_str(rec.sid) is .Some(res) {
+        if res.revoked { return .Revoked }
+        if res.expires_ms <= now_ms { return .Expired }
+        let same_owner = std.crypto.ct_eq(res.owner_sha256, rec.owner_sha256)
+        let same_token = std.crypto.ct_eq(res.token_sha256, rec.token_sha256)
+        if !same_owner || !same_token { return .Conflict }
+        rec.scope = res.scope.clone()
+        rec.expires_ms = br_min_u64(rec.expires_ms, res.expires_ms)
+        creator_ip = res.creator_ip.clone()
+        keep_until_ms = res.keep_until_ms
+    } else {
+        let n: u64 = 0u64
+        let oldest_exp_sid = ""
+        let oldest_exp_ms = std.u64.MAX
+        {
+            let rkeys = st.sid_reservations.keys_view()
+            let rvals = st.sid_reservations.values_view()
+            for i in 0u64..rkeys.len() {
+                if rvals[i].creator_ip == creator_ip {
+                    n += 1u64
+                    if rvals[i].expires_ms <= now_ms && !st.agents.contains_str(rkeys[i]) && rvals[i].keep_until_ms < oldest_exp_ms {
+                        oldest_exp_ms = rvals[i].keep_until_ms
+                        oldest_exp_sid = rkeys[i].clone()
+                    }
+                }
+            }
+        }
+        if n >= MAX_GONE_SIDS_PER_IP {
+            if oldest_exp_sid.is_empty() { return .AtCapacity }
+            let _ = st.sid_reservations.remove(oldest_exp_sid)
+        }
+        if st.sid_reservations.len() >= MAX_GONE_SIDS { return .AtCapacity }
+    }
+    if replaced == 0u64 && st.agents.len() >= MAX_ACTIVE_AGENT_SESSIONS { return .AtCapacity }
+    let same_ip = st.agents.get_view_str(rec.sid) is .Some(old) && old.client_ip == rec.client_ip
+    if !same_ip && hub_count_agents_for_ip(st, rec.client_ip, now_ms) >= st.max_ws_per_ip {
+        return .AtCapacity
+    }
+    let expires_ms = rec.expires_ms
+    st.sid_reservations.insert(rec.sid.clone(), SidReservation {
+        owner_sha256: rec.owner_sha256.clone(), token_sha256: rec.token_sha256.clone(),
+        scope: rec.scope.clone(), expires_ms, keep_until_ms, revoked: false, creator_ip: move creator_ip,
+    })
+    st.agents.insert(rec.sid.clone(), move rec)
+    .Registered { replaced_peer: replaced, expires_ms }
+}
+
+priv fn hub_remove_agent_if_peer(mut st: HubState, sid: str, peer_token: u64, now_ms: u64, revoke: bool = false) -> bool {
+    let .Some(existing) = st.agents.get_view_str(sid) else { return false }
+    if existing.peer_token != peer_token { return false }
+    let _ = st.agents.remove(sid)
+    hub_record_gone(mut st, sid, now_ms, revoke)
+    true
+}
+
+priv const MAX_ACTIVE_BROWSERS: u64 = 2_048u64
+priv const MAX_BROWSER_TABS: u64 = 8u64
+priv const MAX_BID_RESERVATIONS: u64 = 8_192u64
+priv const MAX_BID_RESERVATIONS_PER_IP: u64 = 128u64
+
+priv struct BrowserTab {
+    pub peer_token: u64
+    pub last_focus_ms: u64
+    pub client_ip: str
+}
+
+priv struct BrowserRecord {
+    pub owner_sha256: str
+    pub token_sha256: str
+    pub label: str
+    pub tabs: Vec<BrowserTab> = []
+}
+
+/// Live, offline and revoked names share one bounded reservation table. A
+/// disconnect/revocation never needs to allocate a slot or evict another owner.
+priv struct BidReservation {
+    pub owner_sha256: str
+    pub token_sha256: str
+    pub creator_ip: str
+    pub keep_until_ms: u64
+    pub revoked: bool = false
+}
+
+priv fn mg_prune_bids(mut st: HubState, now_ms: u64) {
+    let stale: Vec<str> = []
+    let keys = st.bid_reservations.keys_view()
+    let vals = st.bid_reservations.values_view()
+    for i in 0u64..keys.len() {
+        if vals[i].keep_until_ms <= now_ms && !st.browsers.contains_str(keys[i]) { stale.push(keys[i].clone()) }
+    }
+    for key in stale { let _ = st.bid_reservations.remove(key) }
+}
+
+priv fn mg_bid_limit(st: HubState, ip: str) -> Admission {
+    let count = 0u64
+    for r in st.bid_reservations.values_view() {
+        if r.creator_ip == ip { count += 1u64 }
+    }
+    if count >= MAX_BID_RESERVATIONS_PER_IP { return .PerIp }
+    if st.bid_reservations.len() >= MAX_BID_RESERVATIONS { return .Global }
+    .Allowed
+}
+
+priv fn mg_browser_revoked(st: HubState, bid: str, now_ms: u64) -> bool {
+    !bid.is_empty() && st.bid_reservations.get_view_str(bid) is .Some(res) && res.revoked && res.keep_until_ms > now_ms
+}
+
+priv fn mg_register_browser(mut st: HubState, bid: str, spec: RegisterSpec, peer: u64, ip: str, now_ms: u64) -> RegisterOutcome {
+    if !crdt.verify_browser_id(bid, spec.token_sha256, spec.owner_sha256) { return .Conflict }
+    mg_prune_bids(mut st, now_ms)
+    if st.bid_reservations.get_view_str(bid) is .Some(res) {
+        if res.revoked { return .Revoked }
+        let same_owner = std.crypto.ct_eq(res.owner_sha256, spec.owner_sha256)
+        let same_token = std.crypto.ct_eq(res.token_sha256, spec.token_sha256)
+        if !same_owner || !same_token { return .Conflict }
+    } else {
+        if mg_bid_limit(st, ip) != .Allowed { return .AtCapacity }
+    }
+    if !st.browsers.contains_str(bid) && st.browsers.len() >= MAX_ACTIVE_BROWSERS { return .AtCapacity }
+    if !st.bid_reservations.contains_str(bid) {
+        st.bid_reservations.insert(bid.clone(), BidReservation {
+            owner_sha256: spec.owner_sha256.clone(), token_sha256: spec.token_sha256.clone(),
+            creator_ip: ip.clone(), keep_until_ms: sat_add_u64(now_ms, agent.MAX_TTL_MS),
+        })
+    }
+    let rec = st.browsers.remove(bid) ?? BrowserRecord {
+        owner_sha256: spec.owner_sha256.clone(), token_sha256: spec.token_sha256.clone(), label: spec.name.clone(),
+    }
+    let replaced = 0u64
+    if rec.tabs.len() >= MAX_BROWSER_TABS {
+        let oldest = 0u64
+        for i in 1u64..rec.tabs.len() {
+            if rec.tabs[i].last_focus_ms < rec.tabs[oldest].last_focus_ms { oldest = i }
+        }
+        replaced = rec.tabs[oldest].peer_token
+        let _ = try std.Vec.remove(mut rec.tabs, oldest)
+    }
+    rec.tabs.push(BrowserTab { peer_token: peer, last_focus_ms: now_ms, client_ip: ip.clone() })
+    st.browsers.insert(bid.clone(), move rec)
+    .Registered { replaced_peer: replaced, expires_ms: 0u64 }
+}
+
+priv fn mg_focus_browser(mut st: HubState, bid: str, peer: u64, now_ms: u64) {
+    if st.browsers.index_of_str_opt(bid) is .Some(i) {
+        std.Map.with_value_mut(mut st.browsers, i) { mut rec =>
+            for j in 0u64..rec.tabs.len() {
+                if rec.tabs[j].peer_token == peer { rec.tabs[j].last_focus_ms = now_ms }
+            }
+        }
+    }
+}
+
+/// The HTTP and WS paths authenticate first, then invalidate credentials and
+/// pending approvals atomically. Complete any waiting jobs outside the lock.
+priv fn mg_revoke_browser_state(mut st: HubState, bid: str, owner_sha256: str, token_sha256: str, ip: str, now_ms: u64) -> Vec<str> {
+    let keep = sat_add_u64(now_ms, agent.MAX_TTL_MS)
+    if st.bid_reservations.index_of_str_opt(bid) is .Some(i) {
+        std.Map.with_value_mut(mut st.bid_reservations, i) { mut res =>
+            res.revoked = true
+            res.keep_until_ms = keep
+        }
+    } else {
+        if mg_bid_limit(st, ip) != .Allowed { return [] }
+        st.bid_reservations.insert(bid.clone(), BidReservation {
+            owner_sha256: owner_sha256.clone(), token_sha256: token_sha256.clone(),
+            creator_ip: ip.clone(), keep_until_ms: keep, revoked: true,
+        })
+    }
+    let _ = st.browsers.remove(bid)
+    for i in 0u64..st.gateway.sessions.len() {
+        std.Map.with_value_mut(mut st.gateway.sessions, i) { mut s =>
+            if s.bound_bid == bid {
+                s.bound_bid = ""
+                s.bound_pair_token = ""
+            }
+        }
+    }
+    // A one-request browser bearer need not match the session's saved bid.
+    let cancelled: Vec<str> = []
+    let keys = st.gateway.pairs.keys_view()
+    let slots = st.gateway.pairs.values_view()
+    for i in 0u64..keys.len() {
+        if slots[i].bid == bid && slots[i].state == 0u8 { cancelled.push(keys[i].clone()) }
+    }
+    for id in cancelled {
+        let .Some(slot) = st.gateway.pairs.remove(id) else { continue }
+        slot.state = 2u8
+        if st.gateway.sessions.index_of_str_opt(slot.mcp_sid_hash) is .Some(idx) {
+            std.Map.with_value_mut(mut st.gateway.sessions, idx) { mut s =>
+                if s.pending_pair_id == id {
+                    s.pending_pair_id = ""
+                    s.pending_pair_url = ""
+                    s.last_pair_state = "revoked"
+                }
+            }
+        }
+        st.gateway.pairs.insert(id.clone(), move slot)
+    }
+    cancelled
+}
+
+priv fn mg_owner_revoke(mut st: HubState, bid: str, owner_sha: str, token_sha: str, ip: str, now_ms: u64) -> Result<Vec<str>, http.Response> {
+    if owner_sha.is_empty() { return .Err(mg_failure(mut st.gateway, ip, now_ms)) }
+    mg_prune_bids(mut st, now_ms)
+    if st.bid_reservations.get_view_str(bid) is .Some(res) {
+        if !std.crypto.ct_eq(res.owner_sha256, owner_sha) { return .Err(mg_failure(mut st.gateway, ip, now_ms)) }
+    } else {
+        if !crdt.verify_browser_id(bid, token_sha, owner_sha) { return .Err(mg_failure(mut st.gateway, ip, now_ms)) }
+        let limit = mg_bid_limit(st, ip)
+        if limit != .Allowed { return .Err(admission_error(limit)) }
+    }
+    .Ok(mg_revoke_browser_state(mut st, bid, owner_sha, token_sha, ip, now_ms))
+}
+
+priv fn mg_remove_browser(mut st: HubState, bid: str, peer: u64, now_ms: u64, revoke: bool = false) -> Vec<str> {
+    let .Some(rec) = st.browsers.remove(bid) else { return [] }
+    let found = false
+    for i in 0u64..rec.tabs.len() {
+        if rec.tabs[i].peer_token == peer {
+            if revoke {
+                return mg_revoke_browser_state(mut st, bid, rec.owner_sha256, rec.token_sha256, rec.tabs[i].client_ip, now_ms)
+            }
+            found = true
+            let _ = try std.Vec.remove(mut rec.tabs, i)
+            break
+        }
+    }
+    if !found || !rec.tabs.is_empty() {
+        st.browsers.insert(bid.clone(), move rec)
+    } else if st.bid_reservations.index_of_str_opt(bid) is .Some(i) {
+        std.Map.with_value_mut(mut st.bid_reservations, i) { mut res =>
+            res.keep_until_ms = sat_add_u64(now_ms, agent.MAX_TTL_MS)
+        }
+    }
+    []
+}
+
+/// Match the verified token again on delivery. A key can be disconnected or
+/// replaced while an HTTP command sits in the queue.
+priv fn mg_browser_peer(st: HubState, bid: str, digest: str, peers: Vec<WsPeer>) -> u64 {
+    let .Some(rec) = st.browsers.get_view_str(bid) else { return 0u64 }
+    if !std.crypto.ct_eq(rec.token_sha256, digest) { return 0u64 }
+    let best = 0u64
+    let last = 0u64
+    for i in 0u64..rec.tabs.len() {
+        let peer = rec.tabs[i].peer_token
+        if rec.tabs[i].last_focus_ms < last { continue }
+        let .Some(pi) = find_peer_idx(peers, peer) else { continue }
+        if !peers[pi].dead && !peers[pi].closing && peers[pi].registered && peers[pi].kind is .Browser && peers[pi].key == bid {
+            best = peer
+            last = rec.tabs[i].last_focus_ms
+        }
+    }
+    best
+}
+
+/// Result of an asynchronous command on the browser socket.
+@derive(Eq, Show)
+priv enum RpcReply {
+    Ok { body: str }
+    Gone { reason: str }
+    Error { status: u16, msg: str }
+}
+
+/// Commands queued from the HTTP reactor into the single-thread WS reactor.
+priv linear enum WsCmd {
+    Attach { flight_id: u64, conn: http.DetachedConn }
+    SendAgent { sid: str, payload: str, call: PendingRpc }
+    SendBrowser { bid: str, payload: str, call: PendingRpc }
+    WaitPair { pair_id: str, call: PendingRpc }
+    WakePair { pair_id: str }
+    RevokeBrowser { bid: str, pair_ids: Vec<str> }
+    CancelRpc { req_id: u64 }
+    Stop
+}
+
+/// Releases any linear resources held by an unprocessed `WsCmd`.
+priv fn drop_ws_cmd(move cmd: WsCmd) needs { std.sys.Net } {
+    match move cmd {
+        .Attach { conn, .. } => http.DetachedConn.close(move conn),
+        .SendAgent { call, .. } | .SendBrowser { call, .. } | .WaitPair { call, .. } => cancel_rpc_job(move call),
+        .CancelRpc { .. } | .WakePair { .. } | .RevokeBrowser { .. } => (),
+        .Stop => (),
+    }
+}
+
+/// Ownership of the completion permit follows the request through WsCmd and
+/// this reactor's pending list. No task waits on the browser.
+priv linear struct PendingRpc {
+    pub req_id: u64
+    pub peer_token: u64
+    pub deadline_ms: u64
+    pub route_id: u32
+    pub notification: bool
+    pub origin: str
+    pub gw_mode: u8 = 0u8
+    pub gw_sid_hash: str = ""
+    pub gw_pair_id: str = ""
+    pub gw_mcp_id_raw: str = ""
+    pub gw_mcp_sid_hdr: str = ""
+    pub gw_browser_hash: str = ""
+    pub e2ee_key: Option<[u8; 32]> = .None
+    pub e2ee_sid: str = ""
+    pub e2ee_kind: str = ""
+    pub e2ee_nonce: str = ""
+    pub e2ee_passthrough: bool = false
+    pub job: http.OffloadJob<http.Outcome>
+}
+
+priv fn cancel_rpc_job(move call: PendingRpc) {
+    let PendingRpc { job, .. } = move call
+    job.cancel()
+}
+
+/// One live WebSocket connection owned exclusively by the WS reactor thread.
+priv linear struct WsPeer {
+    pub token: u64
+    pub kind: WsKind
+    pub key: str
+    pub peer_id: str
+    pub client_ip: str
+    pub fd: std.os.Fd
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub tx_off: u64
+    pub frag_opcode: u8
+    pub frag_buf: std.bytes.Bytes
+    pub want_write: bool
+    pub registered: bool
+    pub expires_ms: u64
+    pub reg_deadline_ms: u64
+    pub closing: bool
+    pub close_sent: bool
+    pub close_deadline_ms: u64
+    pub last_rx_ms: u64
+    pub tx_started: bool = false
+    pub tx_stall_since_ms: u64 = 0u64
+    pub accounted_bytes: u64
+    pub dead: bool
+}
+
+/// Complete, validated inbound WebSocket message decoded from one or more frames.
+priv struct WsMsg {
+    pub opcode: u8
+    pub payload: Vec<u8>
+}
+
+/// Parsed `{"type":"register", ...}` frame from a browser tab on `/ws/agent/{sid}`.
+@derive(Eq, Show)
+priv struct RegisterSpec {
+    pub owner_sha256: str
+    pub token_sha256: str
+    pub expires_ms: u64
+    pub scope: str
+    pub name: str
+}
+
+/// Parses and validates an agent registration JSON message, clamping `expires_ms` to `now + 24h`.
+/// Only hashes survive registration. A caller credential cannot be used as publisher proof.
+priv fn parse_agent_register(text: str, now_ms: u64, browser: bool = false) -> Result<RegisterSpec, (u16, str)> {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(text, opts)) else {
+        return .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_json"))
+    }
+    let root = jd.root()
+    if !root.is_object() {
+        return .Err((http.WS_CLOSE_POLICY_VIOLATION, "expected_object"))
+    }
+    let msg_type = jdoc_str(root, "type") ?? ""
+    if (browser && msg_type != "register_browser") || (!browser && msg_type != "register") {
+        return .Err((http.WS_CLOSE_POLICY_VIOLATION, "expected_register"))
+    }
+
+    let raw_hash = jdoc_str(root, "token_sha256") ?? ""
+    if raw_hash.len() != 64u64 || !is_hex_64(raw_hash) {
+        return .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_token_sha256"))
+    }
+    let hash_hex = std.text.ascii_lower_str(raw_hash)
+    let owner = jdoc_str(root, "owner_token") ?? ""
+    if owner.is_empty() { return .Err((http.WS_CLOSE_POLICY_VIOLATION, "missing_owner_token")) }
+    if !br_valid_cap(owner) { return .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_owner_token")) }
+    let owner_sha256 = agent.hash_token_hex(owner)
+    if std.crypto.ct_eq(owner_sha256, hash_hex) {
+        return .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_owner_token"))
+    }
+
+    if browser {
+        return .Ok(RegisterSpec {
+            owner_sha256: move owner_sha256, token_sha256: move hash_hex,
+            expires_ms: 0u64, scope: "", name: truncate_utf8(jdoc_str(root, "label") ?? "", 64u64),
+        })
+    }
+
+    let max_exp = sat_add_u64(now_ms, agent.MAX_TTL_MS)
+    let req_exp = match jdoc_u64(root, "expires_ms") {
+        .Some(e) => e,
+        .None => sat_add_u64(now_ms, agent.DEFAULT_TTL_MS),
+    }
+    if req_exp <= now_ms {
+        return .Err((WS_CLOSE_EXPIRED, "already_expired"))
+    }
+    let expires_ms = if req_exp > max_exp { max_exp } else { req_exp }
+
+    let scope_tag = if jdoc_str(root, "scope") is .Some(sc_raw) && !sc_raw.trim().is_empty() {
+        let .Some(sc) = agent.Scope.from_tag(sc_raw) else {
+            return .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_scope"))
+        }
+        sc.tag()
+    } else {
+        "edit"
+    }
+
+    let raw_name = (jdoc_str(root, "name") ?? "").trim()
+    let name = if raw_name.is_empty() { "Agent" } else { truncate_utf8(raw_name, MAX_AGENT_NAME_BYTES) }
+
+    .Ok(RegisterSpec { owner_sha256: move owner_sha256, token_sha256: move hash_hex, expires_ms, scope: move scope_tag, name: move name })
+}
+
+/// Parsed inbound text frame from an already-registered agent browser tab.
+@derive(Eq, Show)
+priv enum AgentFrame {
+    Revoke
+    Focus
+    Ping
+    Pong
+    Reply { req_id: u64, body: str }
+    Ignore
+}
+
+priv fn parse_agent_frame(text: str) -> AgentFrame {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(text, opts)) else {
+        return .Ignore
+    }
+    let root = jd.root()
+    if !root.is_object() { return .Ignore }
+    if jdoc_str(root, "type") is .Some(ty) {
+        if ty == "focus" { return .Focus }
+        if ty == "revoke" { return .Revoke }
+        if ty == "ping" { return .Ping }
+        if ty == "pong" { return .Pong }
+    }
+    let .Some(id_node) = root.get("id") else { return .Ignore }
+    let req_id_opt: Option<u64> = if id_node.as_u64() is .Some(u) {
+        .Some(u)
+    } else if id_node.as_str() is .Some(s) {
+        parse_u64_opt(s)
+    } else {
+        .None
+    }
+    let .Some(req_id) = req_id_opt else { return .Ignore }
+    let body_str = match root.get("body") {
+        .None => "",
+        .Some(bn) => {
+            if bn.is_null() {
+                ""
+            } else if bn.is_str() {
+                let s = bn.as_str() ?? ""
+                let st = s.trim()
+                if st.is_empty() {
+                    ""
+                } else if (st.starts_with("{") || st.starts_with("["))
+                    && ((try std.json.Doc.parse_with(st, opts)) is .Ok(_)) {
+                    st.clone()
+                } else {
+                    bn.encode()
+                }
+            } else {
+                (try std.bytes.to_str(bn.raw_bytes())).ok() ?? bn.encode()
+            }
+        }
+    }
+    .Reply { req_id, body: move body_str }
+}
+
+priv fn format_peers_json(count: u64, peer_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(peer_id.len() + 48u64)
+    out.push_str("{\"type\":\"peers\",\"count\":")
+    out.push_u64(count)
+    out.push_str(",\"id\":")
+    doc.push_json_str(mut out, peer_id)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn format_agent_ctrl_json(ty: str, sid: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(ty.len() + sid.len() + 32u64)
+    out.push_str("{\"type\":")
+    doc.push_json_str(mut out, ty)
+    out.push_str(",\"sid\":")
+    doc.push_json_str(mut out, sid)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn format_agent_err_json(code: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(code.len() + 32u64)
+    out.push_str("{\"type\":\"error\",\"error\":")
+    doc.push_json_str(mut out, code)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn make_peer_id(token: u64) -> str needs { std.sys.Random } {
+    let r = try std.sys.Random.bytes(6u64)
+    match r {
+        .Ok(bs) => std.enc.hex_str(bs.view_of()),
+        .Err(_) => "p_$token",
+    }
+}
+
+priv fn peer_max_frame_for(p: WsPeer) -> u64 {
+    match p.kind {
+        .Room | .Browser => if p.registered { MAX_ROOM_FRAME_BYTES } else { MAX_ROOM_AUTH_BYTES },
+        .Agent => if p.registered { MAX_AGENT_FRAME_BYTES } else { MAX_AGENT_REG_FRAME_BYTES },
+    }
+}
+
+priv fn peer_agent_used_bytes(p: WsPeer) -> u64 {
+    if p.kind is .Room { return 0u64 }
+    sat_add_u64(peer_pending_tx(p), sat_add_u64(p.rx.len(), p.frag_buf.len()))
+}
+
+/// Synchronizes `p.accounted_bytes` with the global `MAX_INFLIGHT_BYTES` budget for `.Agent` peers.
+/// Returns `false` (leaving accounting unchanged) if growing would exceed the global budget.
+priv fn peer_sync_agent_budget(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut p: WsPeer,
+    now_ms: u64,
+) -> bool {
+    if p.kind is .Room { return true }
+    let want = peer_agent_used_bytes(p)
+    if want == p.accounted_bytes { return true }
+    if want < p.accounted_bytes {
+        let rel = p.accounted_bytes - want
+        p.accounted_bytes = want
+        std.sync.Shared.with_mutex(state) { mut st => hub_release_ws_bytes(mut st, p.client_ip, rel) }
+        return true
+    }
+    let delta = want - p.accounted_bytes
+    let ok = std.sync.Shared.with_mutex(state) { mut st => hub_try_reserve_ws_bytes(mut st, p.client_ip, delta, now_ms) }
+    if ok {
+        p.accounted_bytes = want
+    }
+    ok
+}
+
+
+
+priv fn peer_max_tx(kind: WsKind) -> u64 {
+    match kind {
+        .Room | .Browser => MAX_ROOM_TX_BYTES,
+        .Agent => MAX_AGENT_TX_BYTES,
+    }
+}
+
+priv fn peer_pending_tx(p: WsPeer) -> u64 {
+    if p.tx_off >= p.tx.len() { 0u64 } else { p.tx.len() - p.tx_off }
+}
+
+/// Queues a pre-encoded WebSocket frame onto `p.tx`, respecting per-kind backpressure limits.
+priv fn peer_queue_raw(mut p: WsPeer, raw: [u8]) -> bool {
+    if p.dead || p.closing { return false }
+    let cap = peer_max_tx(p.kind)
+    let queued = peer_pending_tx(p)
+    if raw.len() > cap || queued > cap - raw.len() {
+        return false
+    }
+    if p.tx_off > 0u64 && p.tx_off == p.tx.len() {
+        p.tx.clear()
+        p.tx_off = 0u64
+    } else if p.tx_off > 65_536u64 && p.tx.len() > cap / 2u64 {
+        p.tx.consume(p.tx_off)
+        p.tx_off = 0u64
+    }
+    if p.kind is .Room && p.tx.len() + raw.len() > p.tx.cap() && queued + raw.len() > WS_BUF_SHRINK_BYTES {
+        let next = std.bytes.Bytes.with_capacity(br_min_u64(cap, queued + raw.len() + 65_536u64))
+        next.push_bytes(p.tx.view_range(p.tx_off, p.tx.len()))
+        p.tx = move next
+        p.tx_off = 0u64
+    }
+    p.tx.push_bytes(raw)
+    true
+}
+
+priv fn peer_queue_frame(mut p: WsPeer, opcode: u8, payload: [u8]) -> bool {
+    if p.dead || p.closing { return false }
+    let cap = peer_max_tx(p.kind)
+    let need = sat_add_u64(payload.len(), 14u64)
+    let queued = peer_pending_tx(p)
+    if need > cap || queued > cap - need {
+        return false
+    }
+    if p.tx_off > 0u64 && p.tx_off == p.tx.len() {
+        p.tx.clear()
+        p.tx_off = 0u64
+    } else if p.tx_off > 65_536u64 && p.tx.len() > cap / 2u64 {
+        p.tx.consume(p.tx_off)
+        p.tx_off = 0u64
+    }
+    http.ws_encode_frame_into(mut p.tx, true, opcode, payload, .None)
+    true
+}
+
+priv fn peer_queue_close(mut p: WsPeer, code: u16, now_ms: u64) {
+    if !p.close_sent && !p.dead {
+        let body: [u8; 2] = [(code >> 8u16).to_u8(), (code & 0xFFu16).to_u8()]
+        http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+        p.close_sent = true
+    }
+    if !p.closing {
+        p.closing = true
+        p.close_deadline_ms = sat_add_u64(now_ms, WS_CLOSE_TIMEOUT_MS)
+    }
+}
+
+priv fn peer_queue_close_echo(mut p: WsPeer, payload: [u8], now_ms: u64) {
+    if !p.close_sent && !p.dead {
+        if payload.len() >= 2u64 {
+            let body: [u8; 2] = [payload[0u64], payload[1u64]]
+            http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+        } else {
+            let empty: [u8; 0] = []
+            http.ws_encode_frame_into(mut p.tx, true, http.WS_OPCODE_CLOSE, empty, .None)
+        }
+        p.close_sent = true
+    }
+    if !p.closing {
+        p.closing = true
+        p.close_deadline_ms = sat_add_u64(now_ms, WS_CLOSE_TIMEOUT_MS)
+    }
+}
+
+/// Flushes queued outbound bytes using `std.sys.Net.send_from` (never `Net.send`).
+priv fn peer_flush_tx(mut p: WsPeer, now_ms: u64) needs { std.sys.Net } {
+    if p.dead { return }
+    if p.tx_off < p.tx.len() && p.tx_stall_since_ms == 0u64 { p.tx_stall_since_ms = now_ms }
+    while p.tx_off < p.tx.len() {
+        let sent = try {
+            std.sys.Net.send_from(p.fd, p.tx, p.tx_off)?
+        } catch {
+            err => {
+                if io_is_would_block(err) {
+                    break
+                }
+                p.dead = true
+                return
+            }
+        }
+        if sent == 0u64 {
+            p.dead = true
+            return
+        }
+        p.tx_off += sent
+        p.tx_started = true
+        p.tx_stall_since_ms = now_ms
+    }
+    if p.tx_off >= p.tx.len() && p.tx.len() > 0u64 {
+        if p.tx.cap() > WS_BUF_SHRINK_BYTES {
+            p.tx = std.bytes.Bytes.new()
+        } else {
+            p.tx.clear()
+        }
+        p.tx_off = 0u64
+    } else if p.tx_off > 65_536u64 && p.tx_off >= p.tx.len() / 2u64 {
+        p.tx.consume(p.tx_off)
+        p.tx_off = 0u64
+    }
+    if p.tx_off >= p.tx.len() { p.tx_stall_since_ms = 0u64; p.tx_started = false }
+    if p.closing && p.tx_off >= p.tx.len() {
+        p.dead = true
+    }
+}
+
+/// Updates `poller` interest only when writable-interest changes.
+priv fn peer_sync_interest(mut poller: std.sys.Poller, mut p: WsPeer) needs { std.sys.Poll } {
+    if p.dead { return }
+    let need_write = p.tx_off < p.tx.len()
+    if need_write == p.want_write { return }
+    let interest = if need_write {
+        if p.closing {
+            std.sys.Interest.of(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        }
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let res = try std.sys.Poll.modify_fd(mut poller, p.fd.borrow(), std.sys.Token { raw: p.token }, interest)
+    match res {
+        .Ok(()) => { p.want_write = need_write }
+        .Err(_) => { p.dead = true }
+    }
+}
+
+/// Reads all currently available bytes from `p.fd` without blocking.
+/// Returns `true` when the peer hit TCP EOF (so callers can drain buffered frames before marking dead).
+priv fn peer_read_rx(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut p: WsPeer,
+    now_ms: u64,
+) -> bool needs { std.sys.Net } {
+    if p.dead || p.closing { return false }
+    let max_rx = sat_add_u64(peer_max_frame_for(p), 65_536u64)
+    let loops: u64 = 0u64
+    while loops < 64u64 {
+        if p.rx.len() >= max_rx {
+            // Parse complete frames before reading the next batch.
+            return false
+        }
+        let room = max_rx - p.rx.len()
+        let chunk = if room < WS_READ_CHUNK { room } else { WS_READ_CHUNK }
+        let n = try {
+            std.sys.Net.recv_upto(p.fd, mut p.rx, chunk)?
+        } catch {
+            err => {
+                if io_is_would_block(err) {
+                    return false
+                }
+                p.dead = true
+                return false
+            }
+        }
+        if n == 0u64 {
+            return true
+        }
+        if !(p.kind is .Room) && !peer_sync_agent_budget(state, mut p, now_ms) {
+            if !p.registered { p.rx.zeroize() }
+            p.rx = std.bytes.Bytes.new()
+            p.frag_buf = std.bytes.Bytes.new()
+            p.frag_opcode = 0u8
+            let _ = peer_sync_agent_budget(state, mut p, now_ms)
+            peer_queue_close(mut p, WS_CLOSE_TRY_AGAIN_LATER, now_ms)
+            return false
+        }
+        if n < chunk {
+            return false
+        }
+        loops += 1u64
+    }
+    false
+}
+
+/// Decodes and reassembles all complete RFC 6455 frames currently in `p.rx`.
+/// Enforces `frame.masked == true`, continuation ordering, message-size caps, and UTF-8.
+priv fn peer_drain_frames(mut p: WsPeer, now_ms: u64, mut out: Vec<WsMsg>) needs { std.sys.Net } {
+    if p.dead || p.closing || p.rx.is_empty() { return }
+    let max_msg = peer_max_frame_for(p)
+    let off: u64 = 0u64
+    let total = p.rx.len()
+    while off < total && !p.closing && !p.dead {
+        let slice = p.rx.view_range(off, total)
+        let decoded = http.ws_decode_frame(slice, max_msg)
+        match move decoded {
+            .Incomplete => break,
+            .TooLarge { .. } => {
+                if p.kind is .Room && !p.registered { reject_room_auth(mut p, now_ms) }
+                else { peer_queue_close(mut p, http.WS_CLOSE_MESSAGE_TOO_BIG, now_ms) }
+                break
+            }
+            .Malformed => {
+                peer_queue_close(mut p, http.WS_CLOSE_PROTOCOL_ERROR, now_ms)
+                break
+            }
+            .Frame { frame, consumed } => {
+                off += consumed
+                let http.WsFrame { fin, opcode, payload, masked } = move frame
+                if !masked {
+                    peer_queue_close(mut p, http.WS_CLOSE_PROTOCOL_ERROR, now_ms)
+                    break
+                }
+                p.last_rx_ms = now_ms
+                if !(p.kind is .Agent) && !p.registered && (opcode != http.WS_OPCODE_TEXT || !fin) {
+                    reject_room_auth(mut p, now_ms)
+                    break
+                }
+                if opcode == http.WS_OPCODE_PING {
+                    if !peer_queue_frame(mut p, http.WS_OPCODE_PONG, payload.view_of()) && p.kind is .Room {
+                        drop_slow_room_peer(mut p)
+                    }
+                } else if opcode == http.WS_OPCODE_PONG {
+                    ()
+                } else if opcode == http.WS_OPCODE_CLOSE {
+                    // Apply messages preceding CLOSE first. A revoke wins the
+                    // close code even when the browser writes both in one packet.
+                    if !(p.kind is .Room) && !out.is_empty() {
+                        out.push(WsMsg { opcode, payload: move payload })
+                    } else {
+                        peer_queue_close_echo(mut p, payload.view_of(), now_ms)
+                    }
+                    break
+                } else if opcode == http.WS_OPCODE_CONTINUATION {
+                    if p.frag_opcode == 0u8 {
+                        peer_queue_close(mut p, http.WS_CLOSE_PROTOCOL_ERROR, now_ms)
+                        break
+                    }
+                    if payload.len() > max_msg - p.frag_buf.len() {
+                        p.frag_buf.clear()
+                        p.frag_opcode = 0u8
+                        peer_queue_close(mut p, http.WS_CLOSE_MESSAGE_TOO_BIG, now_ms)
+                        break
+                    }
+                    p.frag_buf.push_bytes(payload.view_of())
+                    if fin {
+                        let full_op = p.frag_opcode
+                        p.frag_opcode = 0u8
+                        if full_op == http.WS_OPCODE_TEXT && !std.bytes.is_valid_utf8(p.frag_buf.view_of()) {
+                            p.frag_buf.clear()
+                            peer_queue_close(mut p, http.WS_CLOSE_INVALID_PAYLOAD, now_ms)
+                            break
+                        }
+                        let taken = std.mem.replace<std.bytes.Bytes>(mut p.frag_buf, std.bytes.Bytes.new())
+                        out.push(WsMsg { opcode: full_op, payload: std.bytes.Bytes.into_vec(move taken) })
+                        if !p.registered { break }
+                    }
+                } else if opcode == http.WS_OPCODE_TEXT || opcode == http.WS_OPCODE_BINARY {
+                    if p.frag_opcode != 0u8 {
+                        peer_queue_close(mut p, http.WS_CLOSE_PROTOCOL_ERROR, now_ms)
+                        break
+                    }
+                    if fin {
+                        if opcode == http.WS_OPCODE_TEXT && !std.bytes.is_valid_utf8(payload.view_of()) {
+                            if p.kind is .Room && !p.registered { reject_room_auth(mut p, now_ms) }
+                            else { peer_queue_close(mut p, http.WS_CLOSE_INVALID_PAYLOAD, now_ms) }
+                            break
+                        }
+                        out.push(WsMsg { opcode, payload: move payload })
+                        if !p.registered { break }
+                    } else {
+                        p.frag_opcode = opcode
+                        p.frag_buf.clear()
+                        p.frag_buf.push_bytes(payload.view_of())
+                    }
+                } else {
+                    peer_queue_close(mut p, http.WS_CLOSE_PROTOCOL_ERROR, now_ms)
+                    break
+                }
+            }
+        }
+    }
+    if off > 0u64 {
+        if off >= p.rx.len() {
+            if !p.registered {
+                p.rx.zeroize()
+            }
+            if p.rx.cap() > WS_BUF_SHRINK_BYTES {
+                p.rx = std.bytes.Bytes.new()
+            } else {
+                p.rx.clear()
+            }
+        } else {
+            p.rx.consume(off)
+        }
+    }
+}
+
+priv fn find_peer_idx(peers: Vec<WsPeer>, token: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if peers[i].token == token { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn count_room_peers(peers: Vec<WsPeer>, room_id: str) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if !peers[i].dead && !peers[i].closing && peers[i].kind is .Room && peers[i].registered && peers[i].key == room_id {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Returns `true` when `payload` is a binary `BDER` E2EE relay frame whose unencrypted
+/// `kind` byte (offset 12, see `crdt.pack_relay_frame`) is `3` (ephemeral cursor/presence).
+/// Never decrypts ciphertext; returns `false` for `SYNC` (1), `SIGNAL` (2), or other frames.
+priv fn is_ephemeral_cursor_frame(opcode: u8, payload: [u8]) -> bool {
+    if opcode != http.WS_OPCODE_BINARY || payload.len() < 13u64 {
+        return false
+    }
+    payload[0u64] == 0x42u8
+        && payload[1u64] == 0x44u8
+        && payload[2u64] == 0x45u8
+        && payload[3u64] == 0x52u8
+        && payload[12u64] == WS_RELAY_KIND_CURSOR
+}
+
+priv fn room_auth_cap(room_id: str, opcode: u8, payload: [u8]) -> Option<str> {
+    if opcode != http.WS_OPCODE_TEXT || payload.len() > MAX_ROOM_AUTH_BYTES { return .None }
+    let .Ok(text) = (try std.bytes.to_str(payload)) else { return .None }
+    let .Ok(jd) = (try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: 4u64 })) else { return .None }
+    let root = jd.root()
+    if !root.is_object() || jdoc_str(root, "type") != .Some("auth") { return .None }
+    let .Some(cap) = jdoc_str(root, "cap") else { return .None }
+    if !br_valid_cap(cap) || !crdt.verify_room_cap(room_id, cap) { return .None }
+    .Some(move cap)
+}
+
+priv fn reject_room_auth(mut peer: WsPeer, now_ms: u64) {
+    let _ = peer_queue_frame(mut peer, http.WS_OPCODE_TEXT, format_agent_err_json("unauthorized"))
+    peer_queue_close(mut peer, http.WS_CLOSE_POLICY_VIOLATION, now_ms)
+}
+
+/// Release the backlog at once. A close can replace whole unsent frames only:
+/// writing it into a partially sent frame would corrupt the WebSocket stream.
+priv fn drop_slow_room_peer(mut p: WsPeer) needs { std.sys.Net } {
+    p.tx = std.bytes.Bytes.new()
+    p.tx_off = 0u64
+    if !p.tx_started && !p.close_sent && !p.dead {
+        let code = WS_CLOSE_TRY_AGAIN_LATER
+        let body: [u8; 2] = [(code >> 8u16).to_u8(), (code & 0xffu16).to_u8()]
+        let close = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, body, .None)
+        // The socket is nonblocking. Never keep an evicted peer alive waiting for a write.
+        let _ = try std.sys.Net.send_from(p.fd, close, 0u64)
+    }
+    p.dead = true
+}
+
+priv struct RoomQueue {
+    pub room: u64 = 0u64
+    pub all: u64 = 0u64
+}
+
+priv fn room_queue_totals(peers: Vec<WsPeer>, room: str) -> RoomQueue {
+    let q = RoomQueue {}
+    for i in 0u64..peers.len() {
+        if peers[i].kind is .Room && !peers[i].dead {
+            let len = peer_pending_tx(peers[i])
+            q.all += len
+            if peers[i].key == room { q.room += len }
+        }
+    }
+    q
+}
+
+/// Reclaim from the largest backlog, restricting victims to this room when
+/// its own ceiling binds. Never drop a fresh recipient just because it is last.
+priv fn room_make_space(mut peers: Vec<WsPeer>, room: str, mut q: RoomQueue, need: u64) needs { std.sys.Net } {
+    while q.room + need > MAX_ROOM_TOTAL_TX_BYTES || q.all + need > MAX_ALL_ROOMS_TX_BYTES {
+        let local = q.room + need > MAX_ROOM_TOTAL_TX_BYTES
+        let victim: u64 = 0u64
+        let largest: u64 = 0u64
+        for i in 0u64..peers.len() {
+            if peers[i].dead || !(peers[i].kind is .Room) || (local && peers[i].key != room) { continue }
+            let n = peer_pending_tx(peers[i])
+            if n > largest {
+                victim = i
+                largest = n
+            }
+        }
+        if largest == 0u64 { break }
+        q.all -= largest
+        if peers[victim].key == room { q.room -= largest }
+        drop_slow_room_peer(mut peers[victim])
+    }
+}
+
+priv fn broadcast_room_frame(
+    mut peers: Vec<WsPeer>,
+    room_id: str,
+    exclude_token: u64,
+    opcode: u8,
+    payload: [u8],
+    now_ms: u64,
+) -> (u64, u64) needs { std.sys.Net } {
+    let q = room_queue_totals(peers, room_id)
+    let is_cursor = is_ephemeral_cursor_frame(opcode, payload)
+    let encoded = http.ws_encode_frame(true, opcode, payload, .None)
+    let raw = encoded.view_of()
+    let relayed: u64 = 0u64
+    let dropped: u64 = 0u64
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if !peers[i].dead && !peers[i].closing
+            && peers[i].kind is .Room
+            && peers[i].registered
+            && peers[i].token != exclude_token
+            && peers[i].key == room_id {
+            let queued = peer_pending_tx(peers[i])
+            if is_cursor && (queued > WS_CURSOR_DROP_TX_BYTES || q.room + raw.len() > MAX_ROOM_TOTAL_TX_BYTES
+                || q.all + raw.len() > MAX_ALL_ROOMS_TX_BYTES) {
+                dropped += 1u64
+                i += 1u64
+                continue
+            }
+            if queued + raw.len() > MAX_ROOM_TX_BYTES {
+                q.room -= queued
+                q.all -= queued
+                drop_slow_room_peer(mut peers[i])
+            } else {
+                room_make_space(mut peers, room_id, mut q, raw.len())
+                if peer_queue_raw(mut peers[i], raw) {
+                    relayed += payload.len()
+                    q.room += raw.len()
+                    q.all += raw.len()
+                    // Large fanouts can exceed the room budget even when all recipients
+                    // are writable. Give each socket a nonblocking send before evicting.
+                    if queued + raw.len() >= WS_BUF_SHRINK_BYTES {
+                        peer_flush_tx(mut peers[i], now_ms)
+                        let left = if peers[i].dead { 0u64 } else { peer_pending_tx(peers[i]) }
+                        let wrote = queued + raw.len() - left
+                        q.room -= wrote
+                        q.all -= wrote
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    (relayed, dropped)
+}
+
+priv fn fail_pending_for_peer(state: std.sync.Shared<std.sync.Mutex<HubState>>, mut pending: Vec<PendingRpc>, peer_token: u64, reason: str, now_ms: u64) {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].peer_token == peer_token {
+            if (try std.Vec.swap_remove(mut pending, i)) is .Ok(pr) {
+                finish_pending_rpc(state, move pr, .Gone { reason: reason.clone() }, now_ms)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn resolve_pending_rpc(state: std.sync.Shared<std.sync.Mutex<HubState>>, mut pending: Vec<PendingRpc>, peer_token: u64, req_id: u64, move body: str, now_ms: u64) {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].req_id == req_id && pending[i].peer_token == peer_token {
+            if (try std.Vec.swap_remove(mut pending, i)) is .Ok(pr) {
+                finish_pending_rpc(state, move pr, .Ok { body: move body }, now_ms)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn cancel_pending_rpc(mut pending: Vec<PendingRpc>, req_id: u64) {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].req_id == req_id {
+            if (try std.Vec.swap_remove(mut pending, i)) is .Ok(pr) {
+                cancel_rpc_job(move pr)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn detach_agent_session(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut pending: Vec<PendingRpc>,
+    sid: str,
+    peer_token: u64,
+    reason: str,
+    now_ms: u64,
+    revoke: bool = false,
+) {
+    let _ = std.sync.Shared.with_mutex(state) { mut st =>
+        hub_remove_agent_if_peer(mut st, sid, peer_token, now_ms, revoke)
+    }
+    fail_pending_for_peer(state, mut pending, peer_token, reason, now_ms)
+}
+
+priv fn handle_peer_messages(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>,
+    token: u64,
+    move msgs: Vec<WsMsg>,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let batch_relayed: u64 = 0u64
+    let batch_dropped: u64 = 0u64
+    let m_idx: u64 = 0u64
+    while m_idx < msgs.len() {
+        let .Some(pi) = find_peer_idx(peers, token) else { break }
+        if peers[pi].dead { break }
+        let kind = peers[pi].kind
+        let key = peers[pi].key.clone()
+        let opcode = msgs[m_idx].opcode
+        let payload = std.mem.replace<Vec<u8>>(mut msgs[m_idx].payload, [])
+        m_idx += 1u64
+
+        match kind {
+            .Room => {
+                if !peers[pi].registered {
+                    let .Some(cap) = room_auth_cap(key, opcode, payload.view_of()) else {
+                        reject_room_auth(mut peers[pi], now_ms)
+                        return
+                    }
+                    let count = count_room_peers(peers, key) + 1u64
+                    let allowed = std.sync.Shared.with_mutex(state) { mut st =>
+                        if count > MAX_ROOM_PEERS || (!st.room_sizes.contains_str(key) && st.room_sizes.len() >= st.max_rooms) {
+                            false
+                        } else {
+                            hub_set_room_size(mut st, key, count)
+                            st.unauthenticated = br_sat_sub_u64(st.unauthenticated, 1u64)
+                            true
+                        }
+                    }
+                    if !allowed {
+                        peer_queue_close(mut peers[pi], WS_CLOSE_TRY_AGAIN_LATER, now_ms)
+                        return
+                    }
+                    peers[pi].registered = true
+                    peers[pi].reg_deadline_ms = 0u64
+                    std.sync.Shared.with_mutex(blobs) { mut br =>
+                        br_set_room_peers(mut br, key, count, now_ms, cap)
+                    }
+                    let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, "{\"type\":\"authed\"}")
+                    let notice = format_peers_json(count, peers[pi].peer_id)
+                    let _ = broadcast_room_frame(mut peers, key, 0u64, http.WS_OPCODE_TEXT, notice, now_ms)
+                    continue
+                }
+                // Only the relay originates room text (auth and membership notices).
+                if opcode != http.WS_OPCODE_BINARY { continue }
+                let (rb, dc) = broadcast_room_frame(mut peers, key, token, opcode, payload.view_of(), now_ms)
+                batch_relayed = sat_add_u64(batch_relayed, rb)
+                batch_dropped = sat_add_u64(batch_dropped, dc)
+            }
+            .Agent | .Browser => {
+                let browser = kind is .Browser
+                if opcode == http.WS_OPCODE_CLOSE {
+                    peer_queue_close_echo(mut peers[pi], payload.view_of(), now_ms)
+                    return
+                }
+                if opcode != http.WS_OPCODE_TEXT {
+                    peer_queue_close(mut peers[pi], http.WS_CLOSE_UNSUPPORTED_DATA, now_ms)
+                    return
+                }
+                let .Ok(text) = (try std.bytes.to_str(payload.view_of())) else {
+                    peer_queue_close(mut peers[pi], http.WS_CLOSE_INVALID_PAYLOAD, now_ms)
+                    return
+                }
+                if !peers[pi].registered {
+                    match parse_agent_register(text, now_ms, browser) {
+                        .Err((code, err_tag)) => {
+                            let err_json = if code == WS_CLOSE_EXPIRED {
+                                format_agent_ctrl_json("expired", key)
+                            } else {
+                                format_agent_err_json(err_tag)
+                            }
+                            let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, err_json)
+                            peer_queue_close(mut peers[pi], code, now_ms)
+                            return
+                        }
+                        .Ok(spec) => {
+                            let ip = peers[pi].client_ip.clone()
+                            let outcome = std.sync.Shared.with_mutex(state) { mut st =>
+                                if browser { return mg_register_browser(mut st, key, spec, token, ip, now_ms) }
+                                hub_register_agent(mut st, AgentRecord {
+                                    sid: key.clone(), owner_sha256: spec.owner_sha256.clone(), token_sha256: spec.token_sha256.clone(),
+                                    expires_ms: spec.expires_ms, scope: spec.scope.clone(), name: spec.name.clone(),
+                                    peer_token: token, client_ip: ip.clone(),
+                                }, now_ms)
+                            }
+                            match outcome {
+                                .Revoked | .Expired => {
+                                    let revoked = outcome is .Revoked
+                                    let tag = if revoked { "revoked" } else { "expired" }
+                                    let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, format_agent_ctrl_json(tag, key))
+                                    peer_queue_close(mut peers[pi], if revoked { WS_CLOSE_REVOKED } else { WS_CLOSE_EXPIRED }, now_ms)
+                                    return
+                                }
+                                .Conflict => {
+                                    let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, format_agent_err_json(if browser { "bid_in_use" } else { "sid_in_use" }))
+                                    peer_queue_close(mut peers[pi], http.WS_CLOSE_POLICY_VIOLATION, now_ms)
+                                    return
+                                }
+                                .AtCapacity => {
+                                    let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, format_agent_err_json("too_many_sessions"))
+                                    peer_queue_close(mut peers[pi], http.WS_CLOSE_POLICY_VIOLATION, now_ms)
+                                    return
+                                }
+                                .Registered { replaced_peer, expires_ms } => {
+                                    peers[pi].registered = true
+                                    peers[pi].expires_ms = expires_ms
+                                    peers[pi].reg_deadline_ms = 0u64
+                                    std.sync.Shared.with_mutex(state) { mut st =>
+                                        st.unauthenticated = br_sat_sub_u64(st.unauthenticated, 1u64)
+                                    }
+                                    let ack = if browser { "{\"type\":\"registered\",\"bid\":\"$key\"}" }
+                                        else { format_agent_ctrl_json("registered", key) }
+                                    let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, ack)
+                                    if replaced_peer != 0u64 && replaced_peer != token {
+                                        fail_pending_for_peer(state, mut pending, replaced_peer, "session replaced", now_ms)
+                                        if find_peer_idx(peers, replaced_peer) is .Some(oi) {
+                                            peers[oi].registered = false
+                                            peer_queue_close(mut peers[oi], WS_CLOSE_REPLACED, now_ms)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    match parse_agent_frame(text) {
+                        .Revoke => {
+                            if browser {
+                                let ids = std.sync.Shared.with_mutex(state) { mut st => mg_remove_browser(mut st, key, token, now_ms, true) }
+                                mg_close_browser_tabs(state, mut peers, mut pending, key, ids.view_of(), now_ms)
+                                return
+                            }
+                            peers[pi].registered = false
+                            detach_agent_session(state, mut pending, key, token, "session revoked", now_ms, true)
+                            peer_queue_close(mut peers[pi], WS_CLOSE_REVOKED, now_ms)
+                            return
+                        }
+                        .Focus => {
+                            if browser {
+                                std.sync.Shared.with_mutex(state) { mut st => mg_focus_browser(mut st, key, token, now_ms) }
+                            }
+                        }
+                        .Ping => {
+                            let _ = peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, "{\"type\":\"pong\"}")
+                        }
+                        .Pong | .Ignore => ()
+                        .Reply { req_id, body } => {
+                            if browser {
+                                let revoked = std.sync.Shared.with_mutex(state) { st => mg_browser_revoked(st, key, now_ms) }
+                                if revoked {
+                                    mg_close_browser_tabs(state, mut peers, mut pending, key, [], now_ms)
+                                    return
+                                }
+                            }
+                            resolve_pending_rpc(state, mut pending, token, req_id, move body, now_ms)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if batch_relayed > 0u64 || batch_dropped > 0u64 {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            hub_add_relay_stats(mut st, batch_relayed, batch_dropped)
+        }
+    }
+}
+
+priv fn process_peer_rx(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>,
+    token: u64,
+    now_ms: u64,
+) needs { std.sys.Net } {
+    let .Some(pi) = find_peer_idx(peers, token) else { return }
+    // Parse registration separately so pipelined frames use the authenticated size limit.
+    loop {
+        let registering = !peers[pi].registered
+        let msgs: Vec<WsMsg> = []
+        let queued = peer_pending_tx(peers[pi])
+        peer_drain_frames(mut peers[pi], now_ms, mut msgs)
+        // Deliver messages preceding a coalesced CLOSE, especially publisher revoke.
+        if !msgs.is_empty() {
+            handle_peer_messages(state, blobs, mut peers, mut pending, token, move msgs, now_ms)
+        }
+        if peers[pi].kind is .Room && peer_pending_tx(peers[pi]) > queued {
+            let room = peers[pi].key.clone()
+            let q = room_queue_totals(peers, room)
+            room_make_space(mut peers, room, mut q, 0u64)
+        }
+        if !registering || !peers[pi].registered || peers[pi].rx.is_empty() { break }
+    }
+    if find_peer_idx(peers, token) is .Some(pi2) {
+        if !(peers[pi2].kind is .Room) {
+            if !peer_sync_agent_budget(state, mut peers[pi2], now_ms) && peers[pi2].kind is .Browser {
+                drop_slow_room_peer(mut peers[pi2])
+            }
+        }
+        let closed_now = peers[pi2].closing || peers[pi2].dead
+        if closed_now && peers[pi2].kind is .Browser && peers[pi2].registered {
+            let bid = peers[pi2].key.clone()
+            peers[pi2].registered = false
+            std.sync.Shared.with_mutex(state) { mut st => let _ = mg_remove_browser(mut st, bid, token, now_ms) }
+            fail_pending_for_peer(state, mut pending, token, "browser closed", now_ms)
+        }
+        if closed_now && peers[pi2].kind is .Agent && peers[pi2].registered {
+            let sid = peers[pi2].key.clone()
+            peers[pi2].registered = false
+            detach_agent_session(state, mut pending, sid, token, "session closed", now_ms)
+        }
+    }
+}
+
+priv fn attach_ws_conn(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    mut poller: std.sys.Poller,
+    mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>,
+    mut next_token: u64,
+    flight_id: u64,
+    move conn: http.DetachedConn,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let (fd, buffered) = http.DetachedConn.into_fd(move conn)
+    let nb = try std.sys.Net.set_nonblocking(fd, true)
+    if nb is .Err(_) {
+        std.sync.Shared.with_mutex(state) { mut st => let _ = st.pending_upgrades.remove(flight_id) }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let token = next_token
+    next_token = if token == std.u64.MAX { 1u64 } else { token + 1u64 }
+    let reg = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable))
+    if reg is .Err(_) {
+        std.sync.Shared.with_mutex(state) { mut st => let _ = st.pending_upgrades.remove(flight_id) }
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let upgrade = std.sync.Shared.with_mutex(state) { mut st =>
+        hub_begin_registration(mut st, flight_id, now_ms)
+    }
+    let .Some(pu) = move upgrade else {
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let kind = pu.kind
+    let key = pu.key.clone()
+    let peer_id = if kind is .Room { make_peer_id(token) } else { "" }
+    let has_buffered = !buffered.is_empty()
+    let peer = WsPeer {
+        token,
+        kind,
+        key: key.clone(),
+        peer_id: peer_id.clone(),
+        client_ip: move pu.client_ip,
+        fd: move fd,
+        rx: move buffered,
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        frag_opcode: 0u8,
+        frag_buf: std.bytes.Bytes.new(),
+        want_write: false,
+        registered: false,
+        last_rx_ms: now_ms,
+        expires_ms: 0u64,
+        reg_deadline_ms: sat_add_u64(pu.created_ms, WS_REG_TIMEOUT_MS),
+        closing: false,
+        close_sent: false,
+        close_deadline_ms: 0u64,
+        accounted_bytes: 0u64,
+        dead: false,
+    }
+    peers.push_linear(move peer)
+    // Preserve and immediately parse any pipelined bytes read right after the HTTP 101 headers.
+    if has_buffered {
+        process_peer_rx(state, blobs, mut peers, mut pending, token, now_ms)
+    }
+}
+
+priv fn reap_dead_peers(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    mut poller: std.sys.Poller,
+    mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let left_rooms: Vec<(str, str)> = []
+    let left_ips: Vec<str> = []
+    let unregistered: u64 = 0u64
+    let reaped = false
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if peers[i].dead {
+            if (try std.Vec.swap_remove(mut peers, i)) is .Ok(p) {
+                reaped = true
+                let WsPeer {
+                    token, kind, key, peer_id, client_ip, fd, rx, tx: _, tx_off: _,
+                    frag_opcode: _, frag_buf: _, want_write: _, registered,
+                    expires_ms: _, reg_deadline_ms, last_rx_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
+                    close_deadline_ms: _, accounted_bytes, dead: _,
+                } = move p
+                if reg_deadline_ms != 0u64 { unregistered += 1u64 }
+                if accounted_bytes != 0u64 {
+                    std.sync.Shared.with_mutex(state) { mut st => hub_release_ws_bytes(mut st, client_ip, accounted_bytes) }
+                }
+                if !client_ip.is_empty() {
+                    left_ips.push(move client_ip)
+                }
+                if !(kind is .Room) && !registered && !rx.is_empty() {
+                    rx.zeroize()
+                }
+                let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+                if kind is .Agent && registered {
+                    detach_agent_session(state, mut pending, key, token, "session closed", now_ms)
+                } else if kind is .Agent {
+                    fail_pending_for_peer(state, mut pending, token, "session closed", now_ms)
+                } else if kind is .Browser {
+                    if registered {
+                        std.sync.Shared.with_mutex(state) { mut st => let _ = mg_remove_browser(mut st, key, token, now_ms) }
+                    }
+                    fail_pending_for_peer(state, mut pending, token, "browser closed", now_ms)
+                } else if kind is .Room && registered {
+                    left_rooms.push((move key, move peer_id))
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    if reaped {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let li: u64 = 0u64
+            while li < left_ips.len() {
+                hub_dec_ip(mut st, left_ips[li])
+                li += 1u64
+            }
+            st.unauthenticated = br_sat_sub_u64(st.unauthenticated, unregistered)
+        }
+    }
+    let r: u64 = 0u64
+    while r < left_rooms.len() {
+        let room_id = left_rooms[r].0.clone()
+        let pid = left_rooms[r].1.clone()
+        let count = count_room_peers(peers, room_id)
+        std.sync.Shared.with_mutex(state) { mut st =>
+            hub_set_room_size(mut st, room_id, count)
+        }
+        std.sync.Shared.with_mutex(blobs) { mut br =>
+            br_set_room_peers(mut br, room_id, count, now_ms)
+        }
+        if count > 0u64 {
+            let notice = format_peers_json(count, pid)
+            let _ = broadcast_room_frame(mut peers, room_id, 0u64, http.WS_OPCODE_TEXT, notice, now_ms)
+        }
+        r += 1u64
+    }
+}
+
+/// Check the slot on enqueue and during the sweep as well as on WakePair. This
+/// covers a claim racing the command and a full wake queue without lost wakeups.
+priv fn mg_wait_done(state: std.sync.Shared<std.sync.Mutex<HubState>>, req_id: u64, pair_id: str, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex(state) { st =>
+        if !st.http_reserves.contains(req_id) { return true }
+        let .Some(slot) = st.gateway.pairs.get_view_str(pair_id) else { return true }
+        slot.state != 0u8 || slot.expires_ms <= now_ms
+    }
+}
+
+priv fn mg_wake_pair(state: std.sync.Shared<std.sync.Mutex<HubState>>, mut pending: Vec<PendingRpc>, pair_id: str, now_ms: u64) {
+    let i = 0u64
+    while i < pending.len() {
+        if pending[i].gw_mode == MG_WAIT && pending[i].gw_pair_id == pair_id {
+            if (try std.Vec.swap_remove(mut pending, i)) is .Ok(call) {
+                finish_pending_rpc(state, move call, .Ok { body: "" }, now_ms)
+            }
+        } else { i += 1u64 }
+    }
+}
+
+priv fn mg_close_browser_tabs(state: std.sync.Shared<std.sync.Mutex<HubState>>, mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>, bid: str, pair_ids: [str], now_ms: u64) {
+    for i in 0u64..peers.len() {
+        if !(peers[i].kind is .Browser) || peers[i].key != bid { continue }
+        peers[i].registered = false
+        // Discard unsent requests without truncating a partially written frame.
+        if !peers[i].tx_started && !peers[i].close_sent {
+            peers[i].tx.clear()
+            peers[i].tx_off = 0u64
+        }
+        peer_queue_close(mut peers[i], WS_CLOSE_REVOKED, now_ms)
+        fail_pending_for_peer(state, mut pending, peers[i].token, "browser revoked", now_ms)
+    }
+    for id in pair_ids { mg_wake_pair(state, mut pending, id, now_ms) }
+}
+
+/// A browser's focused tab may be on a different IP from the agent admitted at
+/// check_head. Reassign the reservation atomically and enforce both target caps.
+priv fn mg_assign_browser(mut st: HubState, req_id: u64, bid: str, ip: str) -> bool {
+    if !st.browsers.contains_str(bid) { return false }
+    let key = "browser/$bid"
+    let ids = st.http_reserves.keys_view()
+    let vals = st.http_reserves.values_view()
+    let by_sid = 0u64
+    let by_ip = 0u64
+    for i in 0u64..ids.len() {
+        if ids[i] == req_id || vals[i].is_blob { continue }
+        if vals[i].sid == key { by_sid += 1u64 }
+        if vals[i].pub_ip == ip { by_ip += 1u64 }
+    }
+    if by_sid >= MAX_INFLIGHT_RPC_PER_SID || by_ip >= MAX_INFLIGHT_RPC_PER_PUB_IP { return false }
+    let .Some(res) = st.http_reserves.remove(req_id) else { return false }
+    res.pub_ip = ip.clone()
+    res.sid = move key
+    st.http_reserves.insert(req_id, move res)
+    true
+}
+
+priv fn sweep_timers(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    mut peers: Vec<WsPeer>,
+    mut pending: Vec<PendingRpc>,
+    now_ms: u64,
+) -> u64 needs { std.sys.Net } {
+    // A saturated command queue cannot leave revoked tabs connected. Waiters
+    // also observe their cancelled slots during the normal timer sweep below.
+    let recheck = std.sync.Shared.with_mutex(state) { mut st =>
+        let needed = st.recheck_browser_revokes
+        st.recheck_browser_revokes = false
+        needed
+    }
+    let min_wait_ms: u64 = 5_000u64
+    let i: u64 = 0u64
+    while i < peers.len() {
+        if recheck && peers[i].kind is .Browser && !peers[i].closing {
+            let key = peers[i].key.clone()
+            let revoked = std.sync.Shared.with_mutex(state) { st => mg_browser_revoked(st, key, now_ms) }
+            if revoked { mg_close_browser_tabs(state, mut peers, mut pending, key, [], now_ms) }
+        }
+        if !peers[i].dead {
+            if peers[i].closing {
+                if now_ms >= peers[i].close_deadline_ms {
+                    peers[i].dead = true
+                } else {
+                    let rem = peers[i].close_deadline_ms - now_ms
+                    if rem < min_wait_ms { min_wait_ms = rem }
+                }
+            } else if !peers[i].registered {
+                if now_ms >= peers[i].reg_deadline_ms {
+                    if peers[i].kind is .Room { reject_room_auth(mut peers[i], now_ms) }
+                    else { peer_queue_close(mut peers[i], http.WS_CLOSE_POLICY_VIOLATION, now_ms) }
+                } else {
+                    min_wait_ms = br_min_u64(min_wait_ms, peers[i].reg_deadline_ms - now_ms)
+                }
+            } else if !(peers[i].kind is .Agent) {
+                let deadline = sat_add_u64(peers[i].last_rx_ms, ROOM_IDLE_TIMEOUT_MS)
+                if peer_pending_tx(peers[i]) > 0u64 {
+                    if peers[i].tx_stall_since_ms == 0u64 { peers[i].tx_stall_since_ms = now_ms }
+                    deadline = br_min_u64(deadline, sat_add_u64(peers[i].tx_stall_since_ms, ROOM_TX_STALL_MS))
+                }
+                if now_ms >= deadline {
+                    drop_slow_room_peer(mut peers[i])
+                } else {
+                    min_wait_ms = br_min_u64(min_wait_ms, deadline - now_ms)
+                }
+            } else if now_ms >= peers[i].expires_ms {
+                let sid = peers[i].key.clone()
+                let tok = peers[i].token
+                peers[i].registered = false
+                detach_agent_session(state, mut pending, sid, tok, "session expired", now_ms)
+                let _ = peer_queue_frame(mut peers[i], http.WS_OPCODE_TEXT, format_agent_ctrl_json("expired", sid))
+                peer_queue_close(mut peers[i], WS_CLOSE_EXPIRED, now_ms)
+            } else {
+                min_wait_ms = br_min_u64(min_wait_ms, peers[i].expires_ms - now_ms)
+            }
+        }
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < pending.len() {
+        let waiting = pending[j].gw_mode == MG_WAIT
+        if waiting { min_wait_ms = br_min_u64(min_wait_ms, 250u64) }
+        if now_ms >= pending[j].deadline_ms || (waiting && mg_wait_done(state, pending[j].req_id, pending[j].gw_pair_id, now_ms)) {
+            if (try std.Vec.swap_remove(mut pending, j)) is .Ok(pr) {
+                let result: RpcReply = if waiting { .Ok { body: "" } } else { .Error { status: 504u16, msg: "browser RPC timed out" } }
+                finish_pending_rpc(state, move pr, move result, now_ms)
+            }
+        } else {
+            let rem = pending[j].deadline_ms - now_ms
+            if rem < min_wait_ms { min_wait_ms = rem }
+            j += 1u64
+        }
+    }
+
+    if min_wait_ms < 1u64 { 1u64 } else { min_wait_ms }
+}
+
+/// Runs the dedicated single-thread WebSocket reactor until `ws_ch` closes or receives `WsCmd.Stop`.
+priv fn run_ws_reactor(
+    move poller: std.sys.Poller,
+    ws_ch: std.sync.Channel<WsCmd>,
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let peers: Vec<WsPeer> = Vec.new_linear<WsPeer>()
+    let pending: Vec<PendingRpc> = Vec.new_linear<PendingRpc>()
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
+    let next_token: u64 = 1u64
+    let last_blob_prune_ms: u64 = 0u64
+    let running = true
+
+    while running {
+        let now_ms = wall_now_ms()
+
+        // 1. Drain inbound commands from the HTTP reactor.
+        loop {
+            match ws_ch.try_recv() {
+                .Err(.Empty) => break,
+                .Err(.Closed) => {
+                    running = false
+                    break
+                }
+                .Ok(cmd) => {
+                    match move cmd {
+                        .Stop => {
+                            running = false
+                            break
+                        }
+                        .Attach { flight_id, conn } => {
+                            attach_ws_conn(state, blobs, mut poller, mut peers, mut pending, mut next_token, flight_id, move conn, now_ms)
+                        }
+                        .CancelRpc { req_id } => {
+                            cancel_pending_rpc(mut pending, req_id)
+                        }
+                        .WaitPair { pair_id, call } => {
+                            if mg_wait_done(state, call.req_id, pair_id, now_ms) {
+                                finish_pending_rpc(state, move call, .Ok { body: "" }, now_ms)
+                            } else {
+                                pending.push_linear(move call)
+                            }
+                        }
+                        .WakePair { pair_id } => mg_wake_pair(state, mut pending, pair_id, now_ms),
+                        .RevokeBrowser { bid, pair_ids } => mg_close_browser_tabs(state, mut peers, mut pending, bid, pair_ids.view_of(), now_ms),
+                        .SendAgent { sid, payload, call } | .SendBrowser { bid: sid, payload, call } => {
+                            let browser = !call.gw_browser_hash.is_empty()
+                            if browser {
+                                let digest = call.gw_browser_hash.clone()
+                                call.peer_token = std.sync.Shared.with_mutex(state) { st => mg_browser_peer(st, sid, digest, peers) }
+                            }
+                            let peer_token = call.peer_token
+                            let req_id = call.req_id
+                            let sent_ok = false
+                            let err_status: u16 = 410u16
+                            let err_msg = "session closed or expired"
+                            if find_peer_idx(peers, peer_token) is .Some(pi) {
+                                if !peers[pi].dead && !peers[pi].closing
+                                    && ((browser && peers[pi].kind is .Browser) || (!browser && peers[pi].kind is .Agent))
+                                    && peers[pi].registered
+                                    && peers[pi].key == sid
+                                    && (browser || peers[pi].expires_ms > now_ms) {
+                                    let need = sat_add_u64(payload.len(), 14u64)
+                                    let retained = call.gw_mcp_id_raw.len()
+                                    let ip = peers[pi].client_ip.clone()
+                                    // Transfer the charge from the queued HTTP command to WS tx.
+                                    let budget_ok = std.sync.Shared.with_mutex(state) { mut st =>
+                                        let admitted = if browser {
+                                            mg_assign_browser(mut st, req_id, sid, ip)
+                                        } else {
+                                            st.http_reserves.get_view(req_id) is .Some(v) && v.pub_ip == ip && v.sid == sid
+                                        }
+                                        admitted && hub_enter_http_body(mut st, req_id, retained, now_ms)
+                                            && hub_try_reserve_ws_bytes(mut st, ip, need, now_ms)
+                                    }
+                                    if !budget_ok {
+                                        err_status = 503u16
+                                        err_msg = "server memory budget busy"
+                                    } else if peer_queue_frame(mut peers[pi], http.WS_OPCODE_TEXT, payload) {
+                                        peers[pi].accounted_bytes += need
+                                        let _ = peer_sync_agent_budget(state, mut peers[pi], now_ms)
+                                        sent_ok = true
+                                    } else {
+                                        std.sync.Shared.with_mutex(state) { mut st =>
+                                            hub_release_ws_bytes(mut st, ip, need)
+                                        }
+                                        err_status = 503u16
+                                        err_msg = "agent session send buffer full"
+                                    }
+                                }
+                            }
+                            if sent_ok {
+                                pending.push_linear(move call)
+                            } else {
+                                let rep: RpcReply = if err_status == 410u16 {
+                                    .Gone { reason: err_msg }
+                                } else {
+                                    .Error { status: err_status, msg: err_msg }
+                                }
+                                finish_pending_rpc(state, move call, move rep, now_ms)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !running { break }
+
+        // 2. Sweep session expiries, unregistered timeouts, closing deadlines, RPC timeouts, and ephemeral blobs.
+        let wait_ms = sweep_timers(state, mut peers, mut pending, now_ms)
+        if now_ms < last_blob_prune_ms || now_ms - last_blob_prune_ms >= WS_BLOB_PRUNE_INTERVAL_MS {
+            last_blob_prune_ms = now_ms
+            std.sync.Shared.with_mutex(state) { mut st =>
+                hub_prune_upgrades(mut st, now_ms)
+                mg_prune_bids(mut st, now_ms)
+                mg_prune(mut st.gateway, now_ms)
+                hub_prune_http_reserves(mut st, now_ms, 0u32, false)
+                hub_sweep_agent_replies(mut st, now_ms)
+            }
+            std.sync.Shared.with_mutex(blobs) { mut br =>
+                br_prune(mut br, now_ms)
+                mg_prune_rates(mut br.drop_rates, now_ms)
+            }
+        }
+
+        // 3. Flush outbound queues and reap dead peers (loop twice if a room leave queued a notice).
+        let pass: u64 = 0u64
+        while pass < 2u64 {
+            let i: u64 = 0u64
+            while i < peers.len() {
+                if !peers[i].dead && (peers[i].tx_off < peers[i].tx.len() || peers[i].closing) {
+                    peer_flush_tx(mut peers[i], now_ms)
+                    if !(peers[i].kind is .Room) {
+                        let _ = peer_sync_agent_budget(state, mut peers[i], now_ms)
+                    }
+                }
+                i += 1u64
+            }
+            let before = peers.len()
+            reap_dead_peers(state, blobs, mut poller, mut peers, mut pending, now_ms)
+            if peers.len() == before { break }
+            pass += 1u64
+        }
+
+        // 4. Sync poll interest for remaining live peers.
+        let k: u64 = 0u64
+        while k < peers.len() {
+            peer_sync_interest(mut poller, mut peers[k])
+            k += 1u64
+        }
+
+        // 5. Wait for socket readiness, waker, or next timer deadline.
+        events.clear()
+        let timeout_ns = if wait_ms > 5_000u64 { 5_000_000_000u64 } else { wait_ms * 1_000_000u64 }
+        let wait_res = try std.sys.Poll.wait(mut poller, mut events, .Some(timeout_ns))
+        if wait_res is .Err(err) {
+            if io_is_would_block(err) || poller.was_interrupted() {
+                continue
+            }
+            break
+        }
+
+        let ev_now = wall_now_ms()
+        let e: u64 = 0u64
+        while e < events.len() {
+            let ev = events[e]
+            e += 1u64
+            if ev.token.raw == WS_WAKE_TOKEN { continue }
+            let .Some(pi) = find_peer_idx(peers, ev.token.raw) else { continue }
+            if ev.error {
+                peers[pi].dead = true
+                continue
+            }
+            if ev.writable && !peers[pi].dead {
+                peer_flush_tx(mut peers[pi], ev_now)
+                if !(peers[pi].kind is .Room) {
+                    let _ = peer_sync_agent_budget(state, mut peers[pi], ev_now)
+                }
+            }
+            if (ev.readable || ev.hangup) && !peers[pi].dead && !peers[pi].closing {
+                let got_eof = peer_read_rx(state, mut peers[pi], ev_now)
+                if !peers[pi].rx.is_empty() {
+                    process_peer_rx(state, blobs, mut peers, mut pending, ev.token.raw, ev_now)
+                }
+                if got_eof || ev.hangup {
+                    if find_peer_idx(peers, ev.token.raw) is .Some(pi2) {
+                        if got_eof || (peers[pi2].rx.is_empty() && !peers[pi2].closing) {
+                            peers[pi2].dead = true
+                        }
+                    }
+                }
+            }
+        }
+        reap_dead_peers(state, blobs, mut poller, mut peers, mut pending, ev_now)
+    }
+
+    // Shutdown: wake and fail all pending HTTP RPC waiters, send best-effort 1001 Going Away, close every WS fd.
+    std.Vec.drain_with(move pending) { move pr =>
+        let req_id = pr.req_id
+        std.sync.Shared.with_mutex(state) { mut st => hub_release_http_body(mut st, req_id) }
+        cancel_rpc_job(move pr)
+    }
+    let end_ms = wall_now_ms()
+    std.Vec.drain_with(move peers) { move p =>
+        let cur = move p
+        if !cur.dead && !cur.close_sent {
+            peer_queue_close(mut cur, http.WS_CLOSE_GOING_AWAY, end_ms)
+            peer_flush_tx(mut cur, end_ms)
+        }
+        let WsPeer {
+            token, kind, key, peer_id: _, client_ip, fd, rx, tx: _, tx_off: _,
+            frag_opcode: _, frag_buf: _, want_write: _, registered,
+            expires_ms: _, reg_deadline_ms: _, last_rx_ms: _, tx_started: _, tx_stall_since_ms: _, closing: _, close_sent: _,
+            close_deadline_ms: _, accounted_bytes, dead: _,
+        } = move cur
+        if !(kind is .Room) && !registered && !rx.is_empty() {
+            rx.zeroize()
+        }
+        let _ = try std.sys.Poll.deregister_fd(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        std.sync.Shared.with_mutex(state) { mut st =>
+            hub_dec_ip(mut st, client_ip)
+            hub_release_ws_bytes(mut st, client_ip, accounted_bytes)
+            if kind is .Agent && registered {
+                let _ = hub_remove_agent_if_peer(mut st, key, token, end_ms)
+            } else if kind is .Browser && registered {
+                let _ = mg_remove_browser(mut st, key, token, end_ms)
+            }
+        }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+test "registration requires separate publisher proof and clamps lifetime" {
+    let now = 1_700_000_000_000u64
+    let owner = "0123456789abcdef0123456789abcdef"
+    let h = agent.hash_token_hex("bda_caller")
+    let reg = crdt.format_agent_register(h, now + 99_000_000u64, "read", "Tester", owner)
+    let .Ok(s) = parse_agent_register(reg, now) else { assert false; return }
+    assert s.owner_sha256 == agent.hash_token_hex(owner) && s.token_sha256 == h
+    assert s.scope == "read" && s.name == "Tester"
+    assert s.expires_ms == now + agent.MAX_TTL_MS
+    assert parse_agent_register(crdt.format_agent_register(h, now + 1u64, "read", ""), now)
+        == .Err((http.WS_CLOSE_POLICY_VIOLATION, "missing_owner_token"))
+    assert parse_agent_register(crdt.format_agent_register(h, now + 1u64, "read", "", "short"), now) is .Err(_)
+    assert parse_agent_register(crdt.format_agent_register(h, now + 1u64, "read", "", " $owner"), now) is .Err(_)
+    assert parse_agent_register(crdt.format_agent_register(agent.hash_token_hex(owner), now + 1u64, "read", "", owner), now)
+        == .Err((http.WS_CLOSE_POLICY_VIOLATION, "invalid_owner_token"))
+    assert parse_agent_register(crdt.format_agent_register(h, now, "read", "", owner), now) == .Err((WS_CLOSE_EXPIRED, "already_expired"))
+    assert parse_agent_register("{\"type\":\"register\",\"token_sha256\":\"xyz\"}", now) is .Err(_)
+    assert parse_agent_register("{\"type\":\"other\"}", now) is .Err(_)
+    assert parse_agent_register("{bad", now) is .Err(_)
+}
+
+test "room authentication binds a text auth frame to its public room ID" {
+    let cap = "0123456789abcdef0123456789abcdef"
+    let id = crdt.derive_room_id(cap)
+    let auth = crdt.format_room_auth(cap)
+    assert room_auth_cap(id, http.WS_OPCODE_TEXT, auth) == .Some(cap)
+    assert room_auth_cap(id, http.WS_OPCODE_BINARY, auth) is .None
+    assert room_auth_cap(id, http.WS_OPCODE_TEXT, format_peers_json(99u64, "fake")) is .None
+    assert room_auth_cap(id, http.WS_OPCODE_TEXT, crdt.format_room_auth("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) is .None
+}
+
+test "parse_agent_frame extracts revoke, ping, and RPC/MCP replies including empty notifications" {
+    assert parse_agent_frame("{\"type\":\"revoke\"}") is .Revoke
+    assert parse_agent_frame("{\"type\":\"ping\"}") is .Ping
+    assert parse_agent_frame("{\"id\":7,\"body\":{\"ok\":true}}") == .Reply { req_id: 7u64, body: "{\"ok\":true}" }
+    assert parse_agent_frame("{\"id\":8,\"body\":\"\"}") == .Reply { req_id: 8u64, body: "" }
+    assert parse_agent_frame("{\"id\":9}") == .Reply { req_id: 9u64, body: "" }
+    assert parse_agent_frame("{\"id\":\"10\",\"body\":null}") == .Reply { req_id: 10u64, body: "" }
+    assert parse_agent_frame("not-json") is .Ignore
+}
+
+test "session ownership survives disconnect and revocation; reconnect cannot expand authority" {
+    let st = hub_state_new()
+    let now = 10_000u64
+    let rec = AgentRecord {
+        sid: "s1", owner_sha256: agent.hash_token_hex("private"), token_sha256: agent.hash_token_hex("caller"),
+        expires_ms: 20_000u64, scope: "read", name: "A", peer_token: 1u64,
+    }
+    assert hub_register_agent(mut st, rec.clone(), now) == .Registered { replaced_peer: 0u64, expires_ms: 20_000u64 }
+    let bad = rec.clone()
+    bad.owner_sha256 = agent.hash_token_hex("impostor")
+    bad.peer_token = 2u64
+    assert hub_register_agent(mut st, bad.clone(), now) == .Conflict
+    let next = rec.clone()
+    next.expires_ms = 25_000u64
+    next.scope = "edit"
+    next.peer_token = 3u64
+    assert hub_register_agent(mut st, next.clone(), now) == .Registered { replaced_peer: 1u64, expires_ms: 20_000u64 }
+    assert !hub_remove_agent_if_peer(mut st, "s1", 1u64, now, true)
+    assert hub_remove_agent_if_peer(mut st, "s1", 3u64, now)
+    assert hub_lookup_agent(mut st, "s1", now).0 is .Gone
+    assert hub_register_agent(mut st, move bad, now) == .Conflict
+    assert hub_register_agent(mut st, next.clone(), now) == .Registered { replaced_peer: 0u64, expires_ms: 20_000u64 }
+    let .Active(live) = hub_lookup_agent(mut st, "s1", now).0 else { assert false; return }
+    assert live.scope == "read" && live.expires_ms == 20_000u64
+    assert hub_remove_agent_if_peer(mut st, "s1", 3u64, now, true)
+    assert hub_register_agent(mut st, next.clone(), now) == .Revoked
+    assert hub_lookup_agent(mut st, "s1", now).0 is .Gone
+    next.sid = "s2"
+    assert hub_register_agent(mut st, next.clone(), now) is .Registered { .. }
+    assert hub_lookup_agent(mut st, "s2", 26_000u64).0 is .Gone
+    next.expires_ms = 100_000u64
+    assert hub_register_agent(mut st, move next, 26_000u64) == .Expired
+    assert hub_lookup_agent(mut st, "never", now).0 is .Missing
+}
+
+test "is_ephemeral_cursor_frame matches only binary BDER kind=3 frames" {
+    let iv: [u8; 12] = [0u8; 12]
+    let ct: [u8; 16] = [1u8; 16]
+    let cursor = crdt.pack_relay_frame(42u64, 3u8, iv, ct)
+    let sync = crdt.pack_relay_frame(42u64, crdt.RELAY_KIND_SYNC, iv, ct)
+    let sig = crdt.pack_relay_frame(42u64, crdt.RELAY_KIND_SIGNAL, iv, ct)
+    assert is_ephemeral_cursor_frame(http.WS_OPCODE_BINARY, cursor.view_of())
+    assert !is_ephemeral_cursor_frame(http.WS_OPCODE_TEXT, cursor.view_of())
+    assert !is_ephemeral_cursor_frame(http.WS_OPCODE_BINARY, sync.view_of())
+    assert !is_ephemeral_cursor_frame(http.WS_OPCODE_BINARY, sig.view_of())
+    assert !is_ephemeral_cursor_frame(http.WS_OPCODE_BINARY, "BDER")
+    let bad_magic: [u8; 13] = [0x42u8, 0x44u8, 0x53u8, 0x59u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8]
+    assert !is_ephemeral_cursor_frame(http.WS_OPCODE_BINARY, bad_magic)
+}
+
+test "Upgrade admission applies pending and per-IP limits before room authentication" {
+    let st = hub_state_with_limits(2u64, 2u64)
+    let now = 1_000u64
+    hub_set_room_size(mut st, "r1", 1u64)
+    hub_set_room_size(mut st, "r2", 1u64)
+    // Room capacity is checked after authentication; unauthenticated sockets reserve no rooms.
+    assert hub_try_admit_upgrade(mut st, .Room, "r1", "203.0.113.1", now) is .Ok { .. }
+    assert hub_try_admit_upgrade(mut st, .Room, "r3", "203.0.113.2", now) is .Ok { .. }
+    // Per-IP cap counts active + pending upgrades and frees on decrement.
+    hub_inc_ip(mut st, "203.0.113.1")
+    assert hub_try_admit_upgrade(mut st, .Room, "r2", "203.0.113.1", now) == .TooManyPerIp
+    hub_dec_ip(mut st, "203.0.113.1")
+    assert hub_try_admit_upgrade(mut st, .Room, "r2", "203.0.113.1", now) is .Ok { .. }
+    hub_add_relay_stats(mut st, 128u64, 3u64)
+    let snap = hub_stats(st, now)
+    assert snap.rooms == 2u64
+    assert snap.bytes_relayed == 128u64
+    assert snap.cursors_dropped == 3u64
+
+    // Admission holds through the command queue and transfers atomically.
+    let limit = hub_state_new()
+    for i in 0u64..MAX_PENDING_WS {
+        assert hub_try_admit_upgrade(mut limit, .Room, "room", "ip$i", now) is .Ok { .. }
+    }
+    assert hub_try_admit_upgrade(mut limit, .Room, "room", "other", now) == .TooManyPending
+    assert hub_begin_registration(mut limit, 1u64, now) is .Some(_)
+    assert hub_try_admit_upgrade(mut limit, .Agent, "sid", "other", now) == .TooManyPending
+    assert hub_stats(limit, now).rooms == 0u64 && hub_stats(limit, now).ws_peers == 0u64
+    assert hub_try_admit_upgrade(mut limit, .Room, "room", "other", now + WS_REG_TIMEOUT_MS) is .Ok { .. }
+
+    // Per-IP registered agent-session cap matches max_ws_per_ip (2 here); same-sid reconnect still allowed.
+    let ah = agent.hash_token_hex("bda_cap")
+    assert hub_register_agent(mut st, AgentRecord { sid: "a1", owner_sha256: agent.hash_token_hex("owner"), token_sha256: ah.clone(), expires_ms: 9_000u64, scope: "edit", name: "A", peer_token: 10u64, client_ip: "198.51.100.7" }, now) is .Registered { .. }
+    assert hub_register_agent(mut st, AgentRecord { sid: "a2", owner_sha256: agent.hash_token_hex("owner"), token_sha256: ah.clone(), expires_ms: 9_000u64, scope: "edit", name: "A", peer_token: 11u64, client_ip: "198.51.100.7" }, now) is .Registered { .. }
+    assert hub_register_agent(mut st, AgentRecord { sid: "a3", owner_sha256: agent.hash_token_hex("owner"), token_sha256: ah.clone(), expires_ms: 9_000u64, scope: "edit", name: "A", peer_token: 12u64, client_ip: "198.51.100.7" }, now) == .AtCapacity
+    assert hub_register_agent(mut st, AgentRecord { sid: "a1", owner_sha256: agent.hash_token_hex("owner"), token_sha256: ah.clone(), expires_ms: 9_000u64, scope: "edit", name: "A", peer_token: 13u64, client_ip: "198.51.100.7" }, now) == .Registered { replaced_peer: 10u64, expires_ms: 9_000u64 }
+    assert hub_register_agent(mut st, AgentRecord { sid: "a3", owner_sha256: agent.hash_token_hex("owner"), token_sha256: ah, expires_ms: 9_000u64, scope: "edit", name: "A", peer_token: 14u64, client_ip: "198.51.100.8" }, now) is .Registered { .. }
+}
+
+test "HTTP upload caps leave agent headroom; slot reuse, TTL and WS budgets release" {
+    let st = hub_state_new()
+    let size = BR_DEFAULT_MAX_BLOB_BYTES
+    for i in 0u64..6u64 {
+        assert hub_try_reserve_http_body(mut st, i, i.to_u32(), true, size, 1u64, "ip${i / 2u64}", true) == .Allowed
+    }
+    assert hub_try_reserve_http_body(mut st, 6u64, 6u32, true, size, 1u64, "ip1", true) == .PerIp
+    assert hub_try_reserve_http_body(mut st, 6u64, 6u32, true, size, 1u64, "other", true) == .Global
+    assert hub_try_reserve_http_body(mut st, 7u64, 7u32, true, 100u64, 1u64, "ip1", false, "s", "p") == .Allowed
+    assert hub_try_reserve_http_body(mut st, 8u64, 1u32, true, 100u64, 1u64, "ip0", true) == .Allowed
+    assert hub_enter_http_body(mut st, 8u64, 25u64, 2u64)
+    assert st.http_inflight_bytes == 5u64 * size + 125u64
+    hub_release_http_body(mut st, 8u64)
+    hub_release_http_body(mut st, 8u64)
+    assert hub_try_reserve_ws_bytes(mut st, "ip", MAX_WS_AGENT_BYTES_PER_IP, 1u64 + HTTP_BODY_RESERVE_TTL_MS)
+    assert st.http_inflight_bytes == 0u64
+    assert !hub_try_reserve_ws_bytes(mut st, "ip", 1u64, 80_000u64)
+    assert hub_try_reserve_ws_bytes(mut st, "other", 1u64, 80_000u64)
+    hub_release_ws_bytes(mut st, "ip", MAX_WS_AGENT_BYTES_PER_IP)
+    assert st.ws_agent_bytes == 1u64
+}
+
+test "pending RPC admission isolates sessions, callers and publishers before body buffering" {
+    let st = hub_state_new()
+    for i in 0u64..16u64 {
+        assert hub_try_reserve_http_body(mut st, i, i.to_u32(), true, 0u64, 1u64, "caller", false, "s${i / MAX_INFLIGHT_RPC_PER_SID}", "publisher") == .Allowed
+        if i + 1u64 == MAX_INFLIGHT_RPC_PER_SID {
+            assert hub_try_reserve_http_body(mut st, 90u64, 90u32, true, 1u64, 1u64, "other", false, "s0", "p") == .Rpc
+        }
+    }
+    assert hub_try_reserve_http_body(mut st, 17u64, 17u32, true, 1u64, 2u64, "caller", false, "new", "p") == .Rpc
+    assert hub_try_reserve_http_body(mut st, 17u64, 17u32, true, 1u64, 2u64, "other", false, "new", "publisher") == .Rpc
+    assert hub_try_reserve_http_body(mut st, 17u64, 17u32, true, 1u64, 2u64, "other", false, "new", "p") == .Allowed
+    assert hub_enter_http_body(mut st, 0u64, 0u64, 2u64)
+    assert hub_try_reserve_http_body(mut st, 18u64, 0u32, true, 1u64, 2u64, "caller", false, "s0", "publisher") == .Rpc
+    hub_release_http_body(mut st, 0u64)
+    assert hub_try_reserve_http_body(mut st, 18u64, 0u32, true, 1u64, 2u64, "caller", false, "s0", "publisher") == .Allowed
+}
+
+test "room registration gates broadcasts and a coalesced publisher revoke wins over CLOSE" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let state = std.sync.Shared.new_mutex<HubState>(hub_state_new())
+        defer std.sync.Shared.release_mutex(move state)
+        let blobs = std.sync.Shared.new_mutex<BlobRelay>(br_new(BrConfig {}))
+        defer std.sync.Shared.release_mutex(move blobs)
+        let peers = Vec.new_linear<WsPeer>()
+        defer {
+            std.Vec.drain_with(move peers) { move p =>
+                let WsPeer { fd, .. } = move p
+                std.sys.Net.close_quiet(move fd)
+            }
+        }
+        let calls = Vec.new_linear<PendingRpc>()
+        defer { std.Vec.drain_with(move calls) { move call => cancel_rpc_job(move call) } }
+        let cap = "0123456789abcdef0123456789abcdef"
+        let room = crdt.derive_room_id(cap)
+        let mask: Option<[u8; 4]> = .Some([1u8, 2u8, 3u8, 4u8])
+        for i in 0u64..3u64 {
+            let (fd, client) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move client)
+            let is_agent = i == 2u64
+            peers.push_linear(WsPeer {
+                kind: if is_agent { .Agent } else { .Room }, key: if is_agent { "sid" } else { room.clone() },
+                peer_id: "peer", client_ip: "ip", token: i + 1u64, fd: move fd,
+                rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, want_write: false,
+                registered: false, last_rx_ms: 1u64, reg_deadline_ms: WS_REG_TIMEOUT_MS,
+                frag_opcode: 0u8, frag_buf: std.bytes.Bytes.new(), expires_ms: 0u64, closing: false,
+                close_sent: false, close_deadline_ms: 0u64, accounted_bytes: 0u64, dead: false,
+            })
+            if i == 0u64 { continue }
+            if !is_agent {
+                http.ws_encode_frame_into(mut peers[i].rx, true, http.WS_OPCODE_TEXT, crdt.format_room_auth(cap), mask)
+                process_peer_rx(state, blobs, mut peers, mut calls, 2u64, 2u64)
+                assert count_room_peers(peers, room) == 1u64
+                assert peers[0].tx.is_empty()
+                let .Frame { frame, .. } = http.ws_decode_frame(peers[i].tx.view_of(), 4096u64) else { assert false; return }
+                assert std.bytes.to_str(frame.payload.view_of())? == "{\"type\":\"authed\"}"
+                let _ = sweep_timers(state, mut peers, mut calls, WS_REG_TIMEOUT_MS)
+                assert peers[0].closing && !peers[0].registered
+                let .Frame { frame: error, .. } = http.ws_decode_frame(peers[0].tx.view_of(), 4096u64) else { assert false; return }
+                assert std.bytes.to_str(error.payload.view_of())? == "{\"type\":\"error\",\"error\":\"unauthorized\"}"
+                let _ = sweep_timers(state, mut peers, mut calls, WS_REG_TIMEOUT_MS + ROOM_TX_STALL_MS)
+                assert peers[i].dead && peers[i].tx.is_empty()
+                let rx = std.bytes.Bytes.with_capacity(4u64)
+                assert std.sys.Net.recv_upto(client, mut rx, 4u64)? == 4u64
+                assert rx.view_of()[2] == 3u8 && rx.view_of()[3] == 245u8
+            } else {
+                let reg = crdt.format_agent_register(agent.hash_token_hex("caller"), 99_000u64, "read", "", cap)
+                http.ws_encode_frame_into(mut peers[i].rx, true, http.WS_OPCODE_TEXT, reg, mask)
+                http.ws_encode_frame_into(mut peers[i].rx, true, http.WS_OPCODE_TEXT, "{\"type\":\"revoke\"}", mask)
+                http.ws_encode_frame_into(mut peers[i].rx, true, http.WS_OPCODE_CLOSE, b"", mask)
+                process_peer_rx(state, blobs, mut peers, mut calls, 3u64, 2u64)
+                let tx = peers[i].tx.view_of()
+                assert tx[tx.len() - 2u64] == 15u8 && tx[tx.len() - 1u64] == 162u8
+                let revoked = std.sync.Shared.with_mutex(state) { mut st =>
+                    hub_lookup_agent(mut st, "sid", 3u64).0 is .Gone && st.sid_reservations.get_view_str("sid") is .Some(res) && res.revoked
+                }
+                assert revoked
+            }
+        }
+    }
+}
+
+
+test "browser first frame, tab replacement, focus routing, offline reservation and revoke" {
+    provide { std.sys.Unix.Live, std.sys.Net.Live } {
+        if !(std.os.target() is .Linux | .MacOs) { return }
+        let (bid, token, owner, browser_key) = crdt.make_browser_credentials("0123456789abcdef0123456789abcdef", "abcdefghabcdefghabcdefghabcdefgh")
+        let digest = agent.hash_token_hex(token)
+        let reg = crdt.format_browser_register(digest, owner, "Test")
+        assert parse_agent_register(reg.replace(owner, token), 1u64, true) is .Err(_)
+        let .Ok(spec) = parse_agent_register(reg, 1u64, true) else { assert false; return }
+        let hub = hub_state_new()
+        let other = spec.clone()
+        other.owner_sha256 = agent.hash_token_hex("different-owner-proof-123456789012345")
+        assert mg_register_browser(mut hub, bid, other, 12u64, "ip", 1u64) is .Conflict
+        assert hub.bid_reservations.is_empty() && hub.browsers.is_empty()
+        assert mg_register_browser(mut hub, bid, spec, 11u64, "ip", 1u64) is .Registered { .. }
+        let _ = mg_remove_browser(mut hub, bid, 11u64, 2u64)
+        assert mg_register_browser(mut hub, bid, other, 12u64, "ip", 3u64) is .Conflict
+        let state = std.sync.Shared.new_mutex<HubState>(move hub)
+        defer std.sync.Shared.release_mutex(move state)
+        let blobs = std.sync.Shared.new_mutex<BlobRelay>(br_new(BrConfig {}))
+        defer std.sync.Shared.release_mutex(move blobs)
+        let peers = Vec.new_linear<WsPeer>()
+        defer { std.Vec.drain_with(move peers) { move p =>
+            let WsPeer { fd, .. } = move p
+            std.sys.Net.close_quiet(move fd)
+        } }
+        let calls = Vec.new_linear<PendingRpc>()
+        defer { std.Vec.drain_with(move calls) { move call => cancel_rpc_job(move call) } }
+        let mask: Option<[u8; 4]> = .Some([1u8, 2u8, 3u8, 4u8])
+        for i in 0u64..9u64 {
+            let (fd, client) = std.sys.Unix.pair_nonblocking()?
+            defer std.sys.Net.close_quiet(move client)
+            peers.push_linear(WsPeer {
+                kind: .Browser, key: bid.clone(), peer_id: "", client_ip: "ip", token: i + 1u64, fd: move fd,
+                rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_off: 0u64, want_write: false,
+                registered: false, last_rx_ms: 1u64, reg_deadline_ms: WS_REG_TIMEOUT_MS,
+                frag_opcode: 0u8, frag_buf: std.bytes.Bytes.new(), expires_ms: 0u64, closing: false,
+                close_sent: false, close_deadline_ms: 0u64, accounted_bytes: 0u64, dead: false,
+            })
+            assert peer_max_frame_for(peers[i]) == MAX_ROOM_AUTH_BYTES
+            http.ws_encode_frame_into(mut peers[i].rx, true, http.WS_OPCODE_TEXT, reg, mask)
+            process_peer_rx(state, blobs, mut peers, mut calls, i + 1u64, 10u64 + i)
+            assert peers[i].registered && peer_max_frame_for(peers[i]) == MAX_ROOM_FRAME_BYTES
+            if i == 7u64 {
+                http.ws_encode_frame_into(mut peers[0].rx, true, http.WS_OPCODE_TEXT, r#"{"type":"focus"}"#, mask)
+                process_peer_rx(state, blobs, mut peers, mut calls, 1u64, 18u64)
+            }
+        }
+        assert peers[1].closing && !peers[0].closing
+        http.ws_encode_frame_into(mut peers[0].rx, true, http.WS_OPCODE_TEXT, r#"{"type":"focus"}"#, mask)
+        process_peer_rx(state, blobs, mut peers, mut calls, 1u64, 20u64)
+        let selected = std.sync.Shared.with_mutex(state) { st => mg_browser_peer(st, bid, digest, peers) }
+        assert selected == 1u64
+        // An outstanding tab command and a waiter share the same approval.
+        let create = MgInput { method: "tools/call", tool: "project_create", new_sid: "gw",
+            pair_random: std.bytes.of_str("0123456789abcdef0123456789abcdef"), public_base: "https://bleed.build" }
+        let (pair_id, cap, _) = crdt.make_pair_credentials(create.pair_random.view_of())
+        let hash = agent.hash_token_hex(create.new_sid)
+        let admitted = std.sync.Shared.with_mutex(state) { mut st =>
+            if !(mg_plan(mut st, create, mg_parse_code(browser_key), "", "ip", 81u64, 20u64).0 is .Browser { .. }) { return false }
+            if !(st.gateway.pairs.get_view_str(pair_id) is .Some(slot) && slot.bid == bid) { return false }
+            for id in 81u64..83u64 {
+                if hub_try_reserve_http_body(mut st, id, 0u32, false, 1u64, 20u64, "ip", false) != .Allowed { return false }
+            }
+            mg_wait_admit(mut st, 82u64, "ip", 1u64)
+        }
+        assert admitted
+        let q = http.OffloadQueue.new<http.Outcome>(http.OffloadOptions { max_in_flight: 2u64 })
+        defer q.release()
+        for id in 81u64..83u64 {
+            let job = q.try_submit(http.ConnId { slot: id.to_u32(), gen: 1u32 })?
+            calls.push_linear(PendingRpc {
+                req_id: id, peer_token: if id == 81u64 { selected } else { 0u64 }, deadline_ms: 1000u64,
+                route_id: ROUTE_MCP_POST, notification: false, origin: "", gw_mode: if id == 81u64 { MG_CREATE } else { MG_WAIT },
+                gw_sid_hash: hash.clone(), gw_pair_id: pair_id.clone(), gw_mcp_id_raw: "1", job: move job,
+            })
+        }
+        http.ws_encode_frame_into(mut peers[0].rx, true, http.WS_OPCODE_TEXT, r#"{"type":"revoke"}"#, mask)
+        http.ws_encode_frame_into(mut peers[0].rx, true, http.WS_OPCODE_CLOSE, b"", mask)
+        process_peer_rx(state, blobs, mut peers, mut calls, 1u64, 21u64)
+        for i in 0u64..peers.len() { assert peers[i].closing }
+        assert calls.is_empty()
+        assert q.try_recv() is .Some(first) && first.value is .Reply(r) && std.text.from_utf8_lossy(r.body.as_bytes()).contains("Browser pairing was revoked.")
+        assert q.try_recv() is .Some(second) && second.value is .Reply(r) && std.text.from_utf8_lossy(r.body.as_bytes()).contains("revoked")
+        let revoked = std.sync.Shared.with_mutex(state) { mut st =>
+            let gone = mg_pair_claim(mut st, pair_id, cap, r#"{"denied":true}"#, "ip", 22u64)
+            gone.status == 410u16 && !mg_browser_valid(st, bid, token, 22u64)
+                && st.http_reserves.is_empty() && st.browsers.is_empty()
+                && st.gateway.sessions.get_view_str(hash) is .Some(s) && s.bound_bid.is_empty() && s.bound_pair_token.is_empty()
+                && s.pending_pair_id.is_empty() && s.pending_pair_url.is_empty() && s.last_pair_state == "revoked"
+        }
+        assert revoked
+        let outcome = std.sync.Shared.with_mutex(state) { mut st => mg_register_browser(mut st, bid, spec, 13u64, "ip", 22u64) }
+        assert outcome is .Revoked
+    }
+}
+
+test "WaitPair enforces both quotas, wakes on denial and returns current state at timeout" {
+    provide { std.sys.Net.Live } {
+        let hub = hub_state_new()
+        let .Some(msg) = mg_input(r#"{"method":"tools/call","params":{"name":"project_status","arguments":{"wait_secs":40}}}"#) else { assert false; return }
+        assert msg.wait_secs == 30u64
+        for i in 0u64..64u64 {
+            let ip = "ip${i / 4u64}"
+            assert hub_try_reserve_http_body(mut hub, i, 0u32, false, 10u64, 1u64, ip, false) == .Allowed
+            assert mg_wait_admit(mut hub, i, ip, 1u64)
+            if i == 3u64 {
+                assert hub_try_reserve_http_body(mut hub, 70u64, 0u32, false, 10u64, 1u64, ip, false) == .Allowed
+                assert !mg_wait_admit(mut hub, 70u64, ip, 1u64)
+            }
+        }
+        assert !mg_wait_admit(mut hub, 70u64, "other", 1u64)
+        for i in 2u64..71u64 { hub_release_http_body(mut hub, i) }
+        let seed = "0123456789abcdef0123456789abcdef"
+        let (id, cap, _) = crdt.make_pair_credentials(seed)
+        let create = MgInput { method: "tools/call", tool: "project_create", new_sid: "header",
+            pair_random: std.bytes.of_str(seed), public_base: "https://bleed.build" }
+        let (_, hash, _) = mg_plan(mut hub, create, MgAuth {}, "", "ip0", 100u64, 1u64)
+        let state = std.sync.Shared.new_mutex<HubState>(move hub)
+        defer std.sync.Shared.release_mutex(move state)
+        let q = http.OffloadQueue.new<http.Outcome>(http.OffloadOptions { max_in_flight: 2u64 })
+        defer q.release()
+        let peers = Vec.new_linear<WsPeer>()
+        defer { std.Vec.drain_with(move peers) { move peer =>
+            let WsPeer { fd, .. } = move peer
+            std.sys.Net.close_quiet(move fd)
+        } }
+        let pending = Vec.new_linear<PendingRpc>()
+        defer { std.Vec.drain_with(move pending) { move call => cancel_rpc_job(move call) } }
+        for i in 0u64..2u64 {
+            let job = q.try_submit(http.ConnId { slot: i.to_u32(), gen: 1u32 })?
+            pending.push_linear(PendingRpc { req_id: i, peer_token: 0u64, deadline_ms: 1_001u64 + i * 1_000u64, route_id: ROUTE_MCP_POST,
+                notification: false, origin: "", gw_mode: MG_WAIT, gw_sid_hash: hash.clone(), gw_pair_id: id.clone(), gw_mcp_id_raw: "$i", job: move job })
+        }
+        assert sweep_timers(state, mut peers, mut pending, 2u64) <= 250u64
+        let _ = sweep_timers(state, mut peers, mut pending, 1_001u64)
+        assert q.try_recv() is .Some(first) && first.value is .Reply(r) && std.text.from_utf8_lossy(r.body.as_bytes()).contains("pending_pair_url")
+        let denied = std.sync.Shared.with_mutex(state) { mut st => mg_pair_claim(mut st, id, cap, r#"{"denied":true}"#, "ip", 1_002u64) }
+        assert denied.status == 200u16
+        mg_wake_pair(state, mut pending, id, 1_002u64)
+        assert q.try_recv() is .Some(second) && second.value is .Reply(r) && std.text.from_utf8_lossy(r.body.as_bytes()).contains("denied")
+        assert pending.is_empty() && q.in_flight() == 0u64
+    }
+}

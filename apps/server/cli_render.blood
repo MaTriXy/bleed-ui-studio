@@ -1,0 +1,1400 @@
+/// Lazy headless-Chrome WebGPU/WebGL2 render sidecar for `bleed mcp` and `bleed render`.
+///
+/// Pure Blood: serves `dist/` plus one token-gated in-memory `.bleed` route on an
+/// ephemeral `127.0.0.1:0` `http.BoundServer` (with strict `Host` header checking),
+/// launches headless Chromium with `--remote-debugging-pipe` (fds 3/4, zero listening
+/// TCP CDP port) in a `0700` temp profile dir, drives it over NUL-delimited CDP JSON,
+/// and tears down cleanly (no leaked processes, sockets, or dirs).
+namespace server
+
+priv const CR_ROUTE_DOC: u32 = 1u32
+priv const CR_ROUTE_ROOT: u32 = 2u32
+priv const CR_ROUTE_STATIC: u32 = 3u32
+
+priv const CR_PROFILE_PREFIX: str = "bleed-cdp-"
+/// Fixed-constant POSIX `/bin/sh` wrapper wiring stdin/stdout to Chrome's CDP pipe fds 3/4
+/// and silencing fds 0/1/2. Zero interpolation; arguments are forwarded via `"$@"`.
+priv const CR_PIPE_SH: str = r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null 2>/dev/null"#
+priv const CR_MAX_CDP_BUF_BYTES: u64 = 67_108_864u64
+priv const CR_CDP_SHRINK_BYTES: u64 = 1_048_576u64
+priv const CR_CDP_READ_SLICE_NS: u64 = 200_000_000u64
+priv const CR_TARGET_WAIT_MS: u64 = 8_000u64
+priv const CR_ATTACH_TIMEOUT_MS: u64 = 5_000u64
+priv const CR_READY_WAIT_MS: u64 = 15_000u64
+priv const CR_SYNC_TIMEOUT_MS: u64 = 30_000u64
+priv const CR_RENDER_TIMEOUT_MS: u64 = 60_000u64
+priv const CR_SRV_START_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const CR_SRV_STOP_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const CR_CHILD_GRACE_NS: u64 = 150_000_000u64
+priv const CR_CLOSE_CDP_ID: u64 = 999_999_999u64
+
+@derive(Eq, Show, Copy)
+priv enum CrRendererMode {
+    Auto
+    Browser
+    Cpu
+}
+
+priv fn cr_parse_renderer(raw: str) -> Option<CrRendererMode> {
+    let lo = std.text.ascii_lower_str(raw.trim())
+    match lo {
+        "" | "auto" => .Some(.Auto),
+        "browser" => .Some(.Browser),
+        "cpu" => .Some(.Cpu),
+        _ => .None,
+    }
+}
+
+priv fn cr_renderer_tag(m: CrRendererMode) -> str {
+    match m {
+        .Auto => "auto",
+        .Browser => "browser",
+        .Cpu => "cpu",
+    }
+}
+
+priv struct CrRenderResult {
+    pub w: u32
+    pub h: u32
+    pub mime: str
+    pub b64: str
+    pub bytes: Vec<u8>
+    pub backend: str
+    pub meta_json: str
+}
+
+priv struct CrDocSlot {
+    pub dist_dir: str = ""
+    pub port: u16 = 0u16
+    pub token: str = ""
+    pub bleed_bytes: Vec<u8> = []
+}
+
+priv enum CrSrvCmd {
+    Start { dist_dir: str }
+    Stop
+}
+
+priv enum CrSrvReady {
+    Started { port: u16, handle: http.ServerHandle }
+    Failed { err: str }
+}
+
+priv fn cr_drop_srv_ready(move r: CrSrvReady) {
+    match move r {
+        .Started { port: _, handle } => http.ServerHandle.release(move handle),
+        .Failed { err: _ } => (),
+    }
+}
+
+/// Structurally linear sidecar controller (owns optional `ServerHandle` and `IoChild`).
+/// Always consume with `cr_sidecar_shutdown`.
+priv struct CrSidecar {
+    pub mode: CrRendererMode
+    pub explicit_chrome: str
+    pub dist_dir: str
+    pub tmp_dir: str
+    pub unavailable: bool = false
+    pub unavail_reason: str = ""
+    pub started: bool = false
+    pub backend: str = ""
+    pub srv_port: u16 = 0u16
+    pub srv_handle: Option<http.ServerHandle> = .None
+    pub child: Option<std.sys.IoChild> = .None
+    pub cdp_buf: std.bytes.Bytes
+    pub cdp_session_id: str = ""
+    pub profile_parent: str = ""
+    pub profile_leaf: str = ""
+    pub cdp_next_id: u64 = 1u64
+    pub doc_token: str = ""
+    pub synced_key: str = ""
+    pub sync_seq: u64 = 0u64
+}
+
+priv fn cr_sidecar_new(mode: CrRendererMode, explicit_chrome: str, dist_dir: str, tmp_dir: str) -> CrSidecar {
+    CrSidecar {
+        mode,
+        explicit_chrome: explicit_chrome.clone(),
+        dist_dir: dist_dir.clone(),
+        tmp_dir: tmp_dir.clone(),
+        cdp_buf: std.bytes.Bytes.new(),
+    }
+}
+
+priv fn cr_sidecar_invalidate(mut sc: CrSidecar) {
+    sc.synced_key = ""
+}
+
+priv fn cr_sidecar_status_tag(sc: CrSidecar) -> str {
+    if sc.mode is .Cpu { return "cpu" }
+    if !sc.backend.is_empty() { return sc.backend.clone() }
+    if sc.unavailable { return "cpu" }
+    cr_renderer_tag(sc.mode)
+}
+
+// ---------------------------------------------------------------------------
+// Discovery (`dist/` and headless Chromium binary)
+// ---------------------------------------------------------------------------
+
+priv fn cr_is_valid_dist(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let t = dir.trim()
+    if t.is_empty() { return false }
+    let .Ok(fd) = cli_open_dir_nofollow(t, false) else { return false }
+    defer std.os.DirFd.close_quiet(move fd)
+    cli_check_at(fd, "app.html", false) == .Ok(true)
+}
+
+priv fn cr_check_dist_candidate(raw: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let norm = std.path.normalize(t)
+    if cr_is_valid_dist(norm) { return .Some(move norm) }
+    if (try std.sys.Fs.resolve(t)) is .Ok(resolved) {
+        if cr_is_valid_dist(resolved) { return .Some(move resolved) }
+    }
+    .None
+}
+
+priv fn cr_check_exe_dist(exe_path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if exe_path.trim().is_empty() { return .None }
+    let resolved = match try std.sys.Fs.resolve(exe_path) {
+        .Ok(p) => move p,
+        .Err(_) => exe_path.clone(),
+    }
+    let .Ok(exe_dir) = (try std.path.parent(resolved)) else { return .None }
+    if exe_dir.is_empty() { return .None }
+    let cands = [
+        std.path.join(exe_dir, "../Resources/dist"),
+        std.path.join(exe_dir, "../share/bleed/dist"),
+        std.path.join(exe_dir, "dist"),
+    ]
+    for i in 0u64..cands.len() {
+        if cr_check_dist_candidate(cands[i]) is .Some(found) {
+            return .Some(move found)
+        }
+    }
+    .None
+}
+
+/// Discovers a valid `dist/` directory (containing `app.html`), resolving symlinks on `argv0`
+/// and the running executable so `~/.local/bin/bleed -> .../Bleed.app/Contents/Helpers/bleed`
+/// locates `Contents/Resources/dist`.
+priv fn cr_find_dist(explicit_dist: str, argv0: str, home_dir: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if !explicit_dist.trim().is_empty() {
+        if cr_check_dist_candidate(explicit_dist) is .Some(found) { return found }
+    }
+    if !argv0.trim().is_empty() && argv0.contains("/") {
+        if cr_check_exe_dist(argv0) is .Some(found) { return found }
+    }
+    if (try std.os.self_path()) is .Ok(sp) {
+        if cr_check_exe_dist(sp) is .Some(found) { return found }
+    }
+    if cr_check_dist_candidate("./dist") is .Some(found) { return found }
+    if !home_dir.trim().is_empty() {
+        let local_share = std.path.join(home_dir.trim(), ".local/share/bleed/dist")
+        if cr_check_dist_candidate(local_share) is .Some(found) { return found }
+    }
+    ""
+}
+
+priv fn cr_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    (try std.sys.Fs.exists(path)) == .Ok(true)
+}
+
+priv fn cr_find_chrome(explicit_chrome: str) -> str needs { std.sys.Fs } {
+    let exp = explicit_chrome.trim()
+    if !exp.is_empty() {
+        return if cr_file_exists(exp) { exp.clone() } else { "" }
+    }
+    if std.os.macos() {
+        let mac_paths = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Helium.app/Contents/MacOS/Browser",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ]
+        for i in 0u64..mac_paths.len() {
+            if cr_file_exists(mac_paths[i]) { return mac_paths[i].clone() }
+        }
+    }
+    if std.os.linux() {
+        let linux_paths = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/snap/bin/chromium",
+        ]
+        for i in 0u64..linux_paths.len() {
+            if cr_file_exists(linux_paths[i]) { return linux_paths[i].clone() }
+        }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// Loopback static + token-gated `.bleed` HTTP server (`127.0.0.1:0`)
+// ---------------------------------------------------------------------------
+
+priv fn cr_is_allowed_sidecar_host(raw_host: str, port: u16) -> bool {
+    let h = raw_host.trim()
+    if h.is_empty() { return true }
+    if port != 0u16 { return h == "127.0.0.1:$port" }
+    h.starts_with("127.0.0.1:")
+}
+
+priv fn cr_sidecar_token_matches(name: str, expected_token: str) -> bool {
+    if expected_token.is_empty() || !name.ends_with(".bleed") { return false }
+    let got = name[0u64..(name.len() - 6u64)].clone()
+    if got.len() != expected_token.len() { return false }
+    let a = std.bytes.of_str(got)
+    let b = std.bytes.of_str(expected_token)
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+priv fn cr_read_rel_nofollow(dist_dir: str, safe_rel: str, max_bytes: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let root = cli_open_dir_nofollow(dist_dir, false)?
+    defer std.os.DirFd.close_quiet(move root)
+    let .Some(last) = rfind_byte(safe_rel, '/') else {
+        return cli_read_file_at(root, safe_rel, max_bytes)
+    }
+    let first = find_byte(safe_rel, '/', 0u64)
+    let child = cli_open_child(root, safe_rel[0u64..first], false)?
+    let parent = cli_descend(move child, safe_rel[first..last], false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_read_file_at(parent, safe_rel[last + 1u64..safe_rel.len()], max_bytes)
+}
+
+priv fn cr_serve_doc(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>, name: str) -> http.Response {
+    let payload: Option<Vec<u8>> = std.sync.Shared.with_mutex(slot) { st =>
+        if cr_sidecar_token_matches(name, st.token) && !st.bleed_bytes.is_empty() {
+            .Some(st.bleed_bytes.clone())
+        } else {
+            .None
+        }
+    }
+    match move payload {
+        .Some(bs) => {
+            let r = http.Response.bytes(200u16, move bs)
+            let r = http.Response.with_content_type(move r, "application/vnd.bleed.document+zip")
+            let r = http.Response.with_header(move r, "Cache-Control", "no-store")
+            http.Response.with_header(move r, "X-Content-Type-Options", "nosniff")
+        }
+        .None => {
+            let r = http.Response.status(404u16)
+            http.Response.with_header(move r, "Cache-Control", "no-store")
+        }
+    }
+}
+
+priv fn cr_serve_static(dist_dir: str, raw_param: str) -> http.Response
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if dist_dir.is_empty() { return http.Response.status(404u16) }
+    let raw_bytes: [u8] = raw_param
+    let .Some(decoded) = percent_decode_utf8(raw_bytes, false) else {
+        return http.Response.status(400u16)
+    }
+    let p = decoded.clone()
+    while p.starts_with("/") {
+        p = p[1u64..p.len()].clone()
+    }
+    let mapped = if p.is_empty() || p == "app" || p == "app/" {
+        "app.html"
+    } else {
+        p
+    }
+    let .Some(safe) = codec.sanitize_rel_path(mapped) else {
+        return http.Response.status(403u16)
+    }
+    match cr_read_rel_nofollow(dist_dir, safe, MAX_STATIC_FILE_BYTES) {
+        .Ok(bs) => {
+            let ct = static_mime_override(safe) ?? "application/octet-stream"
+            let r = http.Response.bytes(200u16, move bs)
+            let r = http.Response.with_content_type(move r, ct)
+            let r = http.Response.with_header(move r, "Cache-Control", "no-cache")
+            http.Response.with_header(move r, "X-Content-Type-Options", "nosniff")
+        }
+        .Err(_) => http.Response.status(404u16),
+    }
+}
+
+priv layer CrSidecarExchange(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>): http.Exchange
+    needs { std.sys.Fs, std.os.Libc }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/__sidecar/{name}", CR_ROUTE_DOC, .Discard)?
+        b.add_with_plan(.Get, "/", CR_ROUTE_ROOT, .Discard)?
+        b.add_with_plan(.Get, "/*path", CR_ROUTE_STATIC, .Discard)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.header("Host") is .Some(h) {
+            let port = std.sync.Shared.with_mutex(slot) { st => st.port }
+            if !cr_is_allowed_sidecar_host(h, port) {
+                return .Reply(http.Response.status(403u16))
+            }
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.header("Host") is .Some(h) {
+            let port = std.sync.Shared.with_mutex(slot) { st => st.port }
+            if !cr_is_allowed_sidecar_host(h, port) {
+                return .Reply(http.Response.status(403u16))
+            }
+        }
+        if http.unmatched_response(req) is .Some(r) {
+            return .Reply(move r)
+        }
+        if meta.route_id == CR_ROUTE_DOC {
+            let name = req.param(0u64) ?? ""
+            .Reply(cr_serve_doc(slot, name))
+        } else if meta.route_id == CR_ROUTE_ROOT {
+            let dist_dir = std.sync.Shared.with_mutex(slot) { st => st.dist_dir.clone() }
+            .Reply(cr_serve_static(dist_dir, "app"))
+        } else if meta.route_id == CR_ROUTE_STATIC {
+            let dist_dir = std.sync.Shared.with_mutex(slot) { st => st.dist_dir.clone() }
+            let raw = req.param(0u64) ?? ""
+            .Reply(cr_serve_static(dist_dir, raw))
+        } else {
+            .Reply(http.Response.status(404u16))
+        }
+    }
+}
+
+/// Lazy background worker hosting the loopback `BoundServer` only after receiving `CrSrvCmd.Start`.
+priv fn cr_server_worker(
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    loop {
+        let cmd = match try cmd_ch.recv() {
+            .Ok(c) => move c,
+            .Err(_) => return,
+        }
+        match move cmd {
+            .Stop => return,
+            .Start { dist_dir } => {
+                std.sync.Shared.with_mutex(slot) { mut st =>
+                    st.dist_dir = dist_dir.clone()
+                }
+                let srv_cfg = http.ServerConfig {
+                    addr: parse_ipv4_u32("127.0.0.1") ?? 0x7f00_0001u32,
+                    port: 0u16,
+                    config: http.Config {
+                        max_body: 65_536u64,
+                        max_headers: 64u64,
+                        max_head: 16_384u64,
+                        idle_ms: 60_000u64,
+                        read_progress_ms: 10_000u64,
+                        write_ms: 60_000u64,
+                        linger_ms: 500u64,
+                    },
+                    max_conns: 64u64,
+                    drain_ms: 250u64,
+                }
+                match try http.BoundServer.bind(move srv_cfg) {
+                    .Err(e) => {
+                        let sr = ready_ch.send(.Failed { err: "failed to bind loopback sidecar server: $e" })
+                        if move sr is .Err(se) {
+                            match move se {
+                                .Full { item } | .Closed { item } => cr_drop_srv_ready(move item),
+                            }
+                            return
+                        }
+                    }
+                    .Ok((srv, handle)) => {
+                        let port = srv.port()
+                        std.sync.Shared.with_mutex(slot) { mut st =>
+                            st.port = port
+                        }
+                        let sr = ready_ch.send(.Started { port, handle: move handle })
+                        if move sr is .Err(se) {
+                            match move se {
+                                .Full { item } | .Closed { item } => cr_drop_srv_ready(move item),
+                            }
+                            http.BoundServer.close(move srv)
+                            return
+                        }
+                        provide {
+                            http.SseHub.None,
+                            http.WorkerLane.None,
+                            http.Ticker.None,
+                            http.PipeLane.None,
+                            CrSidecarExchange(slot),
+                        } {
+                            let _: () = try {
+                                http.BoundServer.run(move srv)?
+                            } catch {
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Temp profile & Chrome lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn cr_is_safe_profile_leaf(leaf: str) -> bool {
+    leaf.starts_with(CR_PROFILE_PREFIX)
+        && leaf.len() > CR_PROFILE_PREFIX.len()
+        && (cli_check_leaf(leaf) is .Ok(()))
+}
+
+priv fn cr_remove_profile_dir(parent_path: str, leaf: str) needs { std.sys.Fs, std.os.Libc } {
+    if parent_path.is_empty() || !cr_is_safe_profile_leaf(leaf) { return }
+    let .Ok(base) = cli_open_dir_nofollow(parent_path, false) else { return }
+    defer std.os.DirFd.close_quiet(move base)
+    if cli_check_at(base, leaf, true) == .Ok(true) {
+        let _ = try base.remove_tree_at_bytes(leaf)
+    }
+}
+
+priv fn cr_create_profile_dir(tmp_dir: str) -> Result<(str, str, str), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+{
+    let raw_base = if tmp_dir.trim().is_empty() { "/tmp" } else { tmp_dir.trim() }
+    let base_path = cli_expand_os_prefix(raw_base)
+    let base = cli_open_dir_nofollow(base_path, false)?
+    defer std.os.DirFd.close_quiet(move base)
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(8u64)) else {
+            return .Err("cannot generate random profile directory name")
+        }
+        let leaf = "$CR_PROFILE_PREFIX${std.enc.hex_str(rand.view_of())}"
+        match try base.mkdir_at_bytes(leaf, 448u32) {
+            .Ok(()) => {
+                let full = std.path.join(base_path, leaf)
+                return .Ok((move base_path, move leaf, move full))
+            }
+            .Err(e) => if e.code != std.os.EEXIST {
+                return .Err("cannot create Chrome temp profile dir: ${e.message()}")
+            },
+        }
+    }
+    .Err("cannot allocate unique Chrome temp profile dir")
+}
+
+/// Picks a `type == "page"` `targetId` from a CDP `Target.getTargets` `result` JSON object,
+/// preferring the target whose `url` contains `127.0.0.1:<prefer_port>`.
+priv fn cr_pick_cdp_target_id(result_json: str, prefer_port: u16) -> Option<str> {
+    let opts = std.json.ParseOptions { max_depth: 32u64 }
+    let .Ok(jd) = (try std.json.Doc.parse_with(result_json, opts)) else { return .None }
+    let root = jd.root()
+    if !root.is_object() { return .None }
+    let .Some(infos) = root.get("targetInfos") else { return .None }
+    if !infos.is_array() { return .None }
+    let needle = "127.0.0.1:$prefer_port"
+    let fallback = ""
+    let it = infos.elems()
+    while it.next(infos) is .Some(el) {
+        if !el.is_object() { continue }
+        if (jdoc_str(el, "type") ?? "") != "page" { continue }
+        let tid = jdoc_str(el, "targetId") ?? ""
+        if tid.is_empty() { continue }
+        let page_url = jdoc_str(el, "url") ?? ""
+        if prefer_port != 0u16 && page_url.contains(needle) {
+            return .Some(tid)
+        }
+        if fallback.is_empty() {
+            fallback = tid
+        }
+    }
+    if fallback.is_empty() { .None } else { .Some(move fallback) }
+}
+
+/// Pops one complete NUL-terminated CDP message from `buf`, leaving any trailing bytes intact.
+priv fn cr_pop_cdp_frame(mut buf: std.bytes.Bytes) -> Option<str> {
+    let v = buf.view_of()
+    let .Some(nul) = std.bytes.find_byte_opt(v, 0u8) else { return .None }
+    let msg = std.text.from_utf8_lossy(v[0u64..nul])
+    buf.consume(nul + 1u64)
+    if buf.is_empty() && nul > CR_CDP_SHRINK_BYTES {
+        buf = std.bytes.Bytes.new()
+    }
+    .Some(move msg)
+}
+
+/// Copies the current environment while forcing `ENV=` and `BASH_ENV=` so `/bin/sh` never
+/// sources a user startup file.
+priv fn cr_build_clean_env() -> Vec<str> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(pairs.len() + 2u64)
+    for i in 0u64..pairs.len() {
+        let (k, v) = pairs[i]
+        if k.is_empty() || k == "ENV" || k == "BASH_ENV" { continue }
+        if find_byte(k, '=', 0u64) < k.len() { continue }
+        if find_byte(k, 0u8, 0u64) < k.len() || find_byte(v, 0u8, 0u64) < v.len() { continue }
+        out.push("$k=$v")
+    }
+    out.push("ENV=")
+    out.push("BASH_ENV=")
+    out
+}
+
+priv fn cr_set_child(mut sc: CrSidecar, move ch: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace<Option<std.sys.IoChild>>(mut sc.child, .Some(move ch)) is .Some(old) {
+        std.sys.IoChild.abort(move old)
+    }
+}
+
+priv fn cr_set_srv_handle(mut sc: CrSidecar, move h: http.ServerHandle) {
+    if std.mem.replace<Option<http.ServerHandle>>(mut sc.srv_handle, .Some(move h)) is .Some(old) {
+        old.shutdown()
+        http.ServerHandle.release(move old)
+    }
+}
+
+priv fn cr_child_exited(mut sc: CrSidecar) -> bool needs { std.sys.Process } {
+    let .Some(ch) = std.mem.replace<Option<std.sys.IoChild>>(mut sc.child, .None) else {
+        return true
+    }
+    let exited = match try ch.try_wait() {
+        .Ok(.Some(_)) => true,
+        _ => false,
+    }
+    cr_set_child(mut sc, move ch)
+    exited
+}
+
+priv fn cr_close_chrome_child(move ch: std.sys.IoChild) needs { std.sys.Process } {
+    // Best-effort non-blocking Browser.close\0 (no sessionId) so a wedged child cannot hang exit.
+    let pkt = std.bytes.Bytes.with_capacity(64u64)
+    pkt.push_str("{\"id\":")
+    pkt.push_u64(CR_CLOSE_CDP_ID)
+    pkt.push_str(",\"method\":\"Browser.close\"}")
+    pkt.push_byte(0u8)
+    let _ = try ch.write_some(pkt.view_of())
+    ch.close_stdin()
+    let _ = try ch.wait_within(CR_CHILD_GRACE_NS)
+    std.sys.IoChild.abort(move ch)
+}
+
+priv fn cr_sidecar_stop_chrome(mut sc: CrSidecar)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+{
+    if std.mem.replace<Option<std.sys.IoChild>>(mut sc.child, .None) is .Some(ch) {
+        cr_close_chrome_child(move ch)
+    }
+    sc.cdp_buf = std.bytes.Bytes.new()
+    sc.cdp_session_id = ""
+    if !sc.profile_leaf.is_empty() {
+        let parent = sc.profile_parent.clone()
+        let leaf = sc.profile_leaf.clone()
+        sc.profile_parent = ""
+        sc.profile_leaf = ""
+        cr_remove_profile_dir(parent, leaf)
+    }
+    sc.started = false
+    sc.synced_key = ""
+}
+
+/// Consumes `sc`, sending `Browser.close\0`, terminating and reaping Chrome's process group,
+/// stopping the loopback server, and removing the temporary profile directory.
+priv fn cr_sidecar_shutdown(move sc: CrSidecar)
+    needs { std.sys.Process, std.sys.Fs, std.os.Libc }
+{
+    let CrSidecar {
+        srv_handle,
+        child,
+        profile_parent,
+        profile_leaf,
+        ..
+    } = move sc
+    if move child is .Some(ch) {
+        cr_close_chrome_child(move ch)
+    }
+    if move srv_handle is .Some(h) {
+        h.shutdown()
+        let _ = h.wait_timeout(CR_SRV_STOP_TIMEOUT_NS)
+        http.ServerHandle.release(move h)
+    }
+    cr_remove_profile_dir(profile_parent, profile_leaf)
+}
+
+/// Sends one NUL-delimited CDP command over `ch`'s stdin pipe and waits for the matching `id`
+/// reply on `ch`'s stdout pipe. Returns `.Ok(result_json)` or `.Err((pipe_fatal, message))`.
+priv fn cr_cdp_call_raw(
+    mut ch: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    mut next_id: u64,
+    method: str,
+    params_json: str,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<str, (bool, str)> needs { std.sys.Clock } {
+    let id = next_id
+    next_id += 1u64
+    let pkt = std.bytes.Bytes.with_capacity(method.len() + params_json.len() + session_id.len() + 64u64)
+    pkt.push_str("{\"id\":")
+    pkt.push_u64(id)
+    pkt.push_str(",\"method\":")
+    doc.push_json_str(mut pkt, method)
+    if !session_id.is_empty() {
+        pkt.push_str(",\"sessionId\":")
+        doc.push_json_str(mut pkt, session_id)
+    }
+    pkt.push_str(",\"params\":")
+    pkt.push_str(if params_json.is_empty() { "{}" } else { params_json })
+    pkt.push_byte('}')
+    pkt.push_byte(0u8)
+
+    if (try ch.write_all(pkt.view_of())) is .Err(e) {
+        return .Err((true, "CDP pipe write failed: $e"))
+    }
+
+    let deadline = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    loop {
+        while cr_pop_cdp_frame(mut buf) is .Some(txt) {
+            if txt.trim().is_empty() { continue }
+            let .Ok(jd) = (try std.json.Doc.parse_with(txt, opts)) else { continue }
+            let root = jd.root()
+            if !root.is_object() { continue }
+            if jdoc_u64(root, "id") != .Some(id) { continue }
+            if root.get("error") is .Some(en) && en.is_object() {
+                let em = jdoc_str(en, "message") ?? "CDP error"
+                return .Err((false, em))
+            }
+            if root.get("result") is .Some(rn) {
+                return .Ok(rn.encode())
+            }
+            return .Ok("{}")
+        }
+        if buf.len() >= CR_MAX_CDP_BUF_BYTES {
+            return .Err((true, "CDP pipe buffer exceeds 64 MiB"))
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return .Err((false, "CDP pipe timed out waiting for $method"))
+        }
+        let rem_ns = deadline - now
+        let slice_ns = if rem_ns < CR_CDP_READ_SLICE_NS { rem_ns } else { CR_CDP_READ_SLICE_NS }
+        match try ch.read_stdout_within(mut buf, slice_ns) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    return .Err((true, "CDP pipe closed (EOF)"))
+                }
+                if buf.len() > CR_MAX_CDP_BUF_BYTES {
+                    return .Err((true, "CDP pipe message exceeds 64 MiB"))
+                }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if (try ch.try_wait()) is .Ok(.Some(_)) {
+                        return .Err((true, "headless Chrome exited during CDP call"))
+                    }
+                } else if e.kind is .WouldBlock {
+                    ()
+                } else {
+                    return .Err((true, "CDP pipe read failed: $e"))
+                }
+            }
+        }
+    }
+}
+
+priv fn cr_cdp_call(
+    mut sc: CrSidecar,
+    method: str,
+    params_json: str,
+    session_id: str,
+    timeout_ms: u64,
+) -> Result<str, (bool, str)> needs { std.sys.Clock, std.sys.Process } {
+    let .Some(ch) = std.mem.replace<Option<std.sys.IoChild>>(mut sc.child, .None) else {
+        return .Err((true, "CDP pipe child not running"))
+    }
+    let res = cr_cdp_call_raw(mut ch, mut sc.cdp_buf, mut sc.cdp_next_id, method, params_json, session_id, timeout_ms)
+    cr_set_child(mut sc, move ch)
+    res
+}
+
+/// Evaluates `expr` in the attached page session via CDP `Runtime.evaluate`.
+/// Returns `.Ok(encoded_value_json)` or `.Err((pipe_fatal, message))`.
+priv fn cr_cdp_eval(mut sc: CrSidecar, expr: str, timeout_ms: u64) -> Result<str, (bool, str)>
+    needs { std.sys.Clock, std.sys.Process }
+{
+    let params = std.bytes.Bytes.with_capacity(expr.len() + 64u64)
+    params.push_str("{\"expression\":")
+    doc.push_json_str(mut params, expr)
+    params.push_str(",\"awaitPromise\":true,\"returnByValue\":true}")
+    let params_s = std.bytes.Bytes.into_str_lossy(move params)
+    let sid = sc.cdp_session_id.clone()
+    let res_json = cr_cdp_call(mut sc, "Runtime.evaluate", params_s, sid, timeout_ms)?
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(res_json, opts)) else {
+        return .Err((false, "invalid CDP Runtime.evaluate result"))
+    }
+    let rn = jd.root()
+    if rn.get("exceptionDetails") is .Some(ex) && ex.is_object() {
+        let et = jdoc_str(ex, "text") ?? "JS exception"
+        let desc = if ex.get("exception") is .Some(eo) && eo.is_object() {
+            jdoc_str(eo, "description") ?? ""
+        } else { "" }
+        let full = if desc.is_empty() { et } else { "$et: $desc" }
+        return .Err((false, full))
+    }
+    if rn.get("result") is .Some(ro) && ro.is_object() {
+        if ro.get("value") is .Some(vv) {
+            return .Ok(vv.encode())
+        }
+    }
+    .Ok("null")
+}
+
+priv fn cr_start_inner(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+{
+    if sc.dist_dir.is_empty() {
+        return .Err("dist/ directory (with app.html) not found; pass --dist or set BLEED_DIST")
+    }
+    let chrome = cr_find_chrome(sc.explicit_chrome)
+    if chrome.is_empty() {
+        return .Err("headless Chrome/Chromium binary not found; set BLEED_CHROME or use --renderer cpu")
+    }
+
+    if sc.srv_handle is .None {
+        if cmd_ch.send(.Start { dist_dir: sc.dist_dir.clone() }) is .Err(_) {
+            return .Err("sidecar server worker is closed")
+        }
+        match ready_ch.recv_timeout(CR_SRV_START_TIMEOUT_NS) {
+            .Ok(r) => match move r {
+                .Started { port, handle } => {
+                    sc.srv_port = port
+                    cr_set_srv_handle(mut sc, move handle)
+                }
+                .Failed { err } => return .Err(move err),
+            },
+            .Err(_) => return .Err("timed out starting loopback sidecar server"),
+        }
+    }
+
+    let .Ok(tok_rand) = (try std.sys.Random.bytes(32u64)) else {
+        return .Err("failed to generate sidecar token")
+    }
+    sc.doc_token = std.enc.hex_str(tok_rand.view_of())
+    let tok_init = sc.doc_token.clone()
+    std.sync.Shared.with_mutex(slot) { mut st =>
+        st.token = tok_init
+        st.bleed_bytes = []
+    }
+
+    let (prof_parent, prof_leaf, prof_path) = cr_create_profile_dir(sc.tmp_dir)?
+    sc.profile_parent = prof_parent
+    sc.profile_leaf = prof_leaf
+    sc.cdp_buf = std.bytes.Bytes.new()
+    sc.cdp_session_id = ""
+
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, CR_PIPE_SH)
+    std.sys.arg(mut cmd, "bleed-cdp")
+    std.sys.arg(mut cmd, chrome)
+    std.sys.arg(mut cmd, "--headless=new")
+    std.sys.arg(mut cmd, "--remote-debugging-pipe")
+    std.sys.arg(mut cmd, "--user-data-dir=$prof_path")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--disable-background-timer-throttling")
+    std.sys.arg(mut cmd, "--disable-backgrounding-occluded-windows")
+    std.sys.arg(mut cmd, "--disable-renderer-backgrounding")
+    std.sys.arg(mut cmd, "--disable-dev-shm-usage")
+    std.sys.arg(mut cmd, "--window-size=1280,800")
+    if std.os.linux() && !cr_file_exists("/dev/dri/renderD128") {
+        std.sys.arg(mut cmd, "--use-gl=angle")
+        std.sys.arg(mut cmd, "--use-angle=swiftshader")
+        std.sys.arg(mut cmd, "--enable-unsafe-swiftshader")
+    }
+    std.sys.arg(mut cmd, "http://127.0.0.1:${sc.srv_port}/app?qa=1&new=1")
+    cmd.env = .Some(cr_build_clean_env())
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child = match try std.sys.spawn_io(cmd, spawn_opts) {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("failed to launch Chrome '$chrome': $e"),
+    }
+    cr_set_child(mut sc, move child)
+
+    // Poll Target.getTargets over the CDP pipe (up to ~8 s) until a page target appears.
+    let target_deadline = http.read_deadline(std.sys.Clock.now(), CR_TARGET_WAIT_MS)
+    let target_id = ""
+    let target_err = "timed out waiting for Chrome page target"
+    loop {
+        if cr_child_exited(mut sc) {
+            return .Err("headless Chrome exited before exposing a page target")
+        }
+        match cr_cdp_call(mut sc, "Target.getTargets", "{}", "", 2_000u64) {
+            .Ok(rj) => {
+                if cr_pick_cdp_target_id(rj, sc.srv_port) is .Some(tid) {
+                    target_id = move tid
+                    break
+                }
+            }
+            .Err((fatal, msg)) => {
+                target_err = msg
+                if fatal { return .Err(move target_err) }
+            }
+        }
+        if std.sys.Clock.now() >= target_deadline {
+            return .Err(move target_err)
+        }
+        std.time.sleep(std.time.millis(75i64))
+    }
+
+    // Attach to the page target in flattened session mode.
+    let attach_p = std.bytes.Bytes.with_capacity(target_id.len() + 48u64)
+    attach_p.push_str("{\"targetId\":")
+    doc.push_json_str(mut attach_p, target_id)
+    attach_p.push_str(",\"flatten\":true}")
+    let attach_res = match cr_cdp_call(mut sc, "Target.attachToTarget", std.bytes.Bytes.into_str_lossy(move attach_p), "", CR_ATTACH_TIMEOUT_MS) {
+        .Ok(rj) => move rj,
+        .Err((_, msg)) => return .Err("CDP Target.attachToTarget failed: $msg"),
+    }
+    let .Ok(ajd) = (try std.json.Doc.parse_with(attach_res, std.json.ParseOptions { max_depth: 16u64 })) else {
+        return .Err("CDP Target.attachToTarget returned invalid JSON")
+    }
+    let sess_id = jdoc_str(ajd.root(), "sessionId") ?? ""
+    if sess_id.is_empty() {
+        return .Err("CDP Target.attachToTarget returned empty sessionId")
+    }
+    sc.cdp_session_id = move sess_id
+
+    // Wait for window.__bdDebug && window.__bdDebug.isReady (up to 15 s).
+    let ready_deadline = http.read_deadline(std.sys.Clock.now(), CR_READY_WAIT_MS)
+    let ready_expr = r#"(function(){var d=window.__bdDebug;if(d&&d.isReady){return {ready:true,backend:String(d.backend()||"")};}return {ready:false,backend:""};})()"#
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
+    let last_err = "timed out waiting for Bleed editor readiness"
+    loop {
+        match cr_cdp_eval(mut sc, ready_expr, 2_000u64) {
+            .Ok(val_json) => {
+                if (try std.json.Doc.parse_with(val_json, opts)) is .Ok(jd) {
+                    let r = jd.root()
+                    let is_ready = if r.get("ready") is .Some(rv) { rv.as_bool() ?? false } else { false }
+                    if is_ready {
+                        let be = (jdoc_str(r, "backend") ?? "").trim().clone()
+                        sc.backend = if be.is_empty() { "browser" } else { std.text.ascii_lower_str(be) }
+                        sc.started = true
+                        sc.synced_key = ""
+                        return .Ok(())
+                    }
+                }
+            }
+            .Err((fatal, msg)) => {
+                last_err = msg
+                if fatal { return .Err(move last_err) }
+            }
+        }
+        if cr_child_exited(mut sc) {
+            return .Err("headless Chrome exited while initializing editor")
+        }
+        if std.sys.Clock.now() >= ready_deadline {
+            return .Err(move last_err)
+        }
+        std.time.sleep(std.time.millis(100i64))
+    }
+}
+
+priv fn cr_ensure_started(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+{
+    if sc.mode is .Cpu {
+        return .Err("renderer is set to cpu")
+    }
+    if sc.started {
+        if !cr_child_exited(mut sc) && !sc.cdp_session_id.is_empty() {
+            return .Ok(())
+        }
+        cr_sidecar_stop_chrome(mut sc)
+    }
+    if sc.unavailable && (sc.mode is .Auto) {
+        return .Err(sc.unavail_reason.clone())
+    }
+    match cr_start_inner(mut sc, cmd_ch, ready_ch, slot) {
+        .Ok(()) => .Ok(()),
+        .Err(err) => {
+            cr_sidecar_stop_chrome(mut sc)
+            if sc.mode is .Auto {
+                sc.unavailable = true
+                sc.unavail_reason = err.clone()
+            }
+            .Err(move err)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Document sync & CDP render execution
+// ---------------------------------------------------------------------------
+
+priv fn cr_assets_sig(
+    assets: [codec.BleedAssetBlob],
+    store: photo.PhotoStore,
+    fonts_v: [codec.VirtualFile],
+    luts: [codec.VirtualFile],
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(128u64 + assets.len() * 80u64)
+    b.push_u64(store.surfaces.len())
+    b.push_byte(':')
+    b.push_u64(store.masks.len())
+    b.push_byte(':')
+    b.push_u64(store.next_id)
+    b.push_byte(':')
+    b.push_u64(store.next_undo_id)
+    b.push_byte(':')
+    b.push_u64(store.pending_undos.len())
+    b.push_byte(':')
+    b.push_u64(store.undo_groups.len())
+    b.push_byte('|')
+    for i in 0u64..assets.len() {
+        b.push_str(assets[i].hash)
+        b.push_byte('.')
+        b.push_str(assets[i].ext)
+        b.push_byte('=')
+        b.push_u64(assets[i].bytes.len())
+        b.push_byte(';')
+    }
+    b.push_byte('|')
+    for i in 0u64..fonts_v.len() {
+        b.push_str(fonts_v[i].path)
+        b.push_byte('=')
+        b.push_u64(fonts_v[i].bytes.len())
+        b.push_byte(';')
+    }
+    b.push_byte('|')
+    for i in 0u64..luts.len() {
+        b.push_str(luts[i].path)
+        b.push_byte('=')
+        b.push_u64(luts[i].bytes.len())
+        b.push_byte(';')
+    }
+    let hex = crdt.sha256_hex(b.view_of())
+    hex[0u64..16u64].clone()
+}
+
+priv fn cr_build_sync_js(token: str, seq: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};const prev=await dbg.rpc("doc.info",{});const prevId=(prev&&prev.ok&&prev.result&&prev.result.id)?String(prev.result.id):"";const url="/__sidecar/"+"#)
+    doc.push_json_str(mut out, token)
+    out.push_str(r#"+".bleed?r="+"#)
+    out.push_u64(seq)
+    out.push_str(r#";const r=await fetch(url,{cache:"no-store"});if(!r.ok)return {ok:false,err:"sidecar fetch HTTP "+r.status};const buf=await r.arrayBuffer();const f=new File([buf],"doc.bleed",{type:"application/vnd.bleed.document+zip"});const dt=new DataTransfer();dt.items.add(f);window.dispatchEvent(new DragEvent("drop",{dataTransfer:dt,bubbles:true,cancelable:true}));const t0=Date.now();let newId="";while(Date.now()-t0<15000){await new Promise(function(res){setTimeout(res,25);});const cur=await dbg.rpc("doc.info",{});const cid=(cur&&cur.ok&&cur.result&&cur.result.id)?String(cur.result.id):"";if(cid&&cid!==prevId){newId=cid;break;}}if(!newId)return {ok:false,err:"timed out waiting for .bleed import"};try{const used=await dbg.rpc("fonts.used",{});const fams=(used&&used.ok&&used.result&&Array.isArray(used.result.fonts))?used.result.fonts:[];for(let i=0;i<fams.length;i++){const fam=fams[i];if(typeof fam==="string"&&fam.trim()){try{await dbg.rpc("fonts.load",{family:fam});}catch(_){}}}}catch(_){}if(document.fonts&&document.fonts.ready){await Promise.race([(async function(){await new Promise(function(res){setTimeout(res,60);});await document.fonts.ready;const ft0=Date.now();while(document.fonts.status==="loading"&&Date.now()-ft0<3000){await new Promise(function(res){setTimeout(res,50);});}})(),new Promise(function(res){setTimeout(res,3000);})]);}dbg.renderNow(true);await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});return {ok:true,id:newId};})()"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cr_sync_doc(
+    mut sc: CrSidecar,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    doc_gen: u64,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    now_ms: u64,
+) -> Result<(), str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc }
+{
+    let sig = cr_assets_sig(assets.view_of(), store, fonts_v.view_of(), luts.view_of())
+    let key = "$doc_gen:${d.rev}:$sig"
+    if sc.synced_key == key {
+        return .Ok(())
+    }
+    let exp_opts = codec.BleedExportOpts {
+        assets: assets.clone(),
+        fonts: fonts_v.clone(),
+        luts: luts.clone(),
+        history: [],
+        thumbnail_png: [],
+        rules_json: rules_json.clone(),
+        now_ms,
+        include_unused_surfaces: false,
+    }
+    let bleed_bytes = codec.export_bleed(d, store, exp_opts)?
+    let .Ok(tok_rand) = (try std.sys.Random.bytes(32u64)) else {
+        return .Err("failed to rotate sidecar token")
+    }
+    let tok = std.enc.hex_str(tok_rand.view_of())
+    sc.doc_token = tok.clone()
+    sc.sync_seq += 1u64
+    let seq = sc.sync_seq
+    let tok_put = tok.clone()
+    std.sync.Shared.with_mutex(slot) { mut st =>
+        st.token = tok_put
+        st.bleed_bytes = move bleed_bytes
+    }
+    let js = cr_build_sync_js(tok, seq)
+    let eval_res = cr_cdp_eval(mut sc, js, CR_SYNC_TIMEOUT_MS)
+    // Release staged archive bytes promptly once Chrome has fetched (or failed to fetch) them.
+    std.sync.Shared.with_mutex(slot) { mut st =>
+        st.bleed_bytes = []
+    }
+    let val_json = match eval_res {
+        .Ok(v) => move v,
+        .Err((fatal, msg)) => {
+            if fatal { cr_sidecar_stop_chrome(mut sc) }
+            return .Err("sidecar sync failed: $msg")
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
+    let .Ok(jd) = (try std.json.Doc.parse_with(val_json, opts)) else {
+        return .Err("sidecar sync returned invalid JSON")
+    }
+    let root = jd.root()
+    let ok = if root.get("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+    if !ok {
+        let em = jdoc_str(root, "err") ?? "unknown sync error"
+        return .Err("sidecar sync failed: $em")
+    }
+    sc.synced_key = move key
+    .Ok(())
+}
+
+priv fn cr_build_render_rpc(rreq: agent.RenderReq, orig_args_json: str, max_edge: u32) -> (str, str) {
+    let orig = orig_args_json.trim()
+    if rreq.kind == "specimen" {
+        return ("fonts.specimen", if orig.is_empty() { "{}" } else { orig.clone() })
+    }
+    if rreq.kind == "diff" && !orig.is_empty() {
+        return ("render.diff", orig.clone())
+    }
+    let scale = if std.f64.is_finite(rreq.scale) && rreq.scale > 0.0 { rreq.scale } else { 1.0 }
+    let fmt = if rreq.format.is_empty() { "image/png" } else { rreq.format.clone() }
+    let qual = if rreq.quality == 0u8 { 92u8 } else { rreq.quality }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('{')
+    if rreq.kind == "rect" && rreq.rect is .Some(rc) {
+        out.push_str("\"x\":"); doc.push_json_f64(mut out, rc.x)
+        out.push_str(",\"y\":"); doc.push_json_f64(mut out, rc.y)
+        out.push_str(",\"w\":"); doc.push_json_f64(mut out, rc.w)
+        out.push_str(",\"h\":"); doc.push_json_f64(mut out, rc.h)
+        if rreq.page_id.is_some() {
+            out.push_str(",\"page_id\":"); doc.push_json_str(mut out, rreq.page_id.to_key())
+        }
+        out.push_str(",\"scale\":"); doc.push_json_f64(mut out, scale)
+        out.push_str(",\"som\":"); out.push_str(if rreq.som { "true" } else { "false" })
+        out.push_str(",\"format\":"); doc.push_json_str(mut out, fmt)
+        out.push_str(",\"quality\":"); out.push_u64(qual.to_u64())
+        if !rreq.bg_hex.is_empty() {
+            out.push_str(",\"bg\":"); doc.push_json_str(mut out, rreq.bg_hex)
+        }
+        if max_edge > 0u32 {
+            out.push_str(",\"max_edge\":"); out.push_u64(max_edge.to_u64())
+        }
+        out.push_byte('}')
+        return ("render.rect", std.bytes.Bytes.into_str_lossy(move out))
+    }
+    if rreq.kind == "viewport" {
+        out.push_str("\"scale\":"); doc.push_json_f64(mut out, scale)
+        out.push_str(",\"with_overlays\":"); out.push_str(if rreq.with_overlays { "true" } else { "false" })
+        out.push_str(",\"som\":"); out.push_str(if rreq.som { "true" } else { "false" })
+        out.push_str(",\"format\":"); doc.push_json_str(mut out, fmt)
+        out.push_str(",\"quality\":"); out.push_u64(qual.to_u64())
+        if rreq.w > 0u32 { out.push_str(",\"w\":"); out.push_u64(rreq.w.to_u64()) }
+        if rreq.h > 0u32 { out.push_str(",\"h\":"); out.push_u64(rreq.h.to_u64()) }
+        out.push_byte('}')
+        return ("render.viewport", std.bytes.Bytes.into_str_lossy(move out))
+    }
+    if rreq.kind == "modes" {
+        out.push_str("\"scale\":"); doc.push_json_f64(mut out, scale)
+        out.push_str(",\"format\":"); doc.push_json_str(mut out, fmt)
+        out.push_str(",\"quality\":"); out.push_u64(qual.to_u64())
+        if rreq.node_id.is_some() {
+            out.push_str(",\"node_id\":"); doc.push_json_str(mut out, rreq.node_id.to_key())
+        }
+        if rreq.collection_id.is_some() {
+            out.push_str(",\"collection_id\":"); doc.push_json_str(mut out, rreq.collection_id.to_key())
+        }
+        if !rreq.modes.is_empty() {
+            out.push_str(",\"modes\":[")
+            for i in 0u64..rreq.modes.len() {
+                if i > 0u64 { out.push_byte(',') }
+                doc.push_json_str(mut out, rreq.modes[i])
+            }
+            out.push_byte(']')
+        }
+        out.push_byte('}')
+        return ("render.modes", std.bytes.Bytes.into_str_lossy(move out))
+    }
+    out.push_str("\"scale\":"); doc.push_json_f64(mut out, scale)
+    out.push_str(",\"som\":"); out.push_str(if rreq.som { "true" } else { "false" })
+    out.push_str(",\"format\":"); doc.push_json_str(mut out, fmt)
+    out.push_str(",\"quality\":"); out.push_u64(qual.to_u64())
+    if rreq.node_id.is_some() {
+        out.push_str(",\"node_id\":"); doc.push_json_str(mut out, rreq.node_id.to_key())
+    }
+    if rreq.page_id.is_some() {
+        out.push_str(",\"page_id\":"); doc.push_json_str(mut out, rreq.page_id.to_key())
+    }
+    if !rreq.bg_hex.is_empty() {
+        out.push_str(",\"bg\":"); doc.push_json_str(mut out, rreq.bg_hex)
+    }
+    if max_edge > 0u32 {
+        out.push_str(",\"max_edge\":"); out.push_u64(max_edge.to_u64())
+    }
+    out.push_byte('}')
+    ("render.png", std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn cr_build_render_js(cmd: str, params_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(params_json.len() + 1024u64)
+    out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};if(document.fonts&&document.fonts.status==="loading"){await Promise.race([document.fonts.ready,new Promise(function(res){setTimeout(res,3000);})]);}const res=await dbg.rpc("#)
+    doc.push_json_str(mut out, cmd)
+    out.push_byte(',')
+    out.push_str(params_json)
+    out.push_str(r#");if(!res||!res.ok){const em=(res&&res.error&&res.error.message)?String(res.error.message):"render rpc failed";return {ok:false,err:em};}const rr=res.result||{};const b64=String(rr.png_base64||rr.data_base64||"");if(!b64)return {ok:false,err:"browser render returned no image bytes"};const be=String(dbg.backend()||"browser").toLowerCase();const meta={};const ks=Object.keys(rr);for(let i=0;i<ks.length;i++){const k=ks[i];if(k!=="png_base64"&&k!=="data_base64"&&k!=="__bd_render")meta[k]=rr[k];}meta.renderer=be;return {ok:true,b64:b64,w:Number(rr.width||0),h:Number(rr.height||0),mime:String(rr.mime||rr.format||"image/png"),backend:be,meta:JSON.stringify(meta)};})()"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cr_render_req(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    doc_gen: u64,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    rreq: agent.RenderReq,
+    orig_args_json: str,
+    max_edge: u32,
+    need_bytes: bool,
+) -> Result<CrRenderResult, str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+{
+    cr_ensure_started(mut sc, cmd_ch, ready_ch, slot)?
+    if rreq.kind != "specimen" {
+        cr_sync_doc(mut sc, slot, doc_gen, d, store, assets, fonts_v, luts, rules_json, wall_now_ms())?
+    }
+    let (rpc_cmd, params_json) = cr_build_render_rpc(rreq, orig_args_json, max_edge)
+    let js = cr_build_render_js(rpc_cmd, params_json)
+    let val_json = match cr_cdp_eval(mut sc, js, CR_RENDER_TIMEOUT_MS) {
+        .Ok(v) => move v,
+        .Err((fatal, msg)) => {
+            if fatal { cr_sidecar_stop_chrome(mut sc) }
+            return .Err("browser render failed: $msg")
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(val_json, opts)) else {
+        return .Err("browser render returned invalid JSON")
+    }
+    let root = jd.root()
+    let ok = if root.get("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+    if !ok {
+        let em = jdoc_str(root, "err") ?? "browser render failed"
+        return .Err(em)
+    }
+    let raw_b64 = jdoc_str(root, "b64") ?? ""
+    let b64 = strip_data_url_prefix(raw_b64)
+    if b64.is_empty() {
+        return .Err("browser render returned empty base64")
+    }
+    let bytes: Vec<u8> = if need_bytes {
+        let b64_bytes: [u8] = b64
+        match try std.enc.base64_decode_vec(b64_bytes, .Standard) {
+            .Ok(bs) => move bs,
+            .Err(_) => return .Err("browser render returned invalid base64"),
+        }
+    } else {
+        []
+    }
+    let w = (jdoc_u64(root, "w") ?? 0u64).to_u32()
+    let h = (jdoc_u64(root, "h") ?? 0u64).to_u32()
+    let mime_raw = jdoc_str(root, "mime") ?? "image/png"
+    let mime = if mime_raw.is_empty() { "image/png" } else { mime_raw }
+    let be_raw = jdoc_str(root, "backend") ?? sc.backend.clone()
+    let backend = if be_raw.is_empty() { "browser" } else { be_raw }
+    sc.backend = backend.clone()
+    let meta_json = jdoc_str(root, "meta") ?? ""
+    .Ok(CrRenderResult {
+        w,
+        h,
+        mime: move mime,
+        b64: move b64,
+        bytes: move bytes,
+        backend: move backend,
+        meta_json: move meta_json,
+    })
+}
+
+/// One-shot sidecar render for `bleed --file/--dir render`. Spawns, renders, and fully cleans up.
+priv fn cr_render_once(
+    mode: CrRendererMode,
+    explicit_chrome: str,
+    dist_dir: str,
+    tmp_dir: str,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    rreq: agent.RenderReq,
+    max_edge: u32,
+) -> Result<CrRenderResult, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.tasks.Tasks }
+{
+    if mode is .Cpu { return .Err("renderer is set to cpu") }
+    let cmd_ch = std.sync.Channel.new<CrSrvCmd>(4u64)
+    let ready_ch = std.sync.Channel.new<CrSrvReady>(4u64)
+    let slot = std.sync.Shared.new_mutex<CrDocSlot>(CrDocSlot {})
+    let res = scope {
+        let t_srv = fork {
+            cr_server_worker(cmd_ch, ready_ch, slot)
+        }
+        let sc = cr_sidecar_new(mode, explicit_chrome, dist_dir, tmp_dir)
+        let out = cr_render_req(
+            mut sc, cmd_ch, ready_ch, slot,
+            1u64, d, store, assets, fonts_v, luts, rules_json,
+            rreq, "", max_edge, true,
+        )
+        cr_sidecar_shutdown(move sc)
+        cmd_ch.close()
+        std.tasks.Task.join_ok<()>(move t_srv)
+        out
+    }
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.close_drain(move ready_ch) { move item => cr_drop_srv_ready(move item) }
+    std.sync.Shared.release_mutex(move slot)
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (no `.Process` capability required)
+// ---------------------------------------------------------------------------
+
+test "cli_render parses renderer modes, CDP pipe framing, target list, Host guard, and tokens" {
+    assert cr_parse_renderer("") == .Some(.Auto)
+    assert cr_parse_renderer("AUTO") == .Some(.Auto)
+    assert cr_parse_renderer("browser") == .Some(.Browser)
+    assert cr_parse_renderer("cpu") == .Some(.Cpu)
+    assert cr_parse_renderer("vulkan") is .None
+
+    // Verify raw-string wrapper keeps literal "$@" (0x24, 0x40).
+    assert CR_PIPE_SH.byte(6u64) == 0x24u8 && CR_PIPE_SH.byte(7u64) == 0x40u8
+
+    // NUL-delimited CDP pipe framing: partial, multi-frame, and leftover handling.
+    let pbuf = std.bytes.Bytes.new()
+    pbuf.push_str("{\"id\":1")
+    assert cr_pop_cdp_frame(mut pbuf) is .None
+    pbuf.push_str("}")
+    pbuf.push_byte(0u8)
+    pbuf.push_str("{\"id\":2}")
+    pbuf.push_byte(0u8)
+    pbuf.push_str("{\"id\":3")
+    assert cr_pop_cdp_frame(mut pbuf) == .Some("{\"id\":1}")
+    assert cr_pop_cdp_frame(mut pbuf) == .Some("{\"id\":2}")
+    assert cr_pop_cdp_frame(mut pbuf) is .None
+    pbuf.push_str("}")
+    pbuf.push_byte(0u8)
+    assert cr_pop_cdp_frame(mut pbuf) == .Some("{\"id\":3}")
+    assert pbuf.is_empty()
+
+    // DNS-rebinding Host header guard.
+    assert cr_is_allowed_sidecar_host("127.0.0.1:41234", 41234u16)
+    assert cr_is_allowed_sidecar_host("", 41234u16)
+    assert !cr_is_allowed_sidecar_host("127.0.0.1:9999", 41234u16)
+    assert !cr_is_allowed_sidecar_host("evil.example:41234", 41234u16)
+    assert !cr_is_allowed_sidecar_host("localhost:41234", 41234u16)
+
+    let targets_json = r#"{"targetInfos":[{"type":"service_worker","targetId":"sw1"},{"type":"page","url":"about:blank","targetId":"p_blank"},{"type":"page","url":"http://127.0.0.1:41234/app?qa=1&new=1","targetId":"p_app"}]}"#
+    assert cr_pick_cdp_target_id(targets_json, 41234u16) == .Some("p_app")
+    assert cr_pick_cdp_target_id(targets_json, 9999u16) == .Some("p_blank")
+    assert cr_pick_cdp_target_id(r#"{"targetInfos":[]}"#, 41234u16) is .None
+
+    let tok = "0123456789abcdef0123456789abcdef"
+    assert cr_sidecar_token_matches("$tok.bleed", tok)
+    assert !cr_sidecar_token_matches("$tok.png", tok)
+    assert !cr_sidecar_token_matches("00000000000000000000000000000000.bleed", tok)
+    assert !cr_sidecar_token_matches(".bleed", "")
+
+    assert cr_is_safe_profile_leaf("bleed-cdp-deadbeef01020304")
+    assert !cr_is_safe_profile_leaf("bleed-cdp-")
+    assert !cr_is_safe_profile_leaf("other-dir")
+    assert !cr_is_safe_profile_leaf("bleed-cdp-../etc")
+
+    let rr = agent.RenderReq {
+        node_id: geom.NodeId { peer: 1u64, seq: 2u64 },
+        page_id: geom.NodeId { peer: 1u64, seq: 1u64 },
+        scale: 2.0,
+        som: true,
+        format: "image/png",
+        quality: 92u8,
+        w: 200u32,
+        h: 100u32,
+    }
+    let (cmd, pj) = cr_build_render_rpc(rr, "", 4096u32)
+    assert cmd == "render.png"
+    assert pj.contains("\"som\":true") && pj.contains("\"max_edge\":4096")
+    assert (try std.json.Doc.parse(pj)) is .Ok(_)
+
+    let sp = agent.RenderReq {
+        node_id: geom.NodeId.none(),
+        page_id: geom.NodeId.none(),
+        scale: 1.0,
+        som: false,
+        format: "image/png",
+        quality: 92u8,
+        w: 960u32,
+        h: 200u32,
+        kind: "specimen",
+    }
+    let (scmd, spj) = cr_build_render_rpc(sp, r#"{"families":["Kalnia"]}"#, 0u32)
+    assert scmd == "fonts.specimen"
+    assert spj == r#"{"families":["Kalnia"]}"#
+}
+
+test "cli_render cr_find_dist locates explicit and app-bundle Resources/dist" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let rand = std.sys.Random.bytes(8u64)?
+        let name = "bleed-cr-test-${std.enc.hex_str(rand.view_of())}"
+        base.mkdir_at_bytes(name, 448u32)?
+        defer base.remove_tree_at_bytes(name)?
+        let root_path = std.path.join(cli_expand_os_prefix(tmp), name)
+        let helpers = "$root_path/Contents/Helpers"
+        let dist = "$root_path/Contents/Resources/dist"
+        let .Ok(hfd) = cli_open_dir_nofollow(helpers, true) else { assert false; return }
+        let _ = cli_write_atomic_at(hfd, "bleed", "bin")
+        std.os.DirFd.close_quiet(move hfd)
+        let .Ok(dfd) = cli_open_dir_nofollow(dist, true) else { assert false; return }
+        let _ = cli_write_atomic_at(dfd, "app.html", "<!doctype html>")
+        std.os.DirFd.close_quiet(move dfd)
+
+        assert cr_find_dist(dist, "", "") == std.path.normalize(dist)
+        assert cr_find_dist("", "$helpers/bleed", "") == std.path.normalize(dist)
+    }
+}

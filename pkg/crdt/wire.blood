@@ -1,0 +1,783 @@
+/// `BDSY` v1 binary wire framing, canonical LEB128 codec, and Safari-WebRTC-safe 48 KiB
+/// asset chunking & out-of-order reassembly.
+namespace crdt
+
+/// Little-endian `b"BDSY"`.
+pub const MAGIC: u32 = 0x59534442u32
+pub const VERSION: u16 = 1u16
+/// Fixed frame header: `magic: u32 LE | version: u16 LE | msg_type: u8 | flags: u8 | payload_len: u32 LE`.
+pub const HEADER_LEN: u64 = 12u64
+/// Hard maximum encoded `BDSY` frame size (16 MiB).
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+pub const MAX_PAYLOAD_BYTES: u64 = 16_777_204u64
+/// Safari `RTCDataChannel`-safe asset chunk payload cap (48 KiB).
+pub const MAX_ASSET_CHUNK: u64 = 49_152u64
+/// Default maximum single reassembled asset size (64 MiB).
+pub const MAX_ASSET_BYTES: u64 = 67_108_864u64
+/// Default maximum total in-flight bytes buffered across all pending assets (128 MiB).
+pub const MAX_REASSEMBLY_TOTAL_BYTES: u64 = 134_217_728u64
+pub const MAX_PENDING_ASSETS: u64 = 64u64
+pub const MAX_SV_ENTRIES: u64 = 65_536u64
+pub const MAX_OPS_PER_MSG: u64 = 131_072u64
+pub const MAX_HASHES_PER_MSG: u64 = 16_384u64
+pub const MAX_SELECTION_IDS: u64 = 4_096u64
+pub const MAX_SHORT_STR: u64 = 1_024u64
+priv const MAX_ASSET_RANGES: u64 = 4_096u64
+
+// Wire message type tags.
+pub const MSG_HELLO: u8 = 1u8
+pub const MSG_STATE_VEC: u8 = 2u8
+pub const MSG_OPS: u8 = 3u8
+pub const MSG_SNAPSHOT_REQ: u8 = 4u8
+pub const MSG_SNAPSHOT: u8 = 5u8
+pub const MSG_PRESENCE: u8 = 6u8
+pub const MSG_ASSET_HAVE: u8 = 7u8
+pub const MSG_ASSET_WANT: u8 = 8u8
+pub const MSG_ASSET_CHUNK: u8 = 9u8
+pub const MSG_PING: u8 = 10u8
+pub const MSG_PONG: u8 = 11u8
+
+/// All `BDSY` v1 protocol messages.
+@derive(Eq, Show)
+pub enum WireMsg {
+    Hello { peer: u64, doc_id: str, name: str, color: u32, is_agent: bool, sv: StateVec }
+    StateVecMsg { sv: StateVec, digest: u64 }
+    Ops { ops: Vec<Op> }
+    SnapshotReq { doc_id: str }
+    Snapshot { doc_id: str, sv: StateVec, data: Vec<u8> }
+    Presence { p: Presence }
+    AssetHave { hashes: Vec<str> }
+    AssetWant { hash: str }
+    AssetChunk { hash: str, total_len: u32, offset: u32, data: Vec<u8> }
+    Ping { ts: u64 }
+    Pong { ts: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Shared primitive wire helpers (visible to sibling files in `namespace crdt`)
+// ---------------------------------------------------------------------------
+
+priv fn push_uvar(mut out: Vec<u8>, v: u64) {
+    let x = v
+    while x >= 0x80u64 {
+        out.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Reads a canonical unsigned LEB128 `u64` (1..=10 bytes; rejects overflow and non-minimal zeros).
+priv fn read_uvar(mut r: std.bytes.Reader) -> Result<u64, str> {
+    let acc: u64 = 0u64
+    let shift: u64 = 0u64
+    while shift <= 63u64 {
+        let .Some(b) = r.u8() else { return .Err("truncated varint") }
+        if shift == 63u64 && b > 1u8 {
+            return .Err("varint overflow")
+        }
+        let low = (b & 0x7fu8).to_u64()
+        acc = acc | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            if shift > 0u64 && b == 0u8 {
+                return .Err("non-canonical varint")
+            }
+            return .Ok(acc)
+        }
+        shift += 7u64
+    }
+    .Err("varint overflow")
+}
+
+priv fn push_wire_bytes(mut out: Vec<u8>, bs: [u8]) {
+    push_uvar(mut out, bs.len())
+    out.push_bytes(bs)
+}
+
+priv fn read_wire_bytes(mut r: std.bytes.Reader, max_len: u64) -> Result<Vec<u8>, str> {
+    let n = read_uvar(mut r)?
+    if n > max_len { return .Err("byte slice exceeds limit") }
+    let .Some(slice) = r.take(n) else { return .Err("truncated byte slice") }
+    let out = Vec.with_capacity_u8(n)
+    out.push_bytes(slice)
+    .Ok(move out)
+}
+
+priv fn push_wire_str(mut out: Vec<u8>, s: str) {
+    push_uvar(mut out, s.len())
+    out.push_str(s)
+}
+
+priv fn read_wire_str(mut r: std.bytes.Reader, max_len: u64) -> Result<str, str> {
+    let n = read_uvar(mut r)?
+    if n > max_len { return .Err("string exceeds limit") }
+    let .Some(slice) = r.take(n) else { return .Err("truncated string") }
+    let s = std.text.from_utf8_slice(slice) catch { std.Malformed { .. } => return .Err("invalid utf-8 string") }
+    .Ok(move s)
+}
+
+priv fn read_wire_bool(mut r: std.bytes.Reader) -> Result<bool, str> {
+    let .Some(b) = r.u8() else { return .Err("truncated bool") }
+    if b == 0u8 { .Ok(false) } else if b == 1u8 { .Ok(true) } else { .Err("invalid bool byte") }
+}
+
+priv fn push_wire_nid(mut out: Vec<u8>, id: geom.NodeId) {
+    out.push_u64_le(id.peer)
+    push_uvar(mut out, id.seq)
+}
+
+priv fn read_wire_nid(mut r: std.bytes.Reader) -> Result<geom.NodeId, str> {
+    let .Some(peer) = r.u64_le() else { return .Err("truncated node id peer") }
+    let seq = read_uvar(mut r)?
+    .Ok(geom.NodeId { peer, seq })
+}
+
+priv fn read_wire_f64(mut r: std.bytes.Reader) -> Result<f64, str> {
+    let .Some(bits) = r.u64_le() else { return .Err("truncated f64") }
+    let v = std.f64.from_bits(bits)
+    if !std.f64.is_finite(v) { return .Err("non-finite f64 in wire frame") }
+    .Ok(v)
+}
+
+priv fn msg_tag(m: WireMsg) -> u8 {
+    match m {
+        .Hello { .. } => MSG_HELLO,
+        .StateVecMsg { .. } => MSG_STATE_VEC,
+        .Ops { .. } => MSG_OPS,
+        .SnapshotReq { .. } => MSG_SNAPSHOT_REQ,
+        .Snapshot { .. } => MSG_SNAPSHOT,
+        .Presence { .. } => MSG_PRESENCE,
+        .AssetHave { .. } => MSG_ASSET_HAVE,
+        .AssetWant { .. } => MSG_ASSET_WANT,
+        .AssetChunk { .. } => MSG_ASSET_CHUNK,
+        .Ping { .. } => MSG_PING,
+        .Pong { .. } => MSG_PONG,
+    }
+}
+
+priv fn encode_presence_into(p: Presence, mut out: Vec<u8>) {
+    out.push_u64_le(p.peer)
+    push_wire_str(mut out, p.name)
+    out.push_u32_le(p.color_abgr)
+    let flags: u8 = (if p.is_agent { 1u8 } else { 0u8 }) | (if p.cursor_visible { 2u8 } else { 0u8 })
+    out.push_byte(flags)
+    push_wire_str(mut out, p.status)
+    push_wire_nid(mut out, p.page_id)
+    out.push_u64_le(std.f64.to_bits(p.cursor_x))
+    out.push_u64_le(std.f64.to_bits(p.cursor_y))
+    let sel_n = if p.selection.len() > MAX_SELECTION_IDS { MAX_SELECTION_IDS } else { p.selection.len() }
+    push_uvar(mut out, sel_n)
+    for i in 0u64..sel_n {
+        push_wire_nid(mut out, p.selection[i])
+    }
+    push_wire_str(mut out, p.tool)
+    out.push_u64_le(std.f64.to_bits(p.cam_x))
+    out.push_u64_le(std.f64.to_bits(p.cam_y))
+    out.push_u64_le(std.f64.to_bits(p.zoom))
+    push_uvar(mut out, p.updated_ms)
+}
+
+priv fn decode_presence(mut r: std.bytes.Reader) -> Result<Presence, str> {
+    let .Some(peer) = r.u64_le() else { return .Err("truncated presence peer") }
+    let name = read_wire_str(mut r, MAX_SHORT_STR)?
+    let .Some(color_abgr) = r.u32_le() else { return .Err("truncated presence color") }
+    let .Some(flags) = r.u8() else { return .Err("truncated presence flags") }
+    if (flags & 0xfcu8) != 0u8 { return .Err("invalid presence flags") }
+    let is_agent = (flags & 1u8) != 0u8
+    let cursor_visible = (flags & 2u8) != 0u8
+    let status = read_wire_str(mut r, MAX_SHORT_STR)?
+    let page_id = read_wire_nid(mut r)?
+    let cursor_x = read_wire_f64(mut r)?
+    let cursor_y = read_wire_f64(mut r)?
+    let sel_n = read_uvar(mut r)?
+    if sel_n > MAX_SELECTION_IDS { return .Err("presence selection exceeds limit") }
+    if sel_n > r.remaining() / 9u64 { return .Err("truncated presence selection") }
+    let selection: Vec<geom.NodeId> = Vec.with_capacity(sel_n)
+    for _ in 0u64..sel_n {
+        selection.push(read_wire_nid(mut r)?)
+    }
+    let tool = read_wire_str(mut r, MAX_SHORT_STR)?
+    let cam_x = read_wire_f64(mut r)?
+    let cam_y = read_wire_f64(mut r)?
+    let zoom = read_wire_f64(mut r)?
+    let updated_ms = read_uvar(mut r)?
+    .Ok(Presence {
+        peer,
+        name: move name,
+        color_abgr,
+        is_agent,
+        status: move status,
+        page_id,
+        cursor_x,
+        cursor_y,
+        cursor_visible,
+        selection: move selection,
+        tool: move tool,
+        cam_x,
+        cam_y,
+        zoom,
+        updated_ms,
+    })
+}
+
+/// Encodes a `WireMsg` into a `BDSY` v1 frame.
+/// Use `try_encode_msg` when you want oversized frames (`> 16 MiB`) or invalid chunks rejected up front.
+pub fn encode_msg(m: WireMsg) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(64u64)
+    out.push_u32_le(MAGIC)
+    out.push_u16_le(VERSION)
+    out.push_byte(msg_tag(m))
+    out.push_byte(0u8)
+    out.push_u32_le(0u32) // patched below
+    match m {
+        .Hello { peer, doc_id, name, color, is_agent, sv } => {
+            out.push_u64_le(peer)
+            push_wire_str(mut out, doc_id)
+            push_wire_str(mut out, name)
+            out.push_u32_le(color)
+            out.push_byte(if is_agent { 1u8 } else { 0u8 })
+            sv.encode_into(mut out)
+        },
+        .StateVecMsg { sv, digest } => {
+            sv.encode_into(mut out)
+            out.push_u64_le(digest)
+        },
+        .Ops { ops } => {
+            push_uvar(mut out, ops.len())
+            for i in 0u64..ops.len() {
+                ops[i].encode_into(mut out)
+            }
+        },
+        .SnapshotReq { doc_id } => {
+            push_wire_str(mut out, doc_id)
+        },
+        .Snapshot { doc_id, sv, data } => {
+            push_wire_str(mut out, doc_id)
+            sv.encode_into(mut out)
+            push_wire_bytes(mut out, data.view_of())
+        },
+        .Presence { p } => {
+            encode_presence_into(p, mut out)
+        },
+        .AssetHave { hashes } => {
+            push_uvar(mut out, hashes.len())
+            for i in 0u64..hashes.len() {
+                push_wire_str(mut out, hashes[i])
+            }
+        },
+        .AssetWant { hash } => {
+            push_wire_str(mut out, hash)
+        },
+        .AssetChunk { hash, total_len, offset, data } => {
+            push_wire_str(mut out, hash)
+            out.push_u32_le(total_len)
+            out.push_u32_le(offset)
+            push_wire_bytes(mut out, data.view_of())
+        },
+        .Ping { ts } => {
+            out.push_u64_le(ts)
+        },
+        .Pong { ts } => {
+            out.push_u64_le(ts)
+        },
+    }
+    let payload_len = out.len() - HEADER_LEN
+    let plen_u32 = if payload_len > std.u32.MAX.to_u64() { std.u32.MAX } else { payload_len.to_u32() }
+    out.put_u32_le(8u64, plen_u32)
+    out
+}
+
+/// Checked variant of `encode_msg` enforcing `MAX_FRAME_BYTES` and `MAX_ASSET_CHUNK`.
+pub fn try_encode_msg(m: WireMsg) -> Result<Vec<u8>, str> {
+    if m is .AssetChunk { hash, total_len, offset, data } {
+        if hash.is_empty() { return .Err("empty asset hash") }
+        if data.len() > MAX_ASSET_CHUNK { return .Err("asset chunk exceeds 48 KiB") }
+        if total_len.to_u64() > MAX_ASSET_BYTES { return .Err("asset total_len exceeds limit") }
+        if offset > total_len || data.len() > (total_len - offset).to_u64() {
+            return .Err("asset chunk out of bounds")
+        }
+    }
+    let frame = encode_msg(m)
+    if frame.len() > MAX_FRAME_BYTES {
+        return .Err("encoded frame exceeds 16 MiB limit")
+    }
+    .Ok(move frame)
+}
+
+/// Strictly decodes one `BDSY` v1 frame. Never traps on corrupt, truncated, or oversized input.
+pub fn decode_msg(bytes: [u8]) -> Result<WireMsg, str> {
+    if bytes.len() < HEADER_LEN { return .Err("frame shorter than 12-byte BDSY header") }
+    if bytes.len() > MAX_FRAME_BYTES { return .Err("frame exceeds 16 MiB limit") }
+    let r = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.u32_le() else { return .Err("truncated magic") }
+    if magic != MAGIC { return .Err("bad BDSY magic") }
+    let .Some(ver) = r.u16_le() else { return .Err("truncated version") }
+    if ver != VERSION { return .Err("unsupported BDSY version") }
+    let .Some(tag) = r.u8() else { return .Err("truncated msg type") }
+    let .Some(flags) = r.u8() else { return .Err("truncated flags") }
+    if flags != 0u8 { return .Err("non-zero reserved BDSY flags") }
+    let .Some(payload_len) = r.u32_le() else { return .Err("truncated payload_len") }
+    if payload_len.to_u64() != bytes.len() - HEADER_LEN {
+        return .Err("payload_len mismatch")
+    }
+
+    let msg: WireMsg = match tag {
+        1u8 => {
+            let .Some(peer) = r.u64_le() else { return .Err("truncated hello peer") }
+            let doc_id = read_wire_str(mut r, MAX_SHORT_STR)?
+            let name = read_wire_str(mut r, MAX_SHORT_STR)?
+            let .Some(color) = r.u32_le() else { return .Err("truncated hello color") }
+            let is_agent = read_wire_bool(mut r)?
+            let sv = read_state_vec(mut r)?
+            .Hello { peer, doc_id: move doc_id, name: move name, color, is_agent, sv: move sv }
+        },
+        2u8 => {
+            let sv = read_state_vec(mut r)?
+            let .Some(digest) = r.u64_le() else { return .Err("truncated state vec digest") }
+            .StateVecMsg { sv: move sv, digest }
+        },
+        3u8 => {
+            let count = read_uvar(mut r)?
+            if count > MAX_OPS_PER_MSG { return .Err("ops count exceeds limit") }
+            // Minimum encoded Op is 1 + 8 + 1 + 1 + 1 + 8 + 1 + 2 + 1 = 24 bytes.
+            if count > r.remaining() / 24u64 { return .Err("truncated ops list") }
+            let ops: Vec<Op> = Vec.with_capacity(count)
+            for _ in 0u64..count {
+                ops.push(read_op(mut r)?)
+            }
+            .Ops { ops: move ops }
+        },
+        4u8 => {
+            let doc_id = read_wire_str(mut r, MAX_SHORT_STR)?
+            .SnapshotReq { doc_id: move doc_id }
+        },
+        5u8 => {
+            let doc_id = read_wire_str(mut r, MAX_SHORT_STR)?
+            let sv = read_state_vec(mut r)?
+            let data = read_wire_bytes(mut r, MAX_PAYLOAD_BYTES)?
+            .Snapshot { doc_id: move doc_id, sv: move sv, data: move data }
+        },
+        6u8 => {
+            let p = decode_presence(mut r)?
+            .Presence { p: move p }
+        },
+        7u8 => {
+            let count = read_uvar(mut r)?
+            if count > MAX_HASHES_PER_MSG { return .Err("asset have count exceeds limit") }
+            if count > r.remaining() { return .Err("truncated asset have list") }
+            let hashes: Vec<str> = Vec.with_capacity(count)
+            for _ in 0u64..count {
+                let h = read_wire_str(mut r, MAX_SHORT_STR)?
+                if h.is_empty() { return .Err("empty hash in asset have") }
+                hashes.push(move h)
+            }
+            .AssetHave { hashes: move hashes }
+        },
+        8u8 => {
+            let hash = read_wire_str(mut r, MAX_SHORT_STR)?
+            if hash.is_empty() { return .Err("empty hash in asset want") }
+            .AssetWant { hash: move hash }
+        },
+        9u8 => {
+            let hash = read_wire_str(mut r, MAX_SHORT_STR)?
+            if hash.is_empty() { return .Err("empty hash in asset chunk") }
+            let .Some(total_len) = r.u32_le() else { return .Err("truncated asset total_len") }
+            let .Some(offset) = r.u32_le() else { return .Err("truncated asset offset") }
+            if total_len.to_u64() > MAX_ASSET_BYTES { return .Err("asset total_len exceeds limit") }
+            if offset > total_len { return .Err("asset chunk offset past total_len") }
+            let data = read_wire_bytes(mut r, MAX_ASSET_CHUNK)?
+            if data.len() > (total_len - offset).to_u64() {
+                return .Err("asset chunk extends past total_len")
+            }
+            .AssetChunk { hash: move hash, total_len, offset, data: move data }
+        },
+        10u8 => {
+            let .Some(ts) = r.u64_le() else { return .Err("truncated ping ts") }
+            .Ping { ts }
+        },
+        11u8 => {
+            let .Some(ts) = r.u64_le() else { return .Err("truncated pong ts") }
+            .Pong { ts }
+        },
+        _ => return .Err("unknown BDSY msg type"),
+    }
+
+    if r.remaining() != 0u64 {
+        return .Err("trailing bytes in BDSY payload")
+    }
+    .Ok(move msg)
+}
+
+// ---------------------------------------------------------------------------
+// 48 KiB asset chunking & reassembly
+// ---------------------------------------------------------------------------
+
+/// Splits `data` into Safari-WebRTC-safe `<= 48 KiB` `WireMsg.AssetChunk` messages.
+/// Returns a single 0-byte chunk for empty `data`, or `[]` if `data.len() > MAX_ASSET_BYTES`.
+pub fn chunk_asset(hash: str, data: [u8]) -> Vec<WireMsg> {
+    let total = data.len()
+    if total > MAX_ASSET_BYTES || hash.is_empty() { return [] }
+    let total_u32 = total.to_u32()
+    if total == 0u64 {
+        let empty: Vec<u8> = []
+        return [.AssetChunk { hash: hash.clone(), total_len: 0u32, offset: 0u32, data: move empty }]
+    }
+    let n_chunks = (total + MAX_ASSET_CHUNK - 1u64) / MAX_ASSET_CHUNK
+    let out: Vec<WireMsg> = Vec.with_capacity(n_chunks)
+    let off: u64 = 0u64
+    while off < total {
+        let rem = total - off
+        let take = if rem > MAX_ASSET_CHUNK { MAX_ASSET_CHUNK } else { rem }
+        let part = Vec.with_capacity_u8(take)
+        part.push_bytes(data[off..(off + take)])
+        out.push(.AssetChunk {
+            hash: hash.clone(),
+            total_len: total_u32,
+            offset: off.to_u32(),
+            data: move part,
+        })
+        off += take
+    }
+    out
+}
+
+/// Half-open received byte interval `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u32
+    pub end: u32
+}
+
+@derive(Eq, Show)
+priv struct PendingAsset {
+    total_len: u32
+    received: u64
+    buf: Vec<u8>
+    ranges: Vec<ByteRange>
+}
+
+/// Merges `[start, end)` into sorted, disjoint `ranges` and returns the new total covered byte count.
+priv fn merge_range(mut ranges: Vec<ByteRange>, start: u32, end: u32) -> u64 {
+    let ns = start
+    let ne = end
+    let out: Vec<ByteRange> = Vec.with_capacity(ranges.len() + 1u64)
+    let inserted = false
+    for i in 0u64..ranges.len() {
+        let cur = ranges[i]
+        if cur.end < ns {
+            out.push(cur)
+        } else if ne < cur.start {
+            if !inserted {
+                out.push(ByteRange { start: ns, end: ne })
+                inserted = true
+            }
+            out.push(cur)
+        } else {
+            if cur.start < ns { ns = cur.start }
+            if cur.end > ne { ne = cur.end }
+        }
+    }
+    if !inserted {
+        out.push(ByteRange { start: ns, end: ne })
+    }
+    let total: u64 = 0u64
+    for i in 0u64..out.len() {
+        total += (out[i].end - out[i].start).to_u64()
+    }
+    ranges = move out
+    total
+}
+
+/// Collects `AssetChunk`s (in-order, out-of-order, duplicate, or overlapping) and yields the
+/// completed `Vec<u8>` once every byte `[0, total_len)` has arrived.
+@derive(Eq, Show)
+pub struct AssetReassembler {
+    priv pending: Map<str, PendingAsset> = Map.new()
+    pub max_asset_bytes: u64 = 67_108_864u64
+    pub max_pending: u64 = 64u64
+    pub max_total_bytes: u64 = 134_217_728u64
+    pub buffered_bytes: u64 = 0u64
+}
+
+pub fn AssetReassembler.new() -> AssetReassembler { AssetReassembler {} }
+
+pub fn AssetReassembler.with_limits(
+    max_asset_bytes: u64,
+    max_pending: u64,
+    max_total_bytes: u64,
+) -> AssetReassembler {
+    AssetReassembler { max_asset_bytes, max_pending, max_total_bytes }
+}
+
+@inline
+pub fn AssetReassembler.pending_count(a: AssetReassembler) -> u64 { a.pending.len() }
+
+pub fn AssetReassembler.progress(a: AssetReassembler, hash: str) -> Option<(u64, u64)> {
+    let .Some(p) = a.pending.get_view_str(hash) else { return .None }
+    .Some((p.received, p.total_len.to_u64()))
+}
+
+pub fn AssetReassembler.cancel(mut a: AssetReassembler, hash: str) -> bool {
+    let .Some(removed) = a.pending.remove(hash.clone()) else { return false }
+    let sz = removed.total_len.to_u64()
+    a.buffered_bytes = if a.buffered_bytes >= sz { a.buffered_bytes - sz } else { 0u64 }
+    true
+}
+
+pub fn AssetReassembler.clear(mut a: AssetReassembler) {
+    a.pending.clear()
+    a.buffered_bytes = 0u64
+}
+
+/// Inserts one chunk for `hash`. Returns `.Ok(.Some(bytes))` when complete, `.Ok(.None)` while
+/// more bytes are still missing, or `.Err(reason)` on invalid/over-limit input.
+pub fn AssetReassembler.push_chunk(
+    mut a: AssetReassembler,
+    hash: str,
+    total_len: u32,
+    offset: u32,
+    data: [u8],
+) -> Result<Option<Vec<u8>>, str> {
+    if hash.is_empty() { return .Err("empty asset hash") }
+    let total_u64 = total_len.to_u64()
+    if total_u64 > a.max_asset_bytes { return .Err("asset exceeds max_asset_bytes") }
+    if data.len() > MAX_ASSET_CHUNK { return .Err("asset chunk exceeds 48 KiB") }
+    if offset > total_len || data.len() > (total_len - offset).to_u64() {
+        return .Err("asset chunk out of bounds")
+    }
+    if total_len == 0u32 {
+        let empty: Vec<u8> = []
+        return .Ok(.Some(move empty))
+    }
+    // Single-chunk fast path (no map entry needed).
+    if offset == 0u32 && data.len() == total_u64 && !a.pending.contains_str(hash) {
+        let out = Vec.with_capacity_u8(total_u64)
+        out.push_bytes(data)
+        return .Ok(.Some(move out))
+    }
+    if !a.pending.contains_str(hash) {
+        if a.pending.len() >= a.max_pending { return .Err("too many pending assets") }
+        if total_u64 > a.max_total_bytes || a.buffered_bytes > a.max_total_bytes - total_u64 {
+            return .Err("reassembler memory limit exceeded")
+        }
+        let entry = PendingAsset {
+            total_len,
+            received: 0u64,
+            buf: Vec.zeroed_u8(total_u64),
+            ranges: [],
+        }
+        a.pending.insert(hash.clone(), move entry)
+        a.buffered_bytes += total_u64
+    }
+    let .Some(entry) = a.pending.remove(hash.clone()) else {
+        return .Err("missing pending asset")
+    }
+    if entry.total_len != total_len {
+        a.pending.insert(hash.clone(), move entry)
+        return .Err("conflicting asset total_len")
+    }
+    if data.is_empty() {
+        a.pending.insert(hash.clone(), move entry)
+        return .Ok(.None)
+    }
+    if entry.ranges.len() >= MAX_ASSET_RANGES {
+        a.pending.insert(hash.clone(), move entry)
+        return .Err("too many fragmented asset ranges")
+    }
+    entry.buf.copy_from_slice(offset.to_u64(), data, 0u64, data.len())
+    let end_u32 = offset + data.len().to_u32()
+    entry.received = merge_range(mut entry.ranges, offset, end_u32)
+    if entry.received == total_u64 {
+        a.buffered_bytes = if a.buffered_bytes >= total_u64 { a.buffered_bytes - total_u64 } else { 0u64 }
+        let done = std.mem.take(mut entry.buf)
+        return .Ok(.Some(move done))
+    }
+    a.pending.insert(hash.clone(), move entry)
+    .Ok(.None)
+}
+
+/// Convenience wrapper accepting any `WireMsg`; ignores non-`AssetChunk` variants.
+pub fn AssetReassembler.feed(
+    mut a: AssetReassembler,
+    msg: WireMsg,
+) -> Result<Option<(str, Vec<u8>)>, str> {
+    if msg is .AssetChunk { hash, total_len, offset, data } {
+        let res = a.push_chunk(hash, total_len, offset, data.view_of())?
+        return match move res {
+            .Some(bytes) => .Ok(.Some((hash.clone(), move bytes))),
+            .None => .Ok(.None),
+        }
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "BDSY v1 wire round-trip for all variants and strict truncation/corruption rejection" {
+    let sv = StateVec.new()
+    sv.observe(1u64, 5u64)
+    sv.observe(0xdeadbeef12345678u64, 999u64)
+
+    let op1 = Op {
+        peer: 1u64,
+        seq: 5u64,
+        hlc: geom.Hlc { wall_ms: 1700000000000u64, logical: 3u32, peer: 1u64 },
+        entity: geom.NodeId.new(1u64, 42u64),
+        prop: PK_X,
+        sub: 0u64,
+        val: enc_f64(123.5),
+    }
+    let op2 = Op {
+        peer: 2u64,
+        seq: 1u64,
+        hlc: geom.Hlc { wall_ms: 1700000000001u64, logical: 0u32, peer: 9u64 },
+        entity: geom.NodeId.new(2u64, 7u64),
+        prop: PK_TILE,
+        sub: pack_tile_sub(-1i32, 2i32),
+        val: enc_str("abc123"),
+    }
+    let pres = Presence {
+        peer: 42u64,
+        name: "Mia",
+        color_abgr: peer_color_abgr(42u64),
+        is_agent: true,
+        status: "Aligning cards",
+        page_id: geom.NodeId.new(1u64, 1u64),
+        cursor_x: -12.5,
+        cursor_y: 88.25,
+        cursor_visible: true,
+        selection: [geom.NodeId.new(1u64, 42u64), geom.NodeId.new(2u64, 7u64)],
+        tool: "select",
+        cam_x: 100.0,
+        cam_y: -50.0,
+        zoom: 1.5,
+        updated_ms: 123456u64,
+    }
+
+    let msgs: Vec<WireMsg> = [
+        .Hello { peer: 42u64, doc_id: "bd_1", name: "Mia", color: 0xffd66f2fu32, is_agent: false, sv: sv.clone() },
+        .StateVecMsg { sv: sv.clone(), digest: 0x0102030405060708u64 },
+        .Ops { ops: [op1, op2] },
+        .SnapshotReq { doc_id: "bd_1" },
+        .Snapshot { doc_id: "bd_1", sv: sv.clone(), data: enc_str("{\"v\":1}") },
+        .Presence { p: pres },
+        .AssetHave { hashes: ["h1", "h2"] },
+        .AssetWant { hash: "h1" },
+        .AssetChunk { hash: "h1", total_len: 10u32, offset: 4u32, data: [1u8, 2u8, 3u8] },
+        .Ping { ts: 987654u64 },
+        .Pong { ts: 987654u64 },
+    ]
+
+    for i in 0u64..msgs.len() {
+        let .Ok(raw) = try_encode_msg(msgs[i]) else { assert false; return }
+        assert raw.len() >= HEADER_LEN
+        assert std.bytes.load_u32_le(raw.view_of(), 0u64) == MAGIC
+        assert std.bytes.load_u16_le(raw.view_of(), 4u64) == VERSION
+        let .Ok(dec) = decode_msg(raw.view_of()) else { assert false; return }
+        assert dec == msgs[i]
+
+        // Every strict prefix must be rejected without trapping.
+        for cut in 0u64..raw.len() {
+            assert decode_msg(raw.view_of()[0u64..cut]) is .Err(_)
+        }
+        // Trailing byte must be rejected.
+        let extra = raw.clone()
+        extra.push_byte(0u8)
+        assert decode_msg(extra.view_of()) is .Err(_)
+        // Even with patched payload_len, trailing byte inside payload must be rejected.
+        extra.put_u32_le(8u64, (extra.len() - HEADER_LEN).to_u32())
+        assert decode_msg(extra.view_of()) is .Err(_)
+    }
+
+    // Bad magic, bad version, bad flags, unknown tag, and invalid UTF-8.
+    let ping = encode_msg(.Ping { ts: 1u64 })
+    let bad = ping.clone(); bad[0u64] = 0u8
+    assert decode_msg(bad.view_of()) is .Err(_)
+    let bad_v = ping.clone(); bad_v[4u64] = 2u8
+    assert decode_msg(bad_v.view_of()) is .Err(_)
+    let bad_f = ping.clone(); bad_f[7u64] = 1u8
+    assert decode_msg(bad_f.view_of()) is .Err(_)
+    let bad_t = ping.clone(); bad_t[6u64] = 99u8
+    assert decode_msg(bad_t.view_of()) is .Err(_)
+
+    // Non-canonical varint (0x80 0x00) in Ops count.
+    let nc = Vec.with_capacity_u8(14u64)
+    nc.push_u32_le(MAGIC); nc.push_u16_le(VERSION); nc.push_byte(MSG_OPS); nc.push_byte(0u8)
+    nc.push_u32_le(2u32); nc.push_byte(0x80u8); nc.push_byte(0x00u8)
+    assert decode_msg(nc.view_of()) is .Err(_)
+
+    // Non-finite float in Presence rejected.
+    let nan_p = Presence.new(1u64, "Bad", false)
+    nan_p.cursor_x = std.f64.NAN
+    let nan_raw = encode_msg(.Presence { p: nan_p })
+    assert decode_msg(nan_raw.view_of()) is .Err(_)
+
+    // Huge claimed ops count in tiny frame rejected (no OOM).
+    let bomb = Vec.with_capacity_u8(16u64)
+    bomb.push_u32_le(MAGIC); bomb.push_u16_le(VERSION); bomb.push_byte(MSG_OPS); bomb.push_byte(0u8)
+    bomb.push_u32_le(3u32); bomb.push_byte(0xffu8); bomb.push_byte(0xffu8); bomb.push_byte(0x07u8)
+    assert decode_msg(bomb.view_of()) is .Err(_)
+
+    // Invalid UTF-8 in SnapshotReq rejected.
+    let bad_utf8 = Vec.with_capacity_u8(15u64)
+    bad_utf8.push_u32_le(MAGIC); bad_utf8.push_u16_le(VERSION); bad_utf8.push_byte(MSG_SNAPSHOT_REQ); bad_utf8.push_byte(0u8)
+    bad_utf8.push_u32_le(3u32); bad_utf8.push_byte(2u8); bad_utf8.push_byte(0xffu8); bad_utf8.push_byte(0xfeu8)
+    assert decode_msg(bad_utf8.view_of()) is .Err(_)
+
+    // Oversized AssetChunk (> 48 KiB) and overflow offset rejected.
+    let big_chunk = Vec.zeroed_u8(MAX_ASSET_CHUNK + 1u64)
+    let big_msg = WireMsg.AssetChunk { hash: "h", total_len: (MAX_ASSET_CHUNK + 1u64).to_u32(), offset: 0u32, data: move big_chunk }
+    assert try_encode_msg(big_msg) is .Err(_)
+    let big_raw = encode_msg(big_msg)
+    assert decode_msg(big_raw.view_of()) is .Err(_)
+    let ov_raw = encode_msg(.AssetChunk { hash: "h", total_len: 10u32, offset: std.u32.MAX, data: [1u8] })
+    assert decode_msg(ov_raw.view_of()) is .Err(_)
+}
+
+test "48 KiB asset chunking and out-of-order/duplicate/overlapping reassembly" {
+    // 120,000 bytes -> 3 chunks: 49,152 + 49,152 + 21,696.
+    let total: u64 = 120_000u64
+    let src = Vec.with_capacity_u8(total)
+    for i in 0u64..total {
+        src.push_byte(((i * 31u64 + 7u64) & 0xffu64).to_u8())
+    }
+    let chunks = chunk_asset("sha256_demo", src.view_of())
+    assert chunks.len() == 3u64
+
+    // Encode + decode each chunk over BDSY and deliver out of order with a duplicate.
+    let ra = AssetReassembler.new()
+    let order: [u64; 4] = [2u64, 0u64, 2u64, 1u64]
+    let got: Option<Vec<u8>> = .None
+    for i in 0u64..4u64 {
+        let frame = encode_msg(chunks[order[i]])
+        assert frame.len() < 50_000u64
+        let .Ok(msg) = decode_msg(frame.view_of()) else { assert false; return }
+        let .Ok(res) = ra.feed(msg) else { assert false; return }
+        if i < 3u64 {
+            assert res.is_none()
+        } else {
+            let .Some((h, bytes)) = move res else { assert false; return }
+            assert h == "sha256_demo"
+            got = .Some(move bytes)
+        }
+    }
+    let .Some(done) = got else { assert false; return }
+    assert done == src
+    assert ra.pending_count() == 0u64 && ra.buffered_bytes == 0u64
+
+    // Overlapping chunks + conflicting total_len + out-of-bounds rejection.
+    let .Ok(r1) = ra.push_chunk("ov", 6u32, 0u32, [1u8, 2u8, 3u8, 4u8]) else { assert false; return }
+    assert r1.is_none()
+    assert ra.push_chunk("ov", 7u32, 4u32, [5u8, 6u8]) is .Err(_)
+    assert ra.push_chunk("ov", 6u32, 5u32, [5u8, 6u8]) is .Err(_)
+    let .Ok(r2) = ra.push_chunk("ov", 6u32, 2u32, [3u8, 4u8, 5u8, 6u8]) else { assert false; return }
+    assert r2 == .Some([1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+    assert ra.buffered_bytes == 0u64
+
+    // Empty asset round-trip.
+    let empty_chunks = chunk_asset("empty", [])
+    assert empty_chunks.len() == 1u64
+    let .Ok(er) = ra.feed(empty_chunks[0u64]) else { assert false; return }
+    assert er is .Some(_)
+}

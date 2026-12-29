@@ -1,0 +1,347 @@
+/// `BDT1` compact 256x256 tile codec (20-byte header + payload, CRC32C-verified).
+///
+/// Header layout (little-endian):
+/// - `[0..4]`   magic: `"BDT1"`
+/// - `[4]`      version: `1`
+/// - `[5]`      format: `0 = Rgba8` (262,144 B), `1 = MaskA8` (65,536 B)
+/// - `[6]`      codec: `0 = Raw`, `1 = Lz4Block`, `2 = DeflateRaw` (decode), `3 = Solid`
+/// - `[7]`      filter: `0 = None`, `1 = SubRow` (per-row byte delta mod 256)
+/// - `[8..10]`  width: `u16` LE = `256`
+/// - `[10..12]` height: `u16` LE = `256`
+/// - `[12..16]` raw_crc32c: `u32` LE (`std.hash.crc32c` of unfiltered raw bytes)
+/// - `[16..20]` data_len: `u32` LE (`<= 524,288`)
+/// - `[20..]`   encoded payload (`Solid`: 4 B for RGBA8, 1 B for MaskA8)
+namespace photo
+
+pub const BDT_HEADER_BYTES: u64 = 20u64
+priv const BDT_VERSION: u8 = 1u8
+priv const BDT_FMT_RGBA8: u8 = 0u8
+priv const BDT_FMT_MASK8: u8 = 1u8
+priv const BDT_CODEC_RAW: u8 = 0u8
+priv const BDT_CODEC_LZ4: u8 = 1u8
+priv const BDT_CODEC_DEFLATE: u8 = 2u8
+priv const BDT_CODEC_SOLID: u8 = 3u8
+priv const BDT_FILTER_NONE: u8 = 0u8
+priv const BDT_FILTER_SUB_ROW: u8 = 1u8
+priv const BDT_MAX_PAYLOAD: u64 = 524_288u64
+
+priv fn bd_is_solid_rgba(raw: [u8]) -> bool {
+    if raw.len() < 4u64 { return false }
+    let p0 = std.bytes.load_u32_le(raw, 0u64)
+    let p64 = p0.to_u64() | (p0.to_u64() << 32u64)
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if std.bytes.load_u64_le(raw, i) != p64 { return false }
+        i += 8u64
+    }
+    while i + 4u64 <= n {
+        if std.bytes.load_u32_le(raw, i) != p0 { return false }
+        i += 4u64
+    }
+    true
+}
+
+priv fn bd_is_solid_u8(raw: [u8]) -> bool {
+    if raw.len() == 0u64 { return false }
+    let b0 = raw[0]
+    let w = b0.to_u64() * 0x0101_0101_0101_0101u64
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i + 8u64 <= n {
+        if std.bytes.load_u64_le(raw, i) != w { return false }
+        i += 8u64
+    }
+    while i < n {
+        if raw[i] != b0 { return false }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bd_sub_row_encode(raw: [u8], bpp: u64) -> Vec<u8> {
+    let out = Vec.zeroed_u8(raw.len())
+    let stride = 256u64 * bpp
+    let row: u64 = 0u64
+    while row < 256u64 {
+        let base = row * stride
+        let k: u64 = 0u64
+        while k < bpp {
+            out[base + k] = raw[base + k]
+            k += 1u64
+        }
+        let i = bpp
+        while i < stride {
+            out[base + i] = raw[base + i] - raw[base + i - bpp]
+            i += 1u64
+        }
+        row += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn bd_sub_row_decode(mut buf: Vec<u8>, bpp: u64) {
+    let stride = 256u64 * bpp
+    let row: u64 = 0u64
+    while row < 256u64 {
+        let base = row * stride
+        let i = bpp
+        while i < stride {
+            buf[base + i] = buf[base + i] + buf[base + i - bpp]
+            i += 1u64
+        }
+        row += 1u64
+    }
+}
+
+priv fn bd_write_header(mut out: Vec<u8>, fmt: u8, codec: u8, filter: u8, crc: u32, data_len: u32) {
+    out.push_byte('B')
+    out.push_byte('D')
+    out.push_byte('T')
+    out.push_byte('1')
+    out.push_byte(BDT_VERSION)
+    out.push_byte(fmt)
+    out.push_byte(codec)
+    out.push_byte(filter)
+    out.push_u16_le(256u16)
+    out.push_u16_le(256u16)
+    out.push_u32_le(crc)
+    out.push_u32_le(data_len)
+}
+
+priv fn bd_encode_exact(raw: [u8], is_mask: bool) -> Vec<u8> {
+    let fmt = if is_mask { BDT_FMT_MASK8 } else { BDT_FMT_RGBA8 }
+    let bpp = if is_mask { 1u64 } else { 4u64 }
+    let expected = raw.len()
+    let crc = std.hash.crc32c(raw)
+
+    // Fast path: uniform solid tile (24 B for RGBA8, 21 B for MaskA8).
+    let solid = if is_mask { bd_is_solid_u8(raw) } else { bd_is_solid_rgba(raw) }
+    if solid {
+        let out = Vec.with_capacity_u8(BDT_HEADER_BYTES + bpp)
+        bd_write_header(mut out, fmt, BDT_CODEC_SOLID, BDT_FILTER_NONE, crc, bpp.to_u32())
+        out.push_bytes(raw[0u64..bpp])
+        return out
+    }
+
+    // SubRow delta filter + LZ4 block compression.
+    let filtered = bd_sub_row_encode(raw, bpp)
+    let comp_res = try lz4.compress_block(filtered.view_of())
+    if move comp_res is .Ok(comp) {
+        if comp.len() < expected {
+            let out = Vec.with_capacity_u8(BDT_HEADER_BYTES + comp.len())
+            bd_write_header(mut out, fmt, BDT_CODEC_LZ4, BDT_FILTER_SUB_ROW, crc, comp.len().to_u32())
+            out.push_bytes(comp.view_of())
+            return out
+        }
+    }
+
+    // Fallback: uncompressed raw bytes (no filter).
+    let out = Vec.with_capacity_u8(BDT_HEADER_BYTES + expected)
+    bd_write_header(mut out, fmt, BDT_CODEC_RAW, BDT_FILTER_NONE, crc, expected.to_u32())
+    out.push_bytes(raw)
+    out
+}
+
+/// Encodes a 256x256 tile (`262,144` B RGBA8 or `65,536` B mask `u8`) into `BDT1`.
+/// Uses the solid-tile fast path (4 B / 1 B payload), else `SubRow` + LZ4 block,
+/// else uncompressed raw fallback when incompressible. Inputs of other lengths are
+/// safely zero-padded or truncated to the exact 256x256 tile size.
+pub fn encode_tile(data: [u8], is_mask: bool) -> Vec<u8> {
+    let expected = if is_mask { TILE_PIXELS } else { TILE_RGBA_BYTES }
+    if data.len() == expected {
+        return bd_encode_exact(data, is_mask)
+    }
+    let norm = Vec.zeroed_u8(expected)
+    let n = if data.len() < expected { data.len() } else { expected }
+    if n > 0u64 {
+        norm.copy_from_slice(0u64, data, 0u64, n)
+    }
+    bd_encode_exact(norm.view_of(), is_mask)
+}
+
+/// Decodes and CRC32C-verifies a `BDT1` tile blob, returning `(is_mask, raw_bytes)`.
+/// Never traps on truncated, malformed, or decompression-bomb inputs.
+pub fn decode_tile(blob: [u8]) -> Result<(bool, Vec<u8>), str> {
+    if blob.len() < BDT_HEADER_BYTES {
+        return .Err("BDT1: truncated header")
+    }
+    if blob[0] != 'B' || blob[1] != 'D' || blob[2] != 'T' || blob[3] != '1' {
+        return .Err("BDT1: bad magic")
+    }
+    if blob[4] != BDT_VERSION {
+        return .Err("BDT1: unsupported version")
+    }
+    let fmt = blob[5]
+    let is_mask = if fmt == BDT_FMT_RGBA8 {
+        false
+    } else if fmt == BDT_FMT_MASK8 {
+        true
+    } else {
+        return .Err("BDT1: unsupported format")
+    }
+    let codec = blob[6]
+    let filter = blob[7]
+    if filter != BDT_FILTER_NONE && filter != BDT_FILTER_SUB_ROW {
+        return .Err("BDT1: unsupported filter")
+    }
+    let w = std.bytes.load_u16_le(blob, 8u64)
+    let h = std.bytes.load_u16_le(blob, 10u64)
+    if w != 256u16 || h != 256u16 {
+        return .Err("BDT1: invalid tile dimensions")
+    }
+    let expected_crc = std.bytes.load_u32_le(blob, 12u64)
+    let data_len = std.bytes.load_u32_le(blob, 16u64).to_u64()
+    if data_len > BDT_MAX_PAYLOAD {
+        return .Err("BDT1: payload too large")
+    }
+    if blob.len() - BDT_HEADER_BYTES != data_len {
+        return .Err("BDT1: payload length mismatch")
+    }
+    let bpp = if is_mask { 1u64 } else { 4u64 }
+    let expected = if is_mask { TILE_PIXELS } else { TILE_RGBA_BYTES }
+    let payload = blob[BDT_HEADER_BYTES..(BDT_HEADER_BYTES + data_len)]
+
+    let raw: Vec<u8> = if codec == BDT_CODEC_SOLID {
+        if filter != BDT_FILTER_NONE {
+            return .Err("BDT1: solid tile cannot use filter")
+        }
+        if data_len != bpp {
+            return .Err("BDT1: invalid solid payload length")
+        }
+        if is_mask {
+            let v = payload[0]
+            if v == 0u8 { Vec.zeroed_u8(expected) } else { Vec.filled(expected, v) }
+        } else {
+            let p0 = std.bytes.load_u32_le(payload, 0u64)
+            let buf = Vec.zeroed_u8(expected)
+            if p0 != 0u32 {
+                let p64 = p0.to_u64() | (p0.to_u64() << 32u64)
+                let dst = buf.view_of_mut()
+                let i: u64 = 0u64
+                while i < expected {
+                    std.bytes.store_u64_le_slice(mut dst, i, p64)
+                    i += 8u64
+                }
+            }
+            buf
+        }
+    } else if codec == BDT_CODEC_RAW {
+        if data_len != expected {
+            return .Err("BDT1: raw length mismatch")
+        }
+        let buf = Vec.zeroed_u8(expected)
+        buf.copy_from_slice(0u64, payload, 0u64, expected)
+        buf
+    } else if codec == BDT_CODEC_LZ4 {
+        let res = try lz4.decompress_block(payload, expected)
+        let .Ok(buf) = move res else {
+            return .Err("BDT1: lz4 decompress failed")
+        }
+        if buf.len() != expected {
+            return .Err("BDT1: lz4 decoded length mismatch")
+        }
+        buf
+    } else if codec == BDT_CODEC_DEFLATE {
+        let res = try std.compress.deflate.inflate_raw(payload, expected)
+        let .Ok(buf) = move res else {
+            return .Err("BDT1: deflate decompress failed")
+        }
+        if buf.len() != expected {
+            return .Err("BDT1: deflate decoded length mismatch")
+        }
+        buf
+    } else {
+        return .Err("BDT1: unsupported codec")
+    }
+
+    if filter == BDT_FILTER_SUB_ROW {
+        bd_sub_row_decode(mut raw, bpp)
+    }
+    if std.hash.crc32c(raw.view_of()) != expected_crc {
+        return .Err("BDT1: crc32c mismatch")
+    }
+    .Ok((is_mask, move raw))
+}
+
+/// Returns the 64-character lowercase hex BLAKE3 digest of an encoded tile blob.
+pub fn tile_hash_hex(blob: [u8]) -> str {
+    std.enc.hex_32(std.hash.blake3(blob))
+}
+
+test "BDT1 solid, lz4, raw fallback, mask, hash, and corruption rejection" {
+    // 1. Solid RGBA8 tile -> exactly 24 bytes.
+    let solid = Vec.zeroed_u8(TILE_RGBA_BYTES)
+    let i: u64 = 0u64
+    while i < TILE_RGBA_BYTES {
+        solid[i] = 225u8
+        solid[i + 1u64] = 38u8
+        solid[i + 2u64] = 49u8
+        solid[i + 3u64] = 255u8
+        i += 4u64
+    }
+    let enc_s = encode_tile(solid.view_of(), false)
+    assert enc_s.len() == 24u64
+    assert enc_s[6] == 3u8
+    let .Ok(dec_s) = decode_tile(enc_s.view_of()) else { assert false; return }
+    assert !dec_s.0 && dec_s.1.len() == TILE_RGBA_BYTES
+    assert std.slice.eq(dec_s.1.view_of(), solid.view_of())
+
+    // 2. Gradient RGBA8 tile -> SubRow + LZ4 much smaller than 256 KiB.
+    let grad = Vec.zeroed_u8(TILE_RGBA_BYTES)
+    let y: u64 = 0u64
+    while y < 256u64 {
+        let x: u64 = 0u64
+        while x < 256u64 {
+            let o = (y * 256u64 + x) * 4u64
+            grad[o] = x.to_u8()
+            grad[o + 1u64] = y.to_u8()
+            grad[o + 2u64] = ((x + y) & 255u64).to_u8()
+            grad[o + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let enc_g = encode_tile(grad.view_of(), false)
+    assert enc_g[6] == 1u8 && enc_g[7] == 1u8
+    assert enc_g.len() < 16_384u64
+    let .Ok(dec_g) = decode_tile(enc_g.view_of()) else { assert false; return }
+    assert !dec_g.0 && std.slice.eq(dec_g.1.view_of(), grad.view_of())
+
+    // 3. Incompressible mask tile -> raw fallback round-trip.
+    let noisy = Vec.zeroed_u8(TILE_PIXELS)
+    let j: u64 = 0u64
+    while j < TILE_PIXELS {
+        let h = pcg3d((j & 255u64).to_u32(), (j >> 8u64).to_u32(), 99u32)
+        noisy[j] = (h.0 & 255u32).to_u8()
+        j += 1u64
+    }
+    let enc_n = encode_tile(noisy.view_of(), true)
+    assert enc_n[6] == 0u8 && enc_n.len() == BDT_HEADER_BYTES + TILE_PIXELS
+    let .Ok(dec_n) = decode_tile(enc_n.view_of()) else { assert false; return }
+    assert dec_n.0 && std.slice.eq(dec_n.1.view_of(), noisy.view_of())
+
+    // 4. Solid mask tile -> 21 bytes.
+    let sm = Vec.filled(TILE_PIXELS, 128u8)
+    let enc_sm = encode_tile(sm.view_of(), true)
+    assert enc_sm.len() == 21u64
+    let .Ok(dec_sm) = decode_tile(enc_sm.view_of()) else { assert false; return }
+    assert dec_sm.0 && dec_sm.1[0] == 128u8 && dec_sm.1[TILE_PIXELS - 1u64] == 128u8
+
+    // 5. Hash length & determinism.
+    let h1 = tile_hash_hex(enc_s.view_of())
+    let h2 = tile_hash_hex(enc_s.view_of())
+    let h3 = tile_hash_hex(enc_g.view_of())
+    assert h1.len() == 64u64 && h1 == h2 && h1 != h3
+
+    // 6. Corruption & truncation rejected cleanly.
+    assert decode_tile(enc_s.view_of()[0u64..10u64]).is_err()
+    let bad = enc_s.clone()
+    bad[20] = bad[20] ^ 1u8
+    assert decode_tile(bad.view_of()).is_err()
+    let bad_magic = enc_s.clone()
+    bad_magic[0] = 'X'
+    assert decode_tile(bad_magic.view_of()).is_err()
+}

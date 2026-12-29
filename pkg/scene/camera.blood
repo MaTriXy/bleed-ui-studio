@@ -1,0 +1,425 @@
+/// Viewport camera with exact `CONTRACTS.md` §3 mapping, 1:1 pan/zoom,
+/// critically-damped zero-bounce spring animation, `f32` anchor shifting, and scrollbars.
+namespace scene
+
+/// World-space distance from `(anchor_x, anchor_y)` before re-anchoring `f32` GPU geometry.
+pub const REANCHOR_THRESHOLD: f64 = 65536.0
+/// Natural frequency (rad/s) for the critically-damped camera spring (~0.25 s settle).
+priv const CAM_SPRING_OMEGA: f64 = 30.0
+
+/// 2D infinite-canvas camera. `(x, y)` is the world point at the center of `.bd-stage`.
+@derive(Copy, Eq, Show)
+pub struct Camera {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub target_x: f64 = 0.0
+    pub target_y: f64 = 0.0
+    pub target_zoom: f64 = 1.0
+    pub vx: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub animating: bool = false
+    pub stage_x: f64 = 0.0
+    pub stage_y: f64 = 0.0
+    pub stage_w: f64 = 1440.0
+    pub stage_h: f64 = 900.0
+    pub win_w: f64 = 1440.0
+    pub win_h: f64 = 900.0
+    pub dpr: f64 = 2.0
+    pub anchor_x: f64 = 0.0
+    pub anchor_y: f64 = 0.0
+    pub min_zoom: f64 = 0.01
+    pub max_zoom: f64 = 256.0
+}
+
+pub fn Camera.new() -> Camera { Camera {} }
+
+@inline
+priv fn cam_zoom_bounds(c: Camera) -> (f64, f64) {
+    let lo = geom.max_f64(1.0e-4, geom.finite_or(c.min_zoom, 0.01))
+    let hi = geom.max_f64(lo, geom.finite_or(c.max_zoom, 256.0))
+    (lo, hi)
+}
+
+@inline
+priv fn cam_safe_zoom(c: Camera) -> f64 {
+    let (lo, hi) = cam_zoom_bounds(c)
+    geom.clamp_f64(geom.finite_or(c.zoom, 1.0), lo, hi)
+}
+
+@inline
+priv fn cam_clamp_zoom(c: Camera, z: f64) -> f64 {
+    let (lo, hi) = cam_zoom_bounds(c)
+    geom.clamp_f64(geom.finite_or(z, 1.0), lo, hi)
+}
+
+@inline
+priv fn cam_cancel_anim(mut c: Camera) {
+    c.target_x = c.x
+    c.target_y = c.y
+    c.target_zoom = c.zoom
+    c.vx = 0.0
+    c.vy = 0.0
+    c.vz = 0.0
+    c.animating = false
+}
+
+/// Exact closed-form critically-damped harmonic oscillator step (zero overshoot, any `dt >= 0`).
+@inline
+priv fn cam_spring_step(val: f64, vel: f64, target: f64, omega: f64, dt: f64) -> (f64, f64) {
+    let d = val - target
+    let e = std.f64.exp(-omega * dt)
+    let c2 = vel + omega * d
+    let nv = target + (d + c2 * dt) * e
+    let nvel = (vel - omega * c2 * dt) * e
+    (nv, nvel)
+}
+
+/// Maps window/canvas CSS-pixel coordinates `(sx, sy)` to world space.
+@inline
+pub fn Camera.screen_to_world(c: Camera, sx: f64, sy: f64) -> geom.Pt {
+    let z = cam_safe_zoom(c)
+    let cx = c.stage_x + c.stage_w * 0.5
+    let cy = c.stage_y + c.stage_h * 0.5
+    geom.Pt {
+        x: c.x + (sx - cx) / z,
+        y: c.y + (sy - cy) / z,
+    }
+}
+
+/// Maps world-space coordinates `(wx, wy)` to window/canvas CSS pixels.
+@inline
+pub fn Camera.world_to_screen(c: Camera, wx: f64, wy: f64) -> geom.Pt {
+    let z = cam_safe_zoom(c)
+    let cx = c.stage_x + c.stage_w * 0.5
+    let cy = c.stage_y + c.stage_h * 0.5
+    geom.Pt {
+        x: cx + (wx - c.x) * z,
+        y: cy + (wy - c.y) * z,
+    }
+}
+
+/// Returns the world-space rectangle currently visible inside `.bd-stage`.
+pub fn Camera.visible_world_rect(c: Camera) -> geom.Rect {
+    let z = cam_safe_zoom(c)
+    let sw = geom.max_f64(0.0, geom.finite_or(c.stage_w, 0.0))
+    let sh = geom.max_f64(0.0, geom.finite_or(c.stage_h, 0.0))
+    let w = sw / z
+    let h = sh / z
+    geom.Rect {
+        x: c.x - w * 0.5,
+        y: c.y - h * 0.5,
+        w,
+        h,
+    }
+}
+
+/// Updates window/stage geometry and DPR. When `preserve_anchor` is true, shifts
+/// `(x, y)` so artwork stays pinned to the same window pixel as side panels resize.
+pub fn Camera.set_viewport(
+    mut c: Camera,
+    win_w: f64,
+    win_h: f64,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+    dpr: f64,
+    preserve_anchor: bool,
+) {
+    let nww = geom.max_f64(0.0, geom.finite_or(win_w, c.win_w))
+    let nwh = geom.max_f64(0.0, geom.finite_or(win_h, c.win_h))
+    let nsx = geom.finite_or(sx, c.stage_x)
+    let nsy = geom.finite_or(sy, c.stage_y)
+    let nsw = geom.max_f64(0.0, geom.finite_or(sw, c.stage_w))
+    let nsh = geom.max_f64(0.0, geom.finite_or(sh, c.stage_h))
+    let ndpr = geom.clamp_f64(geom.finite_or(dpr, c.dpr), 0.5, 8.0)
+
+    if preserve_anchor && c.stage_w > 0.0 && c.stage_h > 0.0 && nsw > 0.0 && nsh > 0.0 {
+        let ocx = c.stage_x + c.stage_w * 0.5
+        let ocy = c.stage_y + c.stage_h * 0.5
+        let ncx = nsx + nsw * 0.5
+        let ncy = nsy + nsh * 0.5
+        let dcx = ncx - ocx
+        let dcy = ncy - ocy
+        let z = cam_safe_zoom(c)
+        c.x = c.x + dcx / z
+        c.y = c.y + dcy / z
+        let tz = if c.animating { cam_clamp_zoom(c, c.target_zoom) } else { z }
+        c.target_x = c.target_x + dcx / tz
+        c.target_y = c.target_y + dcy / tz
+    }
+
+    c.win_w = nww
+    c.win_h = nwh
+    c.stage_x = nsx
+    c.stage_y = nsy
+    c.stage_w = nsw
+    c.stage_h = nsh
+    c.dpr = ndpr
+}
+
+/// Pans 1:1 by a screen-space delta `(dx, dy)` in CSS pixels and cancels any active animation.
+pub fn Camera.pan_by_screen(mut c: Camera, dx: f64, dy: f64) {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return }
+    let z = cam_safe_zoom(c)
+    c.zoom = z
+    c.x = c.x - dx / z
+    c.y = c.y - dy / z
+    cam_cancel_anim(mut c)
+}
+
+/// Zooms 1:1 around screen pixel `(sx, sy)` by `factor`, keeping that world point fixed,
+/// and cancels any active animation.
+pub fn Camera.zoom_at_screen(mut c: Camera, sx: f64, sy: f64, factor: f64) {
+    if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(factor) || factor <= 0.0 {
+        return
+    }
+    let before = c.screen_to_world(sx, sy)
+    let nz = cam_clamp_zoom(c, cam_safe_zoom(c) * factor)
+    let cx = c.stage_x + c.stage_w * 0.5
+    let cy = c.stage_y + c.stage_h * 0.5
+    c.zoom = nz
+    c.x = before.x - (sx - cx) / nz
+    c.y = before.y - (sy - cy) / nz
+    cam_cancel_anim(mut c)
+}
+
+/// Sets zoom around the center of `.bd-stage`, optionally animating with velocity-carrying retargeting.
+pub fn Camera.set_zoom_at_center(mut c: Camera, zoom: f64, animate: bool) {
+    if !std.f64.is_finite(zoom) || zoom <= 0.0 { return }
+    let nz = cam_clamp_zoom(c, zoom)
+    if !animate {
+        c.zoom = nz
+        cam_cancel_anim(mut c)
+        return
+    }
+    if !c.animating {
+        c.target_x = c.x
+        c.target_y = c.y
+        c.vx = 0.0
+        c.vy = 0.0
+        c.vz = 0.0
+    }
+    c.target_zoom = nz
+    c.animating = true
+}
+
+/// Centers and fits world rect `r` inside `.bd-stage` with `pad_px` CSS-pixel margin on each side.
+pub fn Camera.fit_rect(mut c: Camera, r: geom.Rect, pad_px: f64, animate: bool) {
+    if !r.is_valid() { return }
+    let pad = geom.max_f64(0.0, geom.finite_or(pad_px, 0.0))
+    let avail_w = geom.max_f64(16.0, c.stage_w - pad * 2.0)
+    let avail_h = geom.max_f64(16.0, c.stage_h - pad * 2.0)
+    let rw = geom.max_f64(r.w, 1.0)
+    let rh = geom.max_f64(r.h, 1.0)
+    let nz = cam_clamp_zoom(c, geom.min_f64(avail_w / rw, avail_h / rh))
+    let tx = r.cx()
+    let ty = r.cy()
+    if !animate {
+        c.x = tx
+        c.y = ty
+        c.zoom = nz
+        cam_cancel_anim(mut c)
+        return
+    }
+    if !c.animating {
+        c.vx = 0.0
+        c.vy = 0.0
+        c.vz = 0.0
+    }
+    c.target_x = tx
+    c.target_y = ty
+    c.target_zoom = nz
+    c.animating = true
+}
+
+/// Advances the critically-damped zero-bounce spring by `dt_sec`.
+/// Zoom integrates in log space for perceptually uniform, strictly positive scaling.
+/// Returns `true` while still animating, `false` once settled at the exact target.
+pub fn Camera.step(mut c: Camera, dt_sec: f64, reduced_motion: bool) -> bool {
+    if !c.animating { return false }
+    let tz = cam_clamp_zoom(c, c.target_zoom)
+    let tx = geom.finite_or(c.target_x, c.x)
+    let ty = geom.finite_or(c.target_y, c.y)
+    c.target_x = tx
+    c.target_y = ty
+    c.target_zoom = tz
+
+    if reduced_motion {
+        c.x = tx
+        c.y = ty
+        c.zoom = tz
+        cam_cancel_anim(mut c)
+        return false
+    }
+
+    let dt = geom.clamp_f64(geom.finite_or(dt_sec, 0.0), 0.0, 0.25)
+    if dt <= 0.0 { return true }
+
+    let (nx, nvx) = cam_spring_step(c.x, c.vx, tx, CAM_SPRING_OMEGA, dt)
+    let (ny, nvy) = cam_spring_step(c.y, c.vy, ty, CAM_SPRING_OMEGA, dt)
+
+    let cz = cam_safe_zoom(c)
+    let lz = std.f64.ln(cz)
+    let ltz = std.f64.ln(tz)
+    let vlz = geom.finite_or(c.vz, 0.0) / cz
+    let (nlz, nvlz) = cam_spring_step(lz, vlz, ltz, CAM_SPRING_OMEGA, dt)
+    let nz = cam_clamp_zoom(c, std.f64.exp(nlz))
+    let nvz = nvlz * nz
+
+    c.x = nx
+    c.y = ny
+    c.zoom = nz
+    c.vx = nvx
+    c.vy = nvy
+    c.vz = nvz
+
+    let dx_px = std.f64.abs(c.x - tx) * tz
+    let dy_px = std.f64.abs(c.y - ty) * tz
+    let vx_px = std.f64.abs(c.vx) * tz
+    let vy_px = std.f64.abs(c.vy) * tz
+    let dz_rel = std.f64.abs(c.zoom - tz) / geom.max_f64(tz, 1.0e-6)
+    let vz_rel = std.f64.abs(c.vz) / geom.max_f64(tz, 1.0e-6)
+
+    if dx_px < 0.25 && dy_px < 0.25 && vx_px < 2.0 && vy_px < 2.0 && dz_rel < 0.0005 && vz_rel < 0.01 {
+        c.x = tx
+        c.y = ty
+        c.zoom = tz
+        cam_cancel_anim(mut c)
+        return false
+    }
+    true
+}
+
+/// Shifts `(anchor_x, anchor_y)` only when `|cam - anchor| > 65536.0` so `f32` GPU
+/// coordinates stay crisp up to 256x zoom without triggering frequent scene re-encodes.
+pub fn Camera.maybe_reanchor(mut c: Camera) -> bool {
+    if !std.f64.is_finite(c.x) || !std.f64.is_finite(c.y) { return false }
+    if std.f64.abs(c.x - c.anchor_x) > REANCHOR_THRESHOLD
+        || std.f64.abs(c.y - c.anchor_y) > REANCHOR_THRESHOLD
+    {
+        c.anchor_x = std.f64.round(c.x)
+        c.anchor_y = std.f64.round(c.y)
+        return true
+    }
+    false
+}
+
+priv fn cam_scrollbar_axis(vis_lo: f64, vis_len: f64, con_lo: f64, con_len: f64) -> (f64, f64) {
+    if vis_len <= 0.0 || !std.f64.is_finite(vis_lo) || !std.f64.is_finite(vis_len) {
+        return (0.0f64, 1.0f64)
+    }
+    let lo = geom.min_f64(vis_lo, con_lo)
+    let hi = geom.max_f64(vis_lo + vis_len, con_lo + con_len)
+    let span = hi - lo
+    if span <= vis_len + 1.0e-9 {
+        return (0.0f64, 1.0f64)
+    }
+    let len = geom.clamp_f64(vis_len / span, 0.04, 1.0)
+    let pos = geom.clamp_f64((vis_lo - lo) / (span - vis_len), 0.0, 1.0)
+    (pos, len)
+}
+
+/// Returns `(pos, len)` in `0..=1` for the horizontal canvas scrollbar.
+pub fn Camera.scrollbar_x(c: Camera, content: geom.Rect) -> (f64, f64) {
+    if !content.is_valid() { return (0.0f64, 1.0f64) }
+    let vis = c.visible_world_rect()
+    cam_scrollbar_axis(vis.x, vis.w, content.x, content.w)
+}
+
+/// Returns `(pos, len)` in `0..=1` for the vertical canvas scrollbar.
+pub fn Camera.scrollbar_y(c: Camera, content: geom.Rect) -> (f64, f64) {
+    if !content.is_valid() { return (0.0f64, 1.0f64) }
+    let vis = c.visible_world_rect()
+    cam_scrollbar_axis(vis.y, vis.h, content.y, content.h)
+}
+
+test "camera round-trip, zoom anchor, viewport preserve, reanchor, spring settle" {
+    let c = Camera.new()
+    c.set_viewport(1440.0, 900.0, 240.0, 40.0, 960.0, 860.0, 2.0, false)
+    c.x = 320.0
+    c.y = -150.0
+    c.zoom = 2.5
+
+    // Exact round-trip
+    let wp = geom.Pt.new(512.25, -42.75)
+    let sp = c.world_to_screen(wp.x, wp.y)
+    let back = c.screen_to_world(sp.x, sp.y)
+    assert geom.approx_eq(back.x, wp.x, 1.0e-9)
+    assert geom.approx_eq(back.y, wp.y, 1.0e-9)
+
+    // Stage center maps to (c.x, c.y)
+    let ctr = c.screen_to_world(240.0 + 480.0, 40.0 + 430.0)
+    assert geom.approx_eq(ctr.x, 320.0, 1.0e-9)
+    assert geom.approx_eq(ctr.y, -150.0, 1.0e-9)
+
+    // Zoom at screen keeps cursor world point stationary
+    let pin_s = geom.Pt.new(400.0, 300.0)
+    let pin_w = c.screen_to_world(pin_s.x, pin_s.y)
+    c.zoom_at_screen(pin_s.x, pin_s.y, 1.75)
+    let pin_w2 = c.screen_to_world(pin_s.x, pin_s.y)
+    assert geom.approx_eq(pin_w.x, pin_w2.x, 1.0e-9)
+    assert geom.approx_eq(pin_w.y, pin_w2.y, 1.0e-9)
+
+    // Collapsing left panel with preserve_anchor keeps artwork pinned on screen
+    let s_before = c.world_to_screen(wp.x, wp.y)
+    c.set_viewport(1440.0, 900.0, 0.0, 40.0, 1200.0, 860.0, 2.0, true)
+    let s_after = c.world_to_screen(wp.x, wp.y)
+    assert geom.approx_eq(s_before.x, s_after.x, 1.0e-9)
+    assert geom.approx_eq(s_before.y, s_after.y, 1.0e-9)
+
+    // Pan 1:1
+    let p0 = c.world_to_screen(0.0, 0.0)
+    c.pan_by_screen(50.0, -25.0)
+    let p1 = c.world_to_screen(0.0, 0.0)
+    assert geom.approx_eq(p1.x - p0.x, 50.0, 1.0e-9)
+    assert geom.approx_eq(p1.y - p0.y, -25.0, 1.0e-9)
+
+    // Critically-damped spring: zero overshoot, settles within ~0.5s
+    c.x = 0.0; c.y = 0.0; c.zoom = 1.0
+    c.fit_rect(geom.Rect.new(100.0, 200.0, 400.0, 300.0), 40.0, true)
+    assert c.animating
+    let tx = c.target_x
+    let tz = c.target_zoom
+    let prev_x = c.x
+    let steps: u32 = 0u32
+    while c.step(1.0 / 60.0, false) && steps < 120u32 {
+        assert c.x >= prev_x - 1.0e-9
+        assert c.x <= tx + 1.0e-9
+        assert c.zoom <= tz + 1.0e-9
+        prev_x = c.x
+        steps += 1u32
+    }
+    assert !c.animating
+    assert steps > 5u32 && steps <= 45u32
+    assert geom.approx_eq(c.x, tx, 1.0e-9)
+    assert geom.approx_eq(c.zoom, tz, 1.0e-9)
+
+    // Pan cancels animation; reduced_motion snaps immediately
+    c.set_zoom_at_center(4.0, true)
+    assert c.animating
+    c.pan_by_screen(10.0, 0.0)
+    assert !c.animating
+    c.set_zoom_at_center(8.0, true)
+    assert !c.step(1.0 / 60.0, true)
+    assert geom.approx_eq(c.zoom, 8.0, 1.0e-9)
+
+    // Reanchor only beyond 65536
+    c.x = 65000.0; c.y = 0.0
+    assert !c.maybe_reanchor()
+    c.x = 70000.4
+    assert c.maybe_reanchor()
+    assert geom.approx_eq(c.anchor_x, 70000.0, 1.0e-9)
+
+    // Scrollbars
+    c.set_viewport(1000.0, 500.0, 0.0, 0.0, 1000.0, 500.0, 1.0, false)
+    c.x = 1000.0; c.y = 250.0; c.zoom = 1.0
+    let (spx, slx) = c.scrollbar_x(geom.Rect.new(0.0, 0.0, 2000.0, 500.0))
+    assert geom.approx_eq(spx, 0.5, 1.0e-9)
+    assert geom.approx_eq(slx, 0.5, 1.0e-9)
+    let (spy, sly) = c.scrollbar_y(geom.Rect.new(0.0, 0.0, 2000.0, 500.0))
+    assert geom.approx_eq(spy, 0.0, 1.0e-9)
+    assert geom.approx_eq(sly, 1.0, 1.0e-9)
+}

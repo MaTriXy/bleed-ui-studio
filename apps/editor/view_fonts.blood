@@ -1,0 +1,1281 @@
+/// ML Font Studio: a 328px popover and a full window that share rows, filters, map and pairings.
+///
+/// - Rows are windowed on `App.font_scroll_top`. The first screen is always drawn as well, because
+///   that offset outlives a closed picker while a new list starts at the top.
+/// - Specimens use their own `@font-face` names, `bf<index>`, so a list never waits for the canvas
+///   to load a family and never changes which file the canvas uses.
+/// - The host gives an event to the innermost listener only. The parts of a row answer their own
+///   `pointerleave` with the same `HoverFont`, so crossing a row does not end the canvas preview.
+/// - `FontMapPick` comes from a press, not a click: only pointer events carry the size of the plot.
+namespace editor
+
+/// Rows per `<style>` of font faces, so scrolling adds one now and then and not one per row.
+priv const VF_CHUNK: u64 = 24u64
+priv const VF_NEAR: u64 = 24u64
+
+/// What every row needs to know, worked out once per draw.
+priv struct VfCtx {
+    now: str
+    sel: str
+    full: bool
+    reasons: bool
+}
+
+priv fn vf_ctx(a: App, full: bool) -> VfCtx {
+    let steered = up_has_font_nudges(a.font_nudges)
+    VfCtx {
+        now: fonts.normalize_name(vf_current(a)),
+        sel: if a.font_preview_mode == 1u32 { vf_selection_text(a) } else { "" },
+        full,
+        reasons: steered || !a.font_filter.query.trim().is_empty() || a.font_vibe_preset >= 0i32
+            || !a.font_anchor_family.is_empty() || !a.font_match_label.is_empty(),
+    }
+}
+
+/// The family the selection really has: while a font is previewed, the layer carries that one.
+priv fn vf_current(a: App) -> str {
+    if a.font_orig_family.is_empty() { vo_current_family(a) } else { a.font_orig_family.clone() }
+}
+
+priv fn vf_tf(on: bool) -> str { if on { "true" } else { "false" } }
+
+priv fn vf_n(x: f64) -> str { geom.fmt_num(x, 2u32) }
+
+/// The first line of the selected text, up to 64 bytes.
+priv fn vf_selection_text(a: App) -> str {
+    let .Some(ni) = a.first_selected() else { return "" }
+    let raw = match a.d.nodes[ni].text { .Some(t) => t.content.trim(), .None => "" }
+    let end: u64 = 0u64
+    while end < raw.len() && end < 64u64 && raw.byte(end) != '\n' { end += 1u64 }
+    while end < raw.len() && !raw.is_char_boundary(end) { end += 1u64 }
+    raw[0u64..end].clone()
+}
+
+priv fn vf_sample(a: App, c: VfCtx, name: str) -> str {
+    match a.font_preview_mode {
+        1u32 => if c.sel.is_empty() { name.clone() } else { c.sel.clone() },
+        2u32 => "Aa Bb Gg Qq Rr &",
+        3u32 => "0123456789",
+        4u32 => if a.font_preview_text.trim().is_empty() { name.clone() } else { a.font_preview_text.clone() },
+        _ => name.clone(),
+    }
+}
+
+priv fn vf_count(a: App) -> u64 {
+    if a.font_vibe_hits.is_empty() { a.font_results.len() } else { a.font_vibe_hits.len() }
+}
+
+priv fn vf_at(a: App, i: u64) -> u64 {
+    if a.font_vibe_hits.is_empty() { a.font_results[i] } else { a.font_vibe_hits[i].cat_idx }
+}
+
+// ── Font faces ───────────────────────────────────────────────────────────────
+
+priv fn vf_alias(ci: u64, weight: u16) -> str { if weight == 400u16 { "bf$ci" } else { "bf${ci}w$weight" } }
+
+priv fn vf_family(a: App, ci: u64, weight: u16) -> str {
+    "font-family:\"${vf_alias(ci, weight)}\", ${vo_css_family(a.fonts.entries[ci].name)};font-weight:$weight"
+}
+
+priv fn vf_url_ok(u: str) -> bool {
+    !u.is_empty() && !u.contains("\"") && !u.contains("\\") && !u.contains("\n")
+}
+
+priv fn vf_push_face(mut out: str, a: App, ci: u64, weight: u16) {
+    if ci >= a.fonts.entries.len() { return }
+    let e = a.fonts.entries[ci]
+    let urls = a.fonts.resolve_urls(ci, fonts.nearest_weight(e, weight), false)
+    let main_ok = vf_url_ok(urls.woff2_url)
+    // Some fallbacks are stylesheets, which cannot be a font source.
+    let spare_ok = vf_url_ok(urls.fallback_url) && urls.fallback_url.ends_with(".woff2")
+    if !main_ok && !spare_ok { return }
+    out.push("@font-face{font-family:\"${vf_alias(ci, weight)}\";font-weight:1 1000;font-display:swap;src:")
+    if main_ok { out.push("url(\"${urls.woff2_url}\")") }
+    if main_ok && spare_ok { out.push(",") }
+    if spare_ok { out.push("url(\"${urls.fallback_url}\")") }
+    out.push("}\n")
+}
+
+/// The browser fetches a face only once text on screen asks for it.
+priv fn vf_faces(a: App, mut v: web.View<Msg>, key: str, list: [u64], weight: u16) {
+    if list.is_empty() { return }
+    let css: str = ""
+    for i in 0u64..list.len() { vf_push_face(mut css, a, list[i], weight) }
+    v.el("style") { v =>
+        v.key(key)
+        v.text(css)
+    }
+}
+
+// ── Small parts ──────────────────────────────────────────────────────────────
+
+/// "Geometric Sans · Variable · tnum"
+priv fn vf_facts(a: App, ci: u64) -> str {
+    let e = a.fonts.entries[ci]
+    let out: str = ""
+    let tnum = false
+    match a.font_vibe.get_for_entry(e) {
+        .Some(fv) => {
+            out.push(fv.subclass.label())
+            tnum = (fv.flags & fonts.VF_HAS_TNUM) != 0u16
+        }
+        .None => out.push(e.category.label()),
+    }
+    if e.variable { out.push(" · Variable") }
+    else if e.weights.len() == 1u64 { out.push(" · 1 weight") }
+    else if e.weights.len() > 1u64 { out.push(" · ${e.weights.len()} weights") }
+    if tnum { out.push(" · tnum") }
+    out
+}
+
+priv fn vf_license(mut v: web.View<Msg>, license: str) {
+    let copyleft = license.contains("GPL")
+    if !copyleft && !license.starts_with("ITF") { return }
+    v.span { v =>
+        v.class("bd-badge")
+        if copyleft { v.data("tone", "warning") }
+        v.data("tip", if copyleft { "Copyleft — check before embedding" } else { "Fontshare ITF-FFL" })
+        v.text(if license.contains("LGPL") { "LGPL" } else if copyleft { "GPL" } else { "ITF" })
+    }
+}
+
+/// Keeps the canvas preview while the pointer moves between the parts of one row.
+priv fn vf_acts(a: App, mut v: web.View<Msg>, ci: u64, full: bool) {
+    let e = a.fonts.entries[ci]
+    let idx = ci.to_u32()
+    v.div { v =>
+        v.class("bd-fs-acts")
+        v.on_pointer_leave(.HoverFont(idx))
+        if full {
+            let embedded = a.font_embedded.contains(e.name)
+            uikit.btn(mut v, if embedded { "Embedded" } else { "Embed" }, .EmbedFontInProject(idx), kind: .Ghost,
+                disabled: embedded, aria_label: if embedded { "${e.name} is embedded" } else { "Embed ${e.name} in this file" })
+        }
+        uikit.icon_btn(mut v, "styles", "More like ${e.name}", .SetFontAnchor(idx), tooltip: "More like this")
+        let pinned = a.font_compare.contains(idx)
+        uikit.icon_btn(mut v, "pin", if pinned { "Stop comparing ${e.name}" } else { "Compare ${e.name}" }, .ToggleFontCompare(idx),
+            pressed: .Some(pinned), tooltip: if pinned { "Stop comparing" } else { "Compare" })
+        uikit.icon_btn(mut v, if e.favorite { "star-filled" } else { "layer-star" }, if e.favorite { "Remove ${e.name} from favorites" } else { "Add ${e.name} to favorites" },
+            .ToggleFontFavorite(idx), pressed: .Some(e.favorite), tooltip: if e.favorite { "Remove favorite" } else { "Favorite" })
+    }
+}
+
+priv fn vf_row(a: App, mut v: web.View<Msg>, c: VfCtx, ci: u64, reason: str, place: str) {
+    let e = a.fonts.entries[ci]
+    let idx = ci.to_u32()
+    let on = !c.now.is_empty() && e.norm == c.now
+    let sample = vf_sample(a, c, e.name)
+    // Font Library only serves stylesheets, so the canvas loader has to fetch these first. Until it has,
+    // say so instead of passing the interface font off as this one.
+    let pending = e.source is .FontLibrary && !e.loaded
+    let _ = v.open("div")
+    v.key("f$ci")
+    v.class("bd-fs-row")
+    v.role("listitem")
+    if on { v.data("current", "true") }
+    if pending { v.data("pending", "true") }
+    if !place.is_empty() { v.style_attr(place) }
+    v.on_pointer_enter(.HoverFont(idx))
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-fs-pick")
+        v.aria_label("Use ${e.name}")
+        if on { v.aria("current", "true") }
+        v.on_click(.ChooseFont(idx))
+        v.on_pointer_leave(.HoverFont(idx))
+        v.span { v =>
+            v.class("bd-fs-face")
+            v.style_attr(vf_family(a, ci, 400u16))
+            v.text(sample)
+        }
+        v.span { v =>
+            v.class("bd-fs-meta")
+            if sample != e.name {
+                v.span { v =>
+                    v.class("bd-fs-name")
+                    v.text(e.name)
+                }
+            }
+            v.span { v =>
+                v.class("bd-fs-facts")
+                let facts = if reason.is_empty() { vf_facts(a, ci) } else { reason.clone() }
+                v.text(if pending { "No preview yet · $facts" } else { facts })
+            }
+            vf_license(mut v, e.license)
+        }
+    }
+    vf_acts(a, mut v, ci, c.full)
+    v.close()
+}
+
+priv fn vf_search(a: App, mut v: web.View<Msg>, large: bool) {
+    v.div { v =>
+        v.class("bd-field bd-fs-search")
+        v.data("field", "font-search")
+        if large { v.data("size", "lg") }
+        v.span { v =>
+            v.class("bd-field-label")
+            v.data("scrub", "false")
+            v.aria_hidden()
+            uikit.icon24(mut v, "search")
+        }
+        v.input { v =>
+            v.id("font-search")
+            v.class("bd-input")
+            v.type_attr("search")
+            v.attr("autocomplete", "off")
+            v.attr("spellcheck", "false")
+            v.bool_attr("autofocus", true)
+            v.aria_label("Search fonts")
+            v.placeholder("Search name, vibe, or paid font…")
+            v.data("live-sync", "true")
+            v.value_prop(a.font_filter.query)
+            v.on_input(.SetFontSearch)
+        }
+        if !a.font_filter.query.is_empty() { uikit.icon_btn(mut v, "close", "Clear search", .ClearSearch(1u32), muted: true) }
+    }
+}
+
+priv fn vf_tab_face(mut v: web.View<Msg>, label: str, on: bool) {
+    v.type_attr("button")
+    v.class("bd-tab")
+    v.role("tab")
+    v.aria("selected", vf_tf(on))
+    v.data("label", label)
+    v.span { v => v.text(label) }
+}
+
+priv fn vf_tabs(a: App, mut v: web.View<Msg>, full: bool) {
+    v.div { v =>
+        v.class("bd-fs-tabs")
+        v.role("tablist")
+        v.aria_label("Font lists")
+        let names = ["Curated", "All", "Map", "Pairings", "Saved", "Local"]
+        for i in 0u64..6u64 {
+            let at = i.to_u32()
+            v.button { v =>
+                v.key("t$i")
+                vf_tab_face(mut v, names[i], a.font_tab == at)
+                if at == 2u32 && !full {
+                    // One gesture, two messages: the press picks the map, the click opens the studio on it.
+                    v.on_pointer_down(.SetFontTab(2u32))
+                    v.on_click(.ToggleFontStudio)
+                } else {
+                    v.on_click(.SetFontTab(at))
+                }
+            }
+        }
+    }
+}
+
+/// A filter that is on, with the button that turns it off.
+priv fn vf_active(mut v: web.View<Msg>, label: str, msg: Msg) {
+    v.span { v =>
+        v.key("on-$label")
+        v.class("bd-fs-on")
+        v.span { v =>
+            v.class("bd-truncate")
+            v.text(label)
+        }
+        uikit.icon_btn(mut v, "close", "Remove $label", msg, size: .Sm, muted: true, tooltip: "Remove")
+    }
+}
+
+priv fn vf_actives(a: App, mut v: web.View<Msg>, full: bool) {
+    let steered = up_has_font_nudges(a.font_nudges)
+    let preset = a.font_vibe_preset >= 0i32 && a.font_vibe_preset.to_u64() < a.font_vibe_presets.len()
+    let anchor = a.font_anchor_idx >= 0i32 && !a.font_anchor_family.is_empty()
+    let matched = !a.font_match_label.is_empty()
+    // The studio shows role and nudges in its rail; the popover has nowhere else to say so.
+    let role = !full && !(a.font_role is .Any)
+    let nudged = !full && steered
+    if !(preset || anchor || matched || role || nudged) { return }
+    v.div { v =>
+        v.key("vf-on")
+        v.class("bd-fs-ons")
+        if matched { vf_active(mut v, a.font_match_label, .ClearFontVibe) }
+        if anchor { vf_active(mut v, "Like ${a.font_anchor_family}", .ClearFontAnchor) }
+        if preset {
+            let at = a.font_vibe_preset.to_u64()
+            // On its own, the preset takes the role it set with it. Otherwise only the preset goes.
+            let alone = !anchor && !steered && a.font_filter.query.is_empty()
+            vf_active(mut v, a.font_vibe_presets[at].label, if alone { .ClearFontVibe } else { .SetFontVibePreset(at.to_u32()) })
+        }
+        if role { vf_active(mut v, a.font_role.label(), .SetFontRole(0u32)) }
+        if nudged { vf_active(mut v, "Nudged", .ResetFontNudges) }
+    }
+}
+
+/// "Free alternatives to Söhne", each name set in its own face.
+priv fn vf_paid(a: App, mut v: web.View<Msg>) {
+    let .Some(alt) = a.font_paid_alt else { return }
+    let found: Vec<(u32, u64)> = []
+    let faces: Vec<u64> = []
+    for i in 0u64..alt.alts.len() {
+        if a.fonts.find_by_name(alt.alts[i]) is .Some(ci) {
+            found.push((i.to_u32(), ci))
+            faces.push(ci)
+        }
+    }
+    if found.is_empty() { return }
+    v.div { v =>
+        v.key("vf-paid")
+        v.class("bd-fs-paid")
+        v.role("status")
+        v.on_pointer_leave(.UnhoverFont)
+        v.div { v =>
+            v.class("bd-strong")
+            v.text("Free alternatives to ${alt.paid}")
+        }
+        if !alt.note.is_empty() {
+            v.div { v =>
+                v.class("bd-muted")
+                v.text(alt.note)
+            }
+        }
+        v.div { v =>
+            v.class("bd-fs-alts")
+            for i in 0u64..found.len() {
+                let (at, ci) = found[i]
+                v.button { v =>
+                    v.key("alt$ci")
+                    v.type_attr("button")
+                    v.class("bd-fs-alt")
+                    v.style_attr(vf_family(a, ci, 400u16))
+                    v.on_pointer_enter(.HoverFont(ci.to_u32()))
+                    v.on_click(.ApplyPaidAlt(at))
+                    v.text(a.fonts.entries[ci].name)
+                }
+            }
+        }
+        vf_faces(a, mut v, "vf-paid-faces", faces.view_of(), 400u16)
+    }
+}
+
+priv fn vf_categories(a: App, mut v: web.View<Msg>, dots: bool) {
+    let cats: [fonts.FontCategory; 6] = [.All, .Sans, .Serif, .Display, .Mono, .Handwriting]
+    let tones = ["", "sans", "serif", "display", "mono", "hand"]
+    for i in 0u64..6u64 {
+        let at = i.to_u32()
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bd-chip")
+            v.aria("pressed", vf_tf(at == a.font_cat_idx))
+            v.on_click(.SetFontCategory(at))
+            if dots && i > 0u64 {
+                v.span { v =>
+                    v.class("bd-fs-key")
+                    v.data("tone", tones[i])
+                }
+            }
+            v.text(cats[i].label())
+        }
+    }
+}
+
+priv fn vf_presets(a: App, mut v: web.View<Msg>, limit: u64) {
+    let n = std.num.min(limit, a.font_vibe_presets.len())
+    for i in 0u64..n {
+        uikit.chip(mut v, a.font_vibe_presets[i].label, .SetFontVibePreset(i.to_u32()), selected: .Some(a.font_vibe_preset == i.to_i32()))
+    }
+}
+
+// ── The list ─────────────────────────────────────────────────────────────────
+
+/// Changes with everything that makes the reducer scroll back to the top, so the list starts over.
+priv fn vf_list_key(a: App, full: bool) -> str {
+    let s = "$full|${a.font_tab}|${a.font_vibe_preset}|${a.font_anchor_family}|${a.font_cat_idx}|${a.font_source_idx}|${a.font_role.tag()}|${a.font_exclude_overused}|${a.font_match_label}|${a.font_filter.query}"
+    for i in 0u64..16u64 {
+        if std.f32.abs(a.font_nudges[i]) > 0.001f32 { s.push("|$i:${geom.fmt_num(a.font_nudges[i].to_f64(), 2u32)}") }
+    }
+    "vf-list-${fonts.fnv1a_id(s)}"
+}
+
+priv fn vf_empty(a: App, mut v: web.View<Msg>) {
+    let loading = a.fonts.entries.is_empty() || !a.fonts.catalog_loaded
+    let local = a.font_tab == 5u32
+    let saved = a.font_tab == 4u32
+    let title = if local { "No local fonts yet" }
+        else if saved && a.font_filter.query.is_empty() { "No favorites yet" }
+        else if loading { "Loading fonts" }
+        else { "No fonts match" }
+    let text = if saved && a.font_filter.query.is_empty() { "Star a font to keep it here." } else { "" }
+    uikit.empty_state(mut v, title, text, false) { v =>
+        if !local && !saved && !loading { uikit.btn(mut v, "Clear filters", .ClearFontVibe) }
+    }
+}
+
+priv fn vf_list(a: App, mut v: web.View<Msg>, c: VfCtx) {
+    let n = vf_count(a)
+    let size = if c.full { geom.clamp_f64(a.font_preview_size.to_f64(), 12.0, 96.0) } else { 17.0 }
+    let line = std.f64.ceil(size * 1.4 / 4.0) * 4.0
+    let row_h = if c.full { line + 56.0 } else { 52.0 }
+    let cols: u64 = if c.full && size <= 32.0 { 2u64 } else { 1u64 }
+    let rows = (n + cols - 1u64) / cols
+    let view_h = if c.full { geom.min_f64(680.0, a.cam.win_h - 48.0) } else { 420.0 }
+    let per = (geom.max_f64(row_h, view_h) / row_h).to_u64() + 2u64
+    let first = (geom.max_f64(0.0, a.font_scroll_top) / row_h).to_u64()
+    let from = if first > 4u64 { std.num.min(first - 4u64, rows) } else { 0u64 }
+    let to = std.num.min(first + per + 4u64, rows)
+    let head = std.num.min(per, from)
+    v.div { v =>
+        v.id("bd-fonts-list")
+        v.key(vf_list_key(a, c.full))
+        v.class("bd-fs-list bd-scroll")
+        if !c.full { v.data("bar", "none") }
+        v.on_scroll(.FontListScroll)
+        v.on_pointer_leave(.UnhoverFont)
+        if n == 0u64 { vf_empty(a, mut v) }
+        v.div { v =>
+            v.class("bd-fs-rows")
+            v.role("list")
+            v.aria_label("Fonts")
+            v.data("cols", "$cols")
+            v.style_attr("--cols:$cols;--rh:${vf_n(row_h)}px;--line:${vf_n(line)}px;--fs:${vf_n(size)}px;height:${vf_n(rows.to_f64() * row_h)}px")
+            for r in 0u64..head { vf_list_row(a, mut v, c, r, cols, n, row_h) }
+            for r in from..to { vf_list_row(a, mut v, c, r, cols, n, row_h) }
+        }
+        // Faces come in fixed groups of rows, so a group stays put while the window moves over it.
+        let last_group = if to == 0u64 { 0u64 } else { (to * cols - 1u64) / VF_CHUNK }
+        for g in 0u64..(last_group + 1u64) {
+            let lo = g * VF_CHUNK
+            let hi = std.num.min(lo + VF_CHUNK, n)
+            let near = hi > from * cols && lo < to * cols
+            if lo >= n || (!near && lo >= head * cols) { continue }
+            let ids: Vec<u64> = Vec.with_capacity(VF_CHUNK)
+            for i in lo..hi { ids.push(vf_at(a, i)) }
+            vf_faces(a, mut v, "faces$g", ids.view_of(), 400u16)
+        }
+    }
+}
+
+priv fn vf_list_row(a: App, mut v: web.View<Msg>, c: VfCtx, r: u64, cols: u64, n: u64, row_h: f64) {
+    for k in 0u64..cols {
+        let i = r * cols + k
+        if i >= n { return }
+        let ci = vf_at(a, i)
+        if ci >= a.fonts.entries.len() { continue }
+        let why = if c.reasons && i < a.font_vibe_hits.len() { a.font_vibe_hits[i].reason.clone() } else { "" }
+        vf_row(a, mut v, c, ci, why, "--x:$k;--y:${vf_n(r.to_f64() * row_h)}px")
+    }
+}
+
+priv fn vf_local_foot(a: App, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.key("vf-local")
+        v.class("bd-popover-foot")
+        if a.supports_local_fonts { uikit.btn(mut v, "Load system fonts", .QueryLocalFonts) }
+        uikit.btn(mut v, "Upload font file", .UploadCustomFont, icon: "upload", aria_label: "Upload font file, WOFF2, WOFF, TTF or OTF")
+    }
+}
+
+// ── The map ──────────────────────────────────────────────────────────────────
+
+/// 0 sans, 1 serif, 2 display, 3 mono, 4 hand, 5 other.
+priv fn vf_family_group(s: fonts.FontSubclass) -> u64 {
+    match s {
+        .NeoGrotesk | .HumanistSans | .GeometricSans | .RoundedSans | .CondensedSans => 0u64,
+        .OldStyleSerif | .TransitionalSerif | .DidoneSerif | .EditorialSerif | .SlabSerif => 1u64,
+        .DisplayExpressive | .BrutalistExp | .BlackletterDecor => 2u64,
+        .MonoCode | .MonoRetroPixel => 3u64,
+        .Script | .Handwritten => 4u64,
+        .SymbolOther => 5u64,
+    }
+}
+
+priv fn vf_mil(x: f32) -> u64 { std.f32.round(geom.clamp_f32(x, 0.0f32, 1.0f32) * 1000.0f32).to_u64() }
+
+priv fn vf_pct(x: f32) -> str { geom.fmt_num(geom.clamp_f32(x, 0.0f32, 1.0f32).to_f64() * 100.0, 2u32) }
+
+/// Every dot is a zero-length line with a round cap, so the whole map is twelve paths.
+priv fn vf_map_dots(a: App, mut v: web.View<Msg>) {
+    let paths: Vec<str> = []
+    for _ in 0u64..12u64 { paths.push("") }
+    for i in 0u64..a.font_map_points.len() {
+        let p = a.font_map_points[i]
+        let slot = vf_family_group(p.subclass) + (if p.tier >= 3u8 { 6u64 } else { 0u64 })
+        std.text.push_byte(mut paths[slot], 'M')
+        std.text.push_u64(mut paths[slot], vf_mil(p.x))
+        std.text.push_byte(mut paths[slot], ' ')
+        std.text.push_u64(mut paths[slot], vf_mil(p.y))
+        paths[slot].push("h0")
+    }
+    let tones = ["sans", "serif", "display", "mono", "hand", "other"]
+    v.svg_el("svg") { v =>
+        v.class("bd-fs-dots")
+        v.attr("viewBox", "0 0 1000 1000")
+        v.attr("preserveAspectRatio", "none")
+        v.aria_hidden()
+        for s in 0u64..12u64 {
+            if paths[s].is_empty() { continue }
+            v.svg_el("path") { v =>
+                v.key("d$s")
+                v.data("tone", tones[s % 6u64])
+                if s >= 6u64 { v.data("pick", "true") }
+                v.attr("d", paths[s])
+            }
+        }
+    }
+}
+
+/// Names the regions of the similarity map at the middle of each kind of letter, largest first.
+priv fn vf_map_regions(a: App, mut v: web.View<Msg>) {
+    let sx: [f32; 18] = [0.0f32; 18]
+    let sy: [f32; 18] = [0.0f32; 18]
+    let cnt: [u32; 18] = [0u32; 18]
+    for i in 0u64..a.font_map_points.len() {
+        let p = a.font_map_points[i]
+        let k = p.subclass.to_u8().to_u64()
+        if k >= 17u64 { continue }
+        sx[k] += p.x
+        sy[k] += p.y
+        cnt[k] += 1u32
+    }
+    let put: Vec<(f32, f32)> = []
+    for _ in 0u64..17u64 {
+        let best: u64 = 17u64
+        for k in 0u64..17u64 {
+            if cnt[k] >= 8u32 && (best == 17u64 || cnt[k] > cnt[best]) { best = k }
+        }
+        if best == 17u64 { break }
+        let x = sx[best] / cnt[best].to_f32()
+        let y = sy[best] / cnt[best].to_f32()
+        cnt[best] = 0u32
+        let clear = true
+        for j in 0u64..put.len() {
+            if std.f32.abs(put[j].0 - x) < 0.17f32 && std.f32.abs(put[j].1 - y) < 0.05f32 { clear = false }
+        }
+        if !clear { continue }
+        put.push((x, y))
+        v.span { v =>
+            v.key("r$best")
+            v.class("bd-fs-region")
+            v.style_attr("left:${vf_pct(x)}%;top:${vf_pct(y)}%")
+            v.text(fonts.FontSubclass.from_u8(best.to_u8()).label())
+        }
+    }
+}
+
+priv fn vf_map_point(a: App, ci: u64) -> Option<fonts.MapPoint> {
+    for i in 0u64..a.font_map_points.len() {
+        if a.font_map_points[i].cat_idx == ci { return .Some(a.font_map_points[i]) }
+    }
+    .None
+}
+
+priv fn vf_map_mark(a: App, mut v: web.View<Msg>, kind: str, ci: u64) {
+    if vf_map_point(a, ci) is .Some(p) {
+        v.span { v =>
+            v.key("m-$kind-$ci")
+            v.class("bd-fs-mark")
+            v.data("kind", kind)
+            v.style_attr("left:${vf_pct(p.x)}%;top:${vf_pct(p.y)}%")
+        }
+    }
+}
+
+/// Nobody has pressed the map yet, so the pin still sits where it started.
+priv fn vf_unpinned(a: App) -> bool { a.font_map_x == 0.5f32 && a.font_map_y == 0.5f32 }
+
+/// Where the crosshair is: the last press, or the current font until there is one.
+priv fn vf_pin(a: App) -> (f32, f32) {
+    if vf_unpinned(a) {
+        if a.fonts.find_by_name(vf_current(a)) is .Some(ci) {
+            if vf_map_point(a, ci) is .Some(p) { return (p.x, p.y) }
+        }
+    }
+    (a.font_map_x, a.font_map_y)
+}
+
+priv fn vf_map(a: App, mut v: web.View<Msg>, c: VfCtx) {
+    let (pin_x, pin_y) = vf_pin(a)
+    let axes = a.font_map_axis_x >= 0i32 && a.font_map_axis_y >= 0i32
+    v.div { v =>
+        v.key("vf-map")
+        v.class("bd-fs-map")
+        if axes {
+            // The plot counts down from its top edge, so the low end of the vertical axis is on top.
+            let (_, xl, xh) = fonts.axis_label(a.font_map_axis_x.to_u32())
+            let (_, yl, yh) = fonts.axis_label(a.font_map_axis_y.to_u32())
+            let ends = [(xl, "left"), (xh, "right"), (yl, "top"), (yh, "bottom")]
+            for i in 0u64..4u64 {
+                v.span { v =>
+                    v.key("ax$i")
+                    v.class("bd-fs-end")
+                    v.data("at", ends[i].1)
+                    v.text(ends[i].0)
+                }
+            }
+        }
+        v.div { v =>
+            v.key("vf-plot")
+            v.class("bd-fs-plot")
+            v.role("img")
+            v.aria_label("Map of ${a.font_map_points.len()} fonts")
+            v.on_pointer_down(.FontMapPick)
+            v.on_pointer_move(.FontMapHover)
+            v.on_pointer_leave(.UnhoverFont)
+            v.span { v =>
+                v.key("cross")
+                v.class("bd-fs-cross")
+                v.style_attr("--x:${vf_pct(pin_x)}%;--y:${vf_pct(pin_y)}%")
+            }
+            vf_map_dots(a, mut v)
+            if !axes && c.full { vf_map_regions(a, mut v) }
+            v.span { v =>
+                v.key("pin")
+                v.class("bd-fs-mark")
+                v.data("kind", "pick")
+                v.style_attr("left:${vf_pct(pin_x)}%;top:${vf_pct(pin_y)}%")
+            }
+            for i in 0u64..a.font_compare.len() { vf_map_mark(a, mut v, "pin", a.font_compare[i].to_u64()) }
+            if a.font_anchor_idx >= 0i32 { vf_map_mark(a, mut v, "now", a.font_anchor_idx.to_u64()) }
+            if !c.now.is_empty() {
+                if a.fonts.find_by_name(vf_current(a)) is .Some(ci) { vf_map_mark(a, mut v, "now", ci) }
+            }
+            vf_map_card(a, mut v)
+        }
+    }
+}
+
+/// The font under the pointer. The stylesheet hides it once the pointer has left the plot. It waits for
+/// the face `FontMapHover` loads anyway: a new `<style>` per dot would restyle the whole page.
+priv fn vf_map_card(a: App, mut v: web.View<Msg>) {
+    if a.font_map_hovered < 0i32 { return }
+    let ci = a.font_map_hovered.to_u64()
+    if ci >= a.fonts.entries.len() { return }
+    let .Some(p) = vf_map_point(a, ci) else { return }
+    v.span { v =>
+        v.key("hot")
+        v.class("bd-fs-mark")
+        v.data("kind", "hot")
+        v.style_attr("left:${vf_pct(p.x)}%;top:${vf_pct(p.y)}%")
+    }
+    v.div { v =>
+        v.key("card")
+        v.class("bd-fs-card")
+        v.data("h", if p.x > 0.55f32 { "left" } else { "right" })
+        v.data("v", if p.y > 0.7f32 { "up" } else { "down" })
+        v.style_attr("left:${vf_pct(p.x)}%;top:${vf_pct(p.y)}%")
+        v.div { v =>
+            v.class("bd-fs-card-face")
+            v.style_attr(vf_family(a, ci, 400u16))
+            v.text(a.fonts.entries[ci].name)
+        }
+        v.div { v =>
+            v.class("bd-fs-facts")
+            v.text(vf_facts(a, ci))
+        }
+    }
+}
+
+/// The fonts closest to the pin, among the ones the filters left on the map.
+priv fn vf_nearest(a: App, limit: u64) -> Vec<u64> {
+    let (pin_x, pin_y) = vf_pin(a)
+    let top: Vec<(f32, u64)> = Vec.with_capacity(limit + 1u64)
+    for i in 0u64..a.font_map_points.len() {
+        let p = a.font_map_points[i]
+        let dx = p.x - pin_x
+        let dy = p.y - pin_y
+        let d = dx * dx + dy * dy
+        if top.len() == limit && d >= top[limit - 1u64].0 { continue }
+        top.push((d, p.cat_idx))
+        let k = top.len() - 1u64
+        while k > 0u64 && top[k - 1u64].0 > d {
+            top[k] = top[k - 1u64]
+            k -= 1u64
+        }
+        top[k] = (d, p.cat_idx)
+        if top.len() > limit { top.truncate(limit) }
+    }
+    let out: Vec<u64> = Vec.with_capacity(limit)
+    for i in 0u64..top.len() { if top[i].1 < a.fonts.entries.len() { out.push(top[i].1) } }
+    out
+}
+
+priv fn vf_near_list(a: App, mut v: web.View<Msg>, c: VfCtx, limit: u64) {
+    let near = vf_nearest(a, limit)
+    // Same row as the popover's: the column is as narrow.
+    let slim = VfCtx { now: c.now.clone(), sel: c.sel.clone(), full: false, reasons: false }
+    v.div { v =>
+        v.key("vf-near")
+        v.class("bd-fs-near bd-scroll")
+        v.data("bar", "none")
+        v.role("list")
+        v.aria_label("Closest fonts")
+        v.on_pointer_leave(.UnhoverFont)
+        for i in 0u64..near.len() { vf_row(a, mut v, slim, near[i], "", "") }
+        vf_faces(a, mut v, "vf-near-faces", near.view_of(), 400u16)
+    }
+}
+
+priv fn vf_map_axes(a: App, mut v: web.View<Msg>) {
+    let sets: [(str, i32, i32); 6] = [
+        ("Similarity", -1i32, -1i32),
+        ("Warmth × Serif", 0i32, 11i32),
+        ("Expression × Geometry", 2i32, 12i32),
+        ("Era × Weight", 3i32, 9i32),
+        ("Width × Contrast", 8i32, 7i32),
+        ("Formality × Tech", 4i32, 6i32),
+    ]
+    for i in 0u64..6u64 {
+        let (label, x, y) = sets[i]
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bd-chip")
+            v.aria("pressed", vf_tf(a.font_map_axis_x == x && a.font_map_axis_y == y))
+            if i == 0u64 { v.data("tip", "Grouped by look") }
+            v.on_click(.SetFontMapAxes(x, y))
+            v.text(label)
+        }
+    }
+}
+
+// ── Pairings ─────────────────────────────────────────────────────────────────
+
+priv fn vf_lock(a: App, mut v: web.View<Msg>, slot: u32, label: str, held: str, first: str) {
+    let on = !held.is_empty()
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-chip bd-fs-lock")
+        v.aria("pressed", vf_tf(on))
+        v.data("tip", if on { "Unlock $held" } else if first.is_empty() { "Lock $label" } else { "Keep $first" })
+        v.disabled(!on && first.is_empty())
+        v.on_click(.SetPairLock(slot))
+        uikit.icon24(mut v, if on { "lock" } else { "unlock" })
+        v.span { v =>
+            v.class("bd-muted")
+            v.text(label)
+        }
+        v.span { v =>
+            v.class("bd-truncate")
+            v.text(if on { held.clone() } else { "Any" })
+        }
+    }
+}
+
+priv fn vf_pair_bar(a: App, mut v: web.View<Msg>) {
+    let some = !a.font_pairings.is_empty()
+    v.div { v =>
+        v.key("vf-pair-bar")
+        v.class("bd-fs-pairbar")
+        vf_lock(a, mut v, 0u32, "Display", a.font_pair_lock_display, if some { a.font_pairings[0u64].display.clone() } else { "" })
+        vf_lock(a, mut v, 1u32, "Body", a.font_pair_lock_body, if some { a.font_pairings[0u64].body.clone() } else { "" })
+        vf_lock(a, mut v, 2u32, "Mono", a.font_pair_lock_mono, if some { a.font_pairings[0u64].mono.clone() } else { "" })
+        v.div { v =>
+            v.class("bd-fs-contrast")
+            v.span { v =>
+                v.class("bd-muted")
+                v.text("Contrast")
+            }
+            uikit.slider(mut v, "Contrast between display and body", a.font_pair_contrast.to_f64(), 0.0, 1.0, step: 0.05, on_change: .Some(.SetPairContrast), on_input: .Some(.SetPairContrast))
+            v.span { v =>
+                v.class("bd-num bd-muted")
+                v.text("${vo_pct(a.font_pair_contrast)}%")
+            }
+        }
+        uikit.btn(mut v, "Shuffle", .ShufflePairings, icon: "swap")
+    }
+}
+
+priv fn vf_pair_line(a: App, mut v: web.View<Msg>, cls: str, family: str, weight: u16, text: str) {
+    v.div { v =>
+        v.class(cls)
+        v.style_attr(match a.fonts.find_by_name(family) {
+            .Some(ci) => vf_family(a, ci, weight),
+            .None => "font-family:${vo_css_family(family)};font-weight:$weight",
+        })
+        v.text(text)
+    }
+}
+
+priv fn vf_pairs(a: App, mut v: web.View<Msg>, c: VfCtx) {
+    let head = if a.font_preview_mode == 1u32 && !c.sel.is_empty() { c.sel.clone() }
+        else if a.font_preview_mode == 4u32 && !a.font_preview_text.trim().is_empty() { a.font_preview_text.clone() }
+        else { "Form and voice" }
+    let big: Vec<u64> = []
+    let text: Vec<u64> = []
+    v.div { v =>
+        v.key("vf-pairs-${a.font_pair_seed}")
+        v.class("bd-fs-pairs bd-scroll")
+        if !c.full { v.data("bar", "none") }
+        if a.font_pairings.is_empty() { uikit.empty_state(mut v, "No pairings for this search", "", false) { v => uikit.btn(mut v, "Clear filters", .ClearFontVibe) } }
+        for i in 0u64..a.font_pairings.len() {
+            let p = a.font_pairings[i]
+            if a.fonts.find_by_name(p.display) is .Some(ci) { big.push(ci) }
+            if a.fonts.find_by_name(p.body) is .Some(ci) { text.push(ci) }
+            if a.fonts.find_by_name(p.mono) is .Some(ci) { text.push(ci) }
+            v.div { v =>
+                v.key("p-${p.display}-${p.body}-${p.mono}")
+                v.class("bd-fs-pair")
+                vf_pair_line(a, mut v, "bd-fs-pair-head", p.display, 600u16, head)
+                vf_pair_line(a, mut v, "bd-fs-pair-body", p.body, 400u16, "Choose a face you could read for an hour and never think about.")
+                vf_pair_line(a, mut v, "bd-fs-pair-mono", p.mono, 400u16, "${p.display} / ${p.body} / ${p.mono}")
+                v.div { v =>
+                    v.class("bd-fs-pair-foot")
+                    v.div { v =>
+                        v.class("bd-grow")
+                        v.div { v =>
+                            v.class("bd-truncate")
+                            v.text(p.label)
+                        }
+                        v.div { v =>
+                            v.class("bd-num bd-muted")
+                            v.text("Contrast ${vo_pct(p.contrast)}% · Harmony ${vo_pct(p.harmony)}%")
+                        }
+                    }
+                    if p.curated && c.full { uikit.badge(mut v, "Curated") }
+                    uikit.btn(mut v, "Apply", .ApplyPairing(i.to_u32()), aria_label: "Apply ${p.display} with ${p.body}")
+                }
+            }
+        }
+        vf_faces(a, mut v, "vf-pair-big", big.view_of(), 600u16)
+        vf_faces(a, mut v, "vf-pair-text", text.view_of(), 400u16)
+    }
+}
+
+// ── Compare ──────────────────────────────────────────────────────────────────
+
+priv fn vf_tray(a: App, mut v: web.View<Msg>, c: VfCtx) {
+    let n = a.font_compare.len()
+    if n == 0u64 { return }
+    let ids: Vec<u64> = []
+    v.div { v =>
+        v.key("vf-tray")
+        v.class("bd-fs-tray")
+        v.role("group")
+        v.aria_label("Compare")
+        v.div { v =>
+            v.class("bd-fs-tray-head")
+            v.span { v =>
+                v.class("bd-strong bd-grow")
+                v.text("Compare")
+            }
+            uikit.btn(mut v, "Clear", .ClearFontCompare, kind: .Ghost)
+        }
+        v.div { v =>
+            v.class("bd-fs-tray-cols")
+            v.style_attr("--fs:${vf_n(geom.clamp_f64(a.font_preview_size.to_f64(), 12.0, 48.0))}px")
+            for i in 0u64..n {
+                let idx = a.font_compare[i]
+                let ci = idx.to_u64()
+                if ci >= a.fonts.entries.len() { continue }
+                ids.push(ci)
+                let name = a.fonts.entries[ci].name.clone()
+                v.div { v =>
+                    v.key("c$ci")
+                    v.class("bd-fs-col")
+                    v.div { v =>
+                        v.class("bd-fs-col-face")
+                        v.style_attr(vf_family(a, ci, 400u16))
+                        v.text(vf_sample(a, c, name))
+                    }
+                    v.div { v =>
+                        v.class("bd-fs-col-foot")
+                        v.div { v =>
+                            v.class("bd-grow")
+                            if a.font_preview_mode != 0u32 {
+                                v.div { v =>
+                                    v.class("bd-truncate")
+                                    v.text(name)
+                                }
+                            }
+                            v.div { v =>
+                                v.class("bd-truncate bd-muted")
+                                v.text(vf_facts(a, ci))
+                            }
+                        }
+                        uikit.btn(mut v, "Apply", .ChooseFont(idx), aria_label: "Use $name")
+                        uikit.icon_btn(mut v, "close", "Remove $name from compare", .ToggleFontCompare(idx), muted: true, tooltip: "Remove")
+                    }
+                }
+            }
+        }
+        vf_faces(a, mut v, "vf-tray-faces", ids.view_of(), 400u16)
+    }
+}
+
+// ── Popover ──────────────────────────────────────────────────────────────────
+
+/// The font popover, or the studio once it is open.
+pub fn draw_font_picker(a: App, mut v: web.View<Msg>) {
+    if a.font_studio_open { draw_font_studio(a, mut v); return }
+    let c = vf_ctx(a, false)
+    let at = vo_place(a, 328.0, 600.0)
+    let _ = v.open("div")
+    v.key("vf-pop")
+    v.class("bd-popover bd-fs-pop")
+    v.role("dialog")
+    v.aria_label("Fonts")
+    v.data("state", "open")
+    v.style_attr("--x:${vf_n(at.x)}px;--y:${vf_n(at.y)}px;--w:328px;--max-h:${vf_n(at.max_h)}px;--origin:${at.origin}")
+    v.header { v =>
+        v.class("bd-popover-head")
+        v.h2 { v =>
+            v.class("bd-popover-title")
+            v.text("Fonts")
+        }
+        uikit.icon_btn(mut v, "object-select", "Match design", .FontMatchDesign)
+        uikit.icon_btn(mut v, "image", "Match image", .FontPickMatchImage)
+        uikit.icon_btn(mut v, "expand", "Open Font Studio", .ToggleFontStudio)
+        uikit.icon_btn(mut v, "close", "Close", .CloseOverlays)
+    }
+    v.div { v =>
+        v.class("bd-fs-top")
+        vf_search(a, mut v, false)
+        vf_tabs(a, mut v, false)
+    }
+    if a.font_tab == 3u32 {
+        vf_pair_bar(a, mut v)
+        vf_pairs(a, mut v, c)
+    } else if a.font_tab == 2u32 {
+        vf_map(a, mut v, c)
+        vf_near_list(a, mut v, c, 8u64)
+    } else {
+        v.div { v =>
+            v.class("bd-fs-filters")
+            v.div { v =>
+                v.class("bd-chips")
+                v.data("wrap", "true")
+                vf_categories(a, mut v, false)
+                if a.font_tab <= 1u32 {
+                    uikit.chip(mut v, "Variable", .ToggleFontVarOnly, selected: .Some(a.font_filter.variable_only))
+                    uikit.chip(mut v, "In file", .ToggleFontUsedOnly, selected: .Some(a.font_filter.used_only))
+                }
+            }
+            if a.font_tab <= 1u32 {
+                v.div { v =>
+                    v.class("bd-chips")
+                    v.data("wrap", "true")
+                    vf_presets(a, mut v, 6u64)
+                }
+            }
+            vf_actives(a, mut v, false)
+            vf_paid(a, mut v)
+        }
+        vf_list(a, mut v, c)
+        if a.font_tab == 5u32 { vf_local_foot(a, mut v) }
+    }
+    if !a.font_compare.is_empty() {
+        v.div { v =>
+            v.key("vf-pop-compare")
+            v.class("bd-popover-foot")
+            v.span { v =>
+                v.class("bd-grow bd-muted")
+                v.text(vo_plural(a.font_compare.len(), "font", "fonts"))
+            }
+            uikit.btn(mut v, "Compare", .ToggleFontStudio)
+        }
+    }
+    v.close()
+}
+
+// ── Studio ───────────────────────────────────────────────────────────────────
+
+priv fn vf_rail_group(mut v: web.View<Msg>, title: str, reset: Option<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.section { v =>
+        v.class("bd-fs-group")
+        v.div { v =>
+            v.class("bd-fs-group-head")
+            v.h3 { v => v.text(title) }
+            if reset is .Some(m) { uikit.link(mut v, "Reset", m) }
+        }
+        body(mut v)
+    }
+}
+
+priv fn vf_nudge_at(a: App, id: str) -> Option<u64> {
+    for i in 0u64..a.font_nudge_chips.len() {
+        if a.font_nudge_chips[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// "+ Warmer" is "Warmer" here: the side it sits on already says which way it goes.
+priv fn vf_nudge_name(label: str) -> str { if label.starts_with("+ ") { label[2u64..label.len()].clone() } else { label.clone() } }
+
+/// How far the axis of nudge `i` has gone the nudge's own way, 0 to 1.
+priv fn vf_nudge_on(a: App, i: u64) -> f32 {
+    let chip = a.font_nudge_chips[i]
+    if chip.axis >= 16u32 { return 0.0f32 }
+    let at = a.font_nudges[chip.axis.to_u64()]
+    if chip.delta < 0.0f32 { -at } else { at }
+}
+
+priv fn vf_nudge_btn(a: App, mut v: web.View<Msg>, i: u64) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-fs-nudge-btn")
+        v.data("on", vf_tf(vf_nudge_on(a, i) > 0.001f32))
+        v.on_click(.ApplyFontNudge(i.to_u32()))
+        v.text(vf_nudge_name(a.font_nudge_chips[i].label))
+    }
+}
+
+priv fn vf_nudges(a: App, mut v: web.View<Msg>) {
+    let pairs: [(str, str); 6] = [
+        ("cooler", "warmer"), ("softer", "sharper"), ("quieter", "weirder"),
+        ("tighter", "wider"), ("classic", "modern"), ("lighter", "heavier"),
+    ]
+    for i in 0u64..6u64 {
+        let .Some(lo) = vf_nudge_at(a, pairs[i].0) else { continue }
+        let .Some(hi) = vf_nudge_at(a, pairs[i].1) else { continue }
+        v.div { v =>
+            v.key("n-${pairs[i].0}")
+            v.class("bd-fs-nudge")
+            vf_nudge_btn(a, mut v, lo)
+            v.span { v =>
+                v.class("bd-fs-nudge-track")
+                v.aria_hidden()
+                let at = vf_nudge_on(a, hi)
+                v.data("on", vf_tf(std.f32.abs(at) > 0.001f32))
+                v.style_attr("--v:${vf_n(at.to_f64())}")
+            }
+            vf_nudge_btn(a, mut v, hi)
+        }
+    }
+    v.div { v =>
+        v.class("bd-chips")
+        v.data("wrap", "true")
+        let solo = ["contrast", "luxury", "playful", "brutal"]
+        for i in 0u64..4u64 {
+            if vf_nudge_at(a, solo[i]) is .Some(at) {
+                uikit.chip(mut v, vf_nudge_name(a.font_nudge_chips[at].label), .ApplyFontNudge(at.to_u32()), selected: .Some(vf_nudge_on(a, at) > 0.001f32))
+            }
+        }
+    }
+}
+
+/// Favorites only answer to search and category, so that is all their rail offers.
+/// Theme-matched Source dropdown for Font Studio's left rail so light mode stays flat and light
+/// (matching the rest of the modal) instead of inheriting `vo_dropdown`'s hardcoded dark menu.
+priv fn vf_font_sources(a: App, mut v: web.View<Msg>) {
+    let sources: [fonts.FontSource; 13] = [
+        .Bundled, .Google, .Bunny, .Fontsource, .Fontshare, .Velvetyne, .Collletttivo,
+        .League, .Uncut, .Indie, .FontLibrary, .Local, .Custom,
+    ]
+    let counts = a.fonts.source_counts()
+    let opts: Vec<VoOpt> = [VoOpt { label: "All sources", msg: .SetFontSource(0u32), on: a.font_source_idx == 0u32 }]
+    let shown = "All sources"
+    for i in 0u64..13u64 {
+        let have: u32 = 0u32
+        for k in 0u64..counts.len() {
+            if counts[k].0 == sources[i] { have = counts[k].1 }
+        }
+        let on = a.font_source_idx == i.to_u32() + 1u32
+        if have == 0u32 && !on { continue }
+        if on { shown = sources[i].label() }
+        opts.push(VoOpt { label: "${sources[i].label()}  ${vo_group_digits(have.to_u64())}", msg: .SetFontSource(i.to_u32() + 1u32), on })
+    }
+    v.details { v =>
+        v.key("font-source-$shown")
+        v.style_attr("position:relative;min-width:0")
+        v.summary { v =>
+            v.class("bd-select")
+            v.data("variant", "fill")
+            v.role("button")
+            v.aria("haspopup", "menu")
+            v.aria_label("Font source, $shown")
+            v.style_attr("padding-right:20px;list-style:none")
+            v.span { v => v.text(shown) }
+            uikit.icon_cls(mut v, "chevron-down", 24u32, "bd-select-caret")
+        }
+        v.div { v =>
+            v.class("bd-menu")
+            v.role("menu")
+            v.aria_label("Font source")
+            if a.dark {
+                v.data("theme", "dark")
+                v.style_attr("position:absolute;left:0;top:28px;min-width:128px;max-height:264px")
+            } else {
+                v.data("theme", "light")
+                v.style_attr("position:absolute;left:0;top:28px;min-width:128px;max-height:264px;color-scheme:light;--bd-menu-bg:var(--bd-bg);--bd-menu-raised:var(--bd-bg-2);--bd-menu-border:var(--bd-border);--bd-menu-text:var(--bd-text);--bd-menu-text-2:var(--bd-text-2);--bd-menu-text-3:var(--bd-text-3);--bd-menu-hover:var(--bd-brand);background:var(--bd-bg);color:var(--bd-text);border:1px solid var(--bd-border);box-shadow:none")
+            }
+            for i in 0u64..opts.len() {
+                uikit.menu_item(mut v, opts[i].label, opts[i].msg, checked: .Some(opts[i].on), radio: true)
+            }
+        }
+    }
+}
+
+priv fn vf_rail(a: App, mut v: web.View<Msg>) {
+    v.aside { v =>
+        v.key("vf-rail")
+        v.class("bd-fs-rail bd-scroll")
+        v.data("bar", "none")
+        v.aria_label("Font filters")
+        let steer = a.font_tab <= 1u32
+        if steer {
+            vf_rail_group(mut v, "Role", .None) { v =>
+                v.div { v =>
+                    v.class("bd-chips")
+                    v.data("wrap", "true")
+                    let roles: [fonts.FontRole; 4] = [.Any, .Display, .Body, .Ui]
+                    let rlabels = ["All", "Headline", "Body", "UI"]
+                    for i in 0u64..4u64 {
+                        uikit.chip(mut v, rlabels[i], .SetFontRole(i.to_u32()), selected: .Some(a.font_role == roles[i]))
+                    }
+                }
+            }
+        }
+        vf_rail_group(mut v, "Category", .None) { v =>
+            v.div { v =>
+                v.class("bd-chips")
+                v.data("wrap", "true")
+                vf_categories(a, mut v, false)
+            }
+        }
+        if steer {
+            vf_rail_group(mut v, "Source", .None) { v =>
+                vf_font_sources(a, mut v)
+                v.div { v =>
+                    v.class("bd-chips")
+                    v.data("wrap", "true")
+                    uikit.chip(mut v, "Variable", .ToggleFontVarOnly, selected: .Some(a.font_filter.variable_only))
+                    uikit.chip(mut v, "In file", .ToggleFontUsedOnly, selected: .Some(a.font_filter.used_only))
+                }
+            }
+            vf_rail_group(mut v, "Vibe", .None) { v =>
+                v.div { v =>
+                    v.class("bd-chips")
+                    v.data("wrap", "true")
+                    vf_presets(a, mut v, 16u64)
+                }
+            }
+            vf_rail_group(mut v, "Nudge", if up_has_font_nudges(a.font_nudges) { .Some(.ResetFontNudges) } else { .None }) { v => vf_nudges(a, mut v) }
+        }
+    }
+}
+
+priv fn vf_preview_bar(a: App, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("bd-fs-preview")
+        if a.font_preview_mode == 4u32 {
+            v.div { v =>
+                v.key("vf-custom")
+                v.class("bd-field")
+                v.data("field", "font-preview")
+                v.input { v =>
+                    v.class("bd-input")
+                    v.type_attr("text")
+                    v.attr("autocomplete", "off")
+                    v.aria_label("Preview text")
+                    v.placeholder("Type a preview")
+                    v.value_prop(a.font_preview_text)
+                    v.on_input(.SetFontPreviewText)
+                }
+            }
+        }
+        v.div { v =>
+            v.class("bd-fs-modes")
+            uikit.seg_control(mut v, "Preview", [
+                uikit.Item { label: "Name" },
+                uikit.Item { label: "Selection", disabled: vf_selection_text(a).is_empty() },
+                uikit.Item { label: "Aa" },
+                uikit.Item { label: "0–9" },
+                uikit.Item { label: "Custom" },
+            ], a.font_preview_mode, { i => .SetFontPreviewMode(i) })
+        }
+        // On the map only the compare tray has a size to set.
+        if a.font_tab == 2u32 && a.font_compare.is_empty() { return }
+        v.div { v =>
+            v.class("bd-fs-size")
+            uikit.slider(mut v, "Preview size", a.font_preview_size.to_f64(), 12.0, 96.0, step: 1.0, on_input: .Some(.SetFontPreviewSize))
+            v.span { v =>
+                v.class("bd-num bd-muted")
+                v.text("${vo_n0(a.font_preview_size.to_f64())} px")
+            }
+        }
+    }
+}
+
+pub fn draw_font_studio(a: App, mut v: web.View<Msg>) {
+    let c = vf_ctx(a, true)
+    let _ = v.open("div")
+    v.key("vf-studio")
+    v.class("bd-scrim")
+    v.data("state", "open")
+    v.div { v =>
+        v.class("bd-scrim-hit")
+        v.aria_hidden()
+        v.on_click(.CloseOverlays)
+    }
+    let _ = v.open("div")
+    v.class("bd-dialog bd-fs")
+    v.role("dialog")
+    v.aria("modal", "true")
+    v.aria_label("Font Studio")
+    v.header { v =>
+        v.class("bd-fs-head")
+        v.h2 { v =>
+            v.class("bd-dialog-title")
+            v.text("Font Studio")
+        }
+        vf_search(a, mut v, true)
+        uikit.btn(mut v, "Match design", .FontMatchDesign, size: .Lg, icon: "object-select")
+        uikit.btn(mut v, "Match image", .FontPickMatchImage, size: .Lg, icon: "image")
+        uikit.icon_btn(mut v, "shrink", "Compact", .ToggleFontStudio, size: .Lg)
+        uikit.icon_btn(mut v, "close", "Close", .CloseOverlays, size: .Lg)
+    }
+    v.div { v =>
+        v.class("bd-fs-bar")
+        vf_tabs(a, mut v, true)
+        if a.font_tab <= 1u32 { uikit.check(mut v, "Hide overused", uikit.checked(a.font_exclude_overused), .ToggleFontExcludeOverused) }
+        if a.font_tab != 3u32 { vf_preview_bar(a, mut v) }
+    }
+    if a.font_tab == 3u32 {
+        vf_pair_bar(a, mut v)
+        vf_pairs(a, mut v, c)
+    } else if a.font_tab == 2u32 {
+        v.div { v =>
+            v.key("vf-map-body")
+            v.class("bd-fs-body")
+            v.data("view", "map")
+            v.div { v =>
+                v.class("bd-fs-main")
+                v.div { v =>
+                    v.class("bd-fs-mapbar")
+                    v.div { v =>
+                        v.class("bd-chips")
+                        v.data("wrap", "true")
+                        vf_map_axes(a, mut v)
+                    }
+                    v.div { v =>
+                        v.class("bd-chips")
+                        v.data("wrap", "true")
+                        vf_categories(a, mut v, true)
+                    }
+                }
+                vf_map(a, mut v, c)
+            }
+            v.aside { v =>
+                v.class("bd-fs-side")
+                v.aria_label("Closest fonts")
+                v.div { v =>
+                    v.class("bd-fs-side-head")
+                    v.text(if vf_unpinned(a) && !c.now.is_empty() { "Closest to ${vf_current(a)}" } else { "Closest to your pin" })
+                }
+                vf_near_list(a, mut v, c, VF_NEAR)
+            }
+        }
+    } else {
+        let rail = a.font_tab != 5u32
+        v.div { v =>
+            v.key("vf-list-body")
+            v.class("bd-fs-body")
+            v.data("view", if rail { "list" } else { "plain" })
+            if rail { vf_rail(a, mut v) }
+            v.div { v =>
+                v.key("vf-main")
+                v.class("bd-fs-main")
+                vf_paid(a, mut v)
+                vf_actives(a, mut v, true)
+                vf_list(a, mut v, c)
+                if a.font_tab == 5u32 { vf_local_foot(a, mut v) }
+            }
+        }
+    }
+    vf_tray(a, mut v, c)
+    v.close()
+    v.close()
+}

@@ -1,0 +1,1754 @@
+/// Ultra-low-bandwidth, local-first sync primitives (pure Blood, zero caps, zero central DB):
+/// bandwidth modes & live meter, transparent `BDZ1` DEFLATE wire framing, delta-only document
+/// diffing (`DocDeltaTracker`), outbound op coalescing (`SyncCoalescer`), zero-idle-bandwidth
+/// presence gating (`PresenceGate`) + 20-byte `BDC1` cursor frames, `#s=bdz1_...` URL-fragment
+/// snapshots, exact 28-byte DCT/YCbCr `MicroPreview` thumbnails, resumable asset chunk planning,
+/// and compact `BDR1` WebRTC P2P upgrade signaling (`RELAY_KIND_SIGNAL`).
+namespace crdt
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Magic header for transparent raw-DEFLATE wire frames (`"BDZ1"` little-endian).
+pub const BDZ1_MAGIC: u32 = 0x315a_4442u32
+/// Minimum raw frame length eligible for `BDZ1` DEFLATE compression.
+pub const COMPRESS_MIN_BYTES: u64 = 128u64
+
+/// Magic header for 20-byte cursor-only presence frames (`"BDC1"` little-endian).
+pub const BDC1_MAGIC: u32 = 0x3143_4442u32
+/// Exact wire length of a `BDC1` cursor-only frame: `[magic:4][peer:8][x_f32:4][y_f32:4]`.
+pub const BDC1_FRAME_LEN: u64 = 20u64
+
+/// Magic header for compact WebRTC P2P upgrade signal frames (`"BDR1"` little-endian).
+pub const BDR1_MAGIC: u32 = 0x3152_4442u32
+
+/// Default cap on changed nodes before `DocDeltaTracker.diff_doc` requests a full snapshot.
+pub const DEFAULT_MAX_DELTA_NODES: u64 = 512u64
+
+/// Prefix for zero-server shareable URL-fragment document snapshots (`#s=bdz1_...`).
+pub const SHARE_PREFIX: str = "bdz1_"
+/// Default maximum character length for a `bdz1_...` share token (32 KiB).
+pub const DEFAULT_MAX_SHARE_CHARS: u64 = 32_768u64
+/// Strict decompressed byte cap for `decode_share_fragment` (2 MiB zip-bomb guard).
+pub const MAX_SHARE_DOC_BYTES: u64 = 2_097_152u64
+
+/// Exact encoded byte length of a `MicroPreview` thumbnail.
+pub const MICRO_PREVIEW_BYTES: u64 = 28u64
+/// Maximum decoded width or height for `decode_micro_preview`.
+pub const MICRO_PREVIEW_MAX_DIM: u32 = 128u32
+
+priv const LB_BDZ1_HEADER_LEN: u64 = 8u64
+priv const LB_BDR1_HEADER_LEN: u64 = 22u64
+priv const LB_RTC_MAX_SDP_BYTES: u64 = 65_536u64
+priv const LB_PRESENCE_META_REFRESH_MS: u64 = 10_000u64
+priv const LB_CAM_EPS: f64 = 0.5
+priv const LB_ZOOM_EPS: f64 = 0.0005
+priv const LB_U64_MAX: u64 = 0xffff_ffff_ffff_ffffu64
+priv const LB_U32_MAX_U64: u64 = 0xffff_ffffu64
+priv const LB_MP_GRID: u32 = 16u32
+priv const LB_MP_VER: u8 = 1u8
+priv const LB_MP_AC_RANGE: f64 = 0.5
+priv const LB_RTC_KIND_OFFER: u8 = 1u8
+priv const LB_RTC_KIND_ANSWER: u8 = 2u8
+priv const LB_RTC_KIND_BYE: u8 = 3u8
+priv const LB_RTC_FLAG_DEFLATE: u8 = 1u8
+
+@inline
+priv fn lb_sat_add(a: u64, b: u64) -> u64 {
+    if LB_U64_MAX - a < b { LB_U64_MAX } else { a + b }
+}
+
+@inline
+priv fn lb_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(src.len())
+    out.push_bytes(src)
+    out
+}
+
+@inline
+priv fn lb_clamp_level(level: u8) -> u8 {
+    if level > 9u8 { 9u8 } else { level }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Bandwidth modes & live meter
+// ---------------------------------------------------------------------------
+
+/// User-selectable collaboration bandwidth profile.
+@derive(Copy, Eq, Show)
+pub enum BwMode {
+    Normal
+    DataSaver
+    OfflineOnly
+}
+
+pub fn BwMode.tag(m: BwMode) -> str {
+    match m {
+        .Normal => "normal",
+        .DataSaver => "data_saver",
+        .OfflineOnly => "offline_only",
+    }
+}
+
+pub fn BwMode.label(m: BwMode) -> str {
+    match m {
+        .Normal => "Normal",
+        .DataSaver => "Data Saver",
+        .OfflineOnly => "Offline Only",
+    }
+}
+
+pub fn BwMode.from_tag(s: str) -> BwMode {
+    match s {
+        "data_saver" => .DataSaver,
+        "data-saver" => .DataSaver,
+        "saver" => .DataSaver,
+        "offline_only" => .OfflineOnly,
+        "offline-only" => .OfflineOnly,
+        "offline" => .OfflineOnly,
+        _ => .Normal,
+    }
+}
+
+/// Minimum milliseconds between outbound coalesced op flushes (`0` = disabled/offline).
+pub fn BwMode.op_interval_ms(m: BwMode) -> u64 {
+    match m {
+        .Normal => 50u64,
+        .DataSaver => 120u64,
+        .OfflineOnly => 0u64,
+    }
+}
+
+/// Minimum milliseconds between outbound presence updates (`0` = disabled/offline).
+pub fn BwMode.presence_interval_ms(m: BwMode) -> u64 {
+    match m {
+        .Normal => 66u64,
+        .DataSaver => 200u64,
+        .OfflineOnly => 0u64,
+    }
+}
+
+/// Screen-space cursor dead-band in CSS pixels before sending a cursor update.
+pub fn BwMode.cursor_deadband_px(m: BwMode) -> f64 {
+    match m {
+        .Normal => 2.0,
+        .DataSaver => 6.0,
+        .OfflineOnly => 0.0,
+    }
+}
+
+/// Raw DEFLATE compression level (`0..=9`) used for wire frames and snapshots.
+pub fn BwMode.deflate_level(m: BwMode) -> u8 {
+    match m {
+        .Normal => 4u8,
+        .DataSaver => 9u8,
+        .OfflineOnly => 6u8,
+    }
+}
+
+/// Whether full-resolution HD assets may be downloaded automatically when visible.
+pub fn BwMode.auto_fetch_hd_assets(m: BwMode) -> bool {
+    match m {
+        .Normal => true,
+        .DataSaver => false,
+        .OfflineOnly => false,
+    }
+}
+
+/// Maximum byte size of an in-viewport asset eligible for automatic download.
+pub fn BwMode.max_asset_auto_bytes(m: BwMode) -> u64 {
+    match m {
+        .Normal => 16_777_216u64,
+        .DataSaver => 262_144u64,
+        .OfflineOnly => 0u64,
+    }
+}
+
+/// Live session bandwidth and coalescing counters.
+@derive(Copy, Eq, Show)
+pub struct BwStats {
+    pub tx_bytes: u64 = 0u64
+    pub rx_bytes: u64 = 0u64
+    pub tx_raw_bytes: u64 = 0u64
+    pub rx_raw_bytes: u64 = 0u64
+    pub tx_frames: u64 = 0u64
+    pub rx_frames: u64 = 0u64
+    pub tx_ops: u64 = 0u64
+    pub coalesced_dropped: u64 = 0u64
+    pub presence_dropped: u64 = 0u64
+    pub assets_dedup_skipped: u64 = 0u64
+    pub is_p2p_direct: bool = false
+}
+
+pub fn BwStats.new() -> BwStats { BwStats {} }
+
+pub fn BwStats.record_tx(mut s: BwStats, raw: u64, wire: u64) {
+    s.tx_raw_bytes = lb_sat_add(s.tx_raw_bytes, raw)
+    s.tx_bytes = lb_sat_add(s.tx_bytes, wire)
+    s.tx_frames = lb_sat_add(s.tx_frames, 1u64)
+}
+
+pub fn BwStats.record_rx(mut s: BwStats, raw: u64, wire: u64) {
+    s.rx_raw_bytes = lb_sat_add(s.rx_raw_bytes, raw)
+    s.rx_bytes = lb_sat_add(s.rx_bytes, wire)
+    s.rx_frames = lb_sat_add(s.rx_frames, 1u64)
+}
+
+/// Combined TX+RX compression & framing savings percentage in `0..=100`.
+pub fn BwStats.savings_pct(s: BwStats) -> u32 {
+    let raw = lb_sat_add(s.tx_raw_bytes, s.rx_raw_bytes)
+    let wire = lb_sat_add(s.tx_bytes, s.rx_bytes)
+    if raw == 0u64 || wire >= raw { return 0u32 }
+    let saved = raw - wire
+    let pct = if saved <= LB_U64_MAX / 100u64 {
+        let num = lb_sat_add(saved * 100u64, raw / 2u64)
+        num / raw
+    } else {
+        let ratio = (saved.to_f64() / raw.to_f64()) * 100.0
+        std.f64.round(ratio).to_u32_sat().to_u64()
+    }
+    if pct > 100u64 { 100u32 } else { pct.to_u32() }
+}
+
+/// Clears all byte/frame/drop counters while keeping `is_p2p_direct`.
+pub fn BwStats.reset(mut s: BwStats) {
+    let direct = s.is_p2p_direct
+    s = BwStats { is_p2p_direct: direct }
+}
+
+priv fn lb_fmt_tenths(tenths: u64, unit: str) -> str {
+    let out = std.text.with_capacity(16u64)
+    std.text.push_u64(mut out, tenths / 10u64)
+    out.push(".")
+    std.text.push_u64(mut out, tenths % 10u64)
+    out.push(" ")
+    out.push(unit)
+    out
+}
+
+/// Formats a byte count compactly (e.g. `"820 B"`, `"1.4 KB"`, `"3.2 MB"`, `"1.5 GB"`).
+pub fn fmt_bytes(n: u64) -> str {
+    let kib: u64 = 1024u64
+    let mib: u64 = 1024u64 * 1024u64
+    let gib: u64 = 1024u64 * 1024u64 * 1024u64
+    if n < kib {
+        let out = std.text.with_capacity(12u64)
+        std.text.push_u64(mut out, n)
+        out.push(" B")
+        return out
+    }
+    if n < mib {
+        let tenths = (n * 10u64 + kib / 2u64) / kib
+        if tenths < 10_240u64 {
+            return lb_fmt_tenths(tenths, "KB")
+        }
+        return lb_fmt_tenths(10u64, "MB")
+    }
+    if n < gib {
+        let tenths = (n * 10u64 + mib / 2u64) / mib
+        if tenths < 10_240u64 {
+            return lb_fmt_tenths(tenths, "MB")
+        }
+        return lb_fmt_tenths(10u64, "GB")
+    }
+    let tenths = if n <= LB_U64_MAX / 10u64 {
+        lb_sat_add(n * 10u64, gib / 2u64) / gib
+    } else {
+        (n / gib) * 10u64
+    }
+    lb_fmt_tenths(tenths, "GB")
+}
+
+/// Compact one-line status string, e.g. `"↑ 1.4 KB · ↓ 820 B · 82% saved"`.
+pub fn BwStats.summary(s: BwStats) -> str {
+    let tx = fmt_bytes(s.tx_bytes)
+    let rx = fmt_bytes(s.rx_bytes)
+    let out = std.text.with_capacity(48u64)
+    out.push("↑ ")
+    out.push(tx)
+    out.push(" · ↓ ")
+    out.push(rx)
+    out.push(" · ")
+    std.text.push_u64(mut out, s.savings_pct().to_u64())
+    out.push("% saved")
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Transparent DEFLATE wire framing (`BDZ1`, backwards-compatible with `BDSY`)
+// ---------------------------------------------------------------------------
+
+/// Compresses `raw` into a `BDZ1` frame when `raw.len() >= COMPRESS_MIN_BYTES` and compression
+/// strictly saves bytes (including the 8-byte header); otherwise returns an exact copy of `raw`.
+pub fn compress_frame(raw: [u8], level: u8) -> Vec<u8> {
+    if raw.len() < COMPRESS_MIN_BYTES || raw.len() > LB_U32_MAX_U64 {
+        return lb_copy_bytes(raw)
+    }
+    let comp = std.compress.deflate.deflate_level(raw, lb_clamp_level(level))
+    if LB_BDZ1_HEADER_LEN + comp.len() < raw.len() {
+        let out = Vec.with_capacity_u8(LB_BDZ1_HEADER_LEN + comp.len())
+        out.push_u32_le(BDZ1_MAGIC)
+        out.push_u32_le(raw.len().to_u32())
+        out.push_bytes(comp.view_of())
+        return out
+    }
+    lb_copy_bytes(raw)
+}
+
+/// Decompresses a `BDZ1` frame with a strict `max_out` zip-bomb guard and exact-length check.
+/// Non-`BDZ1` frames (such as raw `BDSY`) pass through unchanged (subject to `max_out`).
+pub fn decompress_frame(wire: [u8], max_out: u64) -> Result<Vec<u8>, str> {
+    if wire.len() >= 4u64 && std.bytes.load_u32_le(wire, 0u64) == BDZ1_MAGIC {
+        if wire.len() < LB_BDZ1_HEADER_LEN {
+            return .Err("truncated BDZ1 header")
+        }
+        let orig_len = std.bytes.load_u32_le(wire, 4u64).to_u64()
+        if orig_len > max_out {
+            return .Err("BDZ1 frame exceeds max_out limit")
+        }
+        let body = wire[LB_BDZ1_HEADER_LEN..wire.len()]
+        let out = match try std.compress.deflate.inflate_raw(body, orig_len) {
+            .Ok(v) => v,
+            .Err(e) => match e {
+                .OutputTooLarge => return .Err("BDZ1 stream exceeds declared length"),
+                .Truncated => return .Err("truncated BDZ1 deflate stream"),
+                _ => return .Err("malformed BDZ1 deflate stream"),
+            },
+        }
+        if out.len() != orig_len {
+            return .Err("BDZ1 decompressed length mismatch")
+        }
+        return .Ok(move out)
+    }
+    if wire.len() > max_out {
+        return .Err("frame exceeds max_out limit")
+    }
+    .Ok(lb_copy_bytes(wire))
+}
+
+/// Encodes `m` as `BDSY`, transparently wraps it in `BDZ1` when smaller, and updates `stats`.
+pub fn encode_msg_compact(m: WireMsg, level: u8, mut stats: BwStats) -> Vec<u8> {
+    let raw = encode_msg(m)
+    let wire = compress_frame(raw.view_of(), level)
+    stats.record_tx(raw.len(), wire.len())
+    wire
+}
+
+/// Decodes either a `BDZ1`-compressed or raw `BDSY` frame (capped at `MAX_FRAME_BYTES`)
+/// and updates `stats` on success.
+pub fn decode_msg_compact(wire: [u8], mut stats: BwStats) -> Result<WireMsg, str> {
+    let raw = decompress_frame(wire, MAX_FRAME_BYTES)?
+    let msg = decode_msg(raw.view_of())?
+    stats.record_rx(raw.len(), wire.len())
+    .Ok(move msg)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Delta-only document diff tracker & outbound op coalescer
+// ---------------------------------------------------------------------------
+
+priv fn lb_scalar_fields_changed(b: doc.Node, a: doc.Node) -> bool {
+    b.deleted != a.deleted ||
+    b.kind != a.kind ||
+    b.name != a.name ||
+    b.parent != a.parent ||
+    b.order_key != a.order_key ||
+    f64_changed(b.x, a.x) ||
+    f64_changed(b.y, a.y) ||
+    f64_changed(b.w, a.w) ||
+    f64_changed(b.h, a.h) ||
+    f64_changed(b.rotation, a.rotation) ||
+    b.flip_x != a.flip_x ||
+    b.flip_y != a.flip_y ||
+    b.visible != a.visible ||
+    b.locked != a.locked ||
+    f32_changed(b.opacity, a.opacity) ||
+    f32_changed(b.fill_opacity, a.fill_opacity) ||
+    b.blend != a.blend ||
+    b.blend_if != a.blend_if ||
+    b.clip_content != a.clip_content ||
+    b.radii != a.radii ||
+    b.mask != a.mask ||
+    b.clipped_to_below != a.clipped_to_below ||
+    b.shape != a.shape ||
+    b.page_bg != a.page_bg ||
+    b.page_bg_visible != a.page_bg_visible ||
+    b.code_html != a.code_html
+}
+
+/// Tracks the last-synced live-node snapshot of a `doc.Doc` and emits minimal CRDT delta ops
+/// only for created, modified, or deleted nodes.
+@derive(Eq, Show)
+pub struct DocDeltaTracker {
+    pub doc_rev: u64 = 0u64
+    pub doc_name: str = ""
+    pub seeded: bool = false
+    pub max_changed_nodes: u64 = 512u64
+    priv nodes: Map<geom.NodeId, doc.Node> = Map.new()
+}
+
+pub fn DocDeltaTracker.new() -> DocDeltaTracker {
+    DocDeltaTracker {}
+}
+
+pub fn DocDeltaTracker.with_limit(max_changed_nodes: u64) -> DocDeltaTracker {
+    let lim = if max_changed_nodes == 0u64 { DEFAULT_MAX_DELTA_NODES } else { max_changed_nodes }
+    DocDeltaTracker { max_changed_nodes: lim }
+}
+
+@inline
+pub fn DocDeltaTracker.tracked_count(t: DocDeltaTracker) -> u64 { t.nodes.len() }
+
+pub fn DocDeltaTracker.clear(mut t: DocDeltaTracker) {
+    t.nodes.clear()
+    t.doc_rev = 0u64
+    t.doc_name = ""
+    t.seeded = false
+}
+
+/// Snapshots all currently live nodes of `d` as the sync baseline without emitting ops.
+pub fn DocDeltaTracker.seed(mut t: DocDeltaTracker, d: doc.Doc) {
+    t.nodes.clear()
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted {
+            let n = d.nodes[i].clone()
+            let id = n.id
+            t.nodes.insert(id, move n)
+        }
+    }
+    t.doc_rev = d.rev
+    t.doc_name = d.name.clone()
+    t.seeded = true
+}
+
+/// Diffs `d` against the last-synced baseline and records minimal ops in `log`.
+/// Returns `(ops, needs_snapshot)`. When more than `max_changed_nodes` nodes changed,
+/// re-seeds to `d` and returns `([], true)` so the caller can send one compressed snapshot instead.
+pub fn DocDeltaTracker.diff_doc(
+    mut t: DocDeltaTracker,
+    mut log: CrdtLog,
+    d: doc.Doc,
+    now_ms: u64,
+) -> (Vec<Op>, bool) {
+    let created: Vec<u64> = []
+    let modified: Vec<u64> = []
+    let deleted: Vec<geom.NodeId> = []
+
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted { continue }
+        let id = d.nodes[i].id
+        match t.nodes.get_view(id) {
+            .None => created.push(i),
+            .Some(prev) => {
+                if lb_scalar_fields_changed(prev, d.nodes[i]) || rich_fields_changed(prev, d.nodes[i]) {
+                    modified.push(i)
+                }
+            },
+        }
+    }
+
+    let keys = t.nodes.keys_view()
+    for i in 0u64..keys.len() {
+        let id = keys[i]
+        match d.idx_of(id) {
+            .None => deleted.push(id),
+            .Some(idx) => {
+                if d.nodes[idx].deleted { deleted.push(id) }
+            },
+        }
+    }
+
+    let limit = if t.max_changed_nodes == 0u64 { DEFAULT_MAX_DELTA_NODES } else { t.max_changed_nodes }
+    let total_changed = created.len() + modified.len() + deleted.len()
+    if total_changed > limit {
+        t.seed(d)
+        return ([], true)
+    }
+
+    let out: Vec<Op> = []
+    if t.seeded && d.name != t.doc_name {
+        out.push(log.record_local(now_ms, geom.NodeId.none(), PK_DOC_NAME, 0u64, enc_str(d.name)))
+    }
+
+    for i in 0u64..created.len() {
+        let cur = d.nodes[created[i]].clone()
+        let id = cur.id
+        let js = doc.encode_node(cur)
+        let ops = diff_node_ops(mut log, now_ms, .None, .Some(cur.clone()), js)
+        for j in 0u64..ops.len() {
+            out.push(ops[j].clone())
+        }
+        t.nodes.insert(id, move cur)
+    }
+
+    for i in 0u64..modified.len() {
+        let cur = d.nodes[modified[i]].clone()
+        let id = cur.id
+        let .Some(prev) = t.nodes.lookup(id) else { continue }
+        let js = if rich_fields_changed(prev, cur) { doc.encode_node(cur) } else { "" }
+        let ops = diff_node_ops(mut log, now_ms, .Some(move prev), .Some(cur.clone()), js)
+        for j in 0u64..ops.len() {
+            out.push(ops[j].clone())
+        }
+        t.nodes.insert(id, move cur)
+    }
+
+    for i in 0u64..deleted.len() {
+        let id = deleted[i]
+        let _ = t.nodes.remove(id)
+        out.push(log.record_local(now_ms, id, PK_ALIVE, 0u64, enc_bool(false)))
+    }
+
+    t.doc_rev = d.rev
+    t.doc_name = d.name.clone()
+    t.seeded = true
+    (move out, false)
+}
+
+/// Convenience wrapper around `diff_doc` returning only the recorded delta ops.
+pub fn DocDeltaTracker.diff_and_record(
+    mut t: DocDeltaTracker,
+    mut log: CrdtLog,
+    d: doc.Doc,
+    now_ms: u64,
+) -> Vec<Op> {
+    let (ops, _) = t.diff_doc(mut log, d, now_ms)
+    ops
+}
+
+/// Applies either a scalar CRDT `Op` (including `PK_ALIVE` deletion and `PK_DOC_NAME`) or a
+/// full-node JSON `PK_NODE_FULL` op to `d`, keeping tree indices and transforms in sync.
+pub fn apply_remote_op_full(mut d: doc.Doc, op: Op) -> bool {
+    if op.prop == PK_NODE_FULL {
+        let s = std.text.from_utf8_slice(op.val.view_of()) catch { std.Malformed { .. } => return false }
+        let .Ok(n) = doc.decode_node(s) else { return false }
+        if op.entity.is_some() && n.id != op.entity { return false }
+        let id = n.id
+        // Preserve cached live child IDs when replacing an existing container node.
+        if d.idx_of(id) is .Some(existing) {
+            if !d.nodes[existing].children.is_empty() {
+                n.children = d.nodes[existing].children.clone()
+            }
+        }
+        let is_del = n.deleted
+        let idx = d.upsert_node(move n, true)
+        if !is_del && !d.is_ancestor(id, d.nodes[idx].parent) {
+            d.recompute_subtree_transforms(id)
+        }
+        return true
+    }
+    apply_scalar_op(mut d, op)
+}
+
+/// Coalesces outbound CRDT ops by `(entity, prop, sub)` within each flush window so rapid
+/// drags/scrubs send only the winning LWW value per register.
+@derive(Eq, Show)
+pub struct SyncCoalescer {
+    pub mode: BwMode = .Normal
+    pub pending: Vec<Op> = []
+    pub last_flush_ms: u64 = 0u64
+    pub dropped: u64 = 0u64
+    priv has_flushed: bool = false
+}
+
+pub fn SyncCoalescer.new(mode: BwMode) -> SyncCoalescer {
+    SyncCoalescer { mode }
+}
+
+/// Queues `op`, replacing an existing pending op for the same `(entity, prop, sub)` when
+/// `op.hlc >= existing.hlc` and incrementing `dropped`.
+pub fn SyncCoalescer.push(mut c: SyncCoalescer, move op: Op) {
+    for i in 0u64..c.pending.len() {
+        if c.pending[i].entity == op.entity && c.pending[i].prop == op.prop && c.pending[i].sub == op.sub {
+            if !c.pending[i].hlc.beats(op.hlc) {
+                c.pending[i] = move op
+            }
+            c.dropped = lb_sat_add(c.dropped, 1u64)
+            return
+        }
+    }
+    c.pending.push(move op)
+}
+
+pub fn SyncCoalescer.push_many(mut c: SyncCoalescer, move ops: Vec<Op>) {
+    for i in 0u64..ops.len() {
+        c.push(ops[i].clone())
+    }
+}
+
+pub fn SyncCoalescer.should_flush(c: SyncCoalescer, now_ms: u64) -> bool {
+    if c.mode is .OfflineOnly || c.pending.is_empty() { return false }
+    if !c.has_flushed { return true }
+    let interval = c.mode.op_interval_ms()
+    now_ms >= c.last_flush_ms && now_ms - c.last_flush_ms >= interval
+}
+
+/// Flushes pending ops into a single `BDZ1`-eligible `WireMsg.Ops` frame when due (or `force`).
+pub fn SyncCoalescer.flush(
+    mut c: SyncCoalescer,
+    now_ms: u64,
+    force: bool,
+    mut stats: BwStats,
+) -> Option<Vec<u8>> {
+    if c.mode is .OfflineOnly || c.pending.is_empty() { return .None }
+    if !force && !c.should_flush(now_ms) { return .None }
+    let ops = std.mem.take(mut c.pending)
+    let count = ops.len()
+    let wire = encode_msg_compact(.Ops { ops: move ops }, c.mode.deflate_level(), mut stats)
+    stats.tx_ops = lb_sat_add(stats.tx_ops, count)
+    stats.coalesced_dropped = lb_sat_add(stats.coalesced_dropped, c.dropped)
+    c.dropped = 0u64
+    c.last_flush_ms = now_ms
+    c.has_flushed = true
+    .Some(move wire)
+}
+
+@inline
+pub fn SyncCoalescer.pending_len(c: SyncCoalescer) -> u64 { c.pending.len() }
+
+pub fn SyncCoalescer.clear(mut c: SyncCoalescer) {
+    c.pending.clear()
+    c.dropped = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-idle-bandwidth PresenceGate & 20-byte `BDC1` cursor frame
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn lb_to_finite_f32(v: f64) -> f32 {
+    let safe = geom.finite_or(v, 0.0)
+    let f = safe.to_f32()
+    if std.f32.is_finite(f) {
+        f
+    } else if safe < 0.0 {
+        -std.f32.MAX
+    } else {
+        std.f32.MAX
+    }
+}
+
+/// Encodes a 20-byte cursor-only `BDC1` frame: `[magic:4][peer:8][x_f32:4][y_f32:4]`.
+pub fn encode_cursor_tiny(peer: u64, x: f64, y: f64) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(BDC1_FRAME_LEN)
+    out.push_u32_le(BDC1_MAGIC)
+    out.push_u64_le(peer)
+    out.push_u32_le(std.f32.to_bits(lb_to_finite_f32(x)))
+    out.push_u32_le(std.f32.to_bits(lb_to_finite_f32(y)))
+    out
+}
+
+/// Decodes a 20-byte `BDC1` cursor-only frame, returning `.None` if malformed or non-finite.
+pub fn decode_cursor_tiny(bytes: [u8]) -> Option<(u64, f64, f64)> {
+    if bytes.len() != BDC1_FRAME_LEN { return .None }
+    if std.bytes.load_u32_le(bytes, 0u64) != BDC1_MAGIC { return .None }
+    let peer = std.bytes.load_u64_le(bytes, 4u64)
+    let xf = std.f32.from_bits(std.bytes.load_u32_le(bytes, 12u64))
+    let yf = std.f32.from_bits(std.bytes.load_u32_le(bytes, 16u64))
+    if !std.f32.is_finite(xf) || !std.f32.is_finite(yf) { return .None }
+    .Some((peer, xf.to_f64(), yf.to_f64()))
+}
+
+priv fn lb_presence_meta_changed(a: Presence, b: Presence) -> bool {
+    a.peer != b.peer ||
+    a.name != b.name ||
+    a.color_abgr != b.color_abgr ||
+    a.is_agent != b.is_agent ||
+    a.status != b.status ||
+    a.page_id != b.page_id ||
+    a.cursor_visible != b.cursor_visible ||
+    a.selection != b.selection ||
+    a.tool != b.tool ||
+    std.f64.abs(a.cam_x - b.cam_x) > LB_CAM_EPS ||
+    std.f64.abs(a.cam_y - b.cam_y) > LB_CAM_EPS ||
+    std.f64.abs(a.zoom - b.zoom) > LB_ZOOM_EPS
+}
+
+/// Dead-band, throttled, zero-idle-bandwidth presence emitter.
+/// Emits 20-byte `BDC1` frames for cursor-only moves when metadata was sent recently.
+@derive(Eq, Show)
+pub struct PresenceGate {
+    pub mode: BwMode = .Normal
+    priv last: Option<Presence> = .None
+    priv last_sent_ms: u64 = 0u64
+    priv last_full_ms: u64 = 0u64
+}
+
+pub fn PresenceGate.new(mode: BwMode) -> PresenceGate {
+    PresenceGate { mode }
+}
+
+pub fn PresenceGate.reset(mut g: PresenceGate) {
+    g.last = .None
+    g.last_sent_ms = 0u64
+    g.last_full_ms = 0u64
+}
+
+/// Returns the next outbound presence frame (`BDC1` or compact `WireMsg.Presence`), or `.None`
+/// when offline, throttled, or stationary within `cursor_deadband_px / zoom`.
+pub fn PresenceGate.maybe_encode(
+    mut g: PresenceGate,
+    p: Presence,
+    zoom: f64,
+    now_ms: u64,
+    mut stats: BwStats,
+) -> Option<Vec<u8>> {
+    if g.mode is .OfflineOnly {
+        stats.presence_dropped = lb_sat_add(stats.presence_dropped, 1u64)
+        return .None
+    }
+    let .Some(prev) = g.last.clone() else {
+        let wire = encode_msg_compact(.Presence { p: p.clone() }, g.mode.deflate_level(), mut stats)
+        g.last = .Some(p.clone())
+        g.last_sent_ms = now_ms
+        g.last_full_ms = now_ms
+        return .Some(move wire)
+    }
+
+    let interval = g.mode.presence_interval_ms()
+    if now_ms < g.last_sent_ms || now_ms - g.last_sent_ms < interval {
+        stats.presence_dropped = lb_sat_add(stats.presence_dropped, 1u64)
+        return .None
+    }
+
+    let meta_changed = lb_presence_meta_changed(prev, p)
+    let z = if std.f64.is_finite(zoom) && zoom > 0.001 { zoom } else { 1.0 }
+    let deadband = g.mode.cursor_deadband_px() / z
+    let dist = std.f64.hypot(p.cursor_x - prev.cursor_x, p.cursor_y - prev.cursor_y)
+    let cursor_moved = p.cursor_visible && std.f64.is_finite(dist) && dist > deadband
+
+    if !meta_changed && !cursor_moved {
+        stats.presence_dropped = lb_sat_add(stats.presence_dropped, 1u64)
+        return .None
+    }
+
+    let meta_fresh = now_ms >= g.last_full_ms && now_ms - g.last_full_ms < LB_PRESENCE_META_REFRESH_MS
+    if !meta_changed && meta_fresh && p.cursor_visible {
+        let tiny = encode_cursor_tiny(p.peer, p.cursor_x, p.cursor_y)
+        let full_len = encode_msg(.Presence { p: p.clone() }).len()
+        stats.record_tx(full_len, tiny.len())
+        // BDC1 omits camera fields, so keep the last transmitted camera as the drift baseline.
+        let saved = p.clone()
+        saved.cam_x = prev.cam_x
+        saved.cam_y = prev.cam_y
+        saved.zoom = prev.zoom
+        g.last = .Some(move saved)
+        g.last_sent_ms = now_ms
+        return .Some(move tiny)
+    }
+
+    let wire = encode_msg_compact(.Presence { p: p.clone() }, g.mode.deflate_level(), mut stats)
+    g.last = .Some(p.clone())
+    g.last_sent_ms = now_ms
+    g.last_full_ms = now_ms
+    .Some(move wire)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-server shareable URL-fragment snapshot (`#s=bdz1_...`)
+// ---------------------------------------------------------------------------
+
+priv fn lb_too_large_err(actual: u64) -> str {
+    let out = std.text.with_capacity(28u64)
+    out.push("too_large:")
+    std.text.push_u64(mut out, actual)
+    out
+}
+
+priv fn lb_extract_share_token(hash_or_token: str) -> Option<str> {
+    let trimmed = std.text.trim(hash_or_token)
+    if trimmed.is_empty() { return .None }
+    if std.text.starts_with(trimmed, SHARE_PREFIX) {
+        return .Some(move trimmed)
+    }
+    let start: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        if std.text.byte(trimmed, i) == '#' {
+            start = i + 1u64
+            break
+        }
+    }
+    if start >= trimmed.len() { return .None }
+    let frag: view str = trimmed[start..trimmed.len()]
+    let n = frag.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp = pos
+        while amp < n && std.text.byte(frag, amp) != '&' {
+            amp += 1u64
+        }
+        if amp > pos {
+            let eq = pos
+            while eq < amp && std.text.byte(frag, eq) != '=' {
+                eq += 1u64
+            }
+            if eq + 1u64 < amp {
+                let k: view str = frag[pos..eq]
+                let v: view str = frag[eq + 1u64..amp]
+                if k == "s" && std.text.starts_with(v, SHARE_PREFIX) {
+                    let out = std.text.with_capacity(v.len())
+                    out.push(v)
+                    return .Some(move out)
+                }
+            }
+        }
+        pos = amp + 1u64
+    }
+    .None
+}
+
+/// Encodes `doc_json` with raw DEFLATE level 9 + base64url, prefixed with `bdz1_`.
+/// Returns `Err("too_large:<chars>")` if the resulting token exceeds `max_chars`
+/// (or if `doc_json` exceeds `MAX_SHARE_DOC_BYTES`).
+pub fn encode_share_fragment(doc_json: str, max_chars: u64) -> Result<str, str> {
+    if doc_json.len() > MAX_SHARE_DOC_BYTES {
+        return .Err(lb_too_large_err(doc_json.len()))
+    }
+    let comp = std.compress.deflate.deflate_level(doc_json, 9u8)
+    let b64 = to_base64url(comp.view_of())
+    let total = SHARE_PREFIX.len() + b64.len()
+    if total > max_chars {
+        return .Err(lb_too_large_err(total))
+    }
+    let out = std.text.with_capacity(total)
+    out.push(SHARE_PREFIX)
+    out.push(b64)
+    .Ok(move out)
+}
+
+/// Decodes `#s=bdz1_...`, `s=bdz1_...`, or a bare `bdz1_...` token with a strict
+/// `MAX_SHARE_DOC_BYTES` zip-bomb guard and UTF-8 validation.
+pub fn decode_share_fragment(hash_or_token: str) -> Result<str, str> {
+    let .Some(tok) = lb_extract_share_token(hash_or_token) else {
+        return .Err("missing bdz1_ share fragment")
+    }
+    let body: view str = tok[SHARE_PREFIX.len()..tok.len()]
+    if body.is_empty() {
+        return .Err("empty share fragment payload")
+    }
+    let comp = from_base64url(body)?
+    let inflated = match try std.compress.deflate.inflate_raw(comp.view_of(), MAX_SHARE_DOC_BYTES) {
+        .Ok(v) => v,
+        .Err(e) => match e {
+            .OutputTooLarge => return .Err("share fragment exceeds 2 MiB limit"),
+            .Truncated => return .Err("truncated share fragment deflate stream"),
+            _ => return .Err("malformed share fragment deflate stream"),
+        },
+    }
+    let text = match try std.text.from_utf8_slice(inflated.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("invalid UTF-8 in share fragment"),
+    }
+    .Ok(move text)
+}
+
+/// Returns `true` if `hash` contains a `bdz1_` share snapshot token.
+pub fn has_share_fragment(hash: str) -> bool {
+    lb_extract_share_token(hash).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// 6. Exact 28-byte DCT/YCbCr MicroPreview & resumable chunk planner
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn lb_q_u8(v: f64) -> u8 {
+    let c = std.f64.clamp(v, 0.0, 1.0)
+    std.f64.round(c * 255.0).to_u32_sat().to_u8()
+}
+
+@inline
+priv fn lb_q_nibble_signed(c: f64, scale: f64) -> u8 {
+    if scale <= 0.000_001 { return 7u8 }
+    let norm = std.f64.clamp(c / scale, -1.0, 1.0)
+    let q = std.f64.round(norm * 7.0 + 7.0).to_u32_sat()
+    if q > 14u32 { 14u8 } else { q.to_u8() }
+}
+
+@inline
+priv fn lb_dq_nibble_signed(q: u8, scale: f64) -> f64 {
+    let qc = if q > 14u8 { 14u8 } else { q }
+    ((qc.to_f64() - 7.0) / 7.0) * scale
+}
+
+@inline
+priv fn lb_put_nibble(mut out: Vec<u8>, base: u64, idx: u64, val: u8) {
+    let bi = base + (idx >> 1u64)
+    let v = val & 0x0fu8
+    if (idx & 1u64) == 0u64 {
+        out[bi] = (out[bi] & 0xf0u8) | v
+    } else {
+        out[bi] = (out[bi] & 0x0fu8) | (v << 4u8)
+    }
+}
+
+@inline
+priv fn lb_get_nibble(code: [u8], base: u64, idx: u64) -> u8 {
+    let b = code[base + (idx >> 1u64)]
+    if (idx & 1u64) == 0u64 { b & 0x0fu8 } else { (b >> 4u8) & 0x0fu8 }
+}
+
+/// Computes `(dc, ac_coeffs, max_abs_ac)` for a `dim x dim` DCT-II over a `16 x 16` plane.
+priv fn lb_dct_plane(plane: [f64], cos_tbl: [f64], dim: u32) -> (f64, Vec<f64>, f64) {
+    let n = LB_MP_GRID.to_u64()
+    let inv = 1.0 / 256.0
+    let sum_dc = 0.0
+    for i in 0u64..256u64 {
+        sum_dc += plane[i]
+    }
+    let dc = sum_dc * inv
+    let ac: Vec<f64> = Vec.with_capacity((dim * dim - 1u32).to_u64())
+    let max_abs = 0.0
+    let du = dim.to_u64()
+    for v in 0u64..du {
+        for u in 0u64..du {
+            if u == 0u64 && v == 0u64 { continue }
+            let acc = 0.0
+            for y in 0u64..n {
+                let cy = cos_tbl[v * n + y]
+                let row = y * n
+                let row_sum = 0.0
+                for x in 0u64..n {
+                    row_sum += plane[row + x] * cos_tbl[u * n + x]
+                }
+                acc += row_sum * cy
+            }
+            let c = acc * inv
+            let a = std.f64.abs(c)
+            if a > max_abs { max_abs = a }
+            ac.push(c)
+        }
+    }
+    (dc, move ac, max_abs)
+}
+
+priv fn lb_build_cos_table(freqs: u64, len: u64) -> Vec<f64> {
+    let tbl: Vec<f64> = Vec.with_capacity(freqs * len)
+    let lf = len.to_f64()
+    for k in 0u64..freqs {
+        let kf = k.to_f64()
+        for i in 0u64..len {
+            let angle = std.f64.PI * kf * (i.to_f64() + 0.5) / lf
+            tbl.push(std.f64.cos(angle))
+        }
+    }
+    tbl
+}
+
+/// Encodes a straight-RGBA8 image (`w x h`) into an exact 28-byte ThumbHash-style DCT/YCbCr
+/// preview (4x4 luma, 3x3 chroma, 3x3 alpha + 4-bit avg alpha + 8-bit aspect ratio).
+pub fn encode_micro_preview(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(MICRO_PREVIEW_BYTES)
+    for _ in 0u64..MICRO_PREVIEW_BYTES {
+        out.push_byte(0u8)
+    }
+    let needed = w.to_u64() * h.to_u64() * 4u64
+    if w == 0u32 || h == 0u32 || rgba.len() < needed {
+        out[0u64] = LB_MP_VER
+        out[1u64] = 128u8
+        out[3u64] = 128u8
+        out[4u64] = 128u8
+        return out
+    }
+
+    let g = LB_MP_GRID.to_u64()
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let py: Vec<f64> = Vec.with_capacity(256u64)
+    let pcb: Vec<f64> = Vec.with_capacity(256u64)
+    let pcr: Vec<f64> = Vec.with_capacity(256u64)
+    let pa: Vec<f64> = Vec.with_capacity(256u64)
+
+    let has_alpha = false
+    let avg_r = 0.0
+    let avg_g = 0.0
+    let avg_b = 0.0
+    let avg_w = 0.0
+
+    // Downsample to 16x16 with alpha-weighted box averaging.
+    for gy in 0u64..g {
+        let y0 = (gy * hu) / g
+        let y1_raw = ((gy + 1u64) * hu) / g
+        let y1 = if y1_raw <= y0 { y0 + 1u64 } else { y1_raw }
+        for gx in 0u64..g {
+            let x0 = (gx * wu) / g
+            let x1_raw = ((gx + 1u64) * wu) / g
+            let x1 = if x1_raw <= x0 { x0 + 1u64 } else { x1_raw }
+            let sr: f64 = 0.0
+            let sg: f64 = 0.0
+            let sb: f64 = 0.0
+            let sa: f64 = 0.0
+            let cnt: f64 = 0.0
+            for sy in y0..y1 {
+                let row_off = sy * wu
+                for sx in x0..x1 {
+                    let p = (row_off + sx) * 4u64
+                    let ab = rgba[p + 3u64]
+                    if ab < 250u8 { has_alpha = true }
+                    let af = ab.to_f64() / 255.0
+                    let rf = rgba[p].to_f64() / 255.0
+                    let gf = rgba[p + 1u64].to_f64() / 255.0
+                    let bf = rgba[p + 2u64].to_f64() / 255.0
+                    sr += rf * af
+                    sg += gf * af
+                    sb += bf * af
+                    sa += af
+                    cnt += 1.0
+                }
+            }
+            let a_cell = if cnt > 0.0 { sa / cnt } else { 0.0 }
+            let r = if sa > 0.0001 { sr / sa } else { 0.0 }
+            let gr = if sa > 0.0001 { sg / sa } else { 0.0 }
+            let b = if sa > 0.0001 { sb / sa } else { 0.0 }
+            avg_r += sr
+            avg_g += sg
+            avg_b += sb
+            avg_w += sa
+            py.push(r)
+            pcb.push(gr)
+            pcr.push(b)
+            pa.push(a_cell)
+        }
+    }
+
+    // Fill fully transparent cells with the global opaque-weighted average to avoid dark halos,
+    // then convert straight RGB to BT.601 YCbCr.
+    let fill_r = if avg_w > 0.0001 { avg_r / avg_w } else { 0.0 }
+    let fill_g = if avg_w > 0.0001 { avg_g / avg_w } else { 0.0 }
+    let fill_b = if avg_w > 0.0001 { avg_b / avg_w } else { 0.0 }
+    for i in 0u64..256u64 {
+        let r = if pa[i] <= 0.0001 { fill_r } else { py[i] }
+        let gr = if pa[i] <= 0.0001 { fill_g } else { pcb[i] }
+        let b = if pa[i] <= 0.0001 { fill_b } else { pcr[i] }
+        py[i] = 0.299 * r + 0.587 * gr + 0.114 * b
+        pcb[i] = -0.168_736 * r - 0.331_264 * gr + 0.5 * b
+        pcr[i] = 0.5 * r - 0.418_688 * gr - 0.081_312 * b
+    }
+
+    let cos_tbl = lb_build_cos_table(4u64, g)
+    let (y_dc, y_ac, y_max) = lb_dct_plane(py.view_of(), cos_tbl.view_of(), 4u32)
+    let (cb_dc, cb_ac, cb_max) = lb_dct_plane(pcb.view_of(), cos_tbl.view_of(), 3u32)
+    let (cr_dc, cr_ac, cr_max) = lb_dct_plane(pcr.view_of(), cos_tbl.view_of(), 3u32)
+    let a_res: (f64, Vec<f64>, f64) = if has_alpha {
+        lb_dct_plane(pa.view_of(), cos_tbl.view_of(), 3u32)
+    } else {
+        (1.0, [], 0.0)
+    }
+    let (a_dc, a_ac, a_max) = move a_res
+
+    let a_dc_4: u8 = if has_alpha {
+        let q = std.f64.round(std.f64.clamp(a_dc, 0.0, 1.0) * 15.0).to_u32_sat()
+        if q > 15u32 { 15u8 } else { q.to_u8() }
+    } else {
+        15u8
+    }
+    let alpha_bit: u8 = if has_alpha { 8u8 } else { 0u8 }
+    let aspect = w.to_f64() / (w.to_f64() + h.to_f64())
+
+    let y_sc_u8 = lb_q_u8(y_max / LB_MP_AC_RANGE)
+    let cb_sc_u8 = lb_q_u8(cb_max / LB_MP_AC_RANGE)
+    let cr_sc_u8 = lb_q_u8(cr_max / LB_MP_AC_RANGE)
+    let y_sc = (y_sc_u8.to_f64() / 255.0) * LB_MP_AC_RANGE
+    let cb_sc = (cb_sc_u8.to_f64() / 255.0) * LB_MP_AC_RANGE
+    let cr_sc = (cr_sc_u8.to_f64() / 255.0) * LB_MP_AC_RANGE
+
+    out[0u64] = (a_dc_4 << 4u8) | alpha_bit | LB_MP_VER
+    out[1u64] = lb_q_u8(aspect)
+    out[2u64] = lb_q_u8(y_dc)
+    out[3u64] = lb_q_u8(cb_dc + 0.5)
+    out[4u64] = lb_q_u8(cr_dc + 0.5)
+    out[5u64] = y_sc_u8
+    out[6u64] = cb_sc_u8
+    out[7u64] = cr_sc_u8
+
+    for i in 0u64..15u64 {
+        lb_put_nibble(mut out, 8u64, i, lb_q_nibble_signed(y_ac[i], y_sc))
+    }
+    for i in 0u64..8u64 {
+        lb_put_nibble(mut out, 8u64, 15u64 + i, lb_q_nibble_signed(cb_ac[i], cb_sc))
+        lb_put_nibble(mut out, 8u64, 23u64 + i, lb_q_nibble_signed(cr_ac[i], cr_sc))
+    }
+    if has_alpha {
+        let a_sc_4_u = std.f64.round(std.f64.clamp(a_max / LB_MP_AC_RANGE, 0.0, 1.0) * 15.0).to_u32_sat()
+        let a_sc_4: u8 = if a_sc_4_u > 15u32 { 15u8 } else { a_sc_4_u.to_u8() }
+        let a_sc = (a_sc_4.to_f64() / 15.0) * LB_MP_AC_RANGE
+        lb_put_nibble(mut out, 8u64, 31u64, a_sc_4)
+        for i in 0u64..8u64 {
+            lb_put_nibble(mut out, 8u64, 32u64 + i, lb_q_nibble_signed(a_ac[i], a_sc))
+        }
+    } else {
+        lb_put_nibble(mut out, 8u64, 31u64, 0u8)
+        for i in 0u64..8u64 {
+            lb_put_nibble(mut out, 8u64, 32u64 + i, 7u8)
+        }
+    }
+    out
+}
+
+/// Decodes a 28-byte `MicroPreview` into smooth straight-RGBA8 pixels of size `out_w x out_h`
+/// (`1 <= out_w, out_h <= 128`).
+pub fn decode_micro_preview(code: [u8], out_w: u32, out_h: u32) -> Result<Vec<u8>, str> {
+    if code.len() != MICRO_PREVIEW_BYTES {
+        return .Err("micro preview must be exactly 28 bytes")
+    }
+    if (code[0u64] & 0x07u8) != LB_MP_VER {
+        return .Err("unsupported micro preview version")
+    }
+    if out_w == 0u32 || out_h == 0u32 || out_w > MICRO_PREVIEW_MAX_DIM || out_h > MICRO_PREVIEW_MAX_DIM {
+        return .Err("micro preview dimensions must be in 1..=128")
+    }
+
+    let has_alpha = (code[0u64] & 0x08u8) != 0u8
+    let a_dc = if has_alpha { ((code[0u64] >> 4u8) & 0x0fu8).to_f64() / 15.0 } else { 1.0 }
+    let y_dc = code[2u64].to_f64() / 255.0
+    let cb_dc = code[3u64].to_f64() / 255.0 - 0.5
+    let cr_dc = code[4u64].to_f64() / 255.0 - 0.5
+    let y_sc = (code[5u64].to_f64() / 255.0) * LB_MP_AC_RANGE
+    let cb_sc = (code[6u64].to_f64() / 255.0) * LB_MP_AC_RANGE
+    let cr_sc = (code[7u64].to_f64() / 255.0) * LB_MP_AC_RANGE
+    let a_sc = (lb_get_nibble(code, 8u64, 31u64).to_f64() / 15.0) * LB_MP_AC_RANGE
+
+    // Pre-multiply AC coefficients by the IDCT-II orthogonal scale alpha(u)*alpha(v).
+    let y_ac: Vec<f64> = Vec.with_capacity(15u64)
+    let yi: u64 = 0u64
+    for v in 0u64..4u64 {
+        let av = if v == 0u64 { 1.0 } else { 2.0 }
+        for u in 0u64..4u64 {
+            if u == 0u64 && v == 0u64 { continue }
+            let au = if u == 0u64 { 1.0 } else { 2.0 }
+            y_ac.push(au * av * lb_dq_nibble_signed(lb_get_nibble(code, 8u64, yi), y_sc))
+            yi += 1u64
+        }
+    }
+
+    let cb_ac: Vec<f64> = Vec.with_capacity(8u64)
+    let cr_ac: Vec<f64> = Vec.with_capacity(8u64)
+    let a_ac: Vec<f64> = Vec.with_capacity(8u64)
+    let ci: u64 = 0u64
+    for v in 0u64..3u64 {
+        let av = if v == 0u64 { 1.0 } else { 2.0 }
+        for u in 0u64..3u64 {
+            if u == 0u64 && v == 0u64 { continue }
+            let au = if u == 0u64 { 1.0 } else { 2.0 }
+            let s = au * av
+            cb_ac.push(s * lb_dq_nibble_signed(lb_get_nibble(code, 8u64, 15u64 + ci), cb_sc))
+            cr_ac.push(s * lb_dq_nibble_signed(lb_get_nibble(code, 8u64, 23u64 + ci), cr_sc))
+            a_ac.push(if has_alpha { s * lb_dq_nibble_signed(lb_get_nibble(code, 8u64, 32u64 + ci), a_sc) } else { 0.0 })
+            ci += 1u64
+        }
+    }
+
+    let wu = out_w.to_u64()
+    let hu = out_h.to_u64()
+    let cos_x = lb_build_cos_table(4u64, wu)
+    let cos_y = lb_build_cos_table(4u64, hu)
+    let out = Vec.with_capacity_u8(wu * hu * 4u64)
+
+    for y in 0u64..hu {
+        for x in 0u64..wu {
+            let luma = y_dc
+            let k: u64 = 0u64
+            for v in 0u64..4u64 {
+                let cy = cos_y[v * hu + y]
+                for u in 0u64..4u64 {
+                    if u == 0u64 && v == 0u64 { continue }
+                    luma += y_ac[k] * cos_x[u * wu + x] * cy
+                    k += 1u64
+                }
+            }
+            let cb = cb_dc
+            let cr = cr_dc
+            let al = a_dc
+            let kc: u64 = 0u64
+            for v in 0u64..3u64 {
+                let cy = cos_y[v * hu + y]
+                for u in 0u64..3u64 {
+                    if u == 0u64 && v == 0u64 { continue }
+                    let basis = cos_x[u * wu + x] * cy
+                    cb += cb_ac[kc] * basis
+                    cr += cr_ac[kc] * basis
+                    if has_alpha { al += a_ac[kc] * basis }
+                    kc += 1u64
+                }
+            }
+            let r = luma + 1.402 * cr
+            let g = luma - 0.344_136 * cb - 0.714_136 * cr
+            let b = luma + 1.772 * cb
+            out.push_byte(lb_q_u8(r))
+            out.push_byte(lb_q_u8(g))
+            out.push_byte(lb_q_u8(b))
+            out.push_byte(if has_alpha { lb_q_u8(al) } else { 255u8 })
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn lb_emit_gap_chunks(mut out: Vec<(u32, u32)>, start: u32, end: u32, chunk_size: u32) {
+    let cur = start
+    while cur < end {
+        let rem = end - cur
+        let len = if rem < chunk_size { rem } else { chunk_size }
+        out.push((cur, len))
+        cur += len
+    }
+}
+
+/// Computes `(offset, len)` pairs covering only the missing byte intervals in `[0, total_len)`
+/// for resumable asset transfer. Accepts unsorted, overlapping, or out-of-bounds `received` ranges.
+pub fn missing_chunk_offsets(received: [ByteRange], total_len: u32, chunk_size: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if total_len == 0u32 || chunk_size == 0u32 { return out }
+    let merged: Vec<ByteRange> = []
+    for i in 0u64..received.len() {
+        let s = if received[i].start > total_len { total_len } else { received[i].start }
+        let e = if received[i].end > total_len { total_len } else { received[i].end }
+        if e > s {
+            let _ = merge_range(mut merged, s, e)
+        }
+    }
+    let cursor: u32 = 0u32
+    for i in 0u64..merged.len() {
+        if merged[i].start > cursor {
+            lb_emit_gap_chunks(mut out, cursor, merged[i].start, chunk_size)
+        }
+        if merged[i].end > cursor {
+            cursor = merged[i].end
+        }
+    }
+    if cursor < total_len {
+        lb_emit_gap_chunks(mut out, cursor, total_len, chunk_size)
+    }
+    out
+}
+
+/// Decides whether an asset should be automatically fetched under `mode`.
+pub fn should_auto_fetch_asset(mode: BwMode, byte_len: u64, in_viewport: bool, already_have: bool) -> bool {
+    if already_have || !in_viewport { return false }
+    if mode is .OfflineOnly { return false }
+    byte_len <= mode.max_asset_auto_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// 7. Automatic E2EE relay -> direct WebRTC P2P upgrade signaling (`BDR1`)
+// ---------------------------------------------------------------------------
+
+/// Deterministic, glare-free WebRTC offerer tie-break (`local_peer < remote_peer`).
+@inline
+pub fn is_polite_offerer(local_peer: u64, remote_peer: u64) -> bool {
+    local_peer < remote_peer
+}
+
+/// Encodes a compact `BDR1` signaling payload (`kind`: `"offer" | "answer" | "bye"`) for
+/// `RELAY_KIND_SIGNAL`, raw-DEFLATE compressing `sdp` when it shrinks the payload.
+pub fn encode_rtc_signal(kind: str, from_peer: u64, to_peer: u64, sdp: str) -> Vec<u8> {
+    let tag: u8 = match kind {
+        "offer" => LB_RTC_KIND_OFFER,
+        "answer" => LB_RTC_KIND_ANSWER,
+        "bye" => LB_RTC_KIND_BYE,
+        _ => 0u8,
+    }
+    let use_comp = false
+    let comp: Vec<u8> = []
+    if sdp.len() >= 32u64 {
+        let c = std.compress.deflate.deflate_level(sdp, 9u8)
+        if c.len() < sdp.len() {
+            comp = move c
+            use_comp = true
+        }
+    }
+    let body_len = if use_comp { comp.len() } else { sdp.len() }
+    let out = Vec.with_capacity_u8(LB_BDR1_HEADER_LEN + body_len)
+    out.push_u32_le(BDR1_MAGIC)
+    out.push_byte(tag)
+    out.push_byte(if use_comp { LB_RTC_FLAG_DEFLATE } else { 0u8 })
+    out.push_u64_le(from_peer)
+    out.push_u64_le(to_peer)
+    if use_comp {
+        out.push_bytes(comp.view_of())
+    } else {
+        out.push_str(sdp)
+    }
+    out
+}
+
+/// Decodes a `BDR1` WebRTC signaling payload into `(kind, from_peer, to_peer, sdp)`.
+pub fn decode_rtc_signal(bytes: [u8]) -> Result<(str, u64, u64, str), str> {
+    if bytes.len() < LB_BDR1_HEADER_LEN {
+        return .Err("truncated BDR1 signal frame")
+    }
+    if std.bytes.load_u32_le(bytes, 0u64) != BDR1_MAGIC {
+        return .Err("bad BDR1 magic")
+    }
+    let kind: str = match bytes[4u64] {
+        1u8 => "offer",
+        2u8 => "answer",
+        3u8 => "bye",
+        _ => return .Err("unknown RTC signal kind"),
+    }
+    let flags = bytes[5u64]
+    if flags != 0u8 && flags != LB_RTC_FLAG_DEFLATE {
+        return .Err("invalid BDR1 flags")
+    }
+    let from_peer = std.bytes.load_u64_le(bytes, 6u64)
+    let to_peer = std.bytes.load_u64_le(bytes, 14u64)
+    let body = bytes[LB_BDR1_HEADER_LEN..bytes.len()]
+    let sdp = if flags == LB_RTC_FLAG_DEFLATE {
+        let raw = match try std.compress.deflate.inflate_raw(body, LB_RTC_MAX_SDP_BYTES) {
+            .Ok(v) => v,
+            .Err(e) => match e {
+                .OutputTooLarge => return .Err("RTC SDP exceeds 64 KiB limit"),
+                .Truncated => return .Err("truncated RTC SDP deflate stream"),
+                _ => return .Err("malformed RTC SDP deflate stream"),
+            },
+        }
+        match try std.text.from_utf8_slice(raw.view_of()) {
+            .Ok(s) => s,
+            .Err(_) => return .Err("invalid UTF-8 in RTC SDP"),
+        }
+    } else {
+        if body.len() > LB_RTC_MAX_SDP_BYTES {
+            return .Err("RTC SDP exceeds 64 KiB limit")
+        }
+        match try std.text.from_utf8_slice(body) {
+            .Ok(s) => s,
+            .Err(_) => return .Err("invalid UTF-8 in RTC SDP"),
+        }
+    }
+    .Ok((kind, from_peer, to_peer, move sdp))
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn lb_make_sample_doc(count: u64) -> (doc.Doc, Vec<geom.NodeId>) {
+    let d = doc.Doc.new("doc-lowbw", "Landing Page", 1u64)
+    let page = d.pages[0u64]
+    let ids: Vec<geom.NodeId> = []
+    for i in 0u64..count {
+        let id = d.alloc_id()
+        let name = std.text.with_capacity(16u64)
+        name.push("Card ")
+        std.text.push_u64(mut name, i)
+        let n = doc.Node.new(id, .Rect, name)
+        n.x = ((i % 5u64) * 240u64).to_f64()
+        n.y = ((i / 5u64) * 160u64).to_f64()
+        n.w = 220.0
+        n.h = 140.0
+        n.opacity = 0.95
+        n.radii = geom.Radii { tl: 12.0, tr: 12.0, br: 12.0, bl: 12.0, smoothing: 0.6 }
+        let r = (0.15 + ((i % 7u64).to_f64() * 0.1)).to_f32()
+        let g = (0.25 + ((i % 5u64).to_f64() * 0.12)).to_f32()
+        let b = (0.45 + ((i % 3u64).to_f64() * 0.15)).to_f32()
+        n.fills.push(doc.Paint.solid(geom.Color { r, g, b, a: 1.0 }))
+        let added = d.add_node(page, move n)
+        ids.push(added)
+    }
+    (move d, move ids)
+}
+
+test "BwMode presets, fmt_bytes, and BwStats meter" {
+    assert BwMode.Normal.op_interval_ms() == 50u64
+    assert BwMode.DataSaver.op_interval_ms() == 120u64
+    assert BwMode.OfflineOnly.op_interval_ms() == 0u64
+    assert BwMode.Normal.presence_interval_ms() == 66u64
+    assert BwMode.DataSaver.presence_interval_ms() == 200u64
+    assert BwMode.OfflineOnly.presence_interval_ms() == 0u64
+    assert BwMode.Normal.cursor_deadband_px() == 2.0
+    assert BwMode.DataSaver.cursor_deadband_px() == 6.0
+    assert BwMode.OfflineOnly.cursor_deadband_px() == 0.0
+    assert BwMode.Normal.deflate_level() == 4u8
+    assert BwMode.DataSaver.deflate_level() == 9u8
+    assert BwMode.OfflineOnly.deflate_level() == 6u8
+    assert BwMode.Normal.auto_fetch_hd_assets()
+    assert !BwMode.DataSaver.auto_fetch_hd_assets()
+    assert !BwMode.OfflineOnly.auto_fetch_hd_assets()
+    assert BwMode.Normal.max_asset_auto_bytes() == 16_777_216u64
+    assert BwMode.DataSaver.max_asset_auto_bytes() == 262_144u64
+    assert BwMode.OfflineOnly.max_asset_auto_bytes() == 0u64
+    assert BwMode.from_tag(BwMode.DataSaver.tag()) == .DataSaver
+    assert BwMode.from_tag(BwMode.OfflineOnly.tag()) == .OfflineOnly
+    assert BwMode.from_tag("unknown") == .Normal
+    assert BwMode.DataSaver.label() == "Data Saver"
+
+    assert fmt_bytes(0u64) == "0 B"
+    assert fmt_bytes(820u64) == "820 B"
+    assert fmt_bytes(1434u64) == "1.4 KB"
+    assert fmt_bytes(2_621_440u64) == "2.5 MB"
+
+    let s = BwStats.new()
+    s.is_p2p_direct = true
+    assert s.savings_pct() == 0u32
+    s.record_tx(8000u64, 1434u64)
+    s.record_rx(4522u64, 820u64)
+    assert s.tx_frames == 1u64 && s.rx_frames == 1u64
+    assert s.savings_pct() == 82u32
+    assert s.summary() == "↑ 1.4 KB · ↓ 820 B · 82% saved"
+    s.reset()
+    assert s.tx_bytes == 0u64 && s.rx_bytes == 0u64 && s.tx_frames == 0u64 && s.is_p2p_direct
+}
+
+test "BDZ1 compress_frame shrinks 50-node doc >= 4x, round-trips, and blocks zip bombs" {
+    let (d, _) = lb_make_sample_doc(50u64)
+    let json = doc.encode_doc(d)
+    let raw_bytes = Vec.with_capacity_u8(json.len())
+    raw_bytes.push_str(json)
+
+    let c4 = compress_frame(raw_bytes.view_of(), 4u8)
+    let c9 = compress_frame(raw_bytes.view_of(), 9u8)
+    assert std.bytes.load_u32_le(c4.view_of(), 0u64) == BDZ1_MAGIC
+    assert std.bytes.load_u32_le(c9.view_of(), 0u64) == BDZ1_MAGIC
+    assert c4.len() * 4u64 <= raw_bytes.len()
+    assert c9.len() * 4u64 <= raw_bytes.len()
+
+    let .Ok(rt4) = decompress_frame(c4.view_of(), MAX_FRAME_BYTES) else { assert false; return }
+    assert rt4 == raw_bytes
+    let .Ok(rt9) = decompress_frame(c9.view_of(), MAX_FRAME_BYTES) else { assert false; return }
+    assert rt9 == raw_bytes
+
+    // Small frames pass through uncompressed and backwards-compatible with raw BDSY.
+    let small = encode_msg(.Ping { ts: 42u64 })
+    assert small.len() < COMPRESS_MIN_BYTES
+    let small_c = compress_frame(small.view_of(), 9u8)
+    assert small_c == small
+    let .Ok(small_rt) = decompress_frame(small_c.view_of(), MAX_FRAME_BYTES) else { assert false; return }
+    assert small_rt == small
+
+    // encode_msg_compact / decode_msg_compact round-trip + stats.
+    let stats = BwStats.new()
+    let snap = WireMsg.Snapshot { doc_id: "doc-lowbw", sv: StateVec.new(), data: raw_bytes.clone() }
+    let wire = encode_msg_compact(snap.clone(), 9u8, mut stats)
+    assert wire.len() * 4u64 <= raw_bytes.len()
+    let .Ok(dec) = decode_msg_compact(wire.view_of(), mut stats) else { assert false; return }
+    assert dec == snap
+    assert stats.savings_pct() >= 75u32
+
+    // Zip-bomb guard 1: declared orig_len exceeds max_out.
+    assert decompress_frame(c9.view_of(), raw_bytes.len() - 1u64) is .Err(_)
+    // Zip-bomb guard 2: lying small orig_len header while stream inflates larger.
+    let lying = c9.clone()
+    lying[4u64] = 16u8; lying[5u64] = 0u8; lying[6u64] = 0u8; lying[7u64] = 0u8
+    assert decompress_frame(lying.view_of(), MAX_FRAME_BYTES) is .Err(_)
+    // Truncated header.
+    let trunc = Vec.with_capacity_u8(6u64)
+    trunc.push_u32_le(BDZ1_MAGIC); trunc.push_u16_le(0u16)
+    assert decompress_frame(trunc.view_of(), MAX_FRAME_BYTES) is .Err(_)
+}
+
+test "SyncCoalescer collapses 200 drag ops on 1 rect to 1 op and respects mode" {
+    let log = CrdtLog.new(1u64)
+    let rect_id = geom.NodeId.new(1u64, 10u64)
+    let coal = SyncCoalescer.new(.Normal)
+    let first_op = log.record_local(1000u64, rect_id, PK_X, 0u64, enc_f64(0.0))
+    coal.push(first_op.clone())
+    for i in 1u64..200u64 {
+        let op = log.record_local(1000u64 + i, rect_id, PK_X, 0u64, enc_f64(i.to_f64()))
+        coal.push(move op)
+    }
+    assert coal.pending_len() == 1u64
+    assert coal.dropped == 199u64
+
+    // Pushing an older HLC does not overwrite the newer value.
+    coal.push(first_op)
+    assert coal.pending_len() == 1u64
+    assert coal.dropped == 200u64
+
+    let stats = BwStats.new()
+    assert coal.should_flush(1200u64)
+    let .Some(frame) = coal.flush(1200u64, false, mut stats) else { assert false; return }
+    assert coal.pending_len() == 0u64
+    assert stats.tx_ops == 1u64 && stats.coalesced_dropped == 200u64
+
+    let .Ok(msg) = decode_msg_compact(frame.view_of(), mut stats) else { assert false; return }
+    let .Ops { ops } = msg else { assert false; return }
+    assert ops.len() == 1u64
+    let x = std.f64.from_bits(std.bytes.load_u64_le(ops[0u64].val.view_of(), 0u64))
+    assert x == 199.0
+
+    // Throttle window & force flush & OfflineOnly.
+    coal.push(log.record_local(1210u64, rect_id, PK_Y, 0u64, enc_f64(55.0)))
+    assert !coal.should_flush(1220u64)
+    assert coal.flush(1220u64, false, mut stats).is_none()
+    assert coal.should_flush(1250u64)
+    coal.mode = .OfflineOnly
+    assert !coal.should_flush(5000u64)
+    assert coal.flush(5000u64, true, mut stats).is_none()
+    coal.mode = .DataSaver
+    assert coal.flush(1220u64, true, mut stats).is_some()
+}
+
+test "DocDeltaTracker emits <= 2 tiny ops (< 150 B) for 1 moved rect and apply_remote_op_full syncs" {
+    let (d1, ids) = lb_make_sample_doc(30u64)
+    let d2 = d1.clone()
+    let tracker = DocDeltaTracker.new()
+    tracker.seed(d1)
+    let log = CrdtLog.new(1u64)
+
+    // No changes -> 0 ops.
+    let (noop, need0) = tracker.diff_doc(mut log, d1, 1000u64)
+    assert noop.is_empty() && !need0
+
+    // Move 1 rect out of 30.
+    let target = ids[7u64]
+    let .Some(ti) = d1.idx_of(target) else { assert false; return }
+    d1.nodes[ti].x = 777.5
+    d1.nodes[ti].y = 333.25
+    d1.nodes[ti].rev += 1u64
+    d1.bump_layout()
+
+    let ops = tracker.diff_and_record(mut log, d1, 1050u64)
+    assert ops.len() == 2u64
+    let stats = BwStats.new()
+    let wire = encode_msg_compact(.Ops { ops: ops.clone() }, 4u8, mut stats)
+    assert wire.len() < 150u64
+
+    for i in 0u64..ops.len() {
+        assert apply_remote_op_full(mut d2, ops[i].clone())
+    }
+    let .Some(r_moved) = d2.get_cloned(target) else { assert false; return }
+    assert r_moved.x == 777.5 && r_moved.y == 333.25
+
+    // Create a new node + change a rich fill + delete a node.
+    let new_id = d1.alloc_id()
+    let nn = doc.Node.new(new_id, .Ellipse, "Badge")
+    nn.fills.push(doc.Paint.solid(geom.Color { r: 0.9, g: 0.2, b: 0.3, a: 1.0 }))
+    let _ = d1.add_node(d1.pages[0u64], move nn)
+    let .Some(fi) = d1.idx_of(ids[0u64]) else { assert false; return }
+    d1.nodes[fi].fills.push(doc.Paint.solid(geom.Color.white()))
+    assert d1.delete_node(ids[2u64])
+
+    let (ops2, need2) = tracker.diff_doc(mut log, d1, 1100u64)
+    assert !need2 && ops2.len() == 3u64
+    for i in 0u64..ops2.len() {
+        assert apply_remote_op_full(mut d2, ops2[i].clone())
+    }
+    assert d2.get_cloned(new_id).is_some()
+    let .Some(r_fill) = d2.get_cloned(ids[0u64]) else { assert false; return }
+    assert r_fill.fills.len() == 2u64
+    assert d2.get_cloned(ids[2u64]).is_none()
+
+    // Snapshot fallback when changed node count exceeds limit.
+    let small_t = DocDeltaTracker.with_limit(2u64)
+    small_t.seed(d1)
+    for k in 10u64..14u64 {
+        let .Some(ki) = d1.idx_of(ids[k]) else { assert false; return }
+        d1.nodes[ki].x += 10.0
+    }
+    let (ops3, need3) = small_t.diff_doc(mut log, d1, 1200u64)
+    assert need3 && ops3.is_empty()
+}
+
+test "PresenceGate emits 0 bytes when idle and 20-byte BDC1 on cursor-only move" {
+    let gate = PresenceGate.new(.Normal)
+    let stats = BwStats.new()
+    let page = geom.NodeId.new(1u64, 1u64)
+    let p = Presence.new(7u64, "Ada", false)
+    p.page_id = page
+    p.cursor_visible = true
+    p.cursor_x = 100.0
+    p.cursor_y = 200.0
+
+    // First emit is full WireMsg.Presence.
+    let .Some(f0) = gate.maybe_encode(p.clone(), 1.0, 1000u64, mut stats) else { assert false; return }
+    assert f0.len() > BDC1_FRAME_LEN
+    assert decode_msg_compact(f0.view_of(), mut stats) is .Ok(.Presence { .. })
+
+    // Idle & within 2px deadband -> 0 bytes.
+    assert gate.maybe_encode(p.clone(), 1.0, 1200u64, mut stats).is_none()
+    p.cursor_x = 101.0
+    assert gate.maybe_encode(p.clone(), 1.0, 1400u64, mut stats).is_none()
+    // Zoomed out (0.5x) -> deadband is 4 world units.
+    p.cursor_x = 103.0
+    assert gate.maybe_encode(p.clone(), 0.5, 1600u64, mut stats).is_none()
+
+    // Real cursor-only move -> exact 20-byte BDC1.
+    p.cursor_x = 150.5
+    p.cursor_y = 240.25
+    let .Some(f1) = gate.maybe_encode(p.clone(), 1.0, 1800u64, mut stats) else { assert false; return }
+    assert f1.len() == 20u64
+    let .Some((peer, cx, cy)) = decode_cursor_tiny(f1.view_of()) else { assert false; return }
+    assert peer == 7u64 && cx == 150.5 && cy == 240.25
+
+    // Within 66 ms throttle window -> 0 bytes.
+    p.cursor_x = 300.0
+    assert gate.maybe_encode(p.clone(), 1.0, 1830u64, mut stats).is_none()
+
+    // Selection change -> full WireMsg.Presence.
+    p.selection.push(geom.NodeId.new(1u64, 9u64))
+    let .Some(f2) = gate.maybe_encode(p.clone(), 1.0, 1900u64, mut stats) else { assert false; return }
+    assert f2.len() > BDC1_FRAME_LEN
+    assert decode_cursor_tiny(f2.view_of()).is_none()
+
+    // OfflineOnly -> never emits.
+    gate.mode = .OfflineOnly
+    p.cursor_x = 999.0
+    assert gate.maybe_encode(p, 1.0, 5000u64, mut stats).is_none()
+    assert stats.presence_dropped >= 5u64
+}
+
+test "PresenceGate emits full presence on camera pan/zoom beyond epsilon" {
+    let gate = PresenceGate.new(.Normal)
+    let stats = BwStats.new()
+    let p = Presence.new(9u64, "Sam", false)
+    p.page_id = geom.NodeId.new(1u64, 1u64)
+    p.cursor_visible = true
+    p.cursor_x = 10.0
+    p.cursor_y = 20.0
+    p.cam_x = 100.0
+    p.cam_y = 200.0
+    p.zoom = 0.55
+
+    let .Some(_) = gate.maybe_encode(p.clone(), p.zoom, 1000u64, mut stats) else { assert false; return }
+
+    // Sub-epsilon camera jitter with stationary cursor emits nothing.
+    p.cam_x = 100.3
+    p.cam_y = 199.7
+    p.zoom = 0.5502
+    assert gate.maybe_encode(p.clone(), p.zoom, 1200u64, mut stats).is_none()
+
+    // Cursor move with sub-epsilon camera drift still emits BDC1 and preserves the 100.0 baseline.
+    p.cursor_x = 80.0
+    let .Some(tiny) = gate.maybe_encode(p.clone(), p.zoom, 1400u64, mut stats) else { assert false; return }
+    assert tiny.len() == BDC1_FRAME_LEN
+
+    // Another +0.3 crosses the 0.5 epsilon relative to last sent full frame -> full Presence.
+    p.cam_x = 100.6
+    let .Some(pan_x) = gate.maybe_encode(p.clone(), p.zoom, 1600u64, mut stats) else { assert false; return }
+    assert decode_cursor_tiny(pan_x.view_of()).is_none()
+    let .Ok(.Presence { p: dp1 }) = decode_msg_compact(pan_x.view_of(), mut stats) else { assert false; return }
+    assert std.f64.abs(dp1.cam_x - 100.6) < 1.0e-6
+
+    // Vertical pan while cursor stays on canvas and meta is fresh -> full Presence.
+    p.cam_y = 260.0
+    p.cursor_y = 90.0
+    let .Some(pan_y) = gate.maybe_encode(p.clone(), p.zoom, 1800u64, mut stats) else { assert false; return }
+    assert decode_cursor_tiny(pan_y.view_of()).is_none()
+    let .Ok(.Presence { p: dp2 }) = decode_msg_compact(pan_y.view_of(), mut stats) else { assert false; return }
+    assert std.f64.abs(dp2.cam_y - 260.0) < 1.0e-6
+
+    // Zoom change > 0.0005 -> full Presence with updated zoom.
+    p.zoom = 0.43
+    let .Some(zf) = gate.maybe_encode(p.clone(), p.zoom, 2000u64, mut stats) else { assert false; return }
+    assert decode_cursor_tiny(zf.view_of()).is_none()
+    let .Ok(.Presence { p: dp3 }) = decode_msg_compact(zf.view_of(), mut stats) else { assert false; return }
+    assert std.f64.abs(dp3.zoom - 0.43) < 1.0e-6
+}
+
+test "encode_share_fragment and decode_share_fragment round-trip and enforce limits" {
+    let (d, _) = lb_make_sample_doc(12u64)
+    let json = doc.encode_doc(d)
+    let .Ok(tok) = encode_share_fragment(json, DEFAULT_MAX_SHARE_CHARS) else { assert false; return }
+    assert std.text.starts_with(tok, SHARE_PREFIX)
+    assert tok.len() < json.len()
+
+    let h1 = std.text.with_capacity(tok.len() + 4u64)
+    h1.push("#s="); h1.push(tok)
+    let h2 = std.text.with_capacity(tok.len() + 4u64)
+    h2.push("s="); h2.push(tok)
+    let h3 = std.text.with_capacity(tok.len() + 16u64)
+    h3.push("#v=1&s="); h3.push(tok); h3.push("&ro=1")
+
+    assert has_share_fragment(tok)
+    assert has_share_fragment(h1)
+    assert has_share_fragment(h2)
+    assert has_share_fragment(h3)
+    assert !has_share_fragment("#room=abc&k=xyz")
+
+    let .Ok(r0) = decode_share_fragment(tok) else { assert false; return }
+    let .Ok(r1) = decode_share_fragment(h1) else { assert false; return }
+    let .Ok(r2) = decode_share_fragment(h2) else { assert false; return }
+    let .Ok(r3) = decode_share_fragment(h3) else { assert false; return }
+    assert r0 == json && r1 == json && r2 == json && r3 == json
+
+    // too_large error reports actual token length.
+    let .Err(err) = encode_share_fragment(json, 32u64) else { assert false; return }
+    assert std.text.starts_with(err, "too_large:")
+    assert decode_share_fragment("bdz1_").is_err()
+    assert decode_share_fragment("bdz1_!!!").is_err()
+    assert decode_share_fragment("#room=nope").is_err()
+}
+
+test "MicroPreview is exact 28 bytes and preserves color, gradient, and alpha" {
+    // Solid coral-orange 8x8.
+    let solid = Vec.with_capacity_u8(8u64 * 8u64 * 4u64)
+    for _ in 0u64..64u64 {
+        solid.push_byte(220u8); solid.push_byte(90u8); solid.push_byte(40u8); solid.push_byte(255u8)
+    }
+    let code = encode_micro_preview(solid.view_of(), 8u32, 8u32)
+    assert code.len() == 28u64
+    let .Ok(dec) = decode_micro_preview(code.view_of(), 16u32, 16u32) else { assert false; return }
+    assert dec.len() == 16u64 * 16u64 * 4u64
+    let dr = std.f64.abs(dec[0u64].to_f64() - 220.0)
+    let dg = std.f64.abs(dec[1u64].to_f64() - 90.0)
+    let db = std.f64.abs(dec[2u64].to_f64() - 40.0)
+    assert dr <= 4.0 && dg <= 4.0 && db <= 4.0 && dec[3u64] == 255u8
+
+    // Horizontal red -> blue gradient with semi-transparent alpha.
+    let grad = Vec.with_capacity_u8(32u64 * 16u64 * 4u64)
+    for _ in 0u64..16u64 {
+        for x in 0u64..32u64 {
+            let r = if x < 16u64 { 230u8 } else { 30u8 }
+            let b = if x < 16u64 { 30u8 } else { 230u8 }
+            grad.push_byte(r); grad.push_byte(40u8); grad.push_byte(b); grad.push_byte(128u8)
+        }
+    }
+    let gcode = encode_micro_preview(grad.view_of(), 32u32, 16u32)
+    assert gcode.len() == 28u64
+    let .Ok(gdec) = decode_micro_preview(gcode.view_of(), 16u32, 8u32) else { assert false; return }
+    // Left side stays predominantly red, right side predominantly blue, alpha ~128.
+    let left_off = (4u64 * 16u64 + 2u64) * 4u64
+    let right_off = (4u64 * 16u64 + 13u64) * 4u64
+    assert gdec[left_off].to_u32() > gdec[left_off + 2u64].to_u32() + 80u32
+    assert gdec[right_off + 2u64].to_u32() > gdec[right_off].to_u32() + 80u32
+    assert std.f64.abs(gdec[left_off + 3u64].to_f64() - 128.0) <= 20.0
+
+    // Bounds & version validation.
+    assert decode_micro_preview(code.view_of(), 129u32, 16u32).is_err()
+    assert decode_micro_preview(code.view_of(), 0u32, 16u32).is_err()
+    assert decode_micro_preview(code.view_of()[0u64..10u64], 8u32, 8u32).is_err()
+}
+
+test "missing_chunk_offsets, should_auto_fetch_asset, and BDR1 RTC signaling" {
+    let rec: Vec<ByteRange> = [
+        ByteRange { start: 200u32, end: 350u32 },
+        ByteRange { start: 0u32, end: 100u32 },
+        ByteRange { start: 300u32, end: 400u32 },
+    ]
+    let miss = missing_chunk_offsets(rec.view_of(), 550u32, 64u32)
+    assert miss.len() == 5u64
+    assert miss[0u64] == (100u32, 64u32)
+    assert miss[1u64] == (164u32, 36u32)
+    assert miss[2u64] == (400u32, 64u32)
+    assert miss[3u64] == (464u32, 64u32)
+    assert miss[4u64] == (528u32, 22u32)
+
+    let full: Vec<ByteRange> = [ByteRange { start: 0u32, end: 550u32 }]
+    assert missing_chunk_offsets(full.view_of(), 550u32, 64u32).is_empty()
+    assert missing_chunk_offsets(full.view_of(), 0u32, 64u32).is_empty()
+
+    assert should_auto_fetch_asset(.Normal, 1_000_000u64, true, false)
+    assert !should_auto_fetch_asset(.Normal, 1_000_000u64, false, false)
+    assert !should_auto_fetch_asset(.Normal, 1_000_000u64, true, true)
+    assert should_auto_fetch_asset(.DataSaver, 200_000u64, true, false)
+    assert !should_auto_fetch_asset(.DataSaver, 300_000u64, true, false)
+    assert !should_auto_fetch_asset(.OfflineOnly, 100u64, true, false)
+
+    assert is_polite_offerer(10u64, 20u64)
+    assert !is_polite_offerer(20u64, 10u64)
+    assert !is_polite_offerer(10u64, 10u64)
+
+    let sdp = "v=0\r\no=- 123456 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=ice-ufrag:abcd\r\na=ice-pwd:0123456789abcdef01234567\r\na=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\na=candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host\r\na=candidate:2 1 udp 2122260223 192.168.1.3 50001 typ host\r\n"
+    let sig = encode_rtc_signal("offer", 101u64, 202u64, sdp)
+    assert sig.len() < sdp.len()
+    let .Ok((k, fp, tp, sdp_rt)) = decode_rtc_signal(sig.view_of()) else { assert false; return }
+    assert k == "offer" && fp == 101u64 && tp == 202u64 && sdp_rt == sdp
+
+    let bye = encode_rtc_signal("bye", 202u64, 101u64, "")
+    assert bye.len() == 22u64
+    let .Ok((bk, bfp, btp, bsdp)) = decode_rtc_signal(bye.view_of()) else { assert false; return }
+    assert bk == "bye" && bfp == 202u64 && btp == 101u64 && bsdp == ""
+
+    let bad = encode_rtc_signal("bogus", 1u64, 2u64, "")
+    assert decode_rtc_signal(bad.view_of()).is_err()
+}

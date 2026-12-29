@@ -1,0 +1,1987 @@
+/// Built-in Design & Accessibility Linter with 1-click auto-fix.
+/// Pure (zero capabilities); inspects a `doc.Doc` page across 14 rules.
+namespace lint
+
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Error
+    Warning
+    Info
+}
+
+pub fn Severity.tag(s: Severity) -> str {
+    match s {
+        .Error => "error",
+        .Warning => "warning",
+        .Info => "info",
+    }
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Error => "Error",
+        .Warning => "Warning",
+        .Info => "Info",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FixKind {
+    None
+    RoundPixels
+    RenameLayer
+    AddAltText
+    BindVariable
+    FixContrast
+    DeleteEmpty
+    ResizeTouchTarget
+    EnableClip
+    SnapSpacing
+}
+
+pub fn FixKind.tag(f: FixKind) -> str {
+    match f {
+        .None => "none",
+        .RoundPixels => "round-pixels",
+        .RenameLayer => "rename-layer",
+        .AddAltText => "add-alt-text",
+        .BindVariable => "bind-variable",
+        .FixContrast => "fix-contrast",
+        .DeleteEmpty => "delete-empty",
+        .ResizeTouchTarget => "resize-touch-target",
+        .EnableClip => "enable-clip",
+        .SnapSpacing => "snap-spacing",
+    }
+}
+
+@derive(Eq, Show)
+pub struct Issue {
+    pub id: u32
+    pub rule: str
+    pub severity: Severity
+    pub node_id: geom.NodeId
+    pub node_name: str
+    pub message: str
+    pub detail: str
+    pub fix: FixKind = .None
+    pub fix_label: str = ""
+    pub fix_var: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub fix_color: geom.Color = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+}
+
+@derive(Eq, Show)
+pub struct LintReport {
+    pub issues: Vec<Issue> = []
+    pub errors: u32 = 0u32
+    pub warnings: u32 = 0u32
+    pub infos: u32 = 0u32
+    pub checked_nodes: u32 = 0u32
+}
+
+pub fn LintReport.empty() -> LintReport {
+    LintReport {}
+}
+
+pub fn LintReport.total(r: LintReport) -> u32 {
+    r.errors + r.warnings + r.infos
+}
+
+priv const MAX_DEPTH: u32 = 256u32
+priv const MAX_OVERLAP_TEXTS: u64 = 256u64
+priv const SUBPIXEL_EPS: f64 = 0.005
+priv const ROT_EPS_DEG: f64 = 0.01
+priv const OVERFLOW_TOL: f64 = 0.5
+priv const OVERLAP_TOL: f64 = 1.0
+priv const NEAR_TOKEN_DE: f64 = 0.03
+priv const NEAR_TOKEN_ALPHA: f64 = 0.05
+priv const TOUCH_MIN: f64 = 44.0
+priv const SPACING_GRID: f64 = 4.0
+priv const SPACING_MIN_CHECK: f64 = 2.0
+
+@derive(Eq, Show)
+priv struct ResolvedColorVar {
+    id: geom.NodeId
+    name: str
+    color: geom.Color
+    rgba: u32
+    lab: geom.Oklab
+}
+
+priv struct LintCtx {
+    report: LintReport
+    next_id: u32
+    subpixel_count: u32 = 0u32
+    subpixel_first_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    subpixel_first_name: str = ""
+    subpixel_first_detail: str = ""
+}
+
+priv fn push_issue(
+    mut ctx: LintCtx,
+    rule: str,
+    severity: Severity,
+    node_id: geom.NodeId,
+    node_name: str,
+    move message: str,
+    move detail: str,
+    fix: FixKind,
+    move fix_label: str,
+    fix_var: geom.NodeId,
+    fix_color: geom.Color,
+) {
+    let id = ctx.next_id
+    ctx.next_id += 1u32
+    match severity {
+        .Error => { ctx.report.errors += 1u32 },
+        .Warning => { ctx.report.warnings += 1u32 },
+        .Info => { ctx.report.infos += 1u32 },
+    }
+    ctx.report.issues.push(Issue {
+        id,
+        rule: rule.clone(),
+        severity,
+        node_id,
+        node_name: node_name.clone(),
+        message: move message,
+        detail: move detail,
+        fix,
+        fix_label: move fix_label,
+        fix_var,
+        fix_color,
+    })
+}
+
+/// Runs all 14 design and accessibility lint rules on `page_id` (plus document-wide `unused-var`).
+pub fn run(d: doc.Doc, page_id: geom.NodeId) -> LintReport {
+    let ctx = LintCtx { report: LintReport.empty(), next_id: 1u32 }
+    let .Some(pi) = d.idx_of(page_id) else { return ctx.report }
+    if d.nodes[pi].deleted { return ctx.report }
+
+    let root_bg = if d.nodes[pi].kind is .Page {
+        if d.nodes[pi].page_bg_visible {
+            d.nodes[pi].page_bg.over_srgb(geom.Color.white())
+        } else {
+            geom.Color.white()
+        }
+    } else {
+        ancestor_bg(d, d.nodes[pi].parent)
+    }
+
+    let color_vars = collect_color_vars(d, page_id)
+
+    if d.nodes[pi].kind is .Page {
+        let child_count = d.nodes[pi].children.len()
+        for k in 0u64..child_count {
+            let cid = d.nodes[pi].children[k]
+            walk_node(d, cid, geom.NodeId.none(), root_bg, color_vars, mut ctx, 0u32)
+        }
+    } else {
+        walk_node(d, page_id, d.nodes[pi].parent, root_bg, color_vars, mut ctx, 0u32)
+    }
+
+    flush_subpixel(mut ctx)
+    check_unused_vars(d, mut ctx)
+    ctx.report
+}
+
+priv fn ancestor_bg(d: doc.Doc, start: geom.NodeId) -> geom.Color {
+    let chain: Vec<u64> = []
+    let cur = start
+    let steps: u32 = 0u32
+    let base = geom.Color.white()
+    while cur.is_some() && steps < MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].deleted { break }
+        if d.nodes[i].kind is .Page {
+            if d.nodes[i].page_bg_visible {
+                base = d.nodes[i].page_bg.over_srgb(geom.Color.white())
+            }
+            break
+        }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    let bg = base
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        bg = composite_node_fills(d, chain[k], bg)
+    }
+    bg
+}
+
+priv fn collect_color_vars(d: doc.Doc, context_node: geom.NodeId) -> Vec<ResolvedColorVar> {
+    let out: Vec<ResolvedColorVar> = []
+    for i in 0u64..d.variables.len() {
+        if d.variables[i].deleted { continue }
+        if !(d.variables[i].kind is .Color) { continue }
+        let vid = d.variables[i].id
+        if d.resolve_var_color(vid, context_node) is .Some(c) {
+            out.push(ResolvedColorVar {
+                id: vid,
+                name: d.variables[i].name.clone(),
+                color: c,
+                rgba: c.to_rgba_u32(),
+                lab: c.to_oklab(),
+            })
+        }
+    }
+    out
+}
+
+priv fn composite_node_fills(d: doc.Doc, idx: u64, bg: geom.Color) -> geom.Color {
+    let cur = bg
+    let nid = d.nodes[idx].id
+    let node_op = geom.clamp_f32(d.nodes[idx].opacity * d.nodes[idx].fill_opacity, 0.0, 1.0)
+    for f in 0u64..d.nodes[idx].fills.len() {
+        if d.nodes[idx].fills[f].visible && d.nodes[idx].fills[f].kind is .Solid {
+            let c = d.resolve_paint_color(d.nodes[idx].fills[f], nid)
+            let a = geom.clamp_f32(c.a * d.nodes[idx].fills[f].opacity * node_op, 0.0, 1.0)
+            cur = c.with_alpha(a).over_srgb(cur)
+        }
+    }
+    cur
+}
+
+priv fn walk_node(
+    d: doc.Doc,
+    id: geom.NodeId,
+    parent_id: geom.NodeId,
+    parent_bg: geom.Color,
+    color_vars: Vec<ResolvedColorVar>,
+    mut ctx: LintCtx,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(idx) = d.idx_of(id) else { return }
+    if d.nodes[idx].deleted || !d.nodes[idx].visible { return }
+
+    ctx.report.checked_nodes += 1u32
+
+    let has_mode_ov = !d.nodes[idx].mode_overrides.is_empty()
+    let local_vars: Vec<ResolvedColorVar> = if has_mode_ov {
+        collect_color_vars(d, id)
+    } else {
+        []
+    }
+
+    // 1. contrast (samples page, ancestors, earlier overlapping siblings, gradients, and scrims)
+    check_contrast(d, idx, mut ctx)
+    // 2. subpixel
+    check_subpixel(d, idx, mut ctx)
+    // 3. zero-size
+    check_zero_size(d, idx, mut ctx)
+    // 4. overflow (against clipping parent frame)
+    if parent_id.is_some() {
+        check_overflow(d, idx, parent_id, mut ctx)
+    }
+    // 5. overlap (sibling text-on-text inside a Free frame)
+    check_overlap(d, idx, mut ctx)
+    // 6 & 7. off-token and near-token
+    if has_mode_ov {
+        check_tokens(d, idx, local_vars, mut ctx)
+    } else {
+        check_tokens(d, idx, color_vars, mut ctx)
+    }
+    // 8. touch-target
+    check_touch_target(d, idx, mut ctx)
+    // 9. image-alt
+    check_image_alt(d, idx, mut ctx)
+    // 10. empty-text
+    check_empty_text(d, idx, mut ctx)
+    // 11. empty-group
+    check_empty_group(d, idx, mut ctx)
+    // 12. default-name
+    check_default_name(d, idx, mut ctx)
+    // 13. spacing-scale
+    check_spacing_scale(d, idx, mut ctx)
+
+    let child_count = d.nodes[idx].children.len()
+    if child_count > 0u64 {
+        let child_bg = composite_node_fills(d, idx, parent_bg)
+        for k in 0u64..child_count {
+            let cid = d.nodes[idx].children[k]
+            if has_mode_ov {
+                walk_node(d, cid, id, child_bg, local_vars, mut ctx, depth + 1u32)
+            } else {
+                walk_node(d, cid, id, child_bg, color_vars, mut ctx, depth + 1u32)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rule 1: contrast (WCAG 2.1 AA)
+// ---------------------------------------------------------------------------
+
+priv fn is_large_text(font_size: f64, font_weight: u16) -> bool {
+    font_size >= 24.0 || (font_size >= 18.66 && font_weight >= 700u16)
+}
+
+priv fn lint_composite_text_fg(d: doc.Doc, idx: u64, td: doc.TextData, bg: geom.Color) -> Option<(geom.Color, geom.Color)> {
+    let nid = d.nodes[idx].id
+    let node_op = geom.clamp_f32(d.nodes[idx].opacity * d.nodes[idx].fill_opacity, 0.0, 1.0)
+    let has_solid = false
+    let has_other_visible_fill = false
+    let comp = bg
+    let base_fg = geom.Color.white()
+    for f in 0u64..d.nodes[idx].fills.len() {
+        if !d.nodes[idx].fills[f].visible { continue }
+        if d.nodes[idx].fills[f].kind is .Solid {
+            let c = d.resolve_paint_color(d.nodes[idx].fills[f], nid)
+            let a = geom.clamp_f32(c.a * d.nodes[idx].fills[f].opacity * node_op, 0.0, 1.0)
+            let ca = c.with_alpha(a)
+            comp = ca.over_srgb(comp)
+            base_fg = ca
+            has_solid = true
+        } else {
+            has_other_visible_fill = true
+        }
+    }
+    if has_solid {
+        .Some((comp.with_alpha(1.0), base_fg))
+    } else if td.style.has_color || !has_other_visible_fill {
+        let a = geom.clamp_f32(td.style.color.a * node_op, 0.0, 1.0)
+        let c = td.style.color.with_alpha(a)
+        .Some((c, c))
+    } else {
+        .None
+    }
+}
+
+priv fn check_contrast(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !(d.nodes[idx].kind is .Text) { return }
+    let .Some(td) = d.nodes[idx].text else { return }
+    if is_blank(td.content) { return }
+
+    let nid = d.nodes[idx].id
+    let node_op = geom.clamp_f32(d.nodes[idx].opacity * d.nodes[idx].fill_opacity, 0.0, 1.0)
+    let bgs = sample_effective_bg(d, nid)
+
+    // Evaluate against the composited sibling-aware background (and both luminance
+    // extremes for gradients so low-contrast stops aren't averaged away).
+    let cands: Vec<geom.Color> = if bgs.has_gradient && !bgs.has_image_or_shader {
+        [bgs.min_lum, bgs.max_lum]
+    } else {
+        [bgs.avg]
+    }
+
+    let .Some((eff0, base0)) = lint_composite_text_fg(d, idx, td, cands[0u64]) else { return }
+    let worst_large = is_large_text(td.style.font_size, td.style.font_weight)
+    let worst_req = if worst_large { 3.0 } else { 4.5 }
+    let worst_bg = cands[0u64]
+    let worst_ratio = geom.wcag_contrast(eff0, worst_bg)
+    let worst_fg = base0
+    let worst_deficit = worst_req - worst_ratio
+
+    for ci in 0u64..cands.len() {
+        let bg = cands[ci]
+        if ci > 0u64 {
+            if lint_composite_text_fg(d, idx, td, bg) is .Some((ef, bf)) {
+                let lg = is_large_text(td.style.font_size, td.style.font_weight)
+                let rq = if lg { 3.0 } else { 4.5 }
+                let rt = geom.wcag_contrast(ef, bg)
+                if rq - rt > worst_deficit {
+                    worst_deficit = rq - rt
+                    worst_ratio = rt
+                    worst_req = rq
+                    worst_large = lg
+                    worst_fg = bf
+                    worst_bg = bg
+                }
+            }
+        }
+        // Also inspect rich-text spans that override color.
+        for s in 0u64..td.spans.len() {
+            if td.spans[s].end <= td.spans[s].start { continue }
+            if !td.spans[s].style.has_color { continue }
+            let sc = td.spans[s].style.color
+            let sa = geom.clamp_f32(sc.a * node_op, 0.0, 1.0)
+            let sfg = sc.with_alpha(sa)
+            let slarge = is_large_text(td.spans[s].style.font_size, td.spans[s].style.font_weight)
+            let sreq = if slarge { 3.0 } else { 4.5 }
+            let sratio = geom.wcag_contrast(sfg, bg)
+            let sdef = sreq - sratio
+            if sdef > worst_deficit {
+                worst_deficit = sdef
+                worst_ratio = sratio
+                worst_req = sreq
+                worst_large = slarge
+                worst_fg = sfg
+                worst_bg = bg
+            }
+        }
+    }
+
+    if bgs.has_image_or_shader {
+        // If an intervening scrim guarantees AA against both interval-bounded
+        // extremes (black and white underlying pixels), contrast is proven.
+        if bgs.has_scrim {
+            let r_lo = geom.wcag_contrast(eff0, bgs.min_lum)
+            let r_hi = geom.wcag_contrast(eff0, bgs.max_lum)
+            if r_lo >= worst_req && r_hi >= worst_req { return }
+        }
+        if worst_ratio >= worst_req { return }
+        // Cannot prove a contrast failure without rendered pixels; report as
+        // non-blocking Info with no destructive auto-fix instead of a false Error.
+        let kind_str = if worst_large { "large" } else { "normal" }
+        let msg = "Unverified text contrast over dynamic background"
+        let det = "Text overlaps an image, shader, or pixel layer (needs ${geom.fmt_num(worst_req, 1u32)}:1 for $kind_str text; underlying fill ${worst_bg.to_css_hex()} is ${geom.fmt_num(worst_ratio, 2u32)}:1). Verify visually with render.png or pass rgba_b64 to rules.check."
+        push_issue(
+            mut ctx,
+            "contrast",
+            .Info,
+            nid,
+            d.nodes[idx].name,
+            move msg,
+            move det,
+            .None,
+            "",
+            geom.NodeId.none(),
+            geom.Color.clear(),
+        )
+        return
+    }
+
+    if worst_ratio >= worst_req { return }
+
+    let fix_col = suggest_contrast_color(worst_fg, worst_bg, worst_req)
+    let kind_str = if worst_large { "large" } else { "normal" }
+    let msg = "Low text contrast (${geom.fmt_num(worst_ratio, 2u32)}:1)"
+    let det = "Needs ${geom.fmt_num(worst_req, 1u32)}:1 for WCAG AA ($kind_str text) against ${worst_bg.to_css_hex()}."
+    let lbl = "Use ${fix_col.to_css_hex()}"
+    push_issue(
+        mut ctx,
+        "contrast",
+        .Error,
+        nid,
+        d.nodes[idx].name,
+        move msg,
+        move det,
+        .FixContrast,
+        move lbl,
+        geom.NodeId.none(),
+        fix_col,
+    )
+}
+
+priv fn quantize_u8(c: geom.Color) -> geom.Color {
+    geom.Color.from_u8(c.r8(), c.g8(), c.b8(), 255u8)
+}
+
+priv fn shift_oklab_lightness(lab: geom.Oklab, t: f64, lighten: bool) -> geom.Color {
+    let l = if lighten {
+        lab.l + (1.0 - lab.l) * t
+    } else {
+        lab.l * (1.0 - t)
+    }
+    // Gently taper chroma near pure black/white so endpoints always hit #000000 / #FFFFFF.
+    let keep = 1.0 - t * t
+    let raw = geom.Color.from_oklab(geom.Oklab {
+        l: geom.clamp_f64(l, 0.0, 1.0),
+        a: lab.a * keep,
+        b: lab.b * keep,
+        alpha: 1.0,
+    })
+    quantize_u8(raw)
+}
+
+priv fn search_contrast_dir(lab: geom.Oklab, bg: geom.Color, goal: f64, lighten: bool) -> Option<geom.Color> {
+    let end_col = if lighten { geom.Color.white() } else { geom.Color.black() }
+    if geom.wcag_contrast(end_col, bg) < goal { return .None }
+    let lo = 0.0
+    let hi = 1.0
+    let best = end_col
+    for _iter in 0u32..24u32 {
+        let mid = (lo + hi) * 0.5
+        let cand = shift_oklab_lightness(lab, mid, lighten)
+        if geom.wcag_contrast(cand, bg) >= goal {
+            best = cand
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    .Some(best)
+}
+
+/// Computes the nearest opaque sRGB color (darkened or lightened in OKLab) that meets `target` contrast on `bg`.
+priv fn suggest_contrast_color(fg: geom.Color, bg: geom.Color, target: f64) -> geom.Color {
+    let opaque_bg = bg.over_srgb(geom.Color.white())
+    let lab = fg.with_alpha(1.0).to_oklab()
+    // Small margin guards against 8-bit rounding; note max(black, white) >= sqrt(21) ~= 4.582.
+    let goal = target + 0.05
+    let dark = search_contrast_dir(lab, opaque_bg, goal, false)
+    let light = search_contrast_dir(lab, opaque_bg, goal, true)
+    let chosen = match (dark, light) {
+        (.Some(dc), .Some(lc)) => {
+            let dd = oklab_dist(lab, dc.to_oklab())
+            let dl = oklab_dist(lab, lc.to_oklab())
+            if dd <= dl { dc } else { lc }
+        },
+        (.Some(dc), .None) => dc,
+        (.None, .Some(lc)) => lc,
+        (.None, .None) => {
+            let cb = geom.wcag_contrast(geom.Color.black(), opaque_bg)
+            let cw = geom.wcag_contrast(geom.Color.white(), opaque_bg)
+            if cb >= cw { geom.Color.black() } else { geom.Color.white() }
+        },
+    }
+    if geom.wcag_contrast(chosen, opaque_bg) >= target {
+        return chosen
+    }
+    let cb = geom.wcag_contrast(geom.Color.black(), opaque_bg)
+    let cw = geom.wcag_contrast(geom.Color.white(), opaque_bg)
+    if cb >= cw { geom.Color.black() } else { geom.Color.white() }
+}
+
+// ---------------------------------------------------------------------------
+// Rule 2: subpixel
+// ---------------------------------------------------------------------------
+
+priv fn is_rotated(rot_deg: f64) -> bool {
+    if !std.f64.is_finite(rot_deg) { return false }
+    let r = std.f64.rem_euclid(rot_deg, 360.0)
+    r > ROT_EPS_DEG && r < 360.0 - ROT_EPS_DEG
+}
+
+priv fn is_fractional(v: f64) -> bool {
+    std.f64.is_finite(v) && std.f64.abs(v - std.f64.round(v)) > SUBPIXEL_EPS
+}
+
+priv fn clean_round(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let r = std.f64.round(v)
+    if std.f64.abs(r) < 1.0e-9 { 0.0 } else { r }
+}
+
+priv fn check_subpixel(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if is_rotated(d.nodes[idx].rotation) { return }
+    let kind = d.nodes[idx].kind
+    if kind is .Vector | .Boolean | .Line | .Arrow | .Polygon | .Star { return }
+    if kind is .Text {
+        if d.nodes[idx].text is .Some(td) {
+            if td.auto_resize is .WidthAndHeight | .Height { return }
+        }
+    }
+    if d.nodes[idx].parent.is_some() {
+        if d.idx_of(d.nodes[idx].parent) is .Some(pi) {
+            if !d.nodes[pi].deleted && !(d.nodes[pi].layout.mode is .Free) { return }
+        }
+    }
+    let x = d.nodes[idx].x
+    let y = d.nodes[idx].y
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    let fx = is_fractional(x)
+    let fy = is_fractional(y)
+    let fw = is_fractional(w)
+    let fh = is_fractional(h)
+    if !fx && !fy && !fw && !fh { return }
+
+    ctx.subpixel_count += 1u32
+    if ctx.subpixel_count == 1u32 {
+        let det = ""
+        if fx { append_part(mut det, "x=${geom.fmt_num(x, 2u32)}") }
+        if fy { append_part(mut det, "y=${geom.fmt_num(y, 2u32)}") }
+        if fw { append_part(mut det, "w=${geom.fmt_num(w, 2u32)}") }
+        if fh { append_part(mut det, "h=${geom.fmt_num(h, 2u32)}") }
+        det.push(" px")
+        ctx.subpixel_first_id = d.nodes[idx].id
+        ctx.subpixel_first_name = d.nodes[idx].name.clone()
+        ctx.subpixel_first_detail = move det
+    }
+}
+
+priv fn flush_subpixel(mut ctx: LintCtx) {
+    let count = ctx.subpixel_count
+    if count == 0u32 { return }
+    let first_id = ctx.subpixel_first_id
+    let first_name = ctx.subpixel_first_name.clone()
+    let first_det = ctx.subpixel_first_detail.clone()
+    let msg = if count == 1u32 {
+        "Subpixel position or size"
+    } else {
+        "$count layers have fractional position or size"
+    }
+    let det = if count == 1u32 {
+        first_det
+    } else {
+        "First: $first_name ($first_det)"
+    }
+    push_issue(
+        mut ctx,
+        "subpixel",
+        .Info,
+        first_id,
+        first_name,
+        move msg,
+        move det,
+        .RoundPixels,
+        "Round to whole pixels",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 3: zero-size
+// ---------------------------------------------------------------------------
+
+priv fn check_zero_size(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    let kind = d.nodes[idx].kind
+    if kind is .Line || kind is .Arrow { return }
+    if kind is .Group && count_live_children(d, idx) == 0u64 { return }
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    if std.f64.is_finite(w) && std.f64.is_finite(h) && w > 0.0 && h > 0.0 { return }
+
+    let det = "Dimensions are ${geom.fmt_num(w, 2u32)}×${geom.fmt_num(h, 2u32)} px."
+    push_issue(
+        mut ctx,
+        "zero-size",
+        .Error,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Zero or negative size",
+        move det,
+        .None,
+        "",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 4: overflow
+// ---------------------------------------------------------------------------
+
+priv fn child_bounds_in_parent(d: doc.Doc, idx: u64) -> geom.Rect {
+    let x = d.nodes[idx].x
+    let y = d.nodes[idx].y
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    if !is_rotated(d.nodes[idx].rotation) {
+        return geom.Rect.new(x, y, w, h)
+    }
+    let xf = d.nodes[idx].local_transform()
+    xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+}
+
+priv fn check_overflow(d: doc.Doc, idx: u64, parent_id: geom.NodeId, mut ctx: LintCtx) {
+    let .Some(pi) = d.idx_of(parent_id) else { return }
+    if d.nodes[pi].deleted { return }
+    if !d.nodes[pi].kind.is_frame_like() || !d.nodes[pi].clip_content { return }
+    let pw = d.nodes[pi].w
+    let ph = d.nodes[pi].h
+    if pw <= 0.0 || ph <= 0.0 { return }
+
+    let scroll = d.nodes[pi].scroll
+    let check_x = !(scroll is .Horizontal || scroll is .Both)
+    let check_y = !(scroll is .Vertical || scroll is .Both)
+    if !check_x && !check_y { return }
+
+    let cr = child_bounds_in_parent(d, idx)
+    let max_over = 0.0
+    if check_x {
+        let ol = 0.0 - cr.x
+        let or_ = cr.right() - pw
+        if ol > max_over { max_over = ol }
+        if or_ > max_over { max_over = or_ }
+    }
+    if check_y {
+        let ot = 0.0 - cr.y
+        let ob = cr.bottom() - ph
+        if ot > max_over { max_over = ot }
+        if ob > max_over { max_over = ob }
+    }
+    if max_over <= OVERFLOW_TOL { return }
+
+    let det = "Extends ${geom.fmt_num(max_over, 1u32)} px outside clipped frame \"${d.nodes[pi].name}\"."
+    push_issue(
+        mut ctx,
+        "overflow",
+        .Warning,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Clipped outside parent frame",
+        move det,
+        .None,
+        "",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 5: overlap (sibling text-on-text inside a Free frame)
+// ---------------------------------------------------------------------------
+
+priv fn check_overlap(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !d.nodes[idx].kind.is_frame_like() { return }
+    if !(d.nodes[idx].layout.mode is .Free) { return }
+    let child_count = d.nodes[idx].children.len()
+    if child_count < 2u64 { return }
+
+    let text_idxs: Vec<u64> = []
+    let text_rects: Vec<geom.Rect> = []
+    for k in 0u64..child_count {
+        if text_idxs.len() >= MAX_OVERLAP_TEXTS { break }
+        let cid = d.nodes[idx].children[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !d.nodes[ci].visible { continue }
+        if !(d.nodes[ci].kind is .Text) { continue }
+        if d.nodes[ci].w <= 0.0 || d.nodes[ci].h <= 0.0 { continue }
+        let has_content = match d.nodes[ci].text {
+            .Some(td) => !is_blank(td.content),
+            .None => false,
+        }
+        if !has_content { continue }
+        text_idxs.push(ci)
+        text_rects.push(child_bounds_in_parent(d, ci))
+    }
+
+    let n = text_idxs.len()
+    if n < 2u64 { return }
+    for i in 0u64..n {
+        for j in (i + 1u64)..n {
+            let ix = text_rects[i].intersect(text_rects[j])
+            if ix.w > OVERLAP_TOL && ix.h > OVERLAP_TOL {
+                let ai = text_idxs[i]
+                let bi = text_idxs[j]
+                let msg = "Text overlaps \"${d.nodes[ai].name}\""
+                let det = "Overlaps by ${geom.fmt_num(ix.w, 1u32)}×${geom.fmt_num(ix.h, 1u32)} px inside \"${d.nodes[idx].name}\"."
+                push_issue(
+                    mut ctx,
+                    "overlap",
+                    .Warning,
+                    d.nodes[bi].id,
+                    d.nodes[bi].name,
+                    move msg,
+                    move det,
+                    .None,
+                    "",
+                    geom.NodeId.none(),
+                    geom.Color.clear(),
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rules 6 & 7: off-token and near-token
+// ---------------------------------------------------------------------------
+
+priv fn oklab_dist(a: geom.Oklab, b: geom.Oklab) -> f64 {
+    let dl = a.l - b.l
+    let da = a.a - b.a
+    let db = a.b - b.b
+    std.f64.sqrt(dl * dl + da * da + db * db)
+}
+
+priv fn check_one_paint_token(
+    d: doc.Doc,
+    idx: u64,
+    slot: str,
+    c: geom.Color,
+    color_vars: Vec<ResolvedColorVar>,
+    mut seen_rgba: Vec<u32>,
+    mut ctx: LintCtx,
+) {
+    let rgba = c.to_rgba_u32()
+    if seen_rgba.contains(rgba) { return }
+
+    // Exact 8-bit RGBA match -> off-token.
+    for v in 0u64..color_vars.len() {
+        if color_vars[v].rgba == rgba {
+            seen_rgba.push(rgba)
+            let vname = color_vars[v].name.clone()
+            let msg = "Hardcoded color matches \"$vname\""
+            let det = "$slot ${c.to_css_hex()} matches color variable \"$vname\"."
+            let lbl = "Bind to $vname"
+            push_issue(
+                mut ctx,
+                "off-token",
+                .Warning,
+                d.nodes[idx].id,
+                d.nodes[idx].name,
+                move msg,
+                move det,
+                .BindVariable,
+                move lbl,
+                color_vars[v].id,
+                color_vars[v].color,
+            )
+            return
+        }
+    }
+
+    // Nearest OKLab match within ΔE < 0.03 -> near-token.
+    let lab = c.to_oklab()
+    let best_idx: u64 = 0u64
+    let best_de = NEAR_TOKEN_DE
+    let found = false
+    for v in 0u64..color_vars.len() {
+        let da = std.f64.abs(c.a.to_f64() - color_vars[v].color.a.to_f64())
+        if da >= NEAR_TOKEN_ALPHA { continue }
+        let de = oklab_dist(lab, color_vars[v].lab)
+        if de < best_de {
+            best_de = de
+            best_idx = v
+            found = true
+        }
+    }
+    if found {
+        seen_rgba.push(rgba)
+        let vname = color_vars[best_idx].name.clone()
+        let vc = color_vars[best_idx].color
+        let msg = "Color nearly matches \"$vname\""
+        let det = "$slot ${c.to_css_hex()} is ΔE ${geom.fmt_num(best_de, 3u32)} from $vname (${vc.to_css_hex()})."
+        let lbl = "Bind to $vname"
+        push_issue(
+            mut ctx,
+            "near-token",
+            .Info,
+            d.nodes[idx].id,
+            d.nodes[idx].name,
+            move msg,
+            move det,
+            .BindVariable,
+            move lbl,
+            color_vars[best_idx].id,
+            vc,
+        )
+    }
+}
+
+priv fn check_tokens(d: doc.Doc, idx: u64, color_vars: Vec<ResolvedColorVar>, mut ctx: LintCtx) {
+    if color_vars.is_empty() { return }
+    let seen_rgba: Vec<u32> = []
+    if d.nodes[idx].fill_style_id.is_none() {
+        for f in 0u64..d.nodes[idx].fills.len() {
+            if d.nodes[idx].fills[f].visible
+                && d.nodes[idx].fills[f].kind is .Solid
+                && d.nodes[idx].fills[f].var_id.is_none()
+            {
+                check_one_paint_token(d, idx, "Fill", d.nodes[idx].fills[f].color, color_vars, mut seen_rgba, mut ctx)
+            }
+        }
+    }
+    if d.nodes[idx].stroke_style_id.is_none() {
+        for s in 0u64..d.nodes[idx].strokes.len() {
+            if d.nodes[idx].strokes[s].paint.visible
+                && d.nodes[idx].strokes[s].paint.kind is .Solid
+                && d.nodes[idx].strokes[s].paint.var_id.is_none()
+            {
+                check_one_paint_token(d, idx, "Stroke", d.nodes[idx].strokes[s].paint.color, color_vars, mut seen_rgba, mut ctx)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rule 8: touch-target
+// ---------------------------------------------------------------------------
+
+priv fn has_tap_interaction(d: doc.Doc, idx: u64) -> bool {
+    for i in 0u64..d.nodes[idx].interactions.len() {
+        let tr = d.nodes[idx].interactions[i].trigger
+        if tr is .Click || tr is .Press { return true }
+    }
+    false
+}
+
+priv fn check_touch_target(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !has_tap_interaction(d, idx) { return }
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    if w >= TOUCH_MIN - 1.0e-6 && h >= TOUCH_MIN - 1.0e-6 { return }
+
+    let det = "Interactive layer is ${geom.fmt_num(w, 1u32)}×${geom.fmt_num(h, 1u32)} px; minimum is 44×44 px."
+    push_issue(
+        mut ctx,
+        "touch-target",
+        .Warning,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Touch target smaller than 44×44 px",
+        move det,
+        .ResizeTouchTarget,
+        "Resize to 44×44 min",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 9: image-alt
+// ---------------------------------------------------------------------------
+
+priv fn check_image_alt(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !d.nodes[idx].has_image_fill() { return }
+    if !is_blank(d.nodes[idx].alt_text) { return }
+
+    let suggested = clean_alt_text(d.nodes[idx].name)
+    let lbl = "Set alt to \"$suggested\""
+    push_issue(
+        mut ctx,
+        "image-alt",
+        .Warning,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Missing image alt text",
+        "Image-filled layer has no alt text for screen readers.",
+        .AddAltText,
+        move lbl,
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 10: empty-text
+// ---------------------------------------------------------------------------
+
+priv fn is_empty_text_node(d: doc.Doc, idx: u64) -> bool {
+    if !(d.nodes[idx].kind is .Text) { return false }
+    match d.nodes[idx].text {
+        .Some(td) => is_blank(td.content),
+        .None => true,
+    }
+}
+
+priv fn check_empty_text(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !is_empty_text_node(d, idx) { return }
+    push_issue(
+        mut ctx,
+        "empty-text",
+        .Warning,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Empty text layer",
+        "Text node contains only blank or whitespace characters.",
+        .DeleteEmpty,
+        "Delete empty text",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 11: empty-group
+// ---------------------------------------------------------------------------
+
+priv fn count_live_children(d: doc.Doc, idx: u64) -> u64 {
+    let c: u64 = 0u64
+    for k in 0u64..d.nodes[idx].children.len() {
+        let cid = d.nodes[idx].children[k]
+        if d.contains(cid) { c += 1u64 }
+    }
+    c
+}
+
+priv fn check_empty_group(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !(d.nodes[idx].kind is .Group) { return }
+    if count_live_children(d, idx) > 0u64 { return }
+    push_issue(
+        mut ctx,
+        "empty-group",
+        .Warning,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Empty group",
+        "Group has no child layers.",
+        .DeleteEmpty,
+        "Delete empty group",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 12: default-name
+// ---------------------------------------------------------------------------
+
+priv fn is_default_prefix(lower: str) -> bool {
+    match lower {
+        "frame" | "group" | "rectangle" | "rect" | "ellipse" | "polygon" | "star"
+        | "line" | "arrow" | "vector" | "section" | "slice" | "component"
+        | "instance" | "text" | "image" | "layer" | "mask group" | "boolean"
+        | "union" | "subtract" | "intersect" | "exclude" | "path" | "pixel layer"
+        | "shader" | "code" | "adjustment" => true,
+        _ => false,
+    }
+}
+
+priv fn is_default_name(name: str) -> bool {
+    let t = name.trim()
+    if t.is_empty() { return true }
+    let n = t.len()
+    // Walk backward across trailing ASCII digits.
+    let end_digits = n
+    let pos = n
+    while pos > 0u64 {
+        let b = t.byte(pos - 1u64)
+        if b >= '0' && b <= '9' {
+            pos -= 1u64
+        } else {
+            break
+        }
+    }
+    if pos == end_digits || pos == 0u64 { return false }
+    // Require at least one ASCII space before the trailing number.
+    let sp = pos
+    while sp > 0u64 && t.byte(sp - 1u64) == ' ' {
+        sp -= 1u64
+    }
+    if sp == pos || sp == 0u64 { return false }
+    let prefix = ascii_lower(t[0u64..sp].clone())
+    is_default_prefix(prefix)
+}
+
+priv fn suggest_clean_name(d: doc.Doc, idx: u64) -> str {
+    let kind = d.nodes[idx].kind
+    if kind is .Text {
+        if d.nodes[idx].text is .Some(td) {
+            let line = first_line_snippet(td.content, 28u64)
+            if !line.is_empty() && !is_default_name(line) {
+                return line
+            }
+        }
+        return "Label"
+    }
+    if d.nodes[idx].has_image_fill() { return "Image" }
+    if d.nodes[idx].has_shader_fill() { return "Shader" }
+    match kind {
+        .Frame | .Component | .Instance => {
+            if has_tap_interaction(d, idx) { return "Button" }
+            match d.nodes[idx].layout.mode {
+                .Horizontal => "Row",
+                .Vertical => "Stack",
+                .Wrap => "Wrap",
+                .Grid => "Grid",
+                .Free => "Container",
+            }
+        },
+        .Group => {
+            if count_live_children(d, idx) == 1u64 {
+                for k in 0u64..d.nodes[idx].children.len() {
+                    let cid = d.nodes[idx].children[k]
+                    if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted {
+                        let cn = d.nodes[ci].name.trim()
+                        if !cn.is_empty() && !is_default_name(cn) {
+                            let short = truncate_utf8(cn, 24u64)
+                            return "$short group"
+                        }
+                    }
+                }
+            }
+            "Group"
+        },
+        .Rect => {
+            let w = d.nodes[idx].w
+            let h = d.nodes[idx].h
+            if (w > 0.0 && w <= 2.0) || (h > 0.0 && h <= 2.0) { return "Divider" }
+            let min_side = geom.min_f64(w, h)
+            if min_side > 0.0 && d.nodes[idx].radii.tl >= min_side * 0.45 { return "Pill" }
+            "Rectangle"
+        },
+        .Ellipse => {
+            if std.f64.abs(d.nodes[idx].w - d.nodes[idx].h) <= 1.0 { "Circle" } else { "Oval" }
+        },
+        .Line => "Divider",
+        _ => kind.label(),
+    }
+}
+
+priv fn check_default_name(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !is_default_name(d.nodes[idx].name) { return }
+    let suggested = suggest_clean_name(d, idx)
+    let det = if d.nodes[idx].name.trim().is_empty() {
+        "Layer is unnamed; rename for clearer hierarchy."
+    } else {
+        "\"${d.nodes[idx].name}\" is an auto-generated name."
+    }
+    let lbl = "Rename to \"$suggested\""
+    push_issue(
+        mut ctx,
+        "default-name",
+        .Info,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Generic layer name",
+        move det,
+        .RenameLayer,
+        move lbl,
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 13: spacing-scale (4 px grid when > 2 px)
+// ---------------------------------------------------------------------------
+
+priv fn is_off_grid_4(v: f64) -> bool {
+    if !std.f64.is_finite(v) || v <= SPACING_MIN_CHECK { return false }
+    let snapped = std.f64.round(v / SPACING_GRID) * SPACING_GRID
+    std.f64.abs(v - snapped) > 0.01
+}
+
+priv fn snap_grid_4(v: f64) -> f64 {
+    if !std.f64.is_finite(v) || v <= SPACING_MIN_CHECK { return v }
+    let s = std.f64.round(v / SPACING_GRID) * SPACING_GRID
+    if s < SPACING_GRID { SPACING_GRID } else { s }
+}
+
+priv fn check_spacing_scale(d: doc.Doc, idx: u64, mut ctx: LintCtx) {
+    if !d.nodes[idx].kind.is_frame_like() { return }
+    let mode = d.nodes[idx].layout.mode
+    if mode is .Free { return }
+
+    let det = ""
+    if !d.nodes[idx].layout.gap_auto && is_off_grid_4(d.nodes[idx].layout.gap) {
+        let v = d.nodes[idx].layout.gap
+        append_part(mut det, "gap ${geom.fmt_num(v, 1u32)}→${geom.fmt_num(snap_grid_4(v), 0u32)}")
+    }
+    if (mode is .Wrap || mode is .Grid) && is_off_grid_4(d.nodes[idx].layout.cross_gap) {
+        let v = d.nodes[idx].layout.cross_gap
+        append_part(mut det, "row-gap ${geom.fmt_num(v, 1u32)}→${geom.fmt_num(snap_grid_4(v), 0u32)}")
+    }
+    let pad = d.nodes[idx].layout.pad
+    if is_off_grid_4(pad.top) {
+        append_part(mut det, "top ${geom.fmt_num(pad.top, 1u32)}→${geom.fmt_num(snap_grid_4(pad.top), 0u32)}")
+    }
+    if is_off_grid_4(pad.right) {
+        append_part(mut det, "right ${geom.fmt_num(pad.right, 1u32)}→${geom.fmt_num(snap_grid_4(pad.right), 0u32)}")
+    }
+    if is_off_grid_4(pad.bottom) {
+        append_part(mut det, "bottom ${geom.fmt_num(pad.bottom, 1u32)}→${geom.fmt_num(snap_grid_4(pad.bottom), 0u32)}")
+    }
+    if is_off_grid_4(pad.left) {
+        append_part(mut det, "left ${geom.fmt_num(pad.left, 1u32)}→${geom.fmt_num(snap_grid_4(pad.left), 0u32)}")
+    }
+    if det.is_empty() { return }
+    det.push(" px")
+
+    push_issue(
+        mut ctx,
+        "spacing-scale",
+        .Info,
+        d.nodes[idx].id,
+        d.nodes[idx].name,
+        "Spacing off 4 px grid",
+        move det,
+        .SnapSpacing,
+        "Snap to 4 px grid",
+        geom.NodeId.none(),
+        geom.Color.clear(),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Rule 14: unused-var
+// ---------------------------------------------------------------------------
+
+priv fn mark_var(mut used: Set<geom.NodeId>, id: geom.NodeId) {
+    if id.is_some() {
+        let _ = used.insert(id)
+    }
+}
+
+priv fn check_unused_vars(d: doc.Doc, mut ctx: LintCtx) {
+    if d.variables.is_empty() { return }
+    let used: Set<geom.NodeId> = Set.new()
+
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted { continue }
+        for b in 0u64..d.nodes[i].bindings.len() {
+            mark_var(mut used, d.nodes[i].bindings[b].var_id)
+        }
+        for f in 0u64..d.nodes[i].fills.len() {
+            mark_var(mut used, d.nodes[i].fills[f].var_id)
+            for st in 0u64..d.nodes[i].fills[f].stops.len() {
+                mark_var(mut used, d.nodes[i].fills[f].stops[st].var_id)
+            }
+        }
+        for s in 0u64..d.nodes[i].strokes.len() {
+            mark_var(mut used, d.nodes[i].strokes[s].paint.var_id)
+            for st in 0u64..d.nodes[i].strokes[s].paint.stops.len() {
+                mark_var(mut used, d.nodes[i].strokes[s].paint.stops[st].var_id)
+            }
+        }
+        for a in 0u64..d.nodes[i].adjustments.len() {
+            for st in 0u64..d.nodes[i].adjustments[a].stops.len() {
+                mark_var(mut used, d.nodes[i].adjustments[a].stops[st].var_id)
+            }
+        }
+        for it in 0u64..d.nodes[i].interactions.len() {
+            mark_var(mut used, d.nodes[i].interactions[it].var_id)
+        }
+    }
+
+    // Propagate alias references so base tokens referenced by used semantic tokens stay marked used.
+    for _hop in 0u32..16u32 {
+        let added = false
+        for i in 0u64..d.variables.len() {
+            if d.variables[i].deleted { continue }
+            if !used.contains(d.variables[i].id) { continue }
+            for v in 0u64..d.variables[i].values.len() {
+                let target = d.variables[i].values[v].alias_of
+                if target.is_some() && !used.contains(target) {
+                    let _ = used.insert(target)
+                    added = true
+                }
+            }
+        }
+        if !added { break }
+    }
+
+    for i in 0u64..d.variables.len() {
+        if d.variables[i].deleted { continue }
+        let vid = d.variables[i].id
+        if used.contains(vid) { continue }
+        let vname = d.variables[i].name.clone()
+        let msg = "Unused variable \"$vname\""
+        let det = "${d.variables[i].kind.tag()} variable is bound to 0 live nodes."
+        push_issue(
+            mut ctx,
+            "unused-var",
+            .Info,
+            geom.NodeId.none(),
+            vname,
+            move msg,
+            move det,
+            .None,
+            "",
+            vid,
+            geom.Color.clear(),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1-click Auto-Fix
+// ---------------------------------------------------------------------------
+
+/// Applies the 1-click auto-fix described by `issue` to `d`. Returns `true` if `d` changed.
+pub fn apply_fix(mut d: doc.Doc, issue: Issue) -> bool {
+    if issue.fix is .None { return false }
+    let .Some(idx) = d.idx_of(issue.node_id) else { return false }
+    if d.nodes[idx].deleted { return false }
+
+    match issue.fix {
+        .None => false,
+        .RoundPixels => fix_round_pixels(mut d, idx, issue.node_id),
+        .RenameLayer => fix_rename_layer(mut d, idx),
+        .AddAltText => fix_add_alt_text(mut d, idx),
+        .BindVariable => fix_bind_variable(mut d, idx, issue),
+        .FixContrast => fix_contrast(mut d, idx, issue.fix_color),
+        .DeleteEmpty => fix_delete_empty(mut d, idx, issue.node_id),
+        .ResizeTouchTarget => fix_resize_touch_target(mut d, idx, issue.node_id),
+        .EnableClip => fix_enable_clip(mut d, idx),
+        .SnapSpacing => fix_snap_spacing(mut d, idx),
+    }
+}
+
+priv fn is_safe_issue(issue: Issue) -> bool {
+    match issue.fix {
+        .RoundPixels | .RenameLayer | .DeleteEmpty => true,
+        .BindVariable => issue.rule == "off-token",
+        _ => false,
+    }
+}
+
+/// Applies all non-destructive, visually-preserving fixes (round pixels, exact off-token binding,
+/// alt text, clean rename, and verified-empty text/group deletion), skipping locked nodes.
+/// Returns the number of issues applied.
+pub fn apply_all_safe(mut d: doc.Doc, report: LintReport) -> u32 {
+    let applied: u32 = 0u32
+    // Pass 1: remove verified-empty layers first so we don't also round/rename them.
+    for i in 0u64..report.issues.len() {
+        if !(report.issues[i].fix is .DeleteEmpty) { continue }
+        if is_locked(d, report.issues[i].node_id) { continue }
+        if apply_fix(mut d, report.issues[i]) {
+            applied += 1u32
+        }
+    }
+    // Pass 2: remaining safe fixes.
+    for i in 0u64..report.issues.len() {
+        if report.issues[i].fix is .DeleteEmpty { continue }
+        if !is_safe_issue(report.issues[i]) { continue }
+        if is_locked(d, report.issues[i].node_id) { continue }
+        if apply_fix(mut d, report.issues[i]) {
+            applied += 1u32
+        }
+    }
+    applied
+}
+
+priv fn is_locked(d: doc.Doc, id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    d.nodes[i].locked
+}
+
+priv fn fix_round_pixels(mut d: doc.Doc, idx: u64, id: geom.NodeId) -> bool {
+    let ox = d.nodes[idx].x
+    let oy = d.nodes[idx].y
+    let ow = d.nodes[idx].w
+    let oh = d.nodes[idx].h
+    let is_line = d.nodes[idx].kind is .Line || d.nodes[idx].kind is .Arrow
+    let nx = clean_round(ox)
+    let ny = clean_round(oy)
+    let nw = clean_round(ow)
+    let nh = clean_round(oh)
+    if !is_line && ow > 0.0 && nw < 1.0 { nw = 1.0 }
+    if !is_line && oh > 0.0 && nh < 1.0 { nh = 1.0 }
+    if nx == ox && ny == oy && nw == ow && nh == oh { return false }
+    d.nodes[idx].x = nx
+    d.nodes[idx].y = ny
+    d.nodes[idx].w = nw
+    d.nodes[idx].h = nh
+    d.nodes[idx].rev += 1u64
+    d.recompute_subtree_transforms(id)
+    d.bump_layout()
+    true
+}
+
+priv fn fix_rename_layer(mut d: doc.Doc, idx: u64) -> bool {
+    let next = suggest_clean_name(d, idx)
+    if next == d.nodes[idx].name { return false }
+    d.nodes[idx].name = move next
+    d.nodes[idx].rev += 1u64
+    d.bump()
+    true
+}
+
+priv fn fix_add_alt_text(mut d: doc.Doc, idx: u64) -> bool {
+    if !is_blank(d.nodes[idx].alt_text) { return false }
+    let alt = clean_alt_text(d.nodes[idx].name)
+    d.nodes[idx].alt_text = move alt
+    d.nodes[idx].rev += 1u64
+    d.bump()
+    true
+}
+
+priv fn has_live_color_var(d: doc.Doc, var_id: geom.NodeId) -> bool {
+    if var_id.is_none() { return false }
+    for i in 0u64..d.variables.len() {
+        if d.variables[i].id == var_id && !d.variables[i].deleted && d.variables[i].kind is .Color {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fix_bind_variable(mut d: doc.Doc, idx: u64, issue: Issue) -> bool {
+    let vid = issue.fix_var
+    if !has_live_color_var(d, vid) { return false }
+    let target = match d.resolve_var_color(vid, issue.node_id) {
+        .Some(c) => c,
+        .None => issue.fix_color,
+    }
+    let target_rgba = target.to_rgba_u32()
+    let target_lab = target.to_oklab()
+    let allow_near = issue.rule != "off-token"
+    let changed = false
+
+    for f in 0u64..d.nodes[idx].fills.len() {
+        if !d.nodes[idx].fills[f].visible || !(d.nodes[idx].fills[f].kind is .Solid) { continue }
+        if d.nodes[idx].fills[f].var_id.is_some() { continue }
+        let c = d.nodes[idx].fills[f].color
+        let exact = c.to_rgba_u32() == target_rgba
+        let near = allow_near
+            && std.f64.abs(c.a.to_f64() - target.a.to_f64()) < NEAR_TOKEN_ALPHA
+            && oklab_dist(c.to_oklab(), target_lab) < NEAR_TOKEN_DE
+        if exact || near {
+            d.nodes[idx].fills[f].var_id = vid
+            d.nodes[idx].fills[f].color = target
+            changed = true
+        }
+    }
+    for s in 0u64..d.nodes[idx].strokes.len() {
+        if !d.nodes[idx].strokes[s].paint.visible || !(d.nodes[idx].strokes[s].paint.kind is .Solid) { continue }
+        if d.nodes[idx].strokes[s].paint.var_id.is_some() { continue }
+        let c = d.nodes[idx].strokes[s].paint.color
+        let exact = c.to_rgba_u32() == target_rgba
+        let near = allow_near
+            && std.f64.abs(c.a.to_f64() - target.a.to_f64()) < NEAR_TOKEN_ALPHA
+            && oklab_dist(c.to_oklab(), target_lab) < NEAR_TOKEN_DE
+        if exact || near {
+            d.nodes[idx].strokes[s].paint.var_id = vid
+            d.nodes[idx].strokes[s].paint.color = target
+            changed = true
+        }
+    }
+
+    if changed {
+        d.nodes[idx].rev += 1u64
+        d.bump()
+    }
+    changed
+}
+
+priv fn fix_contrast(mut d: doc.Doc, idx: u64, new_color: geom.Color) -> bool {
+    let col = new_color.with_alpha(1.0)
+    let changed = false
+
+    // Update the topmost visible solid fill (if any), and ensure full fill opacity.
+    let top_solid: Option<u64> = .None
+    for f in 0u64..d.nodes[idx].fills.len() {
+        if d.nodes[idx].fills[f].visible && d.nodes[idx].fills[f].kind is .Solid {
+            top_solid = .Some(f)
+        }
+    }
+    if top_solid is .Some(fi) {
+        d.nodes[idx].fills[fi].color = col
+        d.nodes[idx].fills[fi].opacity = 1.0
+        d.nodes[idx].fills[fi].var_id = geom.NodeId.none()
+        changed = true
+    }
+
+    // Also update TextData style / failing span colors when present.
+    let bg = ancestor_bg(d, d.nodes[idx].parent)
+    let td_opt = std.mem.replace(mut d.nodes[idx].text, .None)
+    if td_opt is .Some(td_in) {
+        let td = td_in.clone()
+        if top_solid.is_none() || td.style.has_color {
+            td.style.color = col
+            td.style.has_color = true
+            changed = true
+        }
+        for s in 0u64..td.spans.len() {
+            if td.spans[s].style.has_color {
+                let slarge = is_large_text(td.spans[s].style.font_size, td.spans[s].style.font_weight)
+                let sreq = if slarge { 3.0 } else { 4.5 }
+                if geom.wcag_contrast(td.spans[s].style.color, bg) < sreq {
+                    td.spans[s].style.color = suggest_contrast_color(td.spans[s].style.color, bg, sreq)
+                    changed = true
+                }
+            }
+        }
+        d.nodes[idx].text = .Some(move td)
+    }
+
+    if !changed {
+        d.nodes[idx].fills.push(doc.Paint.solid(col))
+        changed = true
+    }
+    if d.nodes[idx].fill_opacity < 1.0 {
+        d.nodes[idx].fill_opacity = 1.0
+    }
+    if d.nodes[idx].opacity < 1.0 {
+        d.nodes[idx].opacity = 1.0
+    }
+    d.nodes[idx].rev += 1u64
+    d.bump()
+    changed
+}
+
+priv fn fix_delete_empty(mut d: doc.Doc, idx: u64, id: geom.NodeId) -> bool {
+    let still_empty = is_empty_text_node(d, idx)
+        || (d.nodes[idx].kind is .Group && count_live_children(d, idx) == 0u64)
+    if !still_empty { return false }
+    d.delete_node(id)
+}
+
+priv fn fix_resize_touch_target(mut d: doc.Doc, idx: u64, id: geom.NodeId) -> bool {
+    let ow = d.nodes[idx].w
+    let oh = d.nodes[idx].h
+    let nw = if ow < TOUCH_MIN { TOUCH_MIN } else { ow }
+    let nh = if oh < TOUCH_MIN { TOUCH_MIN } else { oh }
+    if nw == ow && nh == oh { return false }
+    d.nodes[idx].w = nw
+    d.nodes[idx].h = nh
+    if d.nodes[idx].layout.sizing_w is .Hug && (!d.nodes[idx].layout.has_min_w || d.nodes[idx].layout.min_w < TOUCH_MIN) {
+        d.nodes[idx].layout.min_w = TOUCH_MIN
+        d.nodes[idx].layout.has_min_w = true
+    }
+    if d.nodes[idx].layout.sizing_h is .Hug && (!d.nodes[idx].layout.has_min_h || d.nodes[idx].layout.min_h < TOUCH_MIN) {
+        d.nodes[idx].layout.min_h = TOUCH_MIN
+        d.nodes[idx].layout.has_min_h = true
+    }
+    d.nodes[idx].rev += 1u64
+    d.recompute_subtree_transforms(id)
+    d.bump_layout()
+    true
+}
+
+priv fn fix_enable_clip(mut d: doc.Doc, idx: u64) -> bool {
+    if !d.nodes[idx].kind.is_frame_like() || d.nodes[idx].clip_content { return false }
+    d.nodes[idx].clip_content = true
+    d.nodes[idx].rev += 1u64
+    d.bump()
+    true
+}
+
+priv fn fix_snap_spacing(mut d: doc.Doc, idx: u64) -> bool {
+    let mode = d.nodes[idx].layout.mode
+    if mode is .Free { return false }
+    let changed = false
+    if !d.nodes[idx].layout.gap_auto && is_off_grid_4(d.nodes[idx].layout.gap) {
+        d.nodes[idx].layout.gap = snap_grid_4(d.nodes[idx].layout.gap)
+        changed = true
+    }
+    if (mode is .Wrap || mode is .Grid) && is_off_grid_4(d.nodes[idx].layout.cross_gap) {
+        d.nodes[idx].layout.cross_gap = snap_grid_4(d.nodes[idx].layout.cross_gap)
+        changed = true
+    }
+    let pad = d.nodes[idx].layout.pad
+    if is_off_grid_4(pad.top) { pad.top = snap_grid_4(pad.top); changed = true }
+    if is_off_grid_4(pad.right) { pad.right = snap_grid_4(pad.right); changed = true }
+    if is_off_grid_4(pad.bottom) { pad.bottom = snap_grid_4(pad.bottom); changed = true }
+    if is_off_grid_4(pad.left) { pad.left = snap_grid_4(pad.left); changed = true }
+    if !changed { return false }
+    d.nodes[idx].layout.pad = pad
+    d.nodes[idx].rev += 1u64
+    d.bump_layout()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers (UTF-8 safe, ASCII case folding)
+// ---------------------------------------------------------------------------
+
+priv fn append_part(mut out: str, part: str) {
+    if !out.is_empty() { out.push(", ") }
+    out.push(part)
+}
+
+priv fn is_blank(s: str) -> bool {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8 {
+            i += 1u64
+            continue
+        }
+        // UTF-8 non-breaking space (U+00A0 = C2 A0).
+        if b == 0xc2u8 && i + 1u64 < n && s.byte(i + 1u64) == 0xa0u8 {
+            i += 2u64
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xc0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn first_line_snippet(s: str, max_bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_bytes)
+    let prev_space = true
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' {
+            if !out.is_empty() { break }
+            continue
+        }
+        if b == ' ' || b == '\t' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    let raw = std.text.from_utf8_lossy(out.view_of()).trim()
+    truncate_utf8(raw, max_bytes).trim()
+}
+
+priv fn strip_suffix_ci(s: str, lower: str, suffix: str) -> str {
+    if lower.ends_with(suffix) && s.len() >= suffix.len() {
+        return s[0u64..(s.len() - suffix.len())].clone()
+    }
+    s.clone()
+}
+
+priv fn strip_image_ext(s: str) -> str {
+    let lower = ascii_lower(s)
+    if lower.ends_with(".jpeg") { return strip_suffix_ci(s, lower, ".jpeg") }
+    if lower.ends_with(".webp") { return strip_suffix_ci(s, lower, ".webp") }
+    if lower.ends_with(".avif") { return strip_suffix_ci(s, lower, ".avif") }
+    if lower.ends_with(".heic") { return strip_suffix_ci(s, lower, ".heic") }
+    if lower.ends_with(".png") { return strip_suffix_ci(s, lower, ".png") }
+    if lower.ends_with(".jpg") { return strip_suffix_ci(s, lower, ".jpg") }
+    if lower.ends_with(".gif") { return strip_suffix_ci(s, lower, ".gif") }
+    if lower.ends_with(".svg") { return strip_suffix_ci(s, lower, ".svg") }
+    if lower.ends_with(".bmp") { return strip_suffix_ci(s, lower, ".bmp") }
+    s.clone()
+}
+
+priv fn clean_alt_text(name: str) -> str {
+    let base = strip_image_ext(name.trim())
+    let lower = ascii_lower(base)
+    if lower.ends_with("@2x") || lower.ends_with("@3x") {
+        base = base[0u64..(base.len() - 3u64)].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    let prev_space = true
+    for i in 0u64..base.len() {
+        let b = base.byte(i)
+        if b == '_' || b == '-' || b == '/' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            let ch = if out.is_empty() && b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+            out.push_byte(ch)
+            prev_space = false
+        }
+    }
+    let cleaned = std.text.from_utf8_lossy(out.view_of()).trim()
+    if cleaned.is_empty() { "Image" } else { cleaned }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn find_issue(r: LintReport, rule: str, node_id: geom.NodeId) -> Option<Issue> {
+    for i in 0u64..r.issues.len() {
+        if r.issues[i].rule == rule && r.issues[i].node_id == node_id {
+            return .Some(r.issues[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn count_rule(r: LintReport, rule: str) -> u32 {
+    let c: u32 = 0u32
+    for i in 0u64..r.issues.len() {
+        if r.issues[i].rule == rule { c += 1u32 }
+    }
+    c
+}
+
+test "contrast detection and auto-fix for normal and large text" {
+    let d = doc.Doc.new("d1", "Contrast", 1u64)
+    let page = d.pages[0u64]
+
+    let card = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    card.w = 400.0; card.h = 300.0
+    card.fills.push(doc.Paint.solid(geom.Color.white()))
+    let card_id = d.add_node(page, move card)
+
+    // Light gray normal text (#BBBBBB on #FFFFFF ~= 1.9:1) -> fails AA (4.5:1).
+    let t_bad = doc.Node.new(geom.NodeId.none(), .Text, "Body")
+    t_bad.x = 16.0; t_bad.y = 16.0; t_bad.w = 200.0; t_bad.h = 24.0
+    t_bad.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xbbbbbbu32)))
+    t_bad.text = .Some(doc.TextData { content: "Hello world" })
+    let bad_id = d.add_node(card_id, move t_bad)
+
+    // Medium gray (#888888 on #FFFFFF ~= 3.54:1): passes as 19px bold large text, fails as 14px normal.
+    let t_large = doc.Node.new(geom.NodeId.none(), .Text, "Heading")
+    t_large.x = 16.0; t_large.y = 60.0; t_large.w = 200.0; t_large.h = 32.0
+    t_large.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x888888u32)))
+    let st_large = doc.TextStyle { font_size: 19.0, font_weight: 700u16 }
+    t_large.text = .Some(doc.TextData { content: "Big Title", style: st_large })
+    let large_id = d.add_node(card_id, move t_large)
+
+    // Dark text on dark page bg (#333333 on #111112) -> fails AA, auto-fix lightens it.
+    let t_dark = doc.Node.new(geom.NodeId.none(), .Text, "Caption")
+    t_dark.x = 0.0; t_dark.y = 320.0; t_dark.w = 200.0; t_dark.h = 20.0
+    t_dark.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x333333u32)))
+    t_dark.text = .Some(doc.TextData { content: "Dark mode caption" })
+    let dark_id = d.add_node(page, move t_dark)
+
+    let rep = run(d, page)
+    let .Some(i_bad) = find_issue(rep, "contrast", bad_id) else { assert false; return }
+    assert i_bad.severity is .Error && i_bad.fix is .FixContrast
+    assert geom.wcag_contrast(i_bad.fix_color, geom.Color.white()) >= 4.5
+    assert find_issue(rep, "contrast", large_id).is_none()
+
+    let .Some(i_dark) = find_issue(rep, "contrast", dark_id) else { assert false; return }
+    assert geom.wcag_contrast(i_dark.fix_color, geom.Color.rgb_u32(0x111112u32)) >= 4.5
+
+    assert apply_fix(mut d, i_bad)
+    assert apply_fix(mut d, i_dark)
+    let rep2 = run(d, page)
+    assert count_rule(rep2, "contrast") == 0u32
+
+    // Sibling-backed text: white text over an earlier dark sibling rect inside a white frame passes (no false positive),
+    // while dark text over that same dark sibling rect is caught as an Error.
+    let pill = doc.Node.new(geom.NodeId.none(), .Rect, "DarkPill")
+    pill.x = 16.0; pill.y = 120.0; pill.w = 240.0; pill.h = 80.0
+    pill.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x111118u32)))
+    let _ = d.add_node(card_id, move pill)
+
+    let t_sib_ok = doc.Node.new(geom.NodeId.none(), .Text, "OnPillOk")
+    t_sib_ok.x = 24.0; t_sib_ok.y = 130.0; t_sib_ok.w = 180.0; t_sib_ok.h = 24.0
+    t_sib_ok.fills.push(doc.Paint.solid(geom.Color.white()))
+    t_sib_ok.text = .Some(doc.TextData { content: "Readable" })
+    let sib_ok_id = d.add_node(card_id, move t_sib_ok)
+
+    let t_sib_bad = doc.Node.new(geom.NodeId.none(), .Text, "OnPillBad")
+    t_sib_bad.x = 24.0; t_sib_bad.y = 162.0; t_sib_bad.w = 180.0; t_sib_bad.h = 24.0
+    t_sib_bad.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x22222au32)))
+    t_sib_bad.text = .Some(doc.TextData { content: "Hidden" })
+    let sib_bad_id = d.add_node(card_id, move t_sib_bad)
+
+    // White text over a dynamic pixel layer on a white frame downgrades to Info with no destructive FixContrast.
+    let px = doc.Node.new(geom.NodeId.none(), .Pixel, "Photo")
+    px.x = 16.0; px.y = 210.0; px.w = 240.0; px.h = 60.0
+    let _ = d.add_node(card_id, move px)
+    let t_dyn = doc.Node.new(geom.NodeId.none(), .Text, "OnPhoto")
+    t_dyn.x = 24.0; t_dyn.y = 224.0; t_dyn.w = 180.0; t_dyn.h = 24.0
+    t_dyn.fills.push(doc.Paint.solid(geom.Color.white()))
+    t_dyn.text = .Some(doc.TextData { content: "Over photo" })
+    let dyn_id = d.add_node(card_id, move t_dyn)
+
+    let rep3 = run(d, page)
+    assert find_issue(rep3, "contrast", sib_ok_id).is_none()
+    let .Some(i_sb) = find_issue(rep3, "contrast", sib_bad_id) else { assert false; return }
+    assert i_sb.severity is .Error && i_sb.fix is .FixContrast
+    let .Some(i_dyn) = find_issue(rep3, "contrast", dyn_id) else { assert false; return }
+    assert i_dyn.severity is .Info && i_dyn.fix is .None
+}
+
+test "subpixel rounding, zero-size, overflow, and text overlap" {
+    let d = doc.Doc.new("d2", "Geom", 1u64)
+    let page = d.pages[0u64]
+
+    let frame = doc.Node.new(geom.NodeId.none(), .Frame, "Panel")
+    frame.x = 10.4; frame.y = 20.6; frame.w = 200.2; frame.h = 100.0
+    frame.clip_content = true
+    let fid = d.add_node(page, move frame)
+
+    // Rotated fractional node should NOT trigger subpixel.
+    let rot = doc.Node.new(geom.NodeId.none(), .Rect, "Diamond")
+    rot.x = 12.3; rot.y = 14.7; rot.w = 20.5; rot.h = 20.5; rot.rotation = 45.0
+    let rot_id = d.add_node(fid, move rot)
+
+    // Zero-size rect triggers, zero-height line does not.
+    let zr = doc.Node.new(geom.NodeId.none(), .Rect, "Collapsed")
+    zr.x = 0.0; zr.y = 0.0; zr.w = 0.0; zr.h = 10.0
+    let zr_id = d.add_node(fid, move zr)
+
+    let ln = doc.Node.new(geom.NodeId.none(), .Line, "Rule")
+    ln.x = 0.0; ln.y = 50.0; ln.w = 80.0; ln.h = 0.0
+    let ln_id = d.add_node(fid, move ln)
+
+    // Overflowing child past right edge of clipped frame.
+    let ov = doc.Node.new(geom.NodeId.none(), .Rect, "Wide")
+    ov.x = 150.0; ov.y = 10.0; ov.w = 80.0; ov.h = 20.0
+    let ov_id = d.add_node(fid, move ov)
+
+    // Overlapping sibling text nodes in Free frame.
+    let ta = doc.Node.new(geom.NodeId.none(), .Text, "Title")
+    ta.x = 10.0; ta.y = 10.0; ta.w = 100.0; ta.h = 24.0
+    ta.text = .Some(doc.TextData { content: "Alpha" })
+    let _ta_id = d.add_node(fid, move ta)
+
+    let tb = doc.Node.new(geom.NodeId.none(), .Text, "Subtitle")
+    tb.x = 60.0; tb.y = 20.0; tb.w = 100.0; tb.h = 24.0
+    tb.text = .Some(doc.TextData { content: "Beta" })
+    let tb_id = d.add_node(fid, move tb)
+
+    let rep = run(d, page)
+    let .Some(sub) = find_issue(rep, "subpixel", fid) else { assert false; return }
+    assert sub.severity is .Info
+    assert find_issue(rep, "subpixel", rot_id).is_none()
+    assert find_issue(rep, "zero-size", zr_id).is_some()
+    assert find_issue(rep, "zero-size", ln_id).is_none()
+    assert find_issue(rep, "overflow", ov_id).is_some()
+    assert find_issue(rep, "overlap", tb_id).is_some()
+
+    assert apply_fix(mut d, sub)
+    let .Some(fn_) = d.get_cloned(fid) else { assert false; return }
+    assert fn_.x == 10.0 && fn_.y == 21.0 && fn_.w == 200.0 && fn_.h == 100.0
+    let rep2 = run(d, page)
+    assert find_issue(rep2, "subpixel", fid).is_none()
+
+    // Auto-sized text, vector paths, and auto-layout children are skipped; remaining hits group into one Info row.
+    let at = doc.Node.new(geom.NodeId.none(), .Text, "AutoLabel")
+    at.x = 1.5; at.y = 2.25; at.w = 43.7; at.h = 18.4
+    at.text = .Some(doc.TextData { content: "Hi", auto_resize: .WidthAndHeight })
+    let _ = d.add_node(fid, move at)
+    let vp = doc.Node.new(geom.NodeId.none(), .Vector, "Glyph")
+    vp.x = 3.3; vp.y = 4.4; vp.w = 11.2; vp.h = 9.8
+    let _ = d.add_node(fid, move vp)
+    let al = doc.Node.new(geom.NodeId.none(), .Frame, "Row")
+    al.x = 0.0; al.y = 60.0; al.w = 100.0; al.h = 30.0
+    al.layout.mode = .Horizontal
+    let al_id = d.add_node(fid, move al)
+    let alc = doc.Node.new(geom.NodeId.none(), .Rect, "AutoChild")
+    alc.x = 4.5; alc.y = 2.5; alc.w = 19.3; alc.h = 12.7
+    let _ = d.add_node(al_id, move alc)
+    assert count_rule(run(d, page), "subpixel") == 0u32
+
+    let s1 = doc.Node.new(geom.NodeId.none(), .Rect, "FracOne")
+    s1.x = 5.5; s1.y = 5.0; s1.w = 10.0; s1.h = 10.0
+    let s1_id = d.add_node(fid, move s1)
+    let s2 = doc.Node.new(geom.NodeId.none(), .Rect, "FracTwo")
+    s2.x = 25.5; s2.y = 5.0; s2.w = 10.0; s2.h = 10.0
+    let _ = d.add_node(fid, move s2)
+    let rep3 = run(d, page)
+    assert count_rule(rep3, "subpixel") == 1u32
+    let .Some(sub3) = find_issue(rep3, "subpixel", s1_id) else { assert false; return }
+    assert sub3.severity is .Info && sub3.message == "2 layers have fractional position or size"
+}
+
+test "off-token, near-token binding, and unused-var with alias" {
+    let d = doc.Doc.new("d3", "Tokens", 1u64)
+    let page = d.pages[0u64]
+
+    let col_id = d.alloc_id()
+    d.collections.push(doc.VarCollection {
+        id: col_id,
+        name: "Brand",
+        modes: [doc.VarMode { id: "m1", name: "Default" }],
+        default_mode: "m1",
+    })
+    let v_base = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: v_base,
+        collection_id: col_id,
+        name: "red-500",
+        kind: .Color,
+        values: [doc.VarValue { mode_id: "m1", raw: "#E12631" }],
+    })
+    let v_accent = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: v_accent,
+        collection_id: col_id,
+        name: "accent",
+        kind: .Color,
+        values: [doc.VarValue { mode_id: "m1", raw: "", alias_of: v_base }],
+    })
+    let v_unused = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: v_unused,
+        collection_id: col_id,
+        name: "orphan",
+        kind: .Color,
+        values: [doc.VarValue { mode_id: "m1", raw: "#123456" }],
+    })
+
+    // Exact match to #E12631.
+    let r_exact = doc.Node.new(geom.NodeId.none(), .Rect, "ExactBadge")
+    r_exact.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32)))
+    let exact_id = d.add_node(page, move r_exact)
+
+    // Slightly off (#DF2530) -> near-token.
+    let r_near = doc.Node.new(geom.NodeId.none(), .Rect, "NearBadge")
+    r_near.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xdf2530u32)))
+    let near_id = d.add_node(page, move r_near)
+
+    // Already bound to v_accent (which aliases v_base, so neither is unused).
+    let r_bound = doc.Node.new(geom.NodeId.none(), .Rect, "BoundBadge")
+    let bp = doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32))
+    bp.var_id = v_accent
+    r_bound.fills.push(move bp)
+    let bound_id = d.add_node(page, move r_bound)
+
+    let rep = run(d, page)
+    let .Some(i_off) = find_issue(rep, "off-token", exact_id) else { assert false; return }
+    assert i_off.fix is .BindVariable && i_off.fix_var == v_base
+    let .Some(i_near) = find_issue(rep, "near-token", near_id) else { assert false; return }
+    assert i_near.fix is .BindVariable
+    assert find_issue(rep, "off-token", bound_id).is_none()
+    assert count_rule(rep, "unused-var") == 1u32
+
+    assert apply_fix(mut d, i_off)
+    let .Some(en) = d.get_cloned(exact_id) else { assert false; return }
+    assert en.fills[0u64].var_id == v_base
+
+    assert apply_fix(mut d, i_near)
+    let .Some(nn) = d.get_cloned(near_id) else { assert false; return }
+    assert nn.fills[0u64].var_id.is_some()
+    assert nn.fills[0u64].color.to_hex6() == "E12631"
+
+    let rep2 = run(d, page)
+    assert count_rule(rep2, "off-token") == 0u32
+    assert count_rule(rep2, "near-token") == 0u32
+}
+
+test "empty-text, empty-group, touch-target, image-alt, default-name, spacing-scale, and apply_all_safe" {
+    let d = doc.Doc.new("d4", "Hygiene", 1u64)
+    let page = d.pages[0u64]
+
+    // Empty text (whitespace only) and empty group.
+    let et = doc.Node.new(geom.NodeId.none(), .Text, "Text 9")
+    et.text = .Some(doc.TextData { content: "   \n\t " })
+    let et_id = d.add_node(page, move et)
+
+    let eg = doc.Node.new(geom.NodeId.none(), .Group, "Group 2085663526")
+    let eg_id = d.add_node(page, move eg)
+
+    // Small interactive button (24x24 with Click).
+    let btn = doc.Node.new(geom.NodeId.none(), .Frame, "Frame 12")
+    btn.w = 24.0; btn.h = 24.0
+    btn.layout.mode = .Horizontal
+    btn.layout.gap = 10.0
+    btn.layout.pad = geom.Insets { top: 6.0, right: 12.0, bottom: 2.0, left: 15.0 }
+    btn.interactions.push(doc.Interaction { trigger: .Click })
+    let btn_id = d.add_node(page, move btn)
+
+    // Image-filled rect with missing alt text.
+    let img = doc.Node.new(geom.NodeId.none(), .Rect, "hero_banner-v2@2x.png")
+    img.fills.push(doc.Paint.image("abc123", 800u32, 600u32, .Fill))
+    let img_id = d.add_node(page, move img)
+
+    let rep = run(d, page)
+    assert find_issue(rep, "empty-text", et_id).is_some()
+    assert find_issue(rep, "empty-group", eg_id).is_some()
+    let .Some(i_touch) = find_issue(rep, "touch-target", btn_id) else { assert false; return }
+    let .Some(i_space) = find_issue(rep, "spacing-scale", btn_id) else { assert false; return }
+    assert find_issue(rep, "default-name", btn_id).is_some()
+    assert find_issue(rep, "image-alt", img_id).is_some()
+
+    // apply_all_safe removes empty text & group and renames Frame 12 -> Button,
+    // leaving image-alt (never synthesize fake alt text from layer names), touch-target,
+    // and spacing-scale untouched for explicit 1-click approval.
+    let fixed = apply_all_safe(mut d, rep)
+    assert fixed == 3u32
+    assert !d.contains(et_id)
+    assert !d.contains(eg_id)
+
+    let .Some(img_after) = d.get_cloned(img_id) else { assert false; return }
+    assert img_after.alt_text.is_empty()
+
+    let .Some(btn_mid) = d.get_cloned(btn_id) else { assert false; return }
+    assert btn_mid.name == "Button"
+    assert btn_mid.w == 24.0 && btn_mid.h == 24.0
+
+    // Now apply explicit image-alt, touch-target, and spacing-scale fixes.
+    let .Some(i_alt) = find_issue(rep, "image-alt", img_id) else { assert false; return }
+    assert apply_fix(mut d, i_alt)
+    assert apply_fix(mut d, i_touch)
+    assert apply_fix(mut d, i_space)
+    let .Some(btn_after) = d.get_cloned(btn_id) else { assert false; return }
+    assert btn_after.w == 44.0 && btn_after.h == 44.0
+    assert btn_after.layout.gap == 12.0
+    assert btn_after.layout.pad.top == 8.0
+    assert btn_after.layout.pad.right == 12.0
+    assert btn_after.layout.pad.bottom == 2.0
+    assert btn_after.layout.pad.left == 16.0
+
+    let rep2 = run(d, page)
+    assert rep2.total() == 0u32
+}

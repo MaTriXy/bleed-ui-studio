@@ -1,0 +1,420 @@
+/// `BDGP` v1 — minimal, backend-agnostic binary GPU RHI command stream encoded in pure Blood.
+///
+/// The browser host (`bd-rhi-webgpu.js` and `bd-rhi-webgl2.js`) contains ZERO rendering logic:
+/// no RT pool, no layer/mask stack, no blur planner, no uniform packing, no tile culling, and no
+/// shader source strings. It is a pure `switch (op)` syscall executor over `BDGP` v1, mirroring
+/// `blood-web`'s `BWOP`/`BWC2` and `blood-boats`'s `gpu.js`.
+///
+/// Wire layout of `cmds` (all multi-byte integers/floats little-endian, 4-byte aligned header):
+///   0..4   magic   u32 = 0x50474442 ("BDGP")
+///   4..6   version u16 = 1
+///   6..8   flags   u16 = 0
+///   8..12  op_cnt  u32
+///   12..16 ops_len u32
+///   16..   stream of `[op: u8][fixed LE operands...]` (variable strings/bytes are `len: u32` + raw bytes).
+///
+/// Paired with `ubo_ring: [u8]` (every allocation aligned to `UBO_ALIGN = 256` bytes) uploaded once
+/// per `bd_rhi_submit(cmds, ubo_ring)`. Large persistent buffers (shapes/clips/stops/verts/indices)
+/// and 256x256 pixel/mask tiles are pushed zero-copy via `bd_rhi_upload_buf` / `bd_rhi_upload_tex`
+/// right before `bd_rhi_submit` so Blood never copies megabytes into `cmds`.
+namespace render
+
+pub const BDGP_MAGIC: u32 = 0x5047_4442u32
+pub const BDGP_VERSION: u16 = 1u16
+pub const UBO_ALIGN: u32 = 256u32
+pub const DATA_TEX_WIDTH: u32 = 1024u32
+pub const NO_INDEX: u32 = 0xffff_ffffu32
+
+/// Active GPU backend reported by the browser host at startup.
+@derive(Copy, Eq, Show)
+pub enum GpuBackend {
+    None
+    WebGpu
+    WebGl2
+}
+
+pub fn GpuBackend.from_u32(v: u32) -> GpuBackend {
+    match v { 1u32 => .WebGpu, 2u32 => .WebGl2, _ => .None }
+}
+
+pub fn GpuBackend.tag(b: GpuBackend) -> str {
+    match b { .WebGpu => "webgpu", .WebGl2 => "webgl2", .None => "none" }
+}
+
+/// Fixed pipeline layout kinds (0..11). Built-in `pipe_id`s use `0..11` (and `12` for
+/// replace-blend `tex` or `13` for replace-blend `blend`/`fx`); custom Paper shaders use `>= 100`.
+pub const PK_SHAPE: u8 = 0u8     // scene g0 (frame, shapes, clips, stops); 6 verts * inst
+pub const PK_TRIS: u8 = 1u8      // scene g0 + g1(ubo:16); 24B vertex buf (BUF_VERTS) + u32 idx (BUF_INDICES)
+pub const PK_TEX: u8 = 2u8       // scene g0 + g1(ubo:160, t0=u_tex, samp, t1=u_mask)
+pub const PK_BG: u8 = 3u8        // scene g0 (frame); 3-vert fullscreen tri
+pub const PK_GRID: u8 = 4u8      // scene g0 (frame); 3-vert fullscreen tri
+pub const PK_BLUR: u8 = 5u8      // standalone g0(ubo:32, t0=u_src, samp); 3-vert fullscreen tri
+pub const PK_BACKDROP: u8 = 6u8  // scene g0 + g1(ubo:32, t0=u_tex, samp); 6-vert quad
+pub const PK_BLEND: u8 = 7u8     // standalone g0(ubo:64, t0=u_src, t1=u_dst, t2=u_mask, samp); 3-vert
+pub const PK_FX: u8 = 8u8        // standalone g0(ubo:112, t0=u_src, t1=u_lut, t2=u_aux, samp); 3-vert
+pub const PK_ANTS: u8 = 9u8      // scene g0 + g1(ubo:32, t0=u_mask, samp); 3-vert fullscreen tri
+pub const PK_CHANNEL: u8 = 10u8  // standalone g0(ubo:16, t0=u_src, t1=u_mask, samp); 3-vert (also swapchain!)
+pub const PK_PAPER: u8 = 11u8    // scene g0 + g1(ubo:336); 6-vert quad (also custom shaders id >= 100)
+
+/// Fixed pipeline blend states.
+pub const RHI_BLEND_REPLACE: u8 = 0u8
+pub const RHI_BLEND_PREMUL: u8 = 1u8
+
+/// Fixed pipeline target-format class.
+pub const RHI_TARGET_RGBA8: u8 = 0u8
+pub const RHI_TARGET_SWAPCHAIN: u8 = 1u8
+
+/// Fixed persistent GPU buffer slots (pushed via `bd_rhi_upload_buf`).
+/// On WebGL2, slots 0..2 are uploaded into 1024-wide `RGBA32UI` data textures (`u_shapes`, `u_clips`, `u_stops`).
+pub const BUF_SHAPES: u32 = 0u32
+pub const BUF_CLIPS: u32 = 1u32
+pub const BUF_STOPS: u32 = 2u32
+pub const BUF_VERTS: u32 = 3u32
+pub const BUF_INDICES: u32 = 4u32
+
+/// Texture formats (`tex_id == 0` is the swapchain for `BEGIN_PASS`, and the built-in 1x1 dummy for `BIND`).
+pub const TEX_FMT_RGBA8: u8 = 0u8     // sampled + copy_dst (tiles, LUTs, images, text)
+pub const TEX_FMT_R8: u8 = 1u8        // sampled + copy_dst (256x256 mask/selection tiles)
+pub const TEX_FMT_RGBA8_RT: u8 = 2u8  // render_attachment + sampled + copy_src + copy_dst
+
+/// Sampler modes (2 bits per slot, passed in `RHI_BIND.sampler_mode`).
+pub const SAMP_LINEAR_CLAMP: u8 = 0u8
+pub const SAMP_NEAREST_CLAMP: u8 = 1u8
+pub const SAMP_LINEAR_REPEAT: u8 = 2u8
+pub const SAMP_NEAREST_REPEAT: u8 = 3u8
+
+/// Color space IDs for `RHI_CONFIGURE`.
+pub const CS_SRGB: u8 = 0u8
+pub const CS_DISPLAY_P3: u8 = 1u8
+
+/// Export image formats for `RHI_EXPORT_TEX`.
+pub const EXP_PNG: u8 = 0u8
+pub const EXP_JPEG: u8 = 1u8
+pub const EXP_WEBP: u8 = 2u8
+
+/// `BDGP` v1 opcodes (1..19).
+pub const RHI_CONFIGURE: u8 = 1u8        // phys_w:u32, phys_h:u32, color_space:u8
+pub const RHI_CREATE_PIPELINE: u8 = 2u8  // pipe_id:u32, kind:u8, blend:u8, target:u8, async_flag:u8, len_a:u32, src_a, len_b:u32, src_b
+pub const RHI_FREE_PIPELINE: u8 = 3u8    // pipe_id:u32
+pub const RHI_TEX_ALLOC: u8 = 4u8        // tex_id:u32, fmt:u8, w:u32, h:u32
+pub const RHI_TEX_WRITE: u8 = 5u8        // tex_id:u32, fmt:u8, x:u32, y:u32, w:u32, h:u32, len:u32, bytes (small inline, e.g. LUTs)
+pub const RHI_TEX_FROM_BMP: u8 = 6u8     // tex_id:u32, bmp_id:u32, premul:u8, free_bmp:u8
+pub const RHI_TEX_FROM_C2D: u8 = 7u8     // tex_id:u32, w:u32, h:u32, len:u32, bwc2_bytes (renders BWC2 onto scratch OffscreenCanvas -> tex)
+pub const RHI_TEX_FREE: u8 = 8u8         // tex_id:u32
+pub const RHI_TEX_COPY: u8 = 9u8         // src_tex:u32, dst_tex:u32, sx:u32, sy:u32, dx:u32, dy:u32, w:u32, h:u32
+pub const RHI_FREE_BMP: u8 = 10u8        // bmp_id:u32
+pub const RHI_BEGIN_PASS: u8 = 11u8      // target_tex:u32 (0=swapchain), clear:u8, r:f32, g:f32, b:f32, a:f32
+pub const RHI_END_PASS: u8 = 12u8        // (none)
+pub const RHI_SET_VIEWPORT: u8 = 13u8    // x:u32, y:u32, w:u32, h:u32 (top-down physical px)
+pub const RHI_SET_SCISSOR: u8 = 14u8     // x:u32, y:u32, w:u32, h:u32 (top-down physical px)
+pub const RHI_SET_PIPELINE: u8 = 15u8    // pipe_id:u32 (if custom async not ready, host falls back to fallback_id:u32)
+pub const RHI_BIND: u8 = 16u8            // frame_ubo_off:u32, draw_ubo_off:u32, draw_ubo_len:u32, t0:u32, t1:u32, t2:u32, samp:u8, y_flip_i8:u8 (0=+1, 1=-1)
+pub const RHI_DRAW: u8 = 17u8            // vert_count:u32, inst_count:u32, first_vert:u32, first_inst:u32
+pub const RHI_DRAW_INDEXED: u8 = 18u8    // idx_count:u32, inst_count:u32, first_idx:u32, base_vert:i32, first_inst:u32
+pub const RHI_READ_PIXEL: u8 = 19u8      // tex_id:u32, x:u32, y:u32, req_id:u32 (top-down physical px)
+pub const RHI_EXPORT_TEX: u8 = 20u8      // tex_id:u32, w:u32, h:u32, fmt:u8, quality_u8:u8, req_id:u32
+
+/// Uniform byte sizes (exact match with WGSL & GLSL `std140` blocks).
+pub const UBO_FRAME: u32 = 80u32
+pub const UBO_TRIS: u32 = 16u32
+pub const UBO_TEX: u32 = 160u32
+pub const UBO_PAPER: u32 = 336u32
+pub const UBO_BACKDROP: u32 = 32u32
+pub const UBO_BLUR: u32 = 32u32
+pub const UBO_BLEND: u32 = 64u32
+pub const UBO_FX: u32 = 112u32
+pub const UBO_ANTS: u32 = 32u32
+pub const UBO_CHANNEL: u32 = 16u32
+
+/// Zero-copy buffer upload descriptor collected before `bd_rhi_submit`.
+@derive(Copy, Eq, Show)
+pub struct BufUploadRef {
+    pub slot: u32
+    pub gen: u64
+    pub byte_len: u64
+}
+
+/// Zero-copy tile texture upload descriptor (references a `photo.PhotoStore` tile).
+@derive(Copy, Eq, Show)
+pub struct TileUploadRef {
+    pub tex_id: u32
+    pub surface_id: u64
+    pub is_mask: bool
+    pub tx: i32
+    pub ty: i32
+}
+
+/// Reusable `BDGP` v1 command buffer + 256-byte-aligned per-frame uniform ring.
+pub struct RhiBuf {
+    pub ops: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub ubo: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub framed: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub op_count: u32 = 0u32
+    pub draw_calls: u32 = 0u32
+    pub pass_count: u32 = 0u32
+    pub in_pass: bool = false
+    pub dirty_bufs: Vec<BufUploadRef> = []
+    pub dirty_tiles: Vec<TileUploadRef> = []
+}
+
+pub fn RhiBuf.new() -> RhiBuf {
+    RhiBuf {
+        ops: std.bytes.Bytes.with_capacity(4096u64),
+        ubo: std.bytes.Bytes.with_capacity(16384u64),
+        framed: std.bytes.Bytes.with_capacity(4096u64),
+    }
+}
+
+pub fn RhiBuf.reset(mut b: RhiBuf) {
+    b.ops.clear()
+    b.ubo.clear()
+    b.op_count = 0u32
+    b.draw_calls = 0u32
+    b.pass_count = 0u32
+    b.in_pass = false
+    b.dirty_bufs.clear()
+    b.dirty_tiles.clear()
+}
+
+@inline
+priv fn rhi_f32(mut out: std.bytes.Bytes, v: f32) {
+    out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Appends `data` to `ubo` at a `UBO_ALIGN` (256 B) boundary, padded to at least `min_len`,
+/// and returns its byte offset inside `ubo`.
+pub fn RhiBuf.push_ubo(mut b: RhiBuf, data: [u8], min_len: u32) -> u32 {
+    let align = UBO_ALIGN.to_u64()
+    let cur = b.ubo.len()
+    let rem = cur % align
+    if rem != 0u64 {
+        let pad = align - rem
+        for _ in 0u64..pad { b.ubo.push_byte(0u8) }
+    }
+    let off = b.ubo.len().to_u32()
+    b.ubo.push_bytes(data)
+    let want = min_len.to_u64()
+    if data.len() < want {
+        let pad = want - data.len()
+        for _ in 0u64..pad { b.ubo.push_byte(0u8) }
+    }
+    off
+}
+
+/// Reserves `size` zero-aligned bytes in `ubo` by aligning to 256 B and returning the start offset.
+/// Caller writes exact `size` bytes into `b.ubo` (then calls `finish_ubo` if fewer).
+pub fn RhiBuf.begin_ubo(mut b: RhiBuf) -> u32 {
+    let align = UBO_ALIGN.to_u64()
+    let rem = b.ubo.len() % align
+    if rem != 0u64 {
+        let pad = align - rem
+        for _ in 0u64..pad { b.ubo.push_byte(0u8) }
+    }
+    b.ubo.len().to_u32()
+}
+
+pub fn RhiBuf.configure(mut b: RhiBuf, phys_w: u32, phys_h: u32, color_space: u8) {
+    b.ops.push_byte(RHI_CONFIGURE)
+    b.ops.push_u32_le(phys_w)
+    b.ops.push_u32_le(phys_h)
+    b.ops.push_byte(color_space)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.create_pipeline(mut b: RhiBuf, pipe_id: u32, kind: u8, blend: u8, target: u8, is_async: bool, src_a: str, src_b: str) {
+    b.ops.push_byte(RHI_CREATE_PIPELINE)
+    b.ops.push_u32_le(pipe_id)
+    b.ops.push_byte(kind)
+    b.ops.push_byte(blend)
+    b.ops.push_byte(target)
+    b.ops.push_byte(if is_async { 1u8 } else { 0u8 })
+    b.ops.push_u32_le(src_a.len().to_u32())
+    b.ops.push_str(src_a)
+    b.ops.push_u32_le(src_b.len().to_u32())
+    b.ops.push_str(src_b)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.free_pipeline(mut b: RhiBuf, pipe_id: u32) {
+    b.ops.push_byte(RHI_FREE_PIPELINE)
+    b.ops.push_u32_le(pipe_id)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_alloc(mut b: RhiBuf, tex_id: u32, fmt: u8, w: u32, h: u32) {
+    b.ops.push_byte(RHI_TEX_ALLOC)
+    b.ops.push_u32_le(tex_id)
+    b.ops.push_byte(fmt)
+    b.ops.push_u32_le(w)
+    b.ops.push_u32_le(h)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_write(mut b: RhiBuf, tex_id: u32, fmt: u8, x: u32, y: u32, w: u32, h: u32, data: [u8]) {
+    b.ops.push_byte(RHI_TEX_WRITE)
+    b.ops.push_u32_le(tex_id)
+    b.ops.push_byte(fmt)
+    b.ops.push_u32_le(x)
+    b.ops.push_u32_le(y)
+    b.ops.push_u32_le(w)
+    b.ops.push_u32_le(h)
+    b.ops.push_u32_le(data.len().to_u32())
+    b.ops.push_bytes(data)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_from_bmp(mut b: RhiBuf, tex_id: u32, bmp_id: u32, premul: bool, free_bmp: bool) {
+    b.ops.push_byte(RHI_TEX_FROM_BMP)
+    b.ops.push_u32_le(tex_id)
+    b.ops.push_u32_le(bmp_id)
+    b.ops.push_byte(if premul { 1u8 } else { 0u8 })
+    b.ops.push_byte(if free_bmp { 1u8 } else { 0u8 })
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_from_c2d(mut b: RhiBuf, tex_id: u32, w: u32, h: u32, bwc2: [u8]) {
+    b.ops.push_byte(RHI_TEX_FROM_C2D)
+    b.ops.push_u32_le(tex_id)
+    b.ops.push_u32_le(w)
+    b.ops.push_u32_le(h)
+    b.ops.push_u32_le(bwc2.len().to_u32())
+    b.ops.push_bytes(bwc2)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_free(mut b: RhiBuf, tex_id: u32) {
+    b.ops.push_byte(RHI_TEX_FREE)
+    b.ops.push_u32_le(tex_id)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.tex_copy(mut b: RhiBuf, src_tex: u32, dst_tex: u32, sx: u32, sy: u32, dx: u32, dy: u32, w: u32, h: u32) {
+    b.ops.push_byte(RHI_TEX_COPY)
+    b.ops.push_u32_le(src_tex); b.ops.push_u32_le(dst_tex)
+    b.ops.push_u32_le(sx); b.ops.push_u32_le(sy)
+    b.ops.push_u32_le(dx); b.ops.push_u32_le(dy)
+    b.ops.push_u32_le(w); b.ops.push_u32_le(h)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.free_bmp(mut b: RhiBuf, bmp_id: u32) {
+    b.ops.push_byte(RHI_FREE_BMP)
+    b.ops.push_u32_le(bmp_id)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.begin_pass(mut b: RhiBuf, target_tex: u32, clear: bool, r: f32, g: f32, bl: f32, a: f32) {
+    b.ops.push_byte(RHI_BEGIN_PASS)
+    b.ops.push_u32_le(target_tex)
+    b.ops.push_byte(if clear { 1u8 } else { 0u8 })
+    rhi_f32(mut b.ops, r); rhi_f32(mut b.ops, g); rhi_f32(mut b.ops, bl); rhi_f32(mut b.ops, a)
+    b.op_count += 1u32
+    b.pass_count += 1u32
+    b.in_pass = true
+}
+
+pub fn RhiBuf.end_pass(mut b: RhiBuf) {
+    if !b.in_pass { return }
+    b.ops.push_byte(RHI_END_PASS)
+    b.op_count += 1u32
+    b.in_pass = false
+}
+
+pub fn RhiBuf.set_viewport(mut b: RhiBuf, x: u32, y: u32, w: u32, h: u32) {
+    b.ops.push_byte(RHI_SET_VIEWPORT)
+    b.ops.push_u32_le(x); b.ops.push_u32_le(y); b.ops.push_u32_le(w); b.ops.push_u32_le(h)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.set_scissor(mut b: RhiBuf, x: u32, y: u32, w: u32, h: u32) {
+    b.ops.push_byte(RHI_SET_SCISSOR)
+    b.ops.push_u32_le(x); b.ops.push_u32_le(y); b.ops.push_u32_le(w); b.ops.push_u32_le(h)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.set_pipeline(mut b: RhiBuf, pipe_id: u32, fallback_id: u32) {
+    b.ops.push_byte(RHI_SET_PIPELINE)
+    b.ops.push_u32_le(pipe_id)
+    b.ops.push_u32_le(fallback_id)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.bind(mut b: RhiBuf, frame_ubo_off: u32, draw_ubo_off: u32, draw_ubo_len: u32, t0: u32, t1: u32, t2: u32, samp: u8, y_flip_neg: bool) {
+    b.ops.push_byte(RHI_BIND)
+    b.ops.push_u32_le(frame_ubo_off)
+    b.ops.push_u32_le(draw_ubo_off)
+    b.ops.push_u32_le(draw_ubo_len)
+    b.ops.push_u32_le(t0); b.ops.push_u32_le(t1); b.ops.push_u32_le(t2)
+    b.ops.push_byte(samp)
+    b.ops.push_byte(if y_flip_neg { 1u8 } else { 0u8 })
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.draw(mut b: RhiBuf, vert_count: u32, inst_count: u32, first_vert: u32, first_inst: u32, count_stat: bool) {
+    if vert_count == 0u32 || inst_count == 0u32 { return }
+    b.ops.push_byte(RHI_DRAW)
+    b.ops.push_u32_le(vert_count); b.ops.push_u32_le(inst_count)
+    b.ops.push_u32_le(first_vert); b.ops.push_u32_le(first_inst)
+    b.op_count += 1u32
+    if count_stat { b.draw_calls += 1u32 }
+}
+
+pub fn RhiBuf.draw_indexed(mut b: RhiBuf, idx_count: u32, inst_count: u32, first_idx: u32, base_vert: i32, first_inst: u32, count_stat: bool) {
+    if idx_count == 0u32 || inst_count == 0u32 { return }
+    b.ops.push_byte(RHI_DRAW_INDEXED)
+    b.ops.push_u32_le(idx_count); b.ops.push_u32_le(inst_count)
+    b.ops.push_u32_le(first_idx)
+    b.ops.push_u32_le(if base_vert >= 0i32 { base_vert.to_u32() } else { (4294967296i64 + base_vert.to_i64()).to_u32() })
+    b.ops.push_u32_le(first_inst)
+    b.op_count += 1u32
+    if count_stat { b.draw_calls += 1u32 }
+}
+
+pub fn RhiBuf.read_pixel(mut b: RhiBuf, tex_id: u32, x: u32, y: u32, req_id: u32) {
+    b.ops.push_byte(RHI_READ_PIXEL)
+    b.ops.push_u32_le(tex_id); b.ops.push_u32_le(x); b.ops.push_u32_le(y); b.ops.push_u32_le(req_id)
+    b.op_count += 1u32
+}
+
+pub fn RhiBuf.export_tex(mut b: RhiBuf, tex_id: u32, w: u32, h: u32, fmt: u8, quality_u8: u8, req_id: u32) {
+    b.ops.push_byte(RHI_EXPORT_TEX)
+    b.ops.push_u32_le(tex_id); b.ops.push_u32_le(w); b.ops.push_u32_le(h)
+    b.ops.push_byte(fmt); b.ops.push_byte(quality_u8); b.ops.push_u32_le(req_id)
+    b.op_count += 1u32
+}
+
+/// Frames the 16-byte `BDGP` v1 header + `ops` into `b.framed` (reusing capacity, zero extra allocs).
+pub fn RhiBuf.seal(mut b: RhiBuf) {
+    if b.in_pass { b.end_pass() }
+    // Ensure ubo_ring is padded to 256-byte multiple so WebGPU dynamic-offset bindings always fit.
+    let rem = b.ubo.len() % UBO_ALIGN.to_u64()
+    if rem != 0u64 {
+        let pad = UBO_ALIGN.to_u64() - rem
+        for _ in 0u64..pad { b.ubo.push_byte(0u8) }
+    }
+    b.framed.clear()
+    b.framed.push_u32_le(BDGP_MAGIC)
+    b.framed.push_u16_le(BDGP_VERSION)
+    b.framed.push_u16_le(0u16)
+    b.framed.push_u32_le(b.op_count)
+    b.framed.push_u32_le(b.ops.len().to_u32())
+    b.framed.push_bytes(b.ops.view_of())
+}
+
+test "RhiBuf frames BDGP v1 and aligns UBO allocations to 256 bytes" {
+    let b = RhiBuf.new()
+    let o0 = b.push_ubo([1u8, 2u8, 3u8, 4u8], 80u32)
+    let o1 = b.push_ubo([9u8], 16u32)
+    assert o0 == 0u32
+    assert o1 == 256u32
+    b.begin_pass(1u32, true, 0.0, 0.0, 0.0, 1.0)
+    b.set_pipeline(0u32, 0u32)
+    b.bind(o0, o1, 16u32, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, false)
+    b.draw(6u32, 100u32, 0u32, 0u32, true)
+    b.seal()
+    assert !b.in_pass
+    assert b.draw_calls == 1u32
+    assert b.op_count == 5u32
+    assert b.ubo.len() == 512u64
+    assert std.bytes.load_u32_le(b.framed.view_of(), 0u64) == BDGP_MAGIC
+}

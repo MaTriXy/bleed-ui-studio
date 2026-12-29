@@ -1,0 +1,2544 @@
+/// `Doc`: flat, O(1)-indexed scene graph + variables/modes + styles + comments + assets +
+/// components/instances + cycle-safe tree ops + proportional scale + selection colors.
+namespace doc
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub id: str
+    pub name: str
+    pub folder_name: str = "Drafts"
+    pub peer_id: u64 = 1u64
+    pub next_seq: u64 = 1u64
+    pub next_local_id: u32 = 1u32
+    pub rev: u64 = 1u64
+    pub layout_rev: u64 = 1u64
+    pub color_space: ColorSpace = .Srgb
+    pub nodes: Vec<Node> = []
+    pub index: Map<geom.NodeId, u64> = Map.new()
+    pub pages: Vec<geom.NodeId> = []
+    pub collections: Vec<VarCollection> = []
+    pub variables: Vec<Variable> = []
+    pub styles: Vec<SharedStyle> = []
+    pub comments: Vec<Comment> = []
+    pub assets: Map<str, AssetMeta> = Map.new()
+    pub active_modes: Vec<ModeOverride> = []
+    pub snapshots: Vec<SnapshotMeta> = []
+    pub created_ms: u64 = 0u64
+    pub updated_ms: u64 = 0u64
+}
+
+pub fn Doc.new(id: str, name: str, peer_id: u64) -> Doc {
+    let p = if peer_id == 0u64 { 1u64 } else { peer_id }
+    let d = Doc {
+        id: id.clone(),
+        name: name.clone(),
+        peer_id: p,
+    }
+    let _ = d.add_page("Page 1")
+    d
+}
+
+/// Maximum safe `NodeId.seq` (`2^53 - 1`), preventing `seq + 1` overflow traps and JS precision loss.
+pub const MAX_SAFE_SEQ: u64 = 9_007_199_254_740_991u64
+
+pub fn Doc.empty(id: str, name: str, peer_id: u64) -> Doc {
+    let p = if peer_id == 0u64 { 1u64 } else { peer_id }
+    Doc { id: id.clone(), name: name.clone(), peer_id: p }
+}
+
+pub fn Doc.alloc_id(mut d: Doc) -> geom.NodeId {
+    let seq = if d.next_seq == 0u64 { 1u64 } else if d.next_seq > MAX_SAFE_SEQ { MAX_SAFE_SEQ } else { d.next_seq }
+    d.next_seq = if seq < MAX_SAFE_SEQ { seq + 1u64 } else { MAX_SAFE_SEQ }
+    let id = geom.NodeId.new(d.peer_id, seq)
+    while d.index.contains(id) && d.next_seq < MAX_SAFE_SEQ {
+        let s2 = d.next_seq
+        d.next_seq = s2 + 1u64
+        id = geom.NodeId.new(d.peer_id, s2)
+    }
+    if d.index.contains(id) {
+        let probe: u64 = 1u64
+        while probe < MAX_SAFE_SEQ && d.index.contains(geom.NodeId.new(d.peer_id, probe)) {
+            probe += 1u64
+        }
+        id = geom.NodeId.new(d.peer_id, probe)
+    }
+    id
+}
+
+pub fn Doc.alloc_local_id(mut d: Doc) -> u32 {
+    let v = d.next_local_id
+    d.next_local_id += 1u32
+    v
+}
+
+pub fn Doc.bump(mut d: Doc) {
+    d.rev += 1u64
+}
+
+pub fn Doc.bump_layout(mut d: Doc) {
+    d.rev += 1u64
+    d.layout_rev += 1u64
+}
+
+pub fn Doc.idx_of(d: Doc, id: geom.NodeId) -> Option<u64> {
+    if id.is_none() { return .None }
+    d.index.lookup(id)
+}
+
+pub fn Doc.contains(d: Doc, id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    !d.nodes[i].deleted
+}
+
+pub fn Doc.get_cloned(d: Doc, id: geom.NodeId) -> Option<Node> {
+    let .Some(i) = d.idx_of(id) else { return .None }
+    if d.nodes[i].deleted { return .None }
+    .Some(d.nodes[i].clone())
+}
+
+pub fn Doc.get_any_cloned(d: Doc, id: geom.NodeId) -> Option<Node> {
+    let .Some(i) = d.idx_of(id) else { return .None }
+    .Some(d.nodes[i].clone())
+}
+
+pub fn Doc.live_count(d: Doc) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted { c += 1u64 }
+    }
+    c
+}
+
+/// Inserts or replaces a node directly, keeping `index`, `pages`, and parent `children` in sync.
+pub fn Doc.upsert_node(mut d: Doc, move n: Node, allow_transient_cycle: bool = false) -> u64 {
+    let id = n.id
+    if id.peer == d.peer_id && id.seq >= d.next_seq {
+        d.next_seq = if id.seq < MAX_SAFE_SEQ { id.seq + 1u64 } else { MAX_SAFE_SEQ }
+    }
+    if n.parent == id || (!allow_transient_cycle && n.parent.is_some() && d.is_ancestor(id, n.parent)) {
+        n.parent = geom.NodeId.none()
+    }
+    let parent = n.parent
+    let is_page = n.kind is .Page
+    let is_del = n.deleted
+    let idx = if d.index.lookup(id) is .Some(existing) {
+        let old_parent = d.nodes[existing].parent
+        if d.nodes[existing].kind is .Page && !is_page { remove_id(mut d.pages, id) }
+        n.children = std.mem.take(mut d.nodes[existing].children)
+        d.nodes[existing] = move n
+        if (old_parent != parent || is_page) && old_parent.is_some() {
+            d.detach_from_parent_list(old_parent, id)
+        }
+        existing
+    } else {
+        let pos = d.nodes.len()
+        n.children.clear()
+        d.nodes.push(move n)
+        d.index.insert(id, pos)
+        pos
+    }
+    if is_page {
+        if is_del {
+            remove_id(mut d.pages, id)
+        } else if !d.pages.contains(id) {
+            d.pages.push(id)
+            d.sort_pages()
+        }
+    } else if parent.is_some() {
+        if is_del {
+            d.detach_from_parent_list(parent, id)
+        } else {
+            d.attach_to_parent_list(parent, id)
+        }
+    }
+    d.bump_layout()
+    idx
+}
+
+priv fn remove_id(mut list: Vec<geom.NodeId>, id: geom.NodeId) {
+    let out: Vec<geom.NodeId> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if list[i] != id { out.push(list[i]) }
+    }
+    list = move out
+}
+
+priv fn Doc.detach_from_parent_list(mut d: Doc, parent: geom.NodeId, child: geom.NodeId) {
+    let .Some(pi) = d.idx_of(parent) else { return }
+    let cur = std.mem.take(mut d.nodes[pi].children)
+    let out: Vec<geom.NodeId> = Vec.with_capacity(cur.len())
+    for i in 0u64..cur.len() {
+        if cur[i] != child { out.push(cur[i]) }
+    }
+    d.nodes[pi].children = move out
+}
+
+priv fn Doc.order_lt(d: Doc, a: geom.NodeId, b: geom.NodeId) -> bool {
+    let .Some(ia) = d.idx_of(a) else { return false }
+    let .Some(ib) = d.idx_of(b) else { return true }
+    let ka = d.nodes[ia].order_key
+    let kb = d.nodes[ib].order_key
+    if ka != kb { return ka < kb }
+    if a.peer != b.peer { return a.peer < b.peer }
+    a.seq < b.seq
+}
+
+priv fn Doc.attach_to_parent_list(mut d: Doc, parent: geom.NodeId, child: geom.NodeId) {
+    let .Some(pi) = d.idx_of(parent) else { return }
+    if d.nodes[pi].children.contains(child) {
+        d.sort_children(parent)
+        return
+    }
+    // Fast path: appending strictly after current last child (O(1) for bulk creation / 100k nodes!).
+    let len = d.nodes[pi].children.len()
+    if len == 0u64 || d.order_lt(d.nodes[pi].children[len - 1u64], child) {
+        d.nodes[pi].children.push(child)
+        return
+    }
+    d.nodes[pi].children.push(child)
+    d.sort_children(parent)
+}
+
+pub fn Doc.sort_children(mut d: Doc, parent: geom.NodeId) {
+    let .Some(pi) = d.idx_of(parent) else { return }
+    let list = std.mem.take(mut d.nodes[pi].children)
+    // Insertion sort is instant on nearly-sorted sibling lists; use merge/shell for large lists.
+    let n = list.len()
+    if n > 1u64 {
+        let gap = n / 2u64
+        while gap > 0u64 {
+            for i in gap..n {
+                let tmp = list[i]
+                let j = i
+                while j >= gap && d.order_lt(tmp, list[j - gap]) {
+                    list[j] = list[j - gap]
+                    j -= gap
+                }
+                list[j] = tmp
+            }
+            gap = gap / 2u64
+        }
+    }
+    d.nodes[pi].children = move list
+}
+
+pub fn Doc.sort_pages(mut d: Doc) {
+    let list = std.mem.take(mut d.pages)
+    let n = list.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let tmp = list[i]
+            let j = i
+            while j > 0u64 && d.order_lt(tmp, list[j - 1u64]) {
+                list[j] = list[j - 1u64]
+                j -= 1u64
+            }
+            list[j] = tmp
+        }
+    }
+    d.pages = move list
+}
+
+/// Rebuilds `index`, `pages`, and every node's `children` list from flat `nodes` (used after load/CRDT merge).
+pub fn Doc.rebuild_tree(mut d: Doc) {
+    d.index = Map.with_capacity(d.nodes.len())
+    d.pages.clear()
+    for i in 0u64..d.nodes.len() {
+        d.nodes[i].children.clear()
+        let id = d.nodes[i].id
+        if id.is_none() || d.index.contains(id) { continue }
+        let next = d.index.len()
+        d.index.insert(id, next)
+        if id.peer == d.peer_id && id.seq >= d.next_seq {
+            d.next_seq = if id.seq < MAX_SAFE_SEQ { id.seq + 1u64 } else { MAX_SAFE_SEQ }
+        }
+    }
+    if d.index.len() != d.nodes.len() {
+        let unique: Vec<Node> = Vec.with_capacity(d.index.len())
+        for i in 0u64..d.nodes.len() {
+            if d.index.lookup(d.nodes[i].id) == .Some(unique.len()) {
+                unique.push(d.nodes[i].clone())
+            }
+        }
+        d.nodes = move unique
+    }
+
+    // Deterministic fallback page for breaking cycles among live non-page nodes.
+    let fallback_page = geom.NodeId.none()
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && (d.nodes[i].kind is .Page) {
+            let pid = d.nodes[i].id
+            if fallback_page.is_none() || pid.peer < fallback_page.peer || (pid.peer == fallback_page.peer && pid.seq < fallback_page.seq) {
+                fallback_page = pid
+            }
+        }
+    }
+    // Each node has at most one parent. Walk each chain once, breaking a cycle
+    // at a deleted node when possible so its descendants stay behind the tombstone.
+    let state = Vec.zeroed_u8(d.nodes.len())
+    let path: Vec<u64> = []
+    for i in 0u64..d.nodes.len() {
+        if state[i] != 0u8 { continue }
+        let cur = i
+        path.clear()
+        loop {
+            if state[cur] == 2u8 { break }
+            if state[cur] == 1u8 {
+                let cut = cur
+                let in_cycle = false
+                for j in 0u64..path.len() {
+                    let k = path[j]
+                    if k == cur { in_cycle = true }
+                    if !in_cycle { continue }
+                    let a = d.nodes[k].id
+                    let b = d.nodes[cut].id
+                    if d.nodes[k].deleted != d.nodes[cut].deleted {
+                        if d.nodes[k].deleted { cut = k }
+                    } else if a.peer < b.peer || (a.peer == b.peer && a.seq < b.seq) { cut = k }
+                }
+                d.nodes[cut].parent = if d.nodes[cut].deleted || (d.nodes[cut].kind is .Page) {
+                    geom.NodeId.none()
+                } else {
+                    fallback_page
+                }
+                break
+            }
+            state[cur] = 1u8
+            path.push(cur)
+            let .Some(pi) = d.idx_of(d.nodes[cur].parent) else { break }
+            cur = pi
+        }
+        for j in 0u64..path.len() { state[path[j]] = 2u8 }
+    }
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted { continue }
+        let id = d.nodes[i].id
+        if d.nodes[i].kind is .Page {
+            d.pages.push(id)
+        } else {
+            let p = d.nodes[i].parent
+            if d.index.lookup(p) is .Some(pi) && !d.nodes[pi].deleted && p != id {
+                d.nodes[pi].children.push(id)
+            }
+        }
+    }
+    d.sort_pages()
+    let parents: Vec<geom.NodeId> = []
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].children.len() > 1u64 {
+            parents.push(d.nodes[i].id)
+        }
+    }
+    for i in 0u64..parents.len() {
+        d.sort_children(parents[i])
+    }
+    d.recompute_all_transforms()
+    d.bump_layout()
+}
+
+pub fn Doc.next_order_key(d: Doc, parent: geom.NodeId) -> str {
+    let .Some(pi) = d.idx_of(parent) else { return geom.frac_for_index(0u64) }
+    let n = d.nodes[pi].children.len()
+    if n == 0u64 { return geom.frac_for_index(0u64) }
+    let last_id = d.nodes[pi].children[n - 1u64]
+    let .Some(li) = d.idx_of(last_id) else { return geom.frac_for_index(n) }
+    let last_key = d.nodes[li].order_key.clone()
+    let candidate = geom.frac_for_index(n)
+    if candidate > last_key { candidate } else { geom.frac_between(last_key, "", 0u64) }
+}
+
+pub fn Doc.order_key_at(d: Doc, parent: geom.NodeId, insert_idx: u64) -> str {
+    let .Some(pi) = d.idx_of(parent) else { return geom.frac_for_index(0u64) }
+    let n = d.nodes[pi].children.len()
+    if n == 0u64 { return geom.frac_for_index(0u64) }
+    if insert_idx == 0u64 {
+        let first = d.nodes[pi].children[0u64]
+        let .Some(fi) = d.idx_of(first) else { return geom.frac_for_index(0u64) }
+        return geom.frac_between("", d.nodes[fi].order_key, 0u64)
+    }
+    if insert_idx >= n {
+        return d.next_order_key(parent)
+    }
+    let a = d.nodes[pi].children[insert_idx - 1u64]
+    let b = d.nodes[pi].children[insert_idx]
+    let .Some(ai) = d.idx_of(a) else { return d.next_order_key(parent) }
+    let .Some(bi) = d.idx_of(b) else { return d.next_order_key(parent) }
+    geom.frac_between(d.nodes[ai].order_key, d.nodes[bi].order_key, 0u64)
+}
+
+pub fn Doc.add_page(mut d: Doc, name: str) -> geom.NodeId {
+    let id = d.alloc_id()
+    let p = Node.new(id, .Page, name)
+    p.order_key = if d.pages.is_empty() {
+        geom.frac_for_index(0u64)
+    } else {
+        let last = d.pages[d.pages.len() - 1u64]
+        let lk = if d.idx_of(last) is .Some(li) { d.nodes[li].order_key.clone() } else { "" }
+        let cand = geom.frac_for_index(d.pages.len())
+        if cand > lk { cand } else { geom.frac_between(lk, "", 0u64) }
+    }
+    p.page_bg = geom.Color.rgb_u32(0x111112u32)
+    p.page_bg_visible = true
+    p.expanded = true
+    let _ = d.upsert_node(move p)
+    id
+}
+
+pub fn Doc.add_node(mut d: Doc, parent: geom.NodeId, move n: Node) -> geom.NodeId {
+    let id = if n.id.is_none() { d.alloc_id() } else { n.id }
+    n.id = id
+    n.parent = parent
+    if n.order_key.is_empty() || n.order_key == "a0000" {
+        n.order_key = d.next_order_key(parent)
+    }
+    let _ = d.upsert_node(move n)
+    d.recompute_subtree_transforms(id)
+    id
+}
+
+/// True if `ancestor` is `node` or an ancestor of `node` (bounded to avoid infinite loops).
+pub fn Doc.is_ancestor(d: Doc, ancestor: geom.NodeId, node: geom.NodeId) -> bool {
+    let cur = node
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 512u32 {
+        if cur == ancestor { return true }
+        let .Some(i) = d.idx_of(cur) else { return false }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    // Refuse new edges into a chain too deep to prove acyclic.
+    cur.is_some()
+}
+
+pub fn Doc.page_of(d: Doc, node: geom.NodeId) -> geom.NodeId {
+    let cur = node
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 512u32 {
+        let .Some(i) = d.idx_of(cur) else { return geom.NodeId.none() }
+        if d.nodes[i].kind is .Page { return cur }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    geom.NodeId.none()
+}
+
+pub fn Doc.is_inside_component(d: Doc, node: geom.NodeId) -> bool {
+    let cur = node
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 512u32 {
+        let .Some(i) = d.idx_of(cur) else { return false }
+        if d.nodes[i].kind.is_component_like() { return true }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    false
+}
+
+/// Soft-deletes a node and its descendants (tombstone-friendly for CRDT & undo).
+pub fn Doc.delete_node(mut d: Doc, id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    if d.nodes[i].deleted { return false }
+    if d.nodes[i].kind is .Page && d.pages.len() <= 1u64 { return false }
+    let parent = d.nodes[i].parent
+    let is_page = d.nodes[i].kind is .Page
+    d.mark_deleted_rec(id, true, 0u32)
+    if is_page {
+        remove_id(mut d.pages, id)
+    } else if parent.is_some() {
+        d.detach_from_parent_list(parent, id)
+        d.fit_group_if_needed(parent)
+    }
+    d.bump_layout()
+    true
+}
+
+priv fn Doc.mark_deleted_rec(mut d: Doc, id: geom.NodeId, del: bool, depth: u32) {
+    if depth > 256u32 { return }
+    let .Some(i) = d.idx_of(id) else { return }
+    if d.nodes[i].deleted == del { return }
+    d.nodes[i].deleted = del
+    d.nodes[i].rev += 1u64
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        d.mark_deleted_rec(kids[k], del, depth + 1u32)
+    }
+}
+
+/// Cycle-safe reparent; optionally preserves the node's world-space position.
+pub fn Doc.reparent(mut d: Doc, id: geom.NodeId, new_parent: geom.NodeId, insert_idx: Option<u64>, keep_world: bool) -> bool {
+    if id.is_none() || new_parent.is_none() || id == new_parent { return false }
+    if !d.contains(id) || !d.contains(new_parent) { return false }
+    if d.is_ancestor(id, new_parent) { return false }
+    let .Some(i) = d.idx_of(id) else { return false }
+    let .Some(npi) = d.idx_of(new_parent) else { return false }
+    if !d.nodes[npi].kind.is_container() { return false }
+    let old_parent = d.nodes[i].parent
+    if old_parent != new_parent && d.would_create_component_cycle(id, new_parent) { return false }
+    let old_world = d.nodes[i].world_xf
+    let w = d.nodes[i].w
+    let h = d.nodes[i].h
+    let center_w = old_world.apply(geom.Pt.new(w * 0.5, h * 0.5))
+    if old_parent.is_some() {
+        d.detach_from_parent_list(old_parent, id)
+    }
+    let key = match insert_idx {
+        .Some(ix) => d.order_key_at(new_parent, ix),
+        .None => d.next_order_key(new_parent),
+    }
+    d.nodes[i].parent = new_parent
+    d.nodes[i].order_key = key
+    if keep_world && old_parent != new_parent {
+        let pxf = if d.nodes[npi].kind is .Page { geom.Affine.identity() } else { d.nodes[npi].world_xf }
+        if pxf.invert() is .Some(inv) {
+            let local_c = inv.apply(center_w)
+            d.nodes[i].x = local_c.x - w * 0.5
+            d.nodes[i].y = local_c.y - h * 0.5
+        }
+    }
+    d.nodes[i].rev += 1u64
+    d.attach_to_parent_list(new_parent, id)
+    if old_parent.is_some() && old_parent != new_parent {
+        d.fit_group_if_needed(old_parent)
+    }
+    d.fit_group_if_needed(new_parent)
+    d.recompute_subtree_transforms(new_parent)
+    d.bump_layout()
+    true
+}
+
+priv fn doc_rebalance_order_keys_if_needed(mut d: Doc, parent: geom.NodeId) {
+    let .Some(pi) = d.idx_of(parent) else { return }
+    let kids = d.nodes[pi].children.clone()
+    if kids.len() <= 1u64 { return }
+    let need = false
+    let prev = ""
+    let has_prev = false
+    for k in 0u64..kids.len() {
+        if d.idx_of(kids[k]) is .Some(ci) {
+            let ck = d.nodes[ci].order_key.clone()
+            if ck.len() >= 48u64 || (has_prev && !(prev < ck)) {
+                need = true
+                break
+            }
+            prev = ck
+            has_prev = true
+        }
+    }
+    if !need { return }
+    for k in 0u64..kids.len() {
+        if d.idx_of(kids[k]) is .Some(ci) {
+            d.nodes[ci].order_key = geom.frac_for_index(k)
+            d.nodes[ci].rev += 1u64
+        }
+    }
+    d.sort_children(parent)
+}
+
+/// Moves a node in sibling z-order: `delta` = -1 backward, +1 forward, `to_end` = front/back.
+pub fn Doc.reorder_z(mut d: Doc, id: geom.NodeId, forward: bool, to_extreme: bool) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    let parent = d.nodes[i].parent
+    doc_rebalance_order_keys_if_needed(mut d, parent)
+    let .Some(pi) = d.idx_of(parent) else { return false }
+    let n = d.nodes[pi].children.len()
+    if n <= 1u64 { return false }
+    let pos: u64 = 0u64
+    let found = false
+    for k in 0u64..n {
+        if d.nodes[pi].children[k] == id { pos = k; found = true; break }
+    }
+    if !found { return false }
+    let target = if forward {
+        if to_extreme { n - 1u64 } else if pos + 1u64 < n { pos + 1u64 } else { pos }
+    } else {
+        if to_extreme { 0u64 } else if pos > 0u64 { pos - 1u64 } else { 0u64 }
+    }
+    if target == pos { return false }
+    d.detach_from_parent_list(parent, id)
+    let key = d.order_key_at(parent, target)
+    d.nodes[i].order_key = key
+    d.nodes[i].rev += 1u64
+    d.attach_to_parent_list(parent, id)
+    doc_rebalance_order_keys_if_needed(mut d, parent)
+    d.bump()
+    true
+}
+
+/// Recomputes `world_xf` and `world_bounds` for every page.
+pub fn Doc.recompute_all_transforms(mut d: Doc) {
+    let pages = d.pages.clone()
+    let seen: Set<u64> = Set.new()
+    for i in 0u64..pages.len() {
+        d.recompute_xf_rec(pages[i], geom.Affine.identity(), 0u32, mut seen)
+    }
+}
+
+/// Recomputes `world_xf` and `world_bounds` for `id` and all its descendants.
+pub fn Doc.recompute_subtree_transforms(mut d: Doc, id: geom.NodeId) {
+    let .Some(i) = d.idx_of(id) else { return }
+    let parent_xf = if d.nodes[i].kind is .Page || d.nodes[i].parent.is_none() {
+        geom.Affine.identity()
+    } else if d.idx_of(d.nodes[i].parent) is .Some(pi) {
+        if d.nodes[pi].kind is .Page { geom.Affine.identity() } else { d.nodes[pi].world_xf }
+    } else {
+        geom.Affine.identity()
+    }
+    let seen: Set<u64> = Set.new()
+    d.recompute_xf_rec(id, parent_xf, 0u32, mut seen)
+}
+
+priv fn Doc.recompute_xf_rec(mut d: Doc, id: geom.NodeId, parent_xf: geom.Affine, depth: u32, mut seen: Set<u64>) {
+    if depth > 256u32 { return }
+    let .Some(i) = d.idx_of(id) else { return }
+    if d.nodes[i].deleted || (!d.nodes[i].children.is_empty() && !seen.insert(i)) { return }
+    let xf = if d.nodes[i].kind is .Page {
+        geom.Affine.identity()
+    } else {
+        parent_xf.mul(d.nodes[i].local_transform())
+    }
+    d.nodes[i].world_xf = xf
+    let w = d.nodes[i].w
+    let h = d.nodes[i].h
+    d.nodes[i].world_bounds = if d.nodes[i].kind is .Page {
+        geom.Rect.empty()
+    } else {
+        xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    }
+    let kids_len = d.nodes[i].children.len()
+    if kids_len == 0u64 { return }
+    // Copy child IDs (16 B each) to avoid holding a borrow across recursive mutation.
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        d.recompute_xf_rec(kids[k], xf, depth + 1u32, mut seen)
+    }
+}
+
+/// Refits a `Group` node's local box around its live children without moving them visually.
+pub fn Doc.fit_group_if_needed(mut d: Doc, id: geom.NodeId) {
+    let .Some(i) = d.idx_of(id) else { return }
+    if !(d.nodes[i].kind is .Group) || d.nodes[i].deleted { return }
+    if d.nodes[i].children.is_empty() { return }
+    let kids = d.nodes[i].children.clone()
+    let bb = geom.Rect.empty()
+    for k in 0u64..kids.len() {
+        if d.idx_of(kids[k]) is .Some(ci) && !d.nodes[ci].deleted {
+            let lr = d.nodes[ci].local_transform().transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[ci].w, d.nodes[ci].h))
+            bb = bb.union(lr)
+        }
+    }
+    if !bb.is_valid() { return }
+    let dx = bb.x
+    let dy = bb.y
+    let shifted = std.f64.abs(dx) > 1.0e-5 || std.f64.abs(dy) > 1.0e-5
+    let resized = std.f64.abs(d.nodes[i].w - bb.w) > 1.0e-5 || std.f64.abs(d.nodes[i].h - bb.h) > 1.0e-5
+    if !shifted && !resized { return }
+    let old_xf = d.nodes[i].local_transform()
+    let has_rot_or_flip = std.f64.abs(d.nodes[i].rotation) > 1.0e-9 || d.nodes[i].flip_x || d.nodes[i].flip_y
+    if shifted {
+        for k in 0u64..kids.len() {
+            if d.idx_of(kids[k]) is .Some(ci) && !d.nodes[ci].deleted {
+                d.nodes[ci].x = d.nodes[ci].x - dx
+                d.nodes[ci].y = d.nodes[ci].y - dy
+                d.nodes[ci].rev += 1u64
+            }
+        }
+    }
+    if has_rot_or_flip {
+        // local_transform rotates/flips around the box center, so keep bb's parent-space center fixed.
+        let new_c = old_xf.apply(geom.Pt.new(bb.x + bb.w * 0.5, bb.y + bb.h * 0.5))
+        d.nodes[i].x = new_c.x - bb.w * 0.5
+        d.nodes[i].y = new_c.y - bb.h * 0.5
+    } else if shifted {
+        d.nodes[i].x = d.nodes[i].x + dx
+        d.nodes[i].y = d.nodes[i].y + dy
+    }
+    d.nodes[i].w = bb.w
+    d.nodes[i].h = bb.h
+    d.nodes[i].rev += 1u64
+    d.recompute_subtree_transforms(id)
+}
+
+/// Returns the combined world AABB of all visible top-level children of `page_id`.
+pub fn Doc.page_bounds(d: Doc, page_id: geom.NodeId) -> geom.Rect {
+    let .Some(pi) = d.idx_of(page_id) else { return geom.Rect.empty() }
+    let bb = geom.Rect.empty()
+    for k in 0u64..d.nodes[pi].children.len() {
+        let cid = d.nodes[pi].children[k]
+        if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+            bb = bb.union(d.nodes[ci].world_bounds)
+        }
+    }
+    bb
+}
+
+/// Returns the combined world AABB of a list of node IDs.
+pub fn Doc.bounds_of(d: Doc, ids: [geom.NodeId]) -> geom.Rect {
+    let bb = geom.Rect.empty()
+    for i in 0u64..ids.len() {
+        if d.idx_of(ids[i]) is .Some(ni) && !d.nodes[ni].deleted {
+            bb = bb.union(d.nodes[ni].world_bounds)
+        }
+    }
+    bb
+}
+
+/// Deep-clones `id` (and descendants) with fresh `NodeId`s under `target_parent`, offset by `(dx, dy)`.
+pub fn Doc.duplicate_subtree(mut d: Doc, id: geom.NodeId, target_parent: geom.NodeId, dx: f64, dy: f64) -> Option<geom.NodeId> {
+    if !d.contains(id) { return .None }
+    let new_id = d.dup_rec(id, target_parent, dx, dy, false, 0u32)
+    if new_id.is_none() { return .None }
+    d.recompute_subtree_transforms(new_id)
+    d.bump_layout()
+    .Some(new_id)
+}
+
+priv fn Doc.dup_rec(mut d: Doc, id: geom.NodeId, parent: geom.NodeId, dx: f64, dy: f64, link_source: bool, depth: u32) -> geom.NodeId {
+    if depth > 128u32 { return geom.NodeId.none() }
+    let .Some(orig) = d.get_cloned(id) else { return geom.NodeId.none() }
+    let kids = orig.children.clone()
+    let nid = d.alloc_id()
+    let copy = orig
+    copy.id = nid
+    copy.parent = parent
+    copy.children = []
+    copy.x = copy.x + dx
+    copy.y = copy.y + dy
+    copy.order_key = d.next_order_key(parent)
+    copy.rev = 1u64
+    if !link_source {
+        for fi in 0u64..copy.fills.len() { copy.fills[fi].id = d.alloc_local_id() }
+        for si in 0u64..copy.strokes.len() { copy.strokes[si].paint.id = d.alloc_local_id() }
+        for ei in 0u64..copy.effects.len() { copy.effects[ei].id = d.alloc_local_id() }
+        for ai in 0u64..copy.adjustments.len() { copy.adjustments[ai].id = d.alloc_local_id() }
+    }
+    if link_source {
+        copy.source_node_id = id
+        if depth == 0u32 && copy.kind is .Component {
+            copy.kind = .Instance
+            copy.component_id = id
+            copy.overrides = []
+        }
+    }
+    let _ = d.upsert_node(move copy)
+    for k in 0u64..kids.len() {
+        let _ = d.dup_rec(kids[k], nid, 0.0, 0.0, link_source, depth + 1u32)
+    }
+    nid
+}
+
+/// Groups `ids` into a new `Group` (or `Frame` if `as_frame` is true) under the first node's parent,
+/// inserted at the topmost selected sibling's z-index while preserving bottom-to-top child order.
+pub fn Doc.group_nodes(mut d: Doc, ids: [geom.NodeId], as_frame: bool, name: str) -> Option<geom.NodeId> {
+    if ids.is_empty() { return .None }
+    let .Some(first_i) = d.idx_of(ids[0u64]) else { return .None }
+    let parent = d.nodes[first_i].parent
+    if parent.is_none() { return .None }
+    let bb = geom.Rect.empty()
+    let valid: Vec<geom.NodeId> = []
+    for i in 0u64..ids.len() {
+        if valid.contains(ids[i]) { continue }
+        if d.idx_of(ids[i]) is .Some(ni) && !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) {
+            bb = bb.union(d.nodes[ni].world_bounds)
+            valid.push(ids[i])
+        }
+    }
+    if valid.is_empty() || !bb.is_valid() { return .None }
+    // Preserve existing bottom-to-top sibling order and record the first unselected sibling above the topmost pick.
+    let ordered: Vec<geom.NodeId> = Vec.with_capacity(valid.len())
+    let anchor_above: Option<geom.NodeId> = .None
+    if d.idx_of(parent) is .Some(pi) {
+        let top_idx: Option<u64> = .None
+        let n_kids = d.nodes[pi].children.len()
+        for ci in 0u64..n_kids {
+            let cid = d.nodes[pi].children[ci]
+            if valid.contains(cid) {
+                ordered.push(cid)
+                top_idx = .Some(ci)
+            }
+        }
+        if top_idx is .Some(ti) && ti + 1u64 < n_kids {
+            anchor_above = .Some(d.nodes[pi].children[ti + 1u64])
+        }
+    }
+    for i in 0u64..valid.len() {
+        if !ordered.contains(valid[i]) {
+            ordered.push(valid[i])
+        }
+    }
+    let pxf = if d.idx_of(parent) is .Some(pi) && !(d.nodes[pi].kind is .Page) {
+        d.nodes[pi].world_xf
+    } else { geom.Affine.identity() }
+    let local_bb = if pxf.invert() is .Some(inv) { inv.transform_rect(bb) } else { bb }
+    let gid = d.alloc_id()
+    let g = Node.new(gid, if as_frame { NodeKind.Frame } else { NodeKind.Group }, name)
+    g.x = local_bb.x
+    g.y = local_bb.y
+    g.w = geom.max_f64(1.0, local_bb.w)
+    g.h = geom.max_f64(1.0, local_bb.h)
+    g.expanded = true
+    g.clip_content = false
+    let _ = d.add_node(parent, move g)
+    for i in 0u64..ordered.len() {
+        let _ = d.reparent(ordered[i], gid, .None, true)
+    }
+    if anchor_above is .Some(above_id) && d.idx_of(parent) is .Some(pi) {
+        let ins: Option<u64> = .None
+        let pos: u64 = 0u64
+        for ci in 0u64..d.nodes[pi].children.len() {
+            let cid = d.nodes[pi].children[ci]
+            if cid == gid { continue }
+            if cid == above_id { ins = .Some(pos); break }
+            pos += 1u64
+        }
+        if ins is .Some(ix) {
+            let _ = d.reparent(gid, parent, .Some(ix), false)
+        }
+    }
+    d.recompute_subtree_transforms(gid)
+    d.bump_layout()
+    .Some(gid)
+}
+
+/// Ungroups a Group/Frame, moving its children into its parent while preserving world positions.
+pub fn Doc.ungroup_node(mut d: Doc, id: geom.NodeId) -> Vec<geom.NodeId> {
+    let .Some(i) = d.idx_of(id) else { return [] }
+    let parent = d.nodes[i].parent
+    if parent.is_none() || !d.nodes[i].kind.is_container() || d.nodes[i].kind is .Page { return [] }
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        let _ = d.reparent(kids[k], parent, .None, true)
+    }
+    let _ = d.delete_node(id)
+    d.bump_layout()
+    kids
+}
+
+/// Converts a Frame/Group/Shape into a reusable `Component` master.
+pub fn Doc.create_component(mut d: Doc, id: geom.NodeId) -> Option<geom.NodeId> {
+    let .Some(i) = d.idx_of(id) else { return .None }
+    if d.nodes[i].kind is .Page || d.nodes[i].kind is .Component { return .Some(id) }
+    if d.nodes[i].kind is .Frame || d.nodes[i].kind is .Group {
+        d.nodes[i].kind = .Component
+        d.nodes[i].rev += 1u64
+        d.bump()
+        return .Some(id)
+    }
+    let nm = d.nodes[i].name.clone()
+    let .Some(cid) = d.group_nodes([id], true, nm) else { return .None }
+    if d.idx_of(cid) is .Some(ci) {
+        d.nodes[ci].kind = .Component
+        d.nodes[ci].rev += 1u64
+    }
+    d.bump()
+    .Some(cid)
+}
+
+/// Returns `true` if instantiating (or placing) `comp_id` under `parent_id` would nest a
+/// component inside itself or form a cycle in the component/instance dependency graph.
+pub fn Doc.would_create_component_cycle(d: Doc, comp_id: geom.NodeId, parent_id: geom.NodeId) -> bool {
+    if comp_id.is_none() || parent_id.is_none() { return false }
+    let targets: Vec<geom.NodeId> = []
+    let cur = parent_id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 512u32 {
+        if cur == comp_id { return true }
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].kind is .Component {
+            if !targets.contains(cur) { targets.push(cur) }
+        } else if d.nodes[i].kind is .Instance && d.nodes[i].component_id.is_some() {
+            let cid = d.nodes[i].component_id
+            if cid == comp_id { return true }
+            if !targets.contains(cid) { targets.push(cid) }
+        }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    if targets.is_empty() { return false }
+    let queue: Vec<geom.NodeId> = [comp_id]
+    let visited: Map<geom.NodeId, bool> = Map.new()
+    visited.insert(comp_id, true)
+    let head: u64 = 0u64
+    while head < queue.len() && visited.len() < 65536u64 {
+        let nid = queue[head]
+        head += 1u64
+        if targets.contains(nid) { return true }
+        let .Some(ni) = d.idx_of(nid) else { continue }
+        if d.nodes[ni].deleted { continue }
+        if d.nodes[ni].kind is .Instance && d.nodes[ni].component_id.is_some() {
+            let cid = d.nodes[ni].component_id
+            if targets.contains(cid) { return true }
+            if !visited.contains(cid) {
+                visited.insert(cid, true)
+                queue.push(cid)
+            }
+        }
+        for k in 0u64..d.nodes[ni].children.len() {
+            let ch = d.nodes[ni].children[k]
+            if ch.is_some() && !visited.contains(ch) {
+                visited.insert(ch, true)
+                queue.push(ch)
+            }
+        }
+    }
+    false
+}
+
+/// Creates a linked `Instance` of component `comp_id` under `parent` at `(x, y)`.
+pub fn Doc.instantiate_component(mut d: Doc, comp_id: geom.NodeId, parent: geom.NodeId, x: f64, y: f64) -> Option<geom.NodeId> {
+    let .Some(ci) = d.idx_of(comp_id) else { return .None }
+    if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) { return .None }
+    if parent.is_some() && !d.contains(parent) { return .None }
+    if d.would_create_component_cycle(comp_id, parent) { return .None }
+    let ox = d.nodes[ci].x
+    let oy = d.nodes[ci].y
+    let nid = d.dup_rec(comp_id, parent, x - ox, y - oy, true, 0u32)
+    if nid.is_none() { return .None }
+    d.recompute_subtree_transforms(nid)
+    d.bump_layout()
+    .Some(nid)
+}
+
+priv fn ov_is_sep(b: u8) -> bool {
+    b == ':' || b == '.' || b == '/' || b == '#'
+}
+
+priv fn ov_is_indexed(k: str, base: str) -> bool {
+    let bl = base.len()
+    if k.len() < bl + 2u64 || !k.starts_with(base) { return false }
+    let sep = k.byte(bl)
+    let ch = k.byte(bl + 1u64)
+    (sep == '.' || sep == '[' || sep == ':') && ch >= '0' && ch <= '9'
+}
+
+priv const OV_FILLS: u32 = 1u32 << 0u32
+priv const OV_STROKES: u32 = 1u32 << 1u32
+priv const OV_EFFECTS: u32 = 1u32 << 2u32
+priv const OV_ADJUST: u32 = 1u32 << 3u32
+priv const OV_RADII: u32 = 1u32 << 4u32
+priv const OV_OPACITY: u32 = 1u32 << 5u32
+priv const OV_FILL_OP: u32 = 1u32 << 6u32
+priv const OV_BLEND: u32 = 1u32 << 7u32
+priv const OV_CLIP: u32 = 1u32 << 8u32
+priv const OV_MASK: u32 = 1u32 << 9u32
+priv const OV_VISIBLE: u32 = 1u32 << 10u32
+priv const OV_SHAPE: u32 = 1u32 << 11u32
+priv const OV_VECTOR: u32 = 1u32 << 12u32
+priv const OV_BINDINGS: u32 = 1u32 << 13u32
+priv const OV_LAYOUT: u32 = 1u32 << 14u32
+priv const OV_TEXT: u32 = 1u32 << 15u32
+priv const OV_TSTYLE: u32 = 1u32 << 16u32
+priv const OV_W: u32 = 1u32 << 17u32
+priv const OV_H: u32 = 1u32 << 18u32
+priv const OV_X: u32 = 1u32 << 19u32
+priv const OV_Y: u32 = 1u32 << 20u32
+priv const OV_ROT: u32 = 1u32 << 21u32
+priv const OV_NAME: u32 = 1u32 << 22u32
+priv const OV_ALL: u32 = 0x007fffffu32
+
+priv fn ov_prop_bits(k: str) -> u32 {
+    match k {
+        "*" | "all" => OV_ALL,
+        "fill" | "fills" | "color" | "background" | "bg" => OV_FILLS,
+        "stroke" | "strokes" | "stroke_weight" | "stroke_width" | "stroke_color" | "border" => OV_STROKES,
+        "effect" | "effects" | "shadow" | "blur" => OV_EFFECTS,
+        "adjustment" | "adjustments" | "filter" | "filters" => OV_ADJUST,
+        "radius" | "radii" | "corner_radius" | "tl" | "tr" | "br" | "bl"
+            | "radius_tl" | "radius_tr" | "radius_br" | "radius_bl" => OV_RADII,
+        "opacity" => OV_OPACITY | OV_FILL_OP,
+        "fill_opacity" => OV_FILL_OP,
+        "blend" | "blend_mode" => OV_BLEND,
+        "clip_content" | "clip" => OV_CLIP,
+        "mask" => OV_MASK,
+        "visible" | "visibility" => OV_VISIBLE,
+        "shape" | "arc_start" | "arc_sweep" | "arc_inner" | "point_count" | "star_ratio" => OV_SHAPE,
+        "vector" | "path" | "paths" => OV_VECTOR,
+        "binding" | "bindings" => OV_BINDINGS,
+        "text" | "content" | "characters" | "text.content" | "text_content" | "label" => OV_TEXT,
+        "text_style" | "text.style" | "style" | "font" | "font_size" | "font_family"
+            | "font_weight" | "italic" | "line_height" | "letter_spacing"
+            | "para_spacing" | "paragraph_spacing" | "align_h" | "align_v"
+            | "auto_resize" | "decor" | "text_case" | "list" => OV_TSTYLE,
+        "layout" | "gap" | "row_gap" | "cross_gap" | "pad" | "padding"
+            | "pad_top" | "pad_right" | "pad_bottom" | "pad_left"
+            | "align_main" | "align_cross" | "sizing_w" | "sizing_h"
+            | "grid_cols" | "grid_rows" => OV_LAYOUT,
+        "w" | "width" => OV_W,
+        "h" | "height" => OV_H,
+        "size" => OV_W | OV_H,
+        "x" => OV_X,
+        "y" => OV_Y,
+        "pos" | "position" => OV_X | OV_Y,
+        "bounds" => OV_X | OV_Y | OV_W | OV_H,
+        "rotation" | "angle" => OV_ROT,
+        "name" => OV_NAME,
+        _ => {
+            if ov_is_indexed(k, "fill") || ov_is_indexed(k, "fills") { OV_FILLS }
+            else if ov_is_indexed(k, "stroke") || ov_is_indexed(k, "strokes") { OV_STROKES }
+            else if ov_is_indexed(k, "effect") || ov_is_indexed(k, "effects") { OV_EFFECTS }
+            else { 0u32 }
+        }
+    }
+}
+
+priv fn ov_prefix_bits(k: str, target: str) -> u32 {
+    if target.is_empty() { return 0u32 }
+    let tl = target.len()
+    if k.len() > tl + 1u64 && k.starts_with(target) && ov_is_sep(k.byte(tl)) {
+        let rest = k[(tl + 1u64)..k.len()].clone()
+        return ov_prop_bits(rest)
+    }
+    0u32
+}
+
+priv fn ov_target_bits(k: str, target: str) -> u32 {
+    if target.is_empty() { return 0u32 }
+    if k == target { return OV_ALL }
+    let bits = ov_prefix_bits(k, target)
+    let tl = target.len()
+    if k.len() > tl + 1u64 && k.ends_with(target) {
+        let sep_pos = k.len() - tl - 1u64
+        if ov_is_sep(k.byte(sep_pos)) {
+            let head = k[0u64..sep_pos].clone()
+            bits = bits | ov_prop_bits(head)
+        }
+    }
+    bits
+}
+
+priv fn ov_in_list(list: [PropOverride], ov: PropOverride) -> bool {
+    for i in 0u64..list.len() {
+        if list[i].key == ov.key && list[i].val == ov.val { return true }
+    }
+    false
+}
+
+priv fn ov_compute_mask(
+    local_ovs: [PropOverride],
+    src_ovs: [PropOverride],
+    anc_ovs: [PropOverride],
+    dst_id: geom.NodeId,
+    src_id: geom.NodeId,
+    orig_sid: geom.NodeId,
+    dst_name: str,
+    is_root: bool,
+    is_text: bool,
+) -> u32 {
+    if local_ovs.is_empty() && anc_ovs.is_empty() { return 0u32 }
+    let dst_key = std.text.ascii_lower_str(dst_id.to_key())
+    let src_key = std.text.ascii_lower_str(src_id.to_key())
+    let orig_src_key = if orig_sid.is_some() && orig_sid != src_id {
+        std.text.ascii_lower_str(orig_sid.to_key())
+    } else {
+        ""
+    }
+    let dst_name_lo = std.text.ascii_lower_str(dst_name.trim())
+    let mask: u32 = 0u32
+    for i in 0u64..local_ovs.len() {
+        let ov = local_ovs[i]
+        if !is_root && ov_in_list(src_ovs, ov) { continue }
+        let k = std.text.ascii_lower_str(ov.key.trim())
+        mask = mask | ov_prop_bits(k)
+            | ov_target_bits(k, dst_key)
+            | ov_target_bits(k, src_key)
+            | ov_target_bits(k, orig_src_key)
+    }
+    if is_root { return mask }
+    for i in 0u64..anc_ovs.len() {
+        let ov = anc_ovs[i]
+        let k = std.text.ascii_lower_str(ov.key.trim())
+        if k == "*" || k == "all" { return OV_ALL }
+        mask = mask | ov_target_bits(k, dst_key)
+            | ov_target_bits(k, src_key)
+            | ov_target_bits(k, orig_src_key)
+            | ov_prefix_bits(k, dst_name_lo)
+        let pb = ov_prop_bits(k)
+        if pb != 0u32 {
+            let v = std.text.ascii_lower_str(ov.val.trim())
+            if v == dst_key || v == src_key || (!orig_src_key.is_empty() && v == orig_src_key) {
+                mask = mask | pb
+            }
+            // An Instance root is never a Text node, so bare text overrides target its text children.
+            if is_text {
+                mask = mask | (pb & (OV_TEXT | OV_TSTYLE))
+            }
+        }
+    }
+    mask
+}
+
+priv fn text_style_eq(a: TextData, b: TextData) -> bool {
+    a.style == b.style
+        && a.align_h == b.align_h
+        && a.align_v == b.align_v
+        && a.auto_resize == b.auto_resize
+        && a.max_lines == b.max_lines
+        && a.trim_cap == b.trim_cap
+}
+
+priv fn Doc.has_live_instance_ancestor(d: Doc, id: geom.NodeId) -> bool {
+    let .Some(i0) = d.idx_of(id) else { return false }
+    let cur = d.nodes[i0].parent
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 512u32 {
+        let .Some(i) = d.idx_of(cur) else { return false }
+        if d.nodes[i].deleted { return false }
+        if d.nodes[i].kind is .Instance && d.nodes[i].component_id.is_some() {
+            let cid = d.nodes[i].component_id
+            if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].kind is .Component {
+                return true
+            }
+        }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    false
+}
+
+priv fn Doc.source_chain_hits(d: Doc, start: geom.NodeId, target: geom.NodeId) -> bool {
+    let cur = start
+    let hops: u32 = 0u32
+    while cur.is_some() && hops < 16u32 {
+        if cur == target { return true }
+        let .Some(i) = d.idx_of(cur) else { return false }
+        let nxt = d.nodes[i].source_node_id
+        if nxt == cur { return false }
+        cur = nxt
+        hops += 1u32
+    }
+    false
+}
+
+priv fn Doc.comp_dep_depth(
+    d: Doc,
+    comp_id: geom.NodeId,
+    mut memo: Map<geom.NodeId, u32>,
+    mut visiting: Map<geom.NodeId, bool>,
+    guard: u32,
+) -> u32 {
+    if memo.lookup(comp_id) is .Some(v) { return v }
+    if guard >= 32u32 || visiting.contains(comp_id) { return 0u32 }
+    visiting.insert(comp_id, true)
+    let best: u32 = 0u32
+    let queue: Vec<geom.NodeId> = [comp_id]
+    let seen: Map<geom.NodeId, bool> = Map.new()
+    seen.insert(comp_id, true)
+    let head: u64 = 0u64
+    while head < queue.len() && seen.len() < 65536u64 {
+        let nid = queue[head]
+        head += 1u64
+        let .Some(ni) = d.idx_of(nid) else { continue }
+        if d.nodes[ni].deleted { continue }
+        if nid != comp_id && d.nodes[ni].kind is .Instance && d.nodes[ni].component_id.is_some() {
+            let sub = d.nodes[ni].component_id
+            if sub != comp_id && !visiting.contains(sub) {
+                let sd = d.comp_dep_depth(sub, mut memo, mut visiting, guard + 1u32) + 1u32
+                if sd > best { best = sd }
+            }
+        }
+        for k in 0u64..d.nodes[ni].children.len() {
+            let ch = d.nodes[ni].children[k]
+            if ch.is_some() && !seen.contains(ch) {
+                seen.insert(ch, true)
+                queue.push(ch)
+            }
+        }
+    }
+    let _ = visiting.remove(comp_id)
+    memo.insert(comp_id, best)
+    best
+}
+
+priv fn ov_strip_bool_prefix(s: str) -> str {
+    for pfx in ["show ", "show_", "show-", "has ", "has_", "has-"] {
+        if s.len() > pfx.len() && s.starts_with(pfx) {
+            return s[pfx.len()..s.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+priv fn ov_parse_bool(s: str) -> Option<bool> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "true" | "1" | "yes" => .Some(true),
+        "false" | "0" | "no" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn Doc.collect_inst_descendants(d: Doc, root: geom.NodeId, depth: u32, mut out: Vec<geom.NodeId>) {
+    if depth > 64u32 || out.len() >= 4096u64 { return }
+    let .Some(ri) = d.idx_of(root) else { return }
+    let kids = d.nodes[ri].children.view_of()
+    for k in 0u64..kids.len() {
+        let kid = kids[k]
+        let .Some(ki) = d.idx_of(kid) else { continue }
+        if d.nodes[ki].deleted { continue }
+        out.push(kid)
+        if !(d.nodes[ki].kind is .Instance) {
+            d.collect_inst_descendants(kid, depth + 1u32, mut out)
+        }
+    }
+}
+
+/// Resolves an instance's `PropOverride`s matching declared `.Text` / `.Bool` `ComponentProp`s
+/// into `(target_child_id, is_bool, value)` entries so `sync_all_instances` applies them idempotently.
+priv fn Doc.resolve_comp_prop_targets(
+    d: Doc,
+    inst_id: geom.NodeId,
+    comp_id: geom.NodeId,
+    ovs: [PropOverride],
+) -> Vec<(geom.NodeId, bool, str)> {
+    let out: Vec<(geom.NodeId, bool, str)> = []
+    if ovs.is_empty() { return out }
+    let props: Vec<ComponentProp> = []
+    if d.idx_of(comp_id) is .Some(ci) && !d.nodes[ci].deleted {
+        for i in 0u64..d.nodes[ci].component_props.len() {
+            props.push(d.nodes[ci].component_props[i].clone())
+        }
+        let par = d.nodes[ci].parent
+        if d.idx_of(par) is .Some(pi) && !d.nodes[pi].deleted && d.nodes[pi].kind is .ComponentSet {
+            for i in 0u64..d.nodes[pi].component_props.len() {
+                let cp = d.nodes[pi].component_props[i]
+                let dup = false
+                for j in 0u64..props.len() {
+                    if (!cp.id.is_empty() && props[j].id == cp.id) || (!cp.name.is_empty() && props[j].name == cp.name) {
+                        dup = true
+                        break
+                    }
+                }
+                if !dup { props.push(cp.clone()) }
+            }
+        }
+    }
+    if props.is_empty() {
+        if d.idx_of(inst_id) is .Some(ii) {
+            for i in 0u64..d.nodes[ii].component_props.len() {
+                props.push(d.nodes[ii].component_props[i].clone())
+            }
+        }
+    }
+    if props.is_empty() { return out }
+
+    let text_prop_count: u64 = 0u64
+    for i in 0u64..props.len() {
+        if props[i].kind is .Text { text_prop_count += 1u64 }
+    }
+
+    let descs: Vec<geom.NodeId> = []
+    let descs_loaded = false
+    for pi in 0u64..props.len() {
+        let cp = props[pi]
+        if !(cp.kind is .Text || cp.kind is .Bool) { continue }
+        let id_lo = std.text.ascii_lower_str(cp.id.trim())
+        let nm_lo = std.text.ascii_lower_str(cp.name.trim())
+        let found_val: Option<str> = .None
+        for oi in 0u64..ovs.len() {
+            let ok = std.text.ascii_lower_str(ovs[oi].key.trim())
+            if (!id_lo.is_empty() && ok == id_lo) || (!nm_lo.is_empty() && ok == nm_lo) {
+                found_val = .Some(ovs[oi].val.clone())
+            }
+        }
+        let .Some(val) = found_val else { continue }
+        if !descs_loaded {
+            d.collect_inst_descendants(inst_id, 0u32, mut descs)
+            descs_loaded = true
+        }
+        if cp.kind is .Text {
+            let matched_any = false
+            let text_nodes: Vec<geom.NodeId> = []
+            for di in 0u64..descs.len() {
+                let nid = descs[di]
+                let .Some(ni) = d.idx_of(nid) else { continue }
+                if !(d.nodes[ni].kind is .Text) { continue }
+                text_nodes.push(nid)
+                let kn = std.text.ascii_lower_str(d.nodes[ni].name.trim())
+                let nk = std.text.ascii_lower_str(nid.to_key())
+                let sk = if d.nodes[ni].source_node_id.is_some() {
+                    std.text.ascii_lower_str(d.nodes[ni].source_node_id.to_key())
+                } else { "" }
+                if (!nm_lo.is_empty() && kn == nm_lo)
+                    || (!id_lo.is_empty() && (kn == id_lo || nk == id_lo || (!sk.is_empty() && sk == id_lo))) {
+                    out.push((nid, false, val.clone()))
+                    matched_any = true
+                }
+            }
+            if !matched_any && !cp.default_val.is_empty() {
+                for ti in 0u64..text_nodes.len() {
+                    let nid = text_nodes[ti]
+                    let .Some(ni) = d.idx_of(nid) else { continue }
+                    let sid = d.nodes[ni].source_node_id
+                    if sid.is_some() && d.idx_of(sid) is .Some(si) && d.nodes[si].text is .Some(st) {
+                        if st.content == cp.default_val {
+                            out.push((nid, false, val.clone()))
+                            matched_any = true
+                        }
+                    }
+                }
+            }
+            if !matched_any && text_prop_count == 1u64 && text_nodes.len() == 1u64 {
+                out.push((text_nodes[0u64], false, val.clone()))
+            }
+        } else {
+            if ov_parse_bool(val).is_none() { continue }
+            let id_bare = ov_strip_bool_prefix(id_lo)
+            let nm_bare = ov_strip_bool_prefix(nm_lo)
+            for di in 0u64..descs.len() {
+                let nid = descs[di]
+                let .Some(ni) = d.idx_of(nid) else { continue }
+                let kn = std.text.ascii_lower_str(d.nodes[ni].name.trim())
+                let nk = std.text.ascii_lower_str(nid.to_key())
+                let sk = if d.nodes[ni].source_node_id.is_some() {
+                    std.text.ascii_lower_str(d.nodes[ni].source_node_id.to_key())
+                } else { "" }
+                if (!nm_lo.is_empty() && kn == nm_lo)
+                    || (!id_lo.is_empty() && (kn == id_lo || nk == id_lo || (!sk.is_empty() && sk == id_lo)))
+                    || (!nm_bare.is_empty() && kn == nm_bare)
+                    || (!id_bare.is_empty() && kn == id_bare) {
+                    out.push((nid, true, val.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn Doc.sync_node_rec(
+    mut d: Doc,
+    src_id: geom.NodeId,
+    dst_id: geom.NodeId,
+    anc_ovs: [PropOverride],
+    is_root: bool,
+    depth: u32,
+) -> (bool, bool) {
+    if depth > 64u32 || src_id == dst_id { return (false, false) }
+    let .Some(src) = d.get_cloned(src_id) else { return (false, false) }
+    let .Some(di) = d.idx_of(dst_id) else { return (false, false) }
+    if d.nodes[di].deleted { return (false, false) }
+
+    let local_ovs = d.nodes[di].overrides.clone()
+    let ovm = ov_compute_mask(
+        local_ovs.view_of(), src.overrides.view_of(), anc_ovs,
+        dst_id, src_id, d.nodes[di].source_node_id, d.nodes[di].name,
+        is_root, d.nodes[di].kind is .Text,
+    )
+
+    let node_changed = false
+    let geom_changed = false
+
+    if (ovm & OV_FILLS) == 0u32 {
+        if d.nodes[di].fills != src.fills {
+            d.nodes[di].fills = src.fills.clone()
+            node_changed = true
+        }
+        if d.nodes[di].fill_style_id != src.fill_style_id {
+            d.nodes[di].fill_style_id = src.fill_style_id
+            node_changed = true
+        }
+    }
+    if (ovm & OV_STROKES) == 0u32 {
+        if d.nodes[di].strokes != src.strokes {
+            d.nodes[di].strokes = src.strokes.clone()
+            node_changed = true
+            geom_changed = true
+        }
+        if d.nodes[di].stroke_style_id != src.stroke_style_id {
+            d.nodes[di].stroke_style_id = src.stroke_style_id
+            node_changed = true
+        }
+    }
+    if (ovm & OV_EFFECTS) == 0u32 {
+        if d.nodes[di].effects != src.effects {
+            d.nodes[di].effects = src.effects.clone()
+            node_changed = true
+        }
+        if d.nodes[di].effect_style_id != src.effect_style_id {
+            d.nodes[di].effect_style_id = src.effect_style_id
+            node_changed = true
+        }
+    }
+    if (ovm & OV_ADJUST) == 0u32 && d.nodes[di].adjustments != src.adjustments {
+        d.nodes[di].adjustments = src.adjustments.clone()
+        node_changed = true
+    }
+    if (ovm & OV_RADII) == 0u32 && d.nodes[di].radii != src.radii {
+        d.nodes[di].radii = src.radii
+        node_changed = true
+    }
+    if (ovm & OV_OPACITY) == 0u32 && d.nodes[di].opacity != src.opacity {
+        d.nodes[di].opacity = src.opacity
+        node_changed = true
+    }
+    if (ovm & OV_FILL_OP) == 0u32 && d.nodes[di].fill_opacity != src.fill_opacity {
+        d.nodes[di].fill_opacity = src.fill_opacity
+        node_changed = true
+    }
+    if (ovm & OV_BLEND) == 0u32 && d.nodes[di].blend != src.blend {
+        d.nodes[di].blend = src.blend
+        node_changed = true
+    }
+    if (ovm & OV_CLIP) == 0u32 && d.nodes[di].clip_content != src.clip_content {
+        d.nodes[di].clip_content = src.clip_content
+        node_changed = true
+    }
+    if (ovm & OV_MASK) == 0u32 && d.nodes[di].mask != src.mask {
+        d.nodes[di].mask = src.mask
+        node_changed = true
+    }
+    if (ovm & OV_VISIBLE) == 0u32 && d.nodes[di].visible != src.visible {
+        d.nodes[di].visible = src.visible
+        node_changed = true
+        geom_changed = true
+    }
+    if (ovm & OV_SHAPE) == 0u32 && d.nodes[di].shape != src.shape {
+        d.nodes[di].shape = src.shape
+        node_changed = true
+    }
+    if (ovm & OV_VECTOR) == 0u32 && d.nodes[di].vector != src.vector {
+        d.nodes[di].vector = src.vector.clone()
+        node_changed = true
+        geom_changed = true
+    }
+    if (ovm & OV_BINDINGS) == 0u32 && d.nodes[di].bindings != src.bindings {
+        d.nodes[di].bindings = src.bindings.clone()
+        node_changed = true
+    }
+
+    if (ovm & OV_LAYOUT) == 0u32 {
+        let nl = src.layout.clone()
+        if is_root {
+            nl.constraint_h = d.nodes[di].layout.constraint_h
+            nl.constraint_v = d.nodes[di].layout.constraint_v
+            nl.abs_in_flow = d.nodes[di].layout.abs_in_flow
+            nl.grid_col_start = d.nodes[di].layout.grid_col_start
+            nl.grid_col_span = d.nodes[di].layout.grid_col_span
+            nl.grid_row_start = d.nodes[di].layout.grid_row_start
+            nl.grid_row_span = d.nodes[di].layout.grid_row_span
+            if d.nodes[di].layout.sizing_w is .Fill { nl.sizing_w = .Fill }
+            if d.nodes[di].layout.sizing_h is .Fill { nl.sizing_h = .Fill }
+        }
+        if d.nodes[di].layout != nl {
+            d.nodes[di].layout = move nl
+            node_changed = true
+            geom_changed = true
+        }
+    }
+
+    let ov_text = (ovm & OV_TEXT) != 0u32
+    let ov_tstyle = (ovm & OV_TSTYLE) != 0u32
+    if !ov_tstyle && d.nodes[di].text_style_id != src.text_style_id {
+        d.nodes[di].text_style_id = src.text_style_id
+        node_changed = true
+    }
+    if src.text is .Some(st) && d.nodes[di].text is .Some(dt) {
+        if !ov_text && !ov_tstyle {
+            if dt.content != st.content || dt.spans != st.spans || !text_style_eq(dt, st) {
+                let nt = st.clone()
+                if !geom.approx_eq(d.nodes[di].w, src.w, 0.01) {
+                    nt.measured_w = 0.0
+                    nt.measured_h = 0.0
+                }
+                d.nodes[di].text = .Some(move nt)
+                node_changed = true
+                geom_changed = true
+            }
+        } else if ov_text && !ov_tstyle {
+            if !text_style_eq(dt, st) {
+                let nt = dt.clone()
+                nt.style = st.style.clone()
+                nt.align_h = st.align_h
+                nt.align_v = st.align_v
+                nt.auto_resize = st.auto_resize
+                nt.max_lines = st.max_lines
+                nt.trim_cap = st.trim_cap
+                nt.measured_w = 0.0
+                nt.measured_h = 0.0
+                d.nodes[di].text = .Some(move nt)
+                node_changed = true
+                geom_changed = true
+            }
+        } else if !ov_text && ov_tstyle {
+            if dt.content != st.content {
+                let nt = dt.clone()
+                nt.content = st.content.clone()
+                nt.measured_w = 0.0
+                nt.measured_h = 0.0
+                d.nodes[di].text = .Some(move nt)
+                node_changed = true
+                geom_changed = true
+            }
+        }
+    } else if !ov_text && !ov_tstyle && d.nodes[di].text != src.text {
+        d.nodes[di].text = src.text.clone()
+        node_changed = true
+        geom_changed = true
+    }
+
+    let auto_wh_text = if d.nodes[di].text is .Some(dt) { dt.auto_resize is .WidthAndHeight } else { false }
+    let auto_h_text = if d.nodes[di].text is .Some(dt) {
+        dt.auto_resize is .WidthAndHeight || dt.auto_resize is .Height
+    } else { false }
+    let keep_w = (ovm & OV_W) != 0u32 || (is_root && d.nodes[di].layout.sizing_w is .Fill) || (ov_text && auto_wh_text)
+    if !keep_w && !geom.approx_eq(d.nodes[di].w, src.w, 1.0e-6) {
+        d.nodes[di].w = src.w
+        node_changed = true
+        geom_changed = true
+    }
+    let diff_w_wrap = auto_h_text && !auto_wh_text && !geom.approx_eq(d.nodes[di].w, src.w, 0.01)
+    let keep_h = (ovm & OV_H) != 0u32 || (is_root && d.nodes[di].layout.sizing_h is .Fill) || (ov_text && auto_h_text) || diff_w_wrap
+    if !keep_h && !geom.approx_eq(d.nodes[di].h, src.h, 1.0e-6) {
+        d.nodes[di].h = src.h
+        node_changed = true
+        geom_changed = true
+    }
+
+    if !is_root {
+        if (ovm & OV_X) == 0u32 && !geom.approx_eq(d.nodes[di].x, src.x, 1.0e-6) {
+            d.nodes[di].x = src.x
+            node_changed = true
+            geom_changed = true
+        }
+        if (ovm & OV_Y) == 0u32 && !geom.approx_eq(d.nodes[di].y, src.y, 1.0e-6) {
+            d.nodes[di].y = src.y
+            node_changed = true
+            geom_changed = true
+        }
+        if (ovm & OV_ROT) == 0u32 && !geom.approx_eq(d.nodes[di].rotation, src.rotation, 1.0e-6) {
+            d.nodes[di].rotation = src.rotation
+            node_changed = true
+            geom_changed = true
+        }
+        if d.nodes[di].flip_x != src.flip_x {
+            d.nodes[di].flip_x = src.flip_x
+            node_changed = true
+            geom_changed = true
+        }
+        if d.nodes[di].flip_y != src.flip_y {
+            d.nodes[di].flip_y = src.flip_y
+            node_changed = true
+            geom_changed = true
+        }
+        if (ovm & OV_NAME) == 0u32 && d.nodes[di].name != src.name {
+            d.nodes[di].name = src.name.clone()
+            node_changed = true
+        }
+    }
+
+    if node_changed {
+        d.nodes[di].rev += 1u64
+    }
+
+    let src_kids = src.children
+    let dst_kids = d.nodes[di].children.clone()
+    if src_kids.is_empty() || dst_kids.is_empty() {
+        return (node_changed, geom_changed)
+    }
+
+    let prop_targets: Vec<(geom.NodeId, bool, str)> = if (is_root || d.nodes[di].kind is .Instance) && !local_ovs.is_empty() {
+        let pcomp = if d.nodes[di].component_id.is_some() { d.nodes[di].component_id } else { src_id }
+        d.resolve_comp_prop_targets(dst_id, pcomp, local_ovs.view_of())
+    } else {
+        []
+    }
+    let child_anc_ovs: Vec<PropOverride> = Vec.with_capacity(anc_ovs.len() + local_ovs.len() + prop_targets.len())
+    for i in 0u64..anc_ovs.len() { child_anc_ovs.push(anc_ovs[i].clone()) }
+    if is_root || d.nodes[di].kind is .Instance {
+        for i in 0u64..local_ovs.len() {
+            if is_root || !ov_in_list(src.overrides.view_of(), local_ovs[i]) {
+                child_anc_ovs.push(local_ovs[i].clone())
+            }
+        }
+        for i in 0u64..prop_targets.len() {
+            let (tid, is_bool, pval) = prop_targets[i].clone()
+            let pkey = if is_bool { "${tid.to_key()}:visible" } else { "${tid.to_key()}:text" }
+            child_anc_ovs.push(PropOverride { key: pkey, val: pval })
+        }
+    }
+
+    let used_dst: Vec<bool> = Vec.filled(dst_kids.len(), false)
+    let any_c = node_changed
+    let any_g = geom_changed
+    for si in 0u64..src_kids.len() {
+        let sc = src_kids[si]
+        let .Some(sci) = d.idx_of(sc) else { continue }
+        if d.nodes[sci].deleted { continue }
+        let matched: Option<u64> = .None
+        for dj in 0u64..dst_kids.len() {
+            if used_dst[dj] { continue }
+            let .Some(dci) = d.idx_of(dst_kids[dj]) else { continue }
+            if d.nodes[dci].deleted { continue }
+            if d.nodes[dci].source_node_id == sc {
+                matched = .Some(dj)
+                break
+            }
+        }
+        if matched.is_none() {
+            for dj in 0u64..dst_kids.len() {
+                if used_dst[dj] { continue }
+                let .Some(dci) = d.idx_of(dst_kids[dj]) else { continue }
+                if d.nodes[dci].deleted { continue }
+                let sid = d.nodes[dci].source_node_id
+                if sid.is_some() && d.source_chain_hits(sid, sc) {
+                    matched = .Some(dj)
+                    break
+                }
+            }
+        }
+        if matched.is_none() && si < dst_kids.len() && !used_dst[si] {
+            if d.idx_of(dst_kids[si]) is .Some(dci)
+                && !d.nodes[dci].deleted
+                && d.nodes[dci].source_node_id.is_none()
+                && d.nodes[dci].kind == d.nodes[sci].kind {
+                matched = .Some(si)
+            }
+        }
+        if matched is .Some(dj) {
+            used_dst[dj] = true
+            let (cc, cg) = d.sync_node_rec(sc, dst_kids[dj], child_anc_ovs.view_of(), false, depth + 1u32)
+            if cc { any_c = true }
+            if cg { any_g = true }
+        }
+    }
+    for i in 0u64..prop_targets.len() {
+        let (tid, is_bool, pval) = prop_targets[i].clone()
+        let .Some(ti) = d.idx_of(tid) else { continue }
+        if d.nodes[ti].deleted { continue }
+        if is_bool {
+            if ov_parse_bool(pval) is .Some(vis) && d.nodes[ti].visible != vis {
+                d.nodes[ti].visible = vis
+                d.nodes[ti].rev += 1u64
+                any_c = true
+                any_g = true
+            }
+        } else if d.nodes[ti].text is .Some(td) && td.content != pval {
+            let nt = td.clone()
+            nt.content = pval
+            nt.spans.clear()
+            nt.measured_w = 0.0
+            nt.measured_h = 0.0
+            d.nodes[ti].text = .Some(move nt)
+            d.nodes[ti].rev += 1u64
+            any_c = true
+            any_g = true
+        }
+    }
+    (any_c, any_g)
+}
+
+/// Propagates non-overridden main-component and descendant edits to all direct and nested
+/// `.Instance` nodes in topological dependency order (cycle-safe, zero-alloc when no instances exist).
+/// Returns `true` if any instance node changed.
+pub fn Doc.sync_all_instances(mut d: Doc) -> bool {
+    let has_inst = false
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && d.nodes[i].kind is .Instance && d.nodes[i].component_id.is_some() {
+            has_inst = true
+            break
+        }
+    }
+    if !has_inst { return false }
+
+    let roots: Vec<(u32, geom.NodeId)> = []
+    let memo: Map<geom.NodeId, u32> = Map.new()
+    let visiting: Map<geom.NodeId, bool> = Map.new()
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !(d.nodes[i].kind is .Instance) { continue }
+        let cid = d.nodes[i].component_id
+        if cid.is_none() { continue }
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) { continue }
+        let iid = d.nodes[i].id
+        if d.is_ancestor(cid, iid) { continue }
+        let sid = d.nodes[i].source_node_id
+        if sid.is_some() && sid != cid && d.has_live_instance_ancestor(iid) { continue }
+        let dep = d.comp_dep_depth(cid, mut memo, mut visiting, 0u32)
+        roots.push((dep, iid))
+    }
+    if roots.is_empty() { return false }
+    if roots.len() > 1u64 {
+        roots.sort_unstable_by { a, b =>
+            if a.0 < b.0 { .Less }
+            else if a.0 > b.0 { .Greater }
+            else { .Equal }
+        }
+    }
+
+    let any_changed = false
+    let any_geom = false
+    let empty_ovs: Vec<PropOverride> = []
+    for r in 0u64..roots.len() {
+        let iid = roots[r].1
+        let .Some(ii) = d.idx_of(iid) else { continue }
+        if d.nodes[ii].deleted || !(d.nodes[ii].kind is .Instance) { continue }
+        let cid = d.nodes[ii].component_id
+        let (c, g) = d.sync_node_rec(cid, iid, empty_ovs.view_of(), true, 0u32)
+        if c { any_changed = true }
+        if g {
+            any_geom = true
+            d.recompute_subtree_transforms(iid)
+        }
+    }
+    if any_geom {
+        d.bump_layout()
+    } else if any_changed {
+        d.bump()
+    }
+    any_changed
+}
+
+/// Detaches an `Instance` back into an ordinary `Frame`.
+pub fn Doc.detach_instance(mut d: Doc, id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    if !(d.nodes[i].kind is .Instance) { return false }
+    d.nodes[i].kind = .Frame
+    d.nodes[i].component_id = geom.NodeId.none()
+    d.nodes[i].source_node_id = geom.NodeId.none()
+    d.nodes[i].overrides.clear()
+    d.nodes[i].rev += 1u64
+    d.bump()
+    true
+}
+
+/// Proportionally scales a node and its subtree (`K` Scale tool):
+/// scales geometry, corner radii, stroke weights, effects, auto-layout gap/padding, and font sizes!
+pub fn Doc.scale_proportional(mut d: Doc, id: geom.NodeId, factor: f64) {
+    if !std.f64.is_finite(factor) || factor <= 0.001 || factor > 1000.0 { return }
+    d.scale_rec(id, factor, true, 0u32)
+    d.recompute_subtree_transforms(id)
+    d.bump_layout()
+}
+
+priv fn Doc.scale_rec(mut d: Doc, id: geom.NodeId, f: f64, is_root: bool, depth: u32) {
+    if depth > 128u32 { return }
+    let .Some(i) = d.idx_of(id) else { return }
+    if !is_root {
+        d.nodes[i].x = d.nodes[i].x * f
+        d.nodes[i].y = d.nodes[i].y * f
+    }
+    d.nodes[i].w = d.nodes[i].w * f
+    d.nodes[i].h = d.nodes[i].h * f
+    let r = d.nodes[i].radii
+    d.nodes[i].radii = geom.Radii { tl: r.tl * f, tr: r.tr * f, br: r.br * f, bl: r.bl * f, smoothing: r.smoothing }
+    for s in 0u64..d.nodes[i].strokes.len() {
+        d.nodes[i].strokes[s].weight = d.nodes[i].strokes[s].weight * f
+        let sd = d.nodes[i].strokes[s].sides
+        d.nodes[i].strokes[s].sides = geom.Insets { top: sd.top * f, right: sd.right * f, bottom: sd.bottom * f, left: sd.left * f }
+    }
+    for e in 0u64..d.nodes[i].effects.len() {
+        d.nodes[i].effects[e].x = d.nodes[i].effects[e].x * f
+        d.nodes[i].effects[e].y = d.nodes[i].effects[e].y * f
+        d.nodes[i].effects[e].radius = d.nodes[i].effects[e].radius * f
+        d.nodes[i].effects[e].spread = d.nodes[i].effects[e].spread * f
+    }
+    d.nodes[i].layout.gap = d.nodes[i].layout.gap * f
+    d.nodes[i].layout.cross_gap = d.nodes[i].layout.cross_gap * f
+    let p = d.nodes[i].layout.pad
+    d.nodes[i].layout.pad = geom.Insets { top: p.top * f, right: p.right * f, bottom: p.bottom * f, left: p.left * f }
+    if d.nodes[i].text is .Some(td_orig) {
+        let td = td_orig.clone()
+        td.style.font_size = geom.max_f64(1.0, td.style.font_size * f)
+        if !td.style.line_height_auto && !td.style.line_height_pct {
+            td.style.line_height = td.style.line_height * f
+        }
+        if !td.style.letter_spacing_pct {
+            td.style.letter_spacing = td.style.letter_spacing * f
+        }
+        for sp in 0u64..td.spans.len() {
+            td.spans[sp].style.font_size = geom.max_f64(1.0, td.spans[sp].style.font_size * f)
+        }
+        td.measured_w = 0.0
+        td.measured_h = 0.0
+        d.nodes[i].text = .Some(move td)
+    }
+    if d.nodes[i].vector is .Some(vd_orig) {
+        let vd = vd_orig.clone()
+        for k in 0u64..vd.pts.len() {
+            vd.pts[k] = vd.pts[k].scale(f)
+        }
+        d.nodes[i].vector = .Some(move vd)
+    }
+    d.nodes[i].rev += 1u64
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        d.scale_rec(kids[k], f, false, depth + 1u32)
+    }
+}
+
+/// Resolves the active mode for `collection_id` at `context_node` (walking ancestors -> doc -> collection default).
+pub fn Doc.effective_mode(d: Doc, collection_id: geom.NodeId, context_node: geom.NodeId) -> str {
+    let cur = context_node
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 256u32 {
+        let .Some(i) = d.idx_of(cur) else { break }
+        for m in 0u64..d.nodes[i].mode_overrides.len() {
+            if d.nodes[i].mode_overrides[m].collection_id == collection_id {
+                return d.nodes[i].mode_overrides[m].mode_id.clone()
+            }
+        }
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    for m in 0u64..d.active_modes.len() {
+        if d.active_modes[m].collection_id == collection_id {
+            return d.active_modes[m].mode_id.clone()
+        }
+    }
+    for c in 0u64..d.collections.len() {
+        if d.collections[c].id == collection_id {
+            if !d.collections[c].default_mode.is_empty() {
+                return d.collections[c].default_mode.clone()
+            }
+            if !d.collections[c].modes.is_empty() {
+                return d.collections[c].modes[0u64].id.clone()
+            }
+            return "m1"
+        }
+    }
+    "m1"
+}
+
+/// Resolves a variable's raw string value (following up to 16 alias hops to prevent cycles).
+pub fn Doc.resolve_var_raw(d: Doc, var_id: geom.NodeId, context_node: geom.NodeId) -> Option<str> {
+    let cur = var_id
+    let hops: u32 = 0u32
+    while cur.is_some() && hops < 16u32 {
+        let found = false
+        for i in 0u64..d.variables.len() {
+            if d.variables[i].id == cur && !d.variables[i].deleted {
+                found = true
+                let mode = d.effective_mode(d.variables[i].collection_id, context_node)
+                let chosen: Option<VarValue> = .None
+                for v in 0u64..d.variables[i].values.len() {
+                    if d.variables[i].values[v].mode_id == mode {
+                        chosen = .Some(d.variables[i].values[v].clone())
+                        break
+                    }
+                }
+                if chosen.is_none() && !d.variables[i].values.is_empty() {
+                    chosen = .Some(d.variables[i].values[0u64].clone())
+                }
+                let .Some(val) = chosen else { return .None }
+                if val.alias_of.is_some() {
+                    if val.alias_of == cur { return .None }
+                    cur = val.alias_of
+                    break
+                }
+                return .Some(val.raw.clone())
+            }
+        }
+        if !found { return .None }
+        hops += 1u32
+    }
+    .None
+}
+
+pub fn Doc.resolve_var_color(d: Doc, var_id: geom.NodeId, context_node: geom.NodeId) -> Option<geom.Color> {
+    let .Some(raw) = d.resolve_var_raw(var_id, context_node) else { return .None }
+    geom.Color.parse_hex(raw)
+}
+
+pub fn Doc.resolve_var_num(d: Doc, var_id: geom.NodeId, context_node: geom.NodeId) -> Option<f64> {
+    let .Some(raw) = d.resolve_var_raw(var_id, context_node) else { return .None }
+    let v = std.num.parse_f64(raw.trim()) catch { _ => return .None }
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+/// Re-resolves every live node's bound Number, String, and Boolean variables against its
+/// effective mode (ancestor `mode_overrides` -> `active_modes` -> collection default mode),
+/// following aliases with a cycle guard. Bumps `layout_rev` when layout/size/text/visibility
+/// fields change. Returns `true` if any node changed.
+pub fn Doc.apply_variable_bindings(mut d: Doc) -> bool {
+    if d.variables.is_empty() { return false }
+    let any_changed = false
+    let any_layout = false
+    let xf_dirty: Vec<geom.NodeId> = []
+
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || d.nodes[i].bindings.is_empty() { continue }
+        let nid = d.nodes[i].id
+        let bcount = d.nodes[i].bindings.len()
+        let node_changed = false
+        let node_xf = false
+
+        for bi in 0u64..bcount {
+            let vid = d.nodes[i].bindings[bi].var_id
+            if vid.is_none() { continue }
+            let prop = std.text.ascii_lower_str(d.nodes[i].bindings[bi].prop.trim())
+            if prop == "fill" || prop == "stroke" { continue }
+
+            match prop {
+                "text" | "content" | "characters" => {
+                    if d.resolve_var_raw(vid, nid) is .Some(raw) {
+                        if d.nodes[i].text is .Some(td) && td.content != raw {
+                            let nt = td.clone()
+                            nt.content = raw
+                            nt.measured_w = 0.0
+                            nt.measured_h = 0.0
+                            d.nodes[i].text = .Some(move nt)
+                            node_changed = true
+                            any_layout = true
+                        }
+                    }
+                }
+                "font_family" => {
+                    if d.resolve_var_raw(vid, nid) is .Some(raw) && !raw.trim().is_empty() {
+                        if d.nodes[i].text is .Some(td) && td.style.font_family != raw {
+                            let nt = td.clone()
+                            nt.style.font_family = raw
+                            nt.measured_w = 0.0
+                            nt.measured_h = 0.0
+                            d.nodes[i].text = .Some(move nt)
+                            node_changed = true
+                            any_layout = true
+                        }
+                    }
+                }
+                "visible" | "visibility" => {
+                    if d.resolve_var_raw(vid, nid) is .Some(raw) {
+                        let lo = std.text.ascii_lower_str(raw.trim())
+                        let parsed: Option<bool> = if lo == "true" || lo == "1" || lo == "yes" {
+                            .Some(true)
+                        } else if lo == "false" || lo == "0" || lo == "no" {
+                            .Some(false)
+                        } else {
+                            .None
+                        }
+                        if parsed is .Some(bv) && d.nodes[i].visible != bv {
+                            d.nodes[i].visible = bv
+                            node_changed = true
+                            any_layout = true
+                        }
+                    }
+                }
+                _ => {
+                    let .Some(num) = d.resolve_var_num(vid, nid) else { continue }
+                    match prop {
+                        "gap" | "item_spacing" | "col_gap" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.gap != v {
+                                d.nodes[i].layout.gap = v
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "row_gap" | "cross_gap" | "counter_axis_spacing" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.cross_gap != v {
+                                d.nodes[i].layout.cross_gap = v
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "radius" | "corner_radius" | "radii" => {
+                            let v = geom.max_f64(0.0, num)
+                            let nr = geom.Radii { tl: v, tr: v, br: v, bl: v, smoothing: d.nodes[i].radii.smoothing }
+                            if d.nodes[i].radii != nr {
+                                d.nodes[i].radii = nr
+                                node_changed = true
+                            }
+                        }
+                        "tl" | "radius_tl" | "top_left_radius" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].radii.tl != v { d.nodes[i].radii.tl = v; node_changed = true }
+                        }
+                        "tr" | "radius_tr" | "top_right_radius" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].radii.tr != v { d.nodes[i].radii.tr = v; node_changed = true }
+                        }
+                        "br" | "radius_br" | "bottom_right_radius" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].radii.br != v { d.nodes[i].radii.br = v; node_changed = true }
+                        }
+                        "bl" | "radius_bl" | "bottom_left_radius" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].radii.bl != v { d.nodes[i].radii.bl = v; node_changed = true }
+                        }
+                        "pad" | "padding" => {
+                            let np = geom.Insets.all(geom.max_f64(0.0, num))
+                            if d.nodes[i].layout.pad != np {
+                                d.nodes[i].layout.pad = np
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "pad_x" | "padding_x" | "pad_h" | "padding_horizontal" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.left != v || d.nodes[i].layout.pad.right != v {
+                                d.nodes[i].layout.pad.left = v
+                                d.nodes[i].layout.pad.right = v
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "pad_y" | "padding_y" | "pad_v" | "padding_vertical" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.top != v || d.nodes[i].layout.pad.bottom != v {
+                                d.nodes[i].layout.pad.top = v
+                                d.nodes[i].layout.pad.bottom = v
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "pad_top" | "padding_top" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.top != v { d.nodes[i].layout.pad.top = v; node_changed = true; any_layout = true }
+                        }
+                        "pad_right" | "padding_right" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.right != v { d.nodes[i].layout.pad.right = v; node_changed = true; any_layout = true }
+                        }
+                        "pad_bottom" | "padding_bottom" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.bottom != v { d.nodes[i].layout.pad.bottom = v; node_changed = true; any_layout = true }
+                        }
+                        "pad_left" | "padding_left" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].layout.pad.left != v { d.nodes[i].layout.pad.left = v; node_changed = true; any_layout = true }
+                        }
+                        "w" | "width" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].w != v { d.nodes[i].w = v; node_changed = true; any_layout = true; node_xf = true }
+                        }
+                        "h" | "height" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].h != v { d.nodes[i].h = v; node_changed = true; any_layout = true; node_xf = true }
+                        }
+                        "min_w" | "min_width" => {
+                            let v = geom.max_f64(0.0, num)
+                            if !d.nodes[i].layout.has_min_w || d.nodes[i].layout.min_w != v {
+                                d.nodes[i].layout.min_w = v; d.nodes[i].layout.has_min_w = true
+                                node_changed = true; any_layout = true
+                            }
+                        }
+                        "max_w" | "max_width" => {
+                            let v = geom.max_f64(0.0, num)
+                            if !d.nodes[i].layout.has_max_w || d.nodes[i].layout.max_w != v {
+                                d.nodes[i].layout.max_w = v; d.nodes[i].layout.has_max_w = true
+                                node_changed = true; any_layout = true
+                            }
+                        }
+                        "min_h" | "min_height" => {
+                            let v = geom.max_f64(0.0, num)
+                            if !d.nodes[i].layout.has_min_h || d.nodes[i].layout.min_h != v {
+                                d.nodes[i].layout.min_h = v; d.nodes[i].layout.has_min_h = true
+                                node_changed = true; any_layout = true
+                            }
+                        }
+                        "max_h" | "max_height" => {
+                            let v = geom.max_f64(0.0, num)
+                            if !d.nodes[i].layout.has_max_h || d.nodes[i].layout.max_h != v {
+                                d.nodes[i].layout.max_h = v; d.nodes[i].layout.has_max_h = true
+                                node_changed = true; any_layout = true
+                            }
+                        }
+                        "x" => {
+                            if d.nodes[i].x != num { d.nodes[i].x = num; node_changed = true; any_layout = true; node_xf = true }
+                        }
+                        "y" => {
+                            if d.nodes[i].y != num { d.nodes[i].y = num; node_changed = true; any_layout = true; node_xf = true }
+                        }
+                        "rotation" => {
+                            if d.nodes[i].rotation != num { d.nodes[i].rotation = num; node_changed = true; any_layout = true; node_xf = true }
+                        }
+                        "opacity" => {
+                            let v = geom.clamp_f32(num.to_f32(), 0.0f32, 1.0f32)
+                            if d.nodes[i].opacity != v { d.nodes[i].opacity = v; node_changed = true }
+                        }
+                        "stroke_weight" | "stroke_width" => {
+                            let v = geom.max_f64(0.0, num)
+                            for s in 0u64..d.nodes[i].strokes.len() {
+                                let sc = d.nodes[i].strokes[s].weight != v
+                                    || (!d.nodes[i].strokes[s].per_side && d.nodes[i].strokes[s].sides != geom.Insets.all(v))
+                                if sc {
+                                    d.nodes[i].strokes[s].weight = v
+                                    if !d.nodes[i].strokes[s].per_side {
+                                        d.nodes[i].strokes[s].sides = geom.Insets.all(v)
+                                    }
+                                    node_changed = true
+                                    any_layout = true
+                                }
+                            }
+                        }
+                        "font_size" => {
+                            let v = geom.clamp_f64(num, 1.0, 2000.0)
+                            if d.nodes[i].text is .Some(td) && td.style.font_size != v {
+                                let nt = td.clone()
+                                nt.style.font_size = v
+                                nt.measured_w = 0.0
+                                nt.measured_h = 0.0
+                                d.nodes[i].text = .Some(move nt)
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "font_weight" => {
+                            let v = geom.clamp_f64(std.f64.round(num), 100.0, 900.0).to_u64().to_u16()
+                            if d.nodes[i].text is .Some(td) && td.style.font_weight != v {
+                                let nt = td.clone()
+                                nt.style.font_weight = v
+                                nt.measured_w = 0.0
+                                nt.measured_h = 0.0
+                                d.nodes[i].text = .Some(move nt)
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "line_height" => {
+                            let v = geom.max_f64(0.0, num)
+                            let is_auto = v <= 0.0
+                            if d.nodes[i].text is .Some(td)
+                                && (td.style.line_height != v || td.style.line_height_auto != is_auto) {
+                                let nt = td.clone()
+                                nt.style.line_height = v
+                                nt.style.line_height_auto = is_auto
+                                nt.measured_w = 0.0
+                                nt.measured_h = 0.0
+                                d.nodes[i].text = .Some(move nt)
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "letter_spacing" => {
+                            if d.nodes[i].text is .Some(td) && td.style.letter_spacing != num {
+                                let nt = td.clone()
+                                nt.style.letter_spacing = num
+                                nt.measured_w = 0.0
+                                nt.measured_h = 0.0
+                                d.nodes[i].text = .Some(move nt)
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        "para_spacing" | "paragraph_spacing" => {
+                            let v = geom.max_f64(0.0, num)
+                            if d.nodes[i].text is .Some(td) && td.style.para_spacing != v {
+                                let nt = td.clone()
+                                nt.style.para_spacing = v
+                                nt.measured_w = 0.0
+                                nt.measured_h = 0.0
+                                d.nodes[i].text = .Some(move nt)
+                                node_changed = true
+                                any_layout = true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if node_changed {
+            d.nodes[i].rev += 1u64
+            any_changed = true
+            if node_xf { xf_dirty.push(nid) }
+        }
+    }
+
+    for k in 0u64..xf_dirty.len() {
+        d.recompute_subtree_transforms(xf_dirty[k])
+    }
+    if any_layout {
+        d.bump_layout()
+    } else if any_changed {
+        d.bump()
+    }
+    any_changed
+}
+
+pub fn Doc.resolve_paint_color(d: Doc, p: Paint, context_node: geom.NodeId) -> geom.Color {
+    if p.var_id.is_some() {
+        if d.resolve_var_color(p.var_id, context_node) is .Some(c) { return c }
+    }
+    p.color
+}
+
+/// Collects unique solid colors across `ids` and their descendants (for "Selection colors").
+pub fn Doc.collect_selection_colors(d: Doc, ids: [geom.NodeId], limit: u64) -> Vec<SelectionColor> {
+    let out: Vec<SelectionColor> = []
+    for i in 0u64..ids.len() {
+        d.collect_colors_rec(ids[i], mut out, limit, 0u32)
+    }
+    out
+}
+
+priv fn push_sel_color(mut out: Vec<SelectionColor>, c: geom.Color, op: f32, var_id: geom.NodeId, limit: u64) {
+    let key = c.to_rgba_u32()
+    let op_i = geom.ch_to_u8(op)
+    for i in 0u64..out.len() {
+        if out[i].color.to_rgba_u32() == key && geom.ch_to_u8(out[i].opacity) == op_i && out[i].var_id == var_id {
+            out[i].count = out[i].count + 1u32
+            return
+        }
+    }
+    if out.len() < limit {
+        out.push(SelectionColor { color: c, opacity: op, count: 1u32, var_id })
+    }
+}
+
+priv fn Doc.collect_colors_rec(d: Doc, id: geom.NodeId, mut out: Vec<SelectionColor>, limit: u64, depth: u32) {
+    if depth > 64u32 { return }
+    let .Some(i) = d.idx_of(id) else { return }
+    if d.nodes[i].deleted { return }
+    for f in 0u64..d.nodes[i].fills.len() {
+        if d.nodes[i].fills[f].kind is .Solid && d.nodes[i].fills[f].visible {
+            let c = d.resolve_paint_color(d.nodes[i].fills[f], id)
+            push_sel_color(mut out, c, d.nodes[i].fills[f].opacity, d.nodes[i].fills[f].var_id, limit)
+        }
+    }
+    for s in 0u64..d.nodes[i].strokes.len() {
+        if d.nodes[i].strokes[s].paint.kind is .Solid && d.nodes[i].strokes[s].paint.visible {
+            let c = d.resolve_paint_color(d.nodes[i].strokes[s].paint, id)
+            push_sel_color(mut out, c, d.nodes[i].strokes[s].paint.opacity, d.nodes[i].strokes[s].paint.var_id, limit)
+        }
+    }
+    for k in 0u64..d.nodes[i].children.len() {
+        d.collect_colors_rec(d.nodes[i].children[k], mut out, limit, depth + 1u32)
+    }
+}
+
+/// Replaces every matching solid fill/stroke color inside `ids` and their descendants.
+pub fn Doc.replace_selection_color(mut d: Doc, ids: [geom.NodeId], old_rgba: u32, new_color: geom.Color, new_opacity: f32) -> u32 {
+    let changed: u32 = 0u32
+    for i in 0u64..ids.len() {
+        changed += d.replace_color_rec(ids[i], old_rgba, new_color, new_opacity, 0u32)
+    }
+    if changed > 0u32 { d.bump() }
+    changed
+}
+
+priv fn Doc.replace_color_rec(mut d: Doc, id: geom.NodeId, old_rgba: u32, nc: geom.Color, nop: f32, depth: u32) -> u32 {
+    if depth > 64u32 { return 0u32 }
+    let .Some(i) = d.idx_of(id) else { return 0u32 }
+    if d.nodes[i].deleted { return 0u32 }
+    let n: u32 = 0u32
+    for f in 0u64..d.nodes[i].fills.len() {
+        if d.nodes[i].fills[f].kind is .Solid && d.nodes[i].fills[f].color.to_rgba_u32() == old_rgba {
+            d.nodes[i].fills[f].color = nc
+            d.nodes[i].fills[f].opacity = nop
+            d.nodes[i].fills[f].var_id = geom.NodeId.none()
+            n += 1u32
+        }
+    }
+    for s in 0u64..d.nodes[i].strokes.len() {
+        if d.nodes[i].strokes[s].paint.kind is .Solid && d.nodes[i].strokes[s].paint.color.to_rgba_u32() == old_rgba {
+            d.nodes[i].strokes[s].paint.color = nc
+            d.nodes[i].strokes[s].paint.opacity = nop
+            d.nodes[i].strokes[s].paint.var_id = geom.NodeId.none()
+            n += 1u32
+        }
+    }
+    if n > 0u32 { d.nodes[i].rev += 1u64 }
+    let kids = d.nodes[i].children.clone()
+    for k in 0u64..kids.len() {
+        n += d.replace_color_rec(kids[k], old_rgba, nc, nop, depth + 1u32)
+    }
+    n
+}
+
+/// Lists distinct font families referenced by live text nodes.
+pub fn Doc.used_fonts(d: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    let live = d.share_live_ids()
+    for i in 0u64..d.nodes.len() {
+        if !live.contains(d.nodes[i].id) { continue }
+        if d.nodes[i].text is .Some(td) {
+            if !td.style.font_family.is_empty() && !out.contains(td.style.font_family) {
+                out.push(td.style.font_family.clone())
+            }
+            for s in 0u64..td.spans.len() {
+                let ff = td.spans[s].style.font_family
+                if !ff.is_empty() && !out.contains(ff) {
+                    out.push(ff.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Registers or updates a content-addressed asset.
+pub fn Doc.put_asset(mut d: Doc, move meta: AssetMeta) {
+    let key = meta.hash.clone()
+    d.assets.insert(move key, move meta)
+}
+
+test "rebuild and upsert keep one edge per child and break parent cycles" {
+    let d = Doc.new("tree", "Tree", 1u64)
+    let p = d.pages[0u64]
+    let a = d.add_node(p, Node.new(geom.NodeId.none(), .Frame, "A"))
+    let b = d.add_node(a, Node.new(geom.NodeId.none(), .Frame, "B"))
+    d.nodes.push(Node.new(a, .Page, "duplicate"))
+    d.rebuild_tree()
+    assert d.nodes.len() == 3u64 && d.pages == [p]
+    let .Some(ai) = d.idx_of(a) else { assert false; return }
+    let .Some(bi) = d.idx_of(b) else { assert false; return }
+    assert d.nodes[ai].children == [b]
+    let replacement = d.nodes[ai].clone()
+    replacement.parent = b
+    replacement.children = [b, b, a]
+    let _ = d.upsert_node(move replacement)
+    assert d.nodes[ai].children == [b] && d.nodes[ai].parent != b
+    d.nodes[ai].parent = b
+    d.rebuild_tree()
+    assert d.nodes[ai].parent == p || d.nodes[bi].parent == p
+    assert !(d.nodes[ai].parent == b && d.nodes[bi].parent == a)
+    d.nodes[ai].children = [b, b]
+    d.nodes[bi].children = [a]
+    d.recompute_subtree_transforms(a)
+    assert d.delete_node(a) && !d.contains(b)
+}
+
+test "doc tree, cycle-safe reparent, group, component, variables" {
+    let d = Doc.new("d1", "Test", 1u64)
+    assert d.pages.len() == 1u64
+    let page = d.pages[0u64]
+    let f = Node.new(geom.NodeId.none(), .Frame, "Card")
+    f.x = 100.0; f.y = 50.0; f.w = 300.0; f.h = 200.0
+    f.fills.push(Paint.solid(geom.Color.rgb_u32(0x17181eu32)))
+    let fid = d.add_node(page, move f)
+    let r = Node.new(geom.NodeId.none(), .Rect, "Badge")
+    r.x = 20.0; r.y = 10.0; r.w = 40.0; r.h = 40.0
+    r.fills.push(Paint.solid(geom.Color.white()))
+    let rid = d.add_node(fid, move r)
+    // World bounds of child should be (120, 60, 40, 40)
+    let .Some(rn) = d.get_cloned(rid) else { assert false; return }
+    assert geom.approx_eq(rn.world_bounds.x, 120.0, 1.0e-6)
+    assert geom.approx_eq(rn.world_bounds.y, 60.0, 1.0e-6)
+    // Cycle-safe: cannot reparent fid into rid
+    assert !d.reparent(fid, rid, .None, true)
+    // Component & instance
+    let .Some(cid) = d.create_component(fid) else { assert false; return }
+    let .Some(iid) = d.instantiate_component(cid, page, 500.0, 50.0) else { assert false; return }
+    let .Some(inst) = d.get_cloned(iid) else { assert false; return }
+    assert inst.kind is .Instance && inst.children.len() == 1u64
+    // Selection colors
+    let cols = d.collect_selection_colors([fid], 16u64)
+    assert cols.len() == 2u64
+    // Variables + alias
+    let col_id = d.alloc_id()
+    d.collections.push(VarCollection { id: col_id, name: "Theme", modes: [VarMode { id: "dark", name: "Dark" }, VarMode { id: "light", name: "Light" }], default_mode: "dark" })
+    let v1 = d.alloc_id()
+    d.variables.push(Variable { id: v1, collection_id: col_id, name: "bg", kind: .Color, values: [VarValue { mode_id: "dark", raw: "#1E1E1E" }, VarValue { mode_id: "light", raw: "#FFFFFF" }] })
+    assert d.resolve_var_color(v1, fid) == .Some(geom.Color.rgb_u32(0x1e1e1eu32))
+    // group_nodes inserts at topmost selected sibling's z-index and keeps bottom-to-top child order.
+    let gf = Node.new(geom.NodeId.none(), .Frame, "ZBox")
+    gf.w = 200.0; gf.h = 200.0
+    let gfid = d.add_node(page, move gf)
+    let za = d.add_node(gfid, Node.new(geom.NodeId.none(), .Rect, "A"))
+    let zb = d.add_node(gfid, Node.new(geom.NodeId.none(), .Rect, "B"))
+    let zc = d.add_node(gfid, Node.new(geom.NodeId.none(), .Rect, "C"))
+    let zd = d.add_node(gfid, Node.new(geom.NodeId.none(), .Rect, "D"))
+    let ze = d.add_node(gfid, Node.new(geom.NodeId.none(), .Rect, "E"))
+    let .Some(zg) = d.group_nodes([zd, zb], false, "BD") else { assert false; return }
+    let .Some(gfi) = d.idx_of(gfid) else { assert false; return }
+    assert d.nodes[gfi].children == [za, zc, zg, ze]
+    let .Some(zgi) = d.idx_of(zg) else { assert false; return }
+    assert d.nodes[zgi].children == [zb, zd]
+}
+
+test "component sync_all_instances, override preservation, nested propagation, and cycle guard" {
+    let d = Doc.new("d-comp", "Comp", 1u64)
+    let page = d.pages[0u64]
+    assert !d.sync_all_instances()
+
+    // Button component with fill + child Label text.
+    let btn = Node.new(geom.NodeId.none(), .Frame, "Button")
+    btn.x = 10.0; btn.y = 10.0; btn.w = 120.0; btn.h = 40.0
+    btn.fills.push(Paint.solid(geom.Color.rgb_u32(0x2563ebu32)))
+    let btn_id = d.add_node(page, move btn)
+    let lbl = Node.new(geom.NodeId.none(), .Text, "Label")
+    lbl.w = 80.0; lbl.h = 20.0
+    lbl.text = .Some(TextData { content: "Continue", auto_resize: .WidthAndHeight })
+    let lbl_id = d.add_node(btn_id, move lbl)
+    let .Some(btn_cid) = d.create_component(btn_id) else { assert false; return }
+
+    let .Some(i1) = d.instantiate_component(btn_cid, page, 200.0, 50.0) else { assert false; return }
+    let .Some(i2) = d.instantiate_component(btn_cid, page, 200.0, 120.0) else { assert false; return }
+    let i1_lbl = d.nodes[d.idx_of(i1) ?? 0u64].children[0u64]
+    let i2_lbl = d.nodes[d.idx_of(i2) ?? 0u64].children[0u64]
+
+    // Customize i1 placement/name/rotation/constraints + override fill and child text.
+    if d.idx_of(i1) is .Some(ii) {
+        d.nodes[ii].name = "Instance 1"
+        d.nodes[ii].rotation = 15.0
+        d.nodes[ii].layout.constraint_h = .Right
+        d.nodes[ii].fills = [Paint.solid(geom.Color.rgb_u32(0xe12631u32))]
+        d.nodes[ii].overrides.push(PropOverride { key: "fill", val: "#E12631" })
+        d.nodes[ii].overrides.push(PropOverride { key: "${i1_lbl.to_key()}:text", val: "Cancel" })
+    }
+    if d.idx_of(i1_lbl) is .Some(li) {
+        if d.nodes[li].text is .Some(td) {
+            let nt = td.clone(); nt.content = "Cancel"; d.nodes[li].text = .Some(move nt)
+        }
+    }
+
+    // Edit main component fill, width, and label text + font size.
+    if d.idx_of(btn_cid) is .Some(bi) {
+        d.nodes[bi].fills = [Paint.solid(geom.Color.rgb_u32(0x16a34au32))]
+        d.nodes[bi].w = 160.0
+    }
+    if d.idx_of(lbl_id) is .Some(li) {
+        if d.nodes[li].text is .Some(td) {
+            let nt = td.clone(); nt.content = "Submit"; nt.style.font_size = 18.0
+            d.nodes[li].text = .Some(move nt)
+        }
+    }
+
+    assert d.sync_all_instances()
+    assert !d.sync_all_instances() // idempotent
+
+    let .Some(n1) = d.get_cloned(i1) else { assert false; return }
+    let .Some(n2) = d.get_cloned(i2) else { assert false; return }
+    assert n1.name == "Instance 1" && n1.x == 200.0 && n1.y == 50.0 && n1.rotation == 15.0
+    assert n1.layout.constraint_h is .Right
+    assert n1.w == 160.0
+    assert n1.fills[0u64].color == geom.Color.rgb_u32(0xe12631u32)
+    assert n2.fills[0u64].color == geom.Color.rgb_u32(0x16a34au32) && n2.w == 160.0
+    let .Some(n1l) = d.get_cloned(i1_lbl) else { assert false; return }
+    let .Some(n2l) = d.get_cloned(i2_lbl) else { assert false; return }
+    assert n1l.text is .Some(t1) && t1.content == "Cancel" && t1.style.font_size == 18.0
+    assert n2l.text is .Some(t2) && t2.content == "Submit" && t2.style.font_size == 18.0
+
+    // Nested Icon -> Button -> Card propagation.
+    let icon = Node.new(geom.NodeId.none(), .Frame, "Icon")
+    let icon_id = d.add_node(page, move icon)
+    let glyph = Node.new(geom.NodeId.none(), .Rect, "Glyph")
+    glyph.fills.push(Paint.solid(geom.Color.rgb_u32(0xff0000u32)))
+    let glyph_id = d.add_node(icon_id, move glyph)
+    let .Some(icon_cid) = d.create_component(icon_id) else { assert false; return }
+
+    let host_btn = Node.new(geom.NodeId.none(), .Frame, "IconBtn")
+    let hb_id = d.add_node(page, move host_btn)
+    let .Some(_) = d.instantiate_component(icon_cid, hb_id, 0.0, 0.0) else { assert false; return }
+    let .Some(hb_cid) = d.create_component(hb_id) else { assert false; return }
+
+    let card = Node.new(geom.NodeId.none(), .Frame, "Card")
+    let card_id = d.add_node(page, move card)
+    let .Some(_) = d.instantiate_component(hb_cid, card_id, 0.0, 0.0) else { assert false; return }
+    let .Some(card_cid) = d.create_component(card_id) else { assert false; return }
+
+    let .Some(card_inst) = d.instantiate_component(card_cid, page, 400.0, 0.0) else { assert false; return }
+    if d.idx_of(glyph_id) is .Some(gi) {
+        d.nodes[gi].fills = [Paint.solid(geom.Color.rgb_u32(0x0000ffu32))]
+    }
+    assert d.sync_all_instances()
+    let ci_hb = d.nodes[d.idx_of(card_inst) ?? 0u64].children[0u64]
+    let ci_ic = d.nodes[d.idx_of(ci_hb) ?? 0u64].children[0u64]
+    let ci_gl = d.nodes[d.idx_of(ci_ic) ?? 0u64].children[0u64]
+    assert d.nodes[d.idx_of(ci_gl) ?? 0u64].fills[0u64].color == geom.Color.rgb_u32(0x0000ffu32)
+
+    // Cycle guards: A-in-A, A-in-AChild, and Card-in-Icon (A-in-B-in-A), plus reparent.
+    let before_count = d.live_count()
+    assert d.would_create_component_cycle(icon_cid, icon_cid)
+    assert d.would_create_component_cycle(icon_cid, glyph_id)
+    assert d.would_create_component_cycle(card_cid, icon_cid)
+    assert d.would_create_component_cycle(hb_cid, icon_cid)
+    assert !d.would_create_component_cycle(icon_cid, page)
+    assert d.instantiate_component(icon_cid, icon_cid, 0.0, 0.0).is_none()
+    assert d.instantiate_component(icon_cid, glyph_id, 0.0, 0.0).is_none()
+    assert d.instantiate_component(card_cid, icon_cid, 0.0, 0.0).is_none()
+    assert !d.reparent(card_inst, icon_cid, .None, false)
+    assert d.live_count() == before_count
+
+    // ComponentProp Text + Bool overrides update instance child nodes idempotently (T486).
+    let badge = Node.new(geom.NodeId.none(), .Rect, "Badge")
+    badge.w = 8.0; badge.h = 8.0
+    let _ = d.add_node(btn_cid, move badge)
+    if d.idx_of(btn_cid) is .Some(bi) {
+        d.nodes[bi].component_props = [
+            ComponentProp { id: "p_lbl", name: "Label", kind: .Text, default_val: "Submit" },
+            ComponentProp { id: "show_badge", name: "Show Badge", kind: .Bool, default_val: "true" },
+        ]
+    }
+    let .Some(i3) = d.instantiate_component(btn_cid, page, 200.0, 200.0) else { assert false; return }
+    let i3_lbl = d.nodes[d.idx_of(i3) ?? 0u64].children[0u64]
+    let i3_bdg = d.nodes[d.idx_of(i3) ?? 0u64].children[1u64]
+    if d.idx_of(i3) is .Some(ii) {
+        d.nodes[ii].overrides = [
+            PropOverride { key: "p_lbl", val: "Publish" },
+            PropOverride { key: "show_badge", val: "false" },
+        ]
+    }
+    assert d.sync_all_instances()
+    assert !d.sync_all_instances()
+    assert d.nodes[d.idx_of(i3_lbl) ?? 0u64].text is .Some(t3) && t3.content == "Publish"
+    assert !d.nodes[d.idx_of(i3_bdg) ?? 0u64].visible
+}
+
+test "apply_variable_bindings resolves number, string, bool, aliases, and mode overrides" {
+    let d = Doc.new("d-var", "Vars", 1u64)
+    let page = d.pages[0u64]
+    let col = d.alloc_id()
+    d.collections.push(VarCollection {
+        id: col,
+        name: "Tokens",
+        modes: [VarMode { id: "m1", name: "A" }, VarMode { id: "m2", name: "B" }],
+        default_mode: "m1",
+    })
+    let v_space = d.alloc_id()
+    let v_alias = d.alloc_id()
+    let v_cta = d.alloc_id()
+    let v_show = d.alloc_id()
+    let v_cyc_a = d.alloc_id()
+    let v_cyc_b = d.alloc_id()
+    d.variables.push(Variable { id: v_space, collection_id: col, name: "space/md", kind: .Number, values: [VarValue { mode_id: "m1", raw: "16" }, VarValue { mode_id: "m2", raw: "32" }] })
+    d.variables.push(Variable { id: v_alias, collection_id: col, name: "space/alias", kind: .Number, values: [VarValue { mode_id: "m1", raw: "", alias_of: v_space }, VarValue { mode_id: "m2", raw: "", alias_of: v_space }] })
+    d.variables.push(Variable { id: v_cta, collection_id: col, name: "cta", kind: .String, values: [VarValue { mode_id: "m1", raw: "Buy" }, VarValue { mode_id: "m2", raw: "42" }] })
+    d.variables.push(Variable { id: v_show, collection_id: col, name: "showBadge", kind: .Bool, values: [VarValue { mode_id: "m1", raw: "true" }, VarValue { mode_id: "m2", raw: "false" }] })
+    d.variables.push(Variable { id: v_cyc_a, collection_id: col, name: "cycA", kind: .Number, values: [VarValue { mode_id: "m1", raw: "", alias_of: v_cyc_b }] })
+    d.variables.push(Variable { id: v_cyc_b, collection_id: col, name: "cycB", kind: .Number, values: [VarValue { mode_id: "m1", raw: "", alias_of: v_cyc_a }] })
+
+    let box = Node.new(geom.NodeId.none(), .Frame, "Box")
+    box.radii = geom.Radii { tl: 4.0, tr: 4.0, br: 4.0, bl: 4.0, smoothing: 0.6 }
+    box.strokes.push(Stroke.solid(geom.Color.white(), 1.0, .Inside))
+    box.bindings = [
+        VarBinding { prop: "gap", var_id: v_space },
+        VarBinding { prop: "row_gap", var_id: v_alias },
+        VarBinding { prop: "radius", var_id: v_space },
+        VarBinding { prop: "pad", var_id: v_space },
+        VarBinding { prop: "w", var_id: v_space },
+        VarBinding { prop: "h", var_id: v_alias },
+        VarBinding { prop: "stroke_weight", var_id: v_space },
+        VarBinding { prop: "visible", var_id: v_show },
+        VarBinding { prop: "opacity", var_id: v_cyc_a },
+    ]
+    let box_id = d.add_node(page, move box)
+
+    let txt = Node.new(geom.NodeId.none(), .Text, "CTA")
+    txt.text = .Some(TextData { content: "Init", measured_w: 20.0, measured_h: 16.0 })
+    txt.bindings = [VarBinding { prop: "text", var_id: v_cta }]
+    let txt_id = d.add_node(page, move txt)
+
+    // Frame with explicit mode_override pinned to m1.
+    let pinned = Node.new(geom.NodeId.none(), .Frame, "Pinned")
+    pinned.mode_overrides = [ModeOverride { collection_id: col, mode_id: "m1" }]
+    let pin_id = d.add_node(page, move pinned)
+    let pchild = Node.new(geom.NodeId.none(), .Rect, "PChild")
+    pchild.bindings = [VarBinding { prop: "w", var_id: v_space }]
+    let pc_id = d.add_node(pin_id, move pchild)
+
+    let lr0 = d.layout_rev
+    assert d.apply_variable_bindings()
+    assert d.layout_rev > lr0
+    assert !d.apply_variable_bindings()
+
+    let .Some(b1) = d.get_cloned(box_id) else { assert false; return }
+    assert b1.layout.gap == 16.0 && b1.layout.cross_gap == 16.0
+    assert b1.radii.tl == 16.0 && geom.approx_eq(b1.radii.smoothing, 0.6, 1.0e-6)
+    assert b1.layout.pad == geom.Insets.all(16.0)
+    assert b1.w == 16.0 && b1.h == 16.0 && b1.strokes[0u64].weight == 16.0
+    assert b1.visible && b1.opacity == 1.0f32
+    assert d.nodes[d.idx_of(txt_id) ?? 0u64].text is .Some(t1) && t1.content == "Buy" && t1.measured_h == 0.0
+
+    // Switch active mode to m2.
+    d.active_modes = [ModeOverride { collection_id: col, mode_id: "m2" }]
+    let lr1 = d.layout_rev
+    assert d.apply_variable_bindings()
+    assert d.layout_rev > lr1
+    let .Some(b2) = d.get_cloned(box_id) else { assert false; return }
+    assert b2.layout.gap == 32.0 && b2.layout.cross_gap == 32.0
+    assert b2.radii.tl == 32.0 && b2.layout.pad == geom.Insets.all(32.0)
+    assert b2.w == 32.0 && b2.h == 32.0 && !b2.visible
+    assert d.nodes[d.idx_of(txt_id) ?? 0u64].text is .Some(t2) && t2.content == "42"
+    assert d.nodes[d.idx_of(pc_id) ?? 0u64].w == 16.0 // ancestor override wins
+}

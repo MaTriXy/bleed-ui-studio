@@ -1,0 +1,343 @@
+/// Ephemeral multiplayer & agent presence, smooth cursor interpolation, stale-peer pruning,
+/// and a deterministic 8-color accessible palette (no selection red).
+namespace crdt
+
+/// Default stale-peer eviction timeout (15 seconds on the local monotonic clock).
+pub const PEER_STALE_MS: u64 = 15_000u64
+pub const PEER_PALETTE_LEN: u64 = 8u64
+/// Exponential smoothing rate (1/s) for remote cursor display positions (~95% settled in 167 ms).
+pub const CURSOR_SMOOTH_RATE: f64 = 18.0
+/// Snap display cursor directly to target once within this world-space distance.
+pub const CURSOR_SNAP_EPS: f64 = 0.05
+/// Snap instead of streaking across the canvas on huge jumps.
+pub const CURSOR_TELEPORT_DIST: f64 = 20_000.0
+
+/// Returns one of 8 distinct, WCAG-AA-accessible (>= 4.81:1 with white text) ABGR (`0xAABBGGRR`)
+/// peer colors. Indices 0..5 match `--bd-peer-1..6` in `tokens.css`; none is selection red.
+pub fn peer_palette_abgr(idx: u64) -> u32 {
+    match idx % PEER_PALETTE_LEN {
+        0u64 => 0xffd66f2fu32, // #2f6fd6 cobalt   (--bd-peer-1, 4.81:1)
+        1u64 => 0xff457f0fu32, // #0f7f45 emerald  (--bd-peer-2, 5.07:1)
+        2u64 => 0xff8f18c2u32, // #c2188f magenta  (--bd-peer-3, 5.50:1)
+        3u64 => 0xff0752b8u32, // #b85207 amber    (--bd-peer-4, 4.94:1)
+        4u64 => 0xff917608u32, // #087691 teal     (--bd-peer-5, 5.24:1)
+        5u64 => 0xff866f5fu32, // #5f6f86 slate    (--bd-peer-6, 5.12:1)
+        6u64 => 0xffc7484bu32, // #4b48c7 indigo   (6.88:1)
+        _ => 0xff146e55u32,    // #556e14 olive    (5.79:1)
+    }
+}
+
+/// CSS `#rrggbb` counterpart to `peer_palette_abgr`.
+pub fn peer_palette_hex(idx: u64) -> str {
+    match idx % PEER_PALETTE_LEN {
+        0u64 => "#2f6fd6",
+        1u64 => "#0f7f45",
+        2u64 => "#c2188f",
+        3u64 => "#b85207",
+        4u64 => "#087691",
+        5u64 => "#5f6f86",
+        6u64 => "#4b48c7",
+        _ => "#556e14",
+    }
+}
+
+/// Deterministically assigns an accessible ABGR color to `peer`.
+@inline
+pub fn peer_color_abgr(peer: u64) -> u32 {
+    peer_palette_abgr(std.hash.mix64(peer) % PEER_PALETTE_LEN)
+}
+
+/// Deterministically assigns an accessible CSS `#rrggbb` color to `peer`.
+@inline
+pub fn peer_color_hex(peer: u64) -> str {
+    peer_palette_hex(std.hash.mix64(peer) % PEER_PALETTE_LEN)
+}
+
+/// Ephemeral presence broadcast for one human collaborator or connected agent.
+@derive(Eq, Show)
+pub struct Presence {
+    pub peer: u64
+    pub name: str = ""
+    pub color_abgr: u32 = 0u32
+    pub is_agent: bool = false
+    pub status: str = ""
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub cursor_x: f64 = 0.0
+    pub cursor_y: f64 = 0.0
+    pub cursor_visible: bool = false
+    pub selection: Vec<geom.NodeId> = []
+    pub tool: str = "select"
+    pub cam_x: f64 = 0.0
+    pub cam_y: f64 = 0.0
+    pub zoom: f64 = 1.0
+    pub updated_ms: u64 = 0u64
+}
+
+pub fn Presence.new(peer: u64, name: str, is_agent: bool) -> Presence {
+    Presence {
+        peer,
+        name: name.clone(),
+        color_abgr: peer_color_abgr(peer),
+        is_agent,
+    }
+}
+
+/// Remote peer record pairing its latest `Presence` with a smoothly interpolated display cursor.
+@derive(Eq, Show)
+pub struct PeerEntry {
+    pub state: Presence
+    pub disp_x: f64
+    pub disp_y: f64
+    /// Local monotonic receipt timestamp used for stale-peer eviction (never trusts remote clocks).
+    pub last_seen_ms: u64
+    pub has_disp: bool = false
+}
+
+/// Table of active remote peers with smooth cursor interpolation and 15 s stale-peer pruning.
+@derive(Eq, Show)
+pub struct PeerTable {
+    pub local_peer: u64 = 0u64
+    pub peers: Vec<PeerEntry> = []
+    pub stale_ms: u64 = 15_000u64
+    pub smooth_rate: f64 = 18.0
+}
+
+pub fn PeerTable.new(local_peer: u64) -> PeerTable {
+    PeerTable { local_peer }
+}
+
+pub fn PeerTable.with_stale_ms(local_peer: u64, stale_ms: u64) -> PeerTable {
+    PeerTable { local_peer, stale_ms }
+}
+
+@inline
+pub fn PeerTable.len(t: PeerTable) -> u64 { t.peers.len() }
+
+@inline
+pub fn PeerTable.is_empty(t: PeerTable) -> bool { t.peers.is_empty() }
+
+pub fn PeerTable.clear(mut t: PeerTable) {
+    t.peers.clear()
+}
+
+pub fn PeerTable.agent_count(t: PeerTable) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].state.is_agent { c += 1u64 }
+    }
+    c
+}
+
+/// Inserts or updates a remote peer's presence at local timestamp `now_ms`.
+/// Ignores `peer == 0` and `peer == t.local_peer`.
+pub fn PeerTable.upsert(mut t: PeerTable, move p: Presence, now_ms: u64) {
+    if p.peer == 0u64 || (t.local_peer != 0u64 && p.peer == t.local_peer) { return }
+    if p.color_abgr == 0u32 {
+        p.color_abgr = peer_color_abgr(p.peer)
+    }
+    p.cursor_x = geom.finite_or(p.cursor_x, 0.0)
+    p.cursor_y = geom.finite_or(p.cursor_y, 0.0)
+    p.cam_x = geom.finite_or(p.cam_x, 0.0)
+    p.cam_y = geom.finite_or(p.cam_y, 0.0)
+    p.zoom = geom.clamp_f64(p.zoom, 0.01, 256.0)
+    if p.updated_ms == 0u64 {
+        p.updated_ms = now_ms
+    }
+
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].state.peer == p.peer {
+            let page_changed = t.peers[i].state.page_id != p.page_id
+            let was_vis = t.peers[i].has_disp && t.peers[i].state.cursor_visible
+            let dist = std.f64.hypot(p.cursor_x - t.peers[i].disp_x, p.cursor_y - t.peers[i].disp_y)
+            if !was_vis || page_changed || dist > CURSOR_TELEPORT_DIST {
+                t.peers[i].disp_x = p.cursor_x
+                t.peers[i].disp_y = p.cursor_y
+            }
+            t.peers[i].has_disp = p.cursor_visible
+            t.peers[i].last_seen_ms = now_ms
+            t.peers[i].state = move p
+            return
+        }
+    }
+
+    let cx = p.cursor_x
+    let cy = p.cursor_y
+    let vis = p.cursor_visible
+    t.peers.push(PeerEntry {
+        state: move p,
+        disp_x: cx,
+        disp_y: cy,
+        last_seen_ms: now_ms,
+        has_disp: vis,
+    })
+}
+
+pub fn PeerTable.remove(mut t: PeerTable, peer: u64) -> bool {
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].state.peer == peer {
+            let _ = t.peers.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+pub fn PeerTable.get(t: PeerTable, peer: u64) -> Option<PeerEntry> {
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].state.peer == peer {
+            return .Some(t.peers[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns clones of all remote peers currently viewing `page_id`.
+pub fn PeerTable.on_page(t: PeerTable, page_id: geom.NodeId) -> Vec<PeerEntry> {
+    let out: Vec<PeerEntry> = []
+    for i in 0u64..t.peers.len() {
+        if t.peers[i].state.page_id == page_id {
+            out.push(t.peers[i].clone())
+        }
+    }
+    out
+}
+
+/// Advances smoothly interpolated `(disp_x, disp_y)` cursors by `dt_sec` using
+/// frame-rate-independent exponential smoothing. Returns `true` while any cursor is still moving.
+pub fn PeerTable.step(mut t: PeerTable, dt_sec: f64) -> bool {
+    let valid_dt = std.f64.is_finite(dt_sec) && dt_sec > 0.0
+    let dt = if valid_dt { geom.clamp_f64(dt_sec, 0.0, 1.0) } else { 0.0 }
+    let rate = if std.f64.is_finite(t.smooth_rate) && t.smooth_rate > 0.0 { t.smooth_rate } else { CURSOR_SMOOTH_RATE }
+    let alpha = if valid_dt { 1.0 - std.f64.exp(-rate * dt) } else { 0.0 }
+    let moving = false
+    for i in 0u64..t.peers.len() {
+        if !t.peers[i].state.cursor_visible || !t.peers[i].has_disp { continue }
+        let tx = t.peers[i].state.cursor_x
+        let ty = t.peers[i].state.cursor_y
+        let dx = tx - t.peers[i].disp_x
+        let dy = ty - t.peers[i].disp_y
+        let dist = std.f64.hypot(dx, dy)
+        if dist <= CURSOR_SNAP_EPS || dist > CURSOR_TELEPORT_DIST {
+            t.peers[i].disp_x = tx
+            t.peers[i].disp_y = ty
+        } else if valid_dt {
+            let nx = t.peers[i].disp_x + dx * alpha
+            let ny = t.peers[i].disp_y + dy * alpha
+            if std.f64.hypot(tx - nx, ty - ny) <= CURSOR_SNAP_EPS {
+                t.peers[i].disp_x = tx
+                t.peers[i].disp_y = ty
+            } else {
+                t.peers[i].disp_x = nx
+                t.peers[i].disp_y = ny
+                moving = true
+            }
+        } else {
+            moving = true
+        }
+    }
+    moving
+}
+
+/// Hides cursors for peers not heard from for strictly more than `t.stale_ms` (default 15 s)
+/// without evicting them, so connected zero-idle-bandwidth peers stay listed until disconnect.
+/// Returns the number of peers whose cursor was newly hidden.
+pub fn PeerTable.hide_idle_cursors(mut t: PeerTable, now_ms: u64) -> u32 {
+    let hidden: u32 = 0u32
+    for i in 0u64..t.peers.len() {
+        let seen = t.peers[i].last_seen_ms
+        if now_ms >= seen && now_ms - seen > t.stale_ms {
+            if t.peers[i].state.cursor_visible || t.peers[i].has_disp {
+                t.peers[i].state.cursor_visible = false
+                t.peers[i].has_disp = false
+                hidden += 1u32
+            }
+        }
+    }
+    hidden
+}
+
+/// Evicts peers not heard from for strictly more than `t.stale_ms` (default 15 s).
+/// Returns the number of evicted peers.
+pub fn PeerTable.prune_stale(mut t: PeerTable, now_ms: u64) -> u32 {
+    let before = t.peers.len()
+    let kept: Vec<PeerEntry> = Vec.with_capacity(before)
+    let removed: u32 = 0u32
+    for i in 0u64..before {
+        let seen = t.peers[i].last_seen_ms
+        if now_ms >= seen && now_ms - seen > t.stale_ms {
+            removed += 1u32
+        } else {
+            kept.push(t.peers[i].clone())
+        }
+    }
+    if removed > 0u32 {
+        t.peers = move kept
+    }
+    removed
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "peer palette is 8 distinct accessible non-red colors, cursor smoothing, and 15s pruning" {
+    let select_red_abgr: u32 = 0xff3126e1u32
+    for i in 0u64..PEER_PALETTE_LEN {
+        let ci = peer_palette_abgr(i)
+        assert ci != select_red_abgr
+        assert (ci >> 24u32) == 0xffu32
+        for j in (i + 1u64)..PEER_PALETTE_LEN {
+            assert ci != peer_palette_abgr(j)
+            assert peer_palette_hex(i) != peer_palette_hex(j)
+        }
+        // Verify >= 4.5:1 WCAG contrast against white.
+        let .Some(col) = geom.Color.parse_hex(peer_palette_hex(i)) else { assert false; return }
+        assert col.to_abgr_u32() == ci
+        assert geom.wcag_contrast(geom.Color.white(), col) >= 4.5
+    }
+
+    let tbl = PeerTable.new(1u64)
+    let page = geom.NodeId.new(1u64, 1u64)
+    // Local peer and peer 0 are ignored.
+    tbl.upsert(Presence.new(1u64, "Me", false), 1000u64)
+    tbl.upsert(Presence.new(0u64, "Zero", false), 1000u64)
+    assert tbl.is_empty()
+
+    // First insert snaps display cursor immediately.
+    let p2 = Presence.new(2u64, "Mia", false)
+    p2.page_id = page; p2.cursor_x = 0.0; p2.cursor_y = 0.0; p2.cursor_visible = true
+    tbl.upsert(move p2, 1000u64)
+    assert !tbl.step(0.016)
+
+    // Subsequent move interpolates smoothly toward (100, 0) and eventually settles.
+    let p2b = Presence.new(2u64, "Mia", false)
+    p2b.page_id = page; p2b.cursor_x = 100.0; p2b.cursor_y = 0.0; p2b.cursor_visible = true
+    tbl.upsert(move p2b, 1050u64)
+    assert tbl.step(0.016)
+    let .Some(mid) = tbl.get(2u64) else { assert false; return }
+    assert mid.disp_x > 10.0 && mid.disp_x < 90.0
+    for _ in 0u64..120u64 {
+        let _ = tbl.step(0.016)
+    }
+    assert !tbl.step(0.016)
+    let .Some(settled) = tbl.get(2u64) else { assert false; return }
+    assert settled.disp_x == 100.0 && settled.disp_y == 0.0
+
+    // Agent peer + 15 s stale pruning.
+    let pa = Presence.new(3u64, "Agent", true)
+    pa.page_id = page
+    tbl.upsert(move pa, 10_000u64)
+    assert tbl.len() == 2u64 && tbl.agent_count() == 1u64
+    // hide_idle_cursors hides Mia's cursor past 15 s without evicting her, and is idempotent.
+    assert tbl.hide_idle_cursors(16_050u64) == 0u32
+    assert tbl.hide_idle_cursors(16_051u64) == 1u32
+    assert tbl.hide_idle_cursors(20_000u64) == 0u32
+    assert tbl.len() == 2u64
+    let .Some(idle_mia) = tbl.get(2u64) else { assert false; return }
+    assert !idle_mia.state.cursor_visible && !idle_mia.has_disp
+    assert tbl.prune_stale(16_050u64) == 0u32
+    assert tbl.prune_stale(16_051u64) == 1u32
+    assert tbl.len() == 1u64 && tbl.get(2u64).is_none() && tbl.get(3u64).is_some()
+    assert tbl.on_page(page).len() == 1u64
+    assert tbl.remove(3u64) && tbl.is_empty()
+}

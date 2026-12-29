@@ -1,0 +1,2389 @@
+/// Remote (`--url` / `--token`) and headless local-directory (`--dir`) CLI subcommands:
+/// `exec`, `mcp`, `render`, `lint`, and `init`.
+namespace server
+
+priv const CLI_HTTP_CONNECT_MS: u64 = 10_000u64
+priv const CLI_HTTP_HEADERS_MS: u64 = 100_000u64
+priv const CLI_HTTP_TOTAL_MS: u64 = 120_000u64
+priv const CLI_HTTP_IDLE_MS: u64 = 100_000u64
+/// 68 MiB response ceiling (covers 64 MiB agent frames + E2EE/JSON envelope overhead).
+priv const CLI_MAX_RESP_BYTES: u64 = 71_303_168u64
+priv const CLI_DEFAULT_RELAY: str = "https://bleed.build"
+priv const MAX_PROJECT_FILES: u64 = 4_096u64
+priv const MAX_PROJECT_TEXT_BYTES: u64 = 67_108_864u64
+priv const MAX_ASSET_FILE_BYTES: u64 = 67_108_864u64
+priv const CLI_MAX_DIR_ASSETS: u64 = 512u64
+priv const CLI_MAX_DIR_ASSET_ENTRIES: u64 = 8_192u64
+priv const CLI_MAX_DIR_ASSET_TOTAL_BYTES: u64 = 134_217_728u64
+
+@derive(Eq, Show, Copy)
+priv enum CliCreateOutcome {
+    Created
+    Exists
+}
+
+// ---------------------------------------------------------------------------
+// Remote HTTP client helpers & subcommands (`exec --url`, `exec --code`)
+// ---------------------------------------------------------------------------
+
+priv fn cli_http_timeout() -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: CLI_HTTP_CONNECT_MS,
+        headers_ms: CLI_HTTP_HEADERS_MS,
+        total_ms: CLI_HTTP_TOTAL_MS,
+        idle_ms: CLI_HTTP_IDLE_MS,
+    }
+}
+
+priv fn cli_strip_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    t[0u64..end].clone()
+}
+
+priv fn post_agent_json(
+    endpoint: str,
+    token: str,
+    body_json: str,
+    accept: str,
+) -> Result<(u16, str), str> needs { http.Client } {
+    let timeout = cli_http_timeout()
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r0 = http.ClientRequest.post(endpoint)
+        let r1 = http.ClientRequest.with_bearer(move r0, token)?
+        let r2 = http.ClientRequest.with_header(move r1, "Accept", accept)?
+        let r3 = http.ClientRequest.with_json_body(move r2, body_json)
+        let r4 = http.ClientRequest.with_timeout(move r3, timeout)
+        http.ClientRequest.with_max_response_bytes(move r4, CLI_MAX_RESP_BYTES)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("invalid request header or empty token")
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    let status = resp.status
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    .Ok((status, move text))
+}
+
+priv fn cli_get_bearer(
+    url: str,
+    token: str,
+    accept: str,
+    max_bytes: u64,
+) -> Result<(u16, Vec<u8>), str> needs { http.Client } {
+    let timeout = cli_http_timeout()
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.get(url)
+        let r = http.ClientRequest.with_bearer(move r, token)?
+        let r = http.ClientRequest.with_header(move r, "Accept", accept)?
+        let r = http.ClientRequest.with_timeout(move r, timeout)
+        http.ClientRequest.with_max_response_bytes(move r, max_bytes)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("invalid request header or empty token")
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    let http.ClientResponse { status, body, .. } = move resp
+    .Ok((status, move body))
+}
+
+priv fn cli_post_bearer_empty(url: str, token: str) -> Result<(u16, str), str> needs { http.Client } {
+    let timeout = cli_http_timeout()
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(url)
+        let r = http.ClientRequest.with_bearer(move r, token)?
+        let r = http.ClientRequest.with_header(move r, "Accept", "application/json")?
+        let r = http.ClientRequest.with_timeout(move r, timeout)
+        http.ClientRequest.with_max_response_bytes(move r, 65_536u64)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("invalid request header or empty token")
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    let status = resp.status
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    .Ok((status, move text))
+}
+
+priv fn cli_put_bearer_bytes(
+    url: str,
+    token: str,
+    content_type: str,
+    extra_headers: [(str, str)],
+    move body: Vec<u8>,
+) -> Result<(u16, str), str> needs { http.Client } {
+    let timeout = cli_http_timeout()
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.put(url)
+        r = http.ClientRequest.with_bearer(move r, token)?
+        r = http.ClientRequest.with_header(move r, "Content-Type", content_type)?
+        for i in 0u64..extra_headers.len() {
+            let (hk, hv) = extra_headers[i]
+            r = http.ClientRequest.with_header(move r, hk, hv)?
+        }
+        r = http.ClientRequest.with_bytes_body(move r, move body)
+        r = http.ClientRequest.with_timeout(move r, timeout)
+        http.ClientRequest.with_max_response_bytes(move r, 1_048_576u64)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("invalid request header or empty token")
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    let status = resp.status
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    .Ok((status, move text))
+}
+
+priv fn cli_verify_e2ee_reply(
+    status: u16,
+    move resp_text: str,
+    e2ee_key: [u8; 32],
+    sid: str,
+    kind: str,
+    nonce_b64: str,
+) -> Result<(u16, str), str> {
+    if status >= 200u16 && status < 300u16 {
+        if status != 200u16 || resp_text.trim().is_empty() {
+            return .Err("unauthenticated or empty encrypted reply (HTTP $status)")
+        }
+        let (_, plain) = crdt.open_agent_rpc(e2ee_key[0u64..32u64], sid, kind, true, nonce_b64, resp_text)?
+        return .Ok((status, move plain))
+    }
+    .Ok((status, move resp_text))
+}
+
+/// Sends an E2EE `bdp_` agent RPC/MCP request (`kind` = `"rpc"` or `"mcp"`) and decrypts the matching reply.
+/// Never transmits `secret_b64` or `e2ee_key` — only `relay_token` and the sealed envelope.
+priv fn cli_post_agent_e2ee(
+    endpoint: str,
+    sid: str,
+    kind: str,
+    relay_token: str,
+    e2ee_key: [u8; 32],
+    plain_json: str,
+    accept: str,
+) -> Result<(u16, str), str> needs { http.Client, std.sys.Random } {
+    let .Ok(rand16) = (try std.sys.Random.bytes(16u64)) else {
+        return .Err("failed to generate E2EE nonce")
+    }
+    let .Ok(iv12) = (try std.sys.Random.bytes(12u64)) else {
+        return .Err("failed to generate E2EE IV")
+    }
+    let nonce_b64 = crdt.to_base64url(rand16.view_of())
+    let sealed = crdt.seal_agent_rpc(e2ee_key[0u64..32u64], sid, kind, false, nonce_b64, iv12.view_of(), plain_json)?
+    let (status, resp_text) = post_agent_json(endpoint, relay_token, sealed, accept)?
+    cli_verify_e2ee_reply(status, move resp_text, e2ee_key, sid, kind, nonce_b64)
+}
+
+priv fn build_cli_rpc_request(cmd: str, params_json: str) -> Result<str, str> {
+    let p = params_json.trim()
+    let eff = if p.is_empty() { "{}" } else { p }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(pd) = (try std.json.Doc.parse_with(eff, opts)) else {
+        return .Err("params_json is not valid JSON")
+    }
+    if !pd.root().is_object() {
+        return .Err("params_json must be a JSON object")
+    }
+    let out = std.bytes.Bytes.with_capacity(cmd.len() + eff.len() + 48u64)
+    out.push_str("{\"v\":1,\"id\":\"cli-1\",\"cmd\":")
+    doc.push_json_str(mut out, cmd)
+    out.push_str(",\"params\":")
+    out.push_str(eff)
+    out.push_byte('}')
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn rpc_reply_is_ok(body: str) -> bool {
+    let t = body.trim()
+    if t.is_empty() { return false }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(t, opts)) else { return false }
+    let root = jd.root()
+    if !root.is_object() { return false }
+    let .Some(v) = root.get("ok") else { return false }
+    v.as_bool() == .Some(true)
+}
+
+priv fn run_remote_exec(url: str, token: str, cmd: str, params_json: str, allow_insecure_http: bool) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let endpoint = normalize_agent_endpoint(url, "/rpc")
+    let allow_http = match check_cli_bearer_url(endpoint, allow_insecure_http) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let req_body = match build_cli_rpc_request(cmd, params_json) {
+        .Ok(s) => move s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let cfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+    let res = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        post_agent_json(endpoint, token, req_body, "application/json")
+    }
+    match move res {
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: $err")
+            1u8
+        }
+        .Ok((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                let ok = rpc_reply_is_ok(body)
+                let _ = write_stdout_line(body.trim())
+                if ok { 0u8 } else { 1u8 }
+            } else {
+                std.sys.Stdio.eprintln("error: HTTP $status from $endpoint")
+                if !body.trim().is_empty() {
+                    let _ = write_stdout_line(body.trim())
+                }
+                1u8
+            }
+        }
+    }
+}
+
+priv fn run_remote_exec_code(code: str, relay: str, cmd: str, params_json: str, allow_insecure_http: bool) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    let .Some(ac) = crdt.parse_agent_code(code.trim()) else {
+        std.sys.Stdio.eprintln("error: invalid --code (expected a 'bdp_...' tab code)")
+        return 2u8
+    }
+    let base = cli_strip_trailing_slashes(if relay.trim().is_empty() { CLI_DEFAULT_RELAY } else { relay })
+    let endpoint = "$base/agent/${ac.sid}/rpc"
+    let allow_http = match check_cli_bearer_url(endpoint, allow_insecure_http) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let req_body = match build_cli_rpc_request(cmd, params_json) {
+        .Ok(s) => move s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let cfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+    let res = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        cli_post_agent_e2ee(endpoint, ac.sid, "rpc", ac.relay_token, ac.e2ee_key, req_body, "application/json")
+    }
+    match move res {
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: $err")
+            1u8
+        }
+        .Ok((status, body)) => {
+            if status >= 200u16 && status < 300u16 {
+                let ok = rpc_reply_is_ok(body)
+                if !body.trim().is_empty() {
+                    let _ = write_stdout_line(body.trim())
+                }
+                if ok { 0u8 } else { 1u8 }
+            } else {
+                std.sys.Stdio.eprintln("error: HTTP $status from $endpoint")
+                if !body.trim().is_empty() {
+                    let _ = write_stdout_line(body.trim())
+                }
+                1u8
+            }
+        }
+    }
+}
+
+/// Ensures a JSON string is emitted on a single line for newline-delimited stdio MCP.
+priv fn compact_single_line_json(body: str) -> str {
+    let t = body.trim()
+    if !t.contains("\n") && !t.contains("\r") {
+        return t.clone()
+    }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    match try std.json.Doc.parse_with(t, opts) {
+        .Ok(jd) => jd.encode(),
+        .Err(_) => t.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Local project directory I/O (`codec.import_project_files` / `export_project_files`)
+// ---------------------------------------------------------------------------
+
+/// Only macOS's two fixed system aliases are allowed. Never resolve a user path
+/// through the filesystem: the actual walk starts at "/" or the process cwd.
+priv fn cli_expand_os_prefix(path: str) -> str needs { std.sys.Fs } {
+    if !std.os.macos() { return path.clone() }
+    if (path == "/tmp" || path.starts_with("/tmp/")) && (try std.sys.Fs.resolve("/tmp")) is .Ok(rt) && rt == "/private/tmp" {
+        let tail: view str = path[4u64..path.len()]
+        return "/private/tmp$tail"
+    }
+    if (path == "/var" || path.starts_with("/var/")) && (try std.sys.Fs.resolve("/var")) is .Ok(rv) && rv == "/private/var" {
+        let tail: view str = path[4u64..path.len()]
+        return "/private/var$tail"
+    }
+    path.clone()
+}
+
+/// O_NOFOLLOW protects only the last component of openat. Every *at argument
+/// below is a single name, including names received from directory listings.
+priv fn cli_check_leaf(name: str) -> Result<(), str> {
+    if (try std.os.validate_single_leaf_bytes_in(false, name)) is .Err(_) {
+        return .Err("invalid path component '$name'")
+    }
+    .Ok(())
+}
+
+priv fn cli_open_child(parent: std.os.DirFd, name: str, create: bool) -> Result<std.os.DirFd, str>
+    needs { std.os.Libc }
+{
+    cli_check_leaf(name)?
+    match try parent.open_dir_at_nofollow(name) {
+        .Ok(child) => return .Ok(move child),
+        .Err(e) => if !create || e.code != std.os.ENOENT {
+            return .Err("cannot open directory '$name' (symlinks refused): ${e.message()}")
+        },
+    }
+    if (try parent.mkdir_at_bytes(name, 493u32)) is .Err(e) && e.code != std.os.EEXIST {
+        return .Err("cannot create directory '$name': ${e.message()}")
+    }
+    // Reopen even after EEXIST: another creator might have installed a link.
+    match try parent.open_dir_at_nofollow(name) {
+        .Ok(child) => .Ok(move child),
+        .Err(e) => .Err("cannot open directory '$name' (symlinks refused): ${e.message()}"),
+    }
+}
+
+priv fn cli_descend(move start: std.os.DirFd, path: str, create: bool) -> Result<std.os.DirFd, str>
+    needs { std.os.Libc }
+{
+    let cur = move start
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == '/' { i += 1u64; continue }
+        let end = find_byte(path, '/', i)
+        let next = match cli_open_child(cur, path[i..end], create) {
+            .Ok(fd) => move fd,
+            .Err(msg) => {
+                std.os.DirFd.close_quiet(move cur)
+                return .Err(move msg)
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        cur = move next
+        i = end
+    }
+    .Ok(move cur)
+}
+
+priv fn cli_open_dir_nofollow(raw_path: str, create: bool) -> Result<std.os.DirFd, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if raw_path.is_empty() || find_byte(raw_path, 0u8, 0u64) < raw_path.len() {
+        return .Err("invalid directory path")
+    }
+    let path = std.path.normalize(cli_expand_os_prefix(raw_path))
+    // A user can select a sibling via --dir ../sibling. Resolve leading ".."
+    // lexically, never via openat on an untrusted or concurrently moved parent.
+    if path == ".." || path.starts_with("../") {
+        let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return .Err("cannot resolve current directory") }
+        path = std.path.normalize(std.path.join(cwd, path))
+    }
+    let anchor = if path.starts_with("/") { "/" } else { "." }
+    let start = match try std.os.DirFd.open_dir(anchor) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err("cannot open '$anchor': ${e.message()}"),
+    }
+    if path == "." { return .Ok(move start) }
+    cli_descend(move start, path, create)
+}
+
+priv fn cli_open_file_parent(path: str, create: bool) -> Result<(std.os.DirFd, str), str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if path.ends_with("/") { return .Err("invalid file path '$path'") }
+    let .Ok(leaf) = (try std.path.file_name(path)) else { return .Err("invalid file path '$path'") }
+    let .Ok(parent) = (try std.path.parent(path)) else { return .Err("invalid file path '$path'") }
+    cli_check_leaf(leaf)?
+    let fd = cli_open_dir_nofollow(if parent.is_empty() { "." } else { parent }, create)?
+    .Ok((move fd, move leaf))
+}
+
+/// Missing entries are allowed. A successful stat is a policy check, never
+/// permission to follow the name later: opens still use O_NOFOLLOW.
+priv fn cli_check_at(parent: std.os.DirFd, name: str, directory: bool) -> Result<bool, str>
+    needs { std.os.Libc }
+{
+    cli_check_leaf(name)?
+    let st = match try parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Ok(false) }
+            return .Err("failed to stat '$name': ${e.message()}")
+        }
+    }
+    if st.kind is .Symlink { return .Err("refusing symlink: '$name'") }
+    if directory && !(st.kind is .Dir) { return .Err("not a directory: '$name'") }
+    if !directory && !(st.kind is .File) { return .Err("not a regular file: '$name'") }
+    .Ok(true)
+}
+
+/// Returns `Ok(true)` for a directory, `Ok(false)` for a regular file, and refuses symlinks.
+priv fn cli_path_is_dir_nofollow(raw_path: str) -> Result<bool, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let t = raw_path.trim()
+    if t.is_empty() || find_byte(t, 0u8, 0u64) < t.len() {
+        return .Err("invalid path")
+    }
+    if t == "." || t == ".." || t == "/" || t.ends_with("/") {
+        let fd = cli_open_dir_nofollow(t, false)?
+        std.os.DirFd.close_quiet(move fd)
+        return .Ok(true)
+    }
+    let (parent, leaf) = cli_open_file_parent(t, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let st = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(e) => return .Err("cannot access '$t': ${e.message()}"),
+    }
+    if st.kind is .Symlink { return .Err("refusing symlink: '$t'") }
+    if st.kind is .Dir { return .Ok(true) }
+    if st.kind is .File { return .Ok(false) }
+    .Err("not a regular file or directory: '$t'")
+}
+
+priv fn cli_check_project_dirs(root: std.os.DirFd) -> Result<(), str> needs { std.os.Libc } {
+    for name in ["pages", "assets", "tiles"] {
+        let _ = cli_check_at(root, name, true)?
+    }
+    .Ok(())
+}
+
+priv fn cli_read_optional_file_nofollow(parent: std.os.DirFd, leaf: str, max_bytes: u64)
+    -> Result<Option<Vec<u8>>, str> needs { std.sys.Fs, std.os.Libc }
+{
+    if !cli_check_at(parent, leaf, false)? { return .Ok(.None) }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd = match try parent.open_at_bytes(leaf, flags, 0u32) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Ok(.None) }
+            return .Err("failed to open '$leaf' (symlinks refused): ${e.message()}")
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    // Blood's fd helper fstats the opened file, requires a regular file, and
+    // probes beyond the limit even when the file grows after fstat.
+    match try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes) {
+        .Ok(buf) => .Ok(.Some(std.bytes.Bytes.into_vec(move buf))),
+        .Err(e) => .Err("cannot read regular file '$leaf' (limit $max_bytes bytes): $e"),
+    }
+}
+
+priv fn cli_read_file_at(parent: std.os.DirFd, leaf: str, max_bytes: u64) -> Result<Vec<u8>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    match cli_read_optional_file_nofollow(parent, leaf, max_bytes)? {
+        .Some(bytes) => .Ok(move bytes),
+        .None => .Err("missing file '$leaf'"),
+    }
+}
+
+priv fn cli_read_file_nofollow(path: str, max_bytes: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.os.Libc } {
+    let (parent, leaf) = cli_open_file_parent(path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_read_file_at(parent, leaf, max_bytes)
+}
+
+/// The temp file and destination share one pinned directory through cleanup
+/// and rename. renameat replaces an entry; it cannot follow a swapped leaf.
+priv fn cli_publish_temp(parent: std.os.DirFd, leaf: str, tmp: str, move fd: std.os.Fd, bytes: [u8])
+    -> Result<(), str> needs { std.os.Libc }
+{
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    let written = try {
+        std.os.write_all(fd, bytes)?
+        std.os.sync_ordered(fd)?
+    }
+    let closed = try std.os.close(move fd)
+    if written is .Err(e) { return .Err("failed to write '$leaf': ${e.message()}") }
+    if closed is .Err(e) { return .Err("failed to close temporary file for '$leaf': ${e.message()}") }
+    let _ = cli_check_at(parent, leaf, false)?
+    if (try parent.rename_at_bytes(tmp, parent, leaf)) is .Err(e) {
+        return .Err("failed to publish '$leaf': ${e.message()}")
+    }
+    published = true
+    .Ok(())
+}
+
+priv fn cli_write_atomic_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    let _ = cli_check_at(parent, leaf, false)?
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return .Err("cannot generate temporary filename") }
+        let tmp = ".bleed-${std.enc.hex_str(rand.view_of())}.tmp"
+        if tmp == leaf { continue }
+        match try parent.open_at_bytes(tmp, flags, 420u32) {
+            .Ok(fd) => return cli_publish_temp(parent, leaf, tmp, move fd, bytes),
+            .Err(e) => if e.code != std.os.EEXIST {
+                return .Err("cannot create temporary file for '$leaf': ${e.message()}")
+            },
+        }
+    }
+    .Err("cannot allocate a unique temporary file for '$leaf'")
+}
+
+/// Returns the `(st_dev, st_ino)` identity of an open `DirFd` via `fstat(2)` without pathname lookup.
+priv fn cli_dir_identity(dir: std.os.DirFd) -> Result<(u64, u64), str> needs { std.os.Libc } {
+    let raw = match try dir.borrow_dir().as_fd().fstat() {
+        .Ok(st) => st,
+        .Err(e) => return .Err("failed to fstat pinned directory: ${e.message()}"),
+    }
+    let meta = std.sys.stat_meta(raw)
+    if !(meta.kind is .Dir) {
+        return .Err("pinned descriptor is not a directory")
+    }
+    .Ok((std.sys.stat_dev(raw), std.sys.stat_ino(raw)))
+}
+
+/// Duplicates a pinned `DirFd` via `openat(dir, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// and verifies the duplicate resolves to the exact same `(st_dev, st_ino)`.
+priv fn cli_dup_dir_pinned(dir: std.os.DirFd) -> Result<(std.os.DirFd, u64, u64), str>
+    needs { std.os.Libc }
+{
+    let (dev, ino) = cli_dir_identity(dir)?
+    let dup = match try dir.open_dir_at_nofollow(".") {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err("failed to duplicate pinned directory: ${e.message()}"),
+    }
+    let (d2, i2) = match cli_dir_identity(dup) {
+        .Ok(id) => id,
+        .Err(msg) => {
+            std.os.DirFd.close_quiet(move dup)
+            return .Err(move msg)
+        }
+    }
+    if d2 != dev || i2 != ino {
+        std.os.DirFd.close_quiet(move dup)
+        return .Err("duplicated directory descriptor identity mismatch")
+    }
+    .Ok((move dup, dev, ino))
+}
+
+/// Returns `(st_dev, st_ino)` for a regular file at `parent/leaf` without following symlinks,
+/// or `.Ok(.None)` when `leaf` does not exist.
+priv fn cli_file_identity_at(parent: std.os.DirFd, leaf: str) -> Result<Option<(u64, u64)>, str>
+    needs { std.os.Libc }
+{
+    cli_check_leaf(leaf)?
+    let raw = match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(st) => st,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Ok(.None) }
+            return .Err("failed to stat '$leaf': ${e.message()}")
+        }
+    }
+    let meta = std.sys.stat_meta(raw)
+    if !(meta.kind is .File) {
+        return .Err("'$leaf' is not a regular file")
+    }
+    .Ok(.Some((std.sys.stat_dev(raw), std.sys.stat_ino(raw))))
+}
+
+/// Stages `bytes` in a private random sibling (`0o600`), syncs and closes it, then publishes
+/// it to `leaf` with `linkat(2)` (atomic no-replace, returning `.Exists` on `EEXIST`).
+/// Cleanup only ever unlinks the private staging name, never `leaf`.
+priv fn cli_write_new_excl_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<CliCreateOutcome, str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    cli_check_leaf(leaf)?
+    // Fast-fail if `leaf` already exists (including symlinks and directories) before staging.
+    match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(_) => return .Ok(.Exists),
+        .Err(e) => if e.code != std.os.ENOENT {
+            return .Err("cannot stat '$leaf': ${e.message()}")
+        },
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return .Err("cannot generate temporary filename") }
+        let tmp = ".bleed-new-${std.enc.hex_str(rand.view_of())}.tmp"
+        if tmp == leaf { continue }
+        // 384 == 0o600 (owner read/write only).
+        let fd = match try parent.open_at_bytes(tmp, flags, 384u32) {
+            .Ok(f) => move f,
+            .Err(e) => {
+                if e.code == std.os.EEXIST { continue }
+                return .Err("cannot create staging file for '$leaf': ${e.message()}")
+            }
+        }
+        defer { let _ = try parent.unlink_at(tmp, 0i32) }
+        let written = try {
+            std.os.write_all(fd, bytes)?
+            std.os.sync_ordered(fd)?
+        }
+        let closed = try std.os.close(move fd)
+        if written is .Err(e) { return .Err("failed to write '$leaf': ${e.message()}") }
+        if closed is .Err(e) { return .Err("failed to close '$leaf': ${e.message()}") }
+        match try parent.link_at_bytes(tmp, parent, leaf, 0i32) {
+            .Ok(()) => return .Ok(.Created),
+            .Err(e) => {
+                if e.code == std.os.EEXIST { return .Ok(.Exists) }
+                return .Err("cannot create '$leaf': ${e.message()}")
+            }
+        }
+    }
+    .Err("cannot allocate a unique staging file for '$leaf'")
+}
+
+priv fn cli_bleed_create_new(
+    parent: std.os.DirFd,
+    leaf: str,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    now_ms: u64,
+) -> Result<CliCreateOutcome, str> needs { std.os.Libc, std.sys.Random } {
+    let bytes = codec.export_bleed(d, store, codec.BleedExportOpts { now_ms })?
+    cli_write_new_excl_at(parent, leaf, bytes.view_of())
+}
+
+priv fn cli_write_file_nofollow(path: str, bytes: [u8]) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+{
+    let (parent, leaf) = cli_open_file_parent(path, true)?
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_write_atomic_at(parent, leaf, bytes)
+}
+
+priv fn cli_write_project_file(root: std.os.DirFd, rel: str, bytes: [u8]) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    let .Some(safe) = codec.sanitize_rel_path(rel) else { return .Err("unsafe project path '$rel'") }
+    let .Some(last) = rfind_byte(safe, '/') else { return cli_write_atomic_at(root, safe, bytes) }
+    let first = find_byte(safe, '/', 0u64)
+    let child = cli_open_child(root, safe[0u64..first], true)?
+    let parent = cli_descend(move child, safe[first..last], true)?
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_write_atomic_at(parent, safe[last + 1u64..safe.len()], bytes)
+}
+
+priv fn cli_list_dir(dir: std.os.DirFd, label: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.os.Libc } {
+    match try dir.list_dir() {
+        .Ok(entries) => .Ok(move entries),
+        .Err(e) => .Err("failed to list '$label': ${e.message()}"),
+    }
+}
+
+priv const CLI_MAX_DIR_FONTS_BYTES: u64 = 33_554_432u64
+priv const CLI_MAX_DIR_LUTS_BYTES: u64 = 16_777_216u64
+priv const CLI_MAX_DECODED_IMAGE_BYTES: u64 = 268_435_456u64
+
+priv fn collect_project_files_rec(
+    dir: std.os.DirFd,
+    rel_prefix: str,
+    depth: u32,
+    binary: bool,
+    max_total_bytes: u64,
+    mut total_bytes: u64,
+    mut out: Vec<codec.VirtualFile>,
+) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let limit = if binary { 4u32 } else { 6u32 }
+    if depth > limit || out.len() >= MAX_PROJECT_FILES { return .Ok(()) }
+    let entries = cli_list_dir(dir, if rel_prefix.is_empty() { "." } else { rel_prefix })?
+    if entries.len() > CLI_MAX_DIR_ASSET_ENTRIES {
+        return .Err("too many entries in project directory")
+    }
+    for i in 0u64..entries.len() {
+        if out.len() >= MAX_PROJECT_FILES { break }
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if name.starts_with(".") { continue }
+        let rel = if rel_prefix.is_empty() { name.clone() } else { "$rel_prefix/$name" }
+        if codec.sanitize_rel_path(rel) is .None { return .Err("unsafe project path '$rel'") }
+        if kind is .Symlink { return .Err("refusing to follow symlink: '$rel'") }
+        // The text pass skips binary assets. Render and pack read those separately.
+        if !binary && rel_prefix.is_empty() && name == "assets" { continue }
+        if kind is .Dir {
+            let child = cli_open_child(dir, name, false)?
+            defer std.os.DirFd.close_quiet(move child)
+            collect_project_files_rec(child, rel, depth + 1u32, binary, max_total_bytes, mut total_bytes, mut out)?
+        } else if kind is .File {
+            let ext = if binary { "" } else { path_ext_lower(name) }
+            if !binary && ext != "json" && ext != "jsonl" && ext != "bd" && ext != "txt" { continue }
+            if total_bytes >= max_total_bytes {
+                return .Err("project files exceed aggregate size limit ($max_total_bytes bytes)")
+            }
+            let remaining = max_total_bytes - total_bytes
+            let per_file = if binary { MAX_ASSET_FILE_BYTES } else { MAX_PROJECT_TEXT_BYTES }
+            let cap = if remaining < per_file { remaining } else { per_file }
+            let meta = match try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+                .Ok(raw_st) => std.sys.stat_meta(raw_st),
+                .Err(e) => return .Err("failed to stat '$rel': ${e.message()}"),
+            }
+            if !(meta.kind is .File) { return .Err("refusing non-regular file: '$rel'") }
+            if meta.len > cap {
+                return .Err("project file '$rel' exceeds size limit ($cap bytes)")
+            }
+            let bs = cli_read_file_at(dir, name, cap)?
+            total_bytes += bs.len()
+            if binary {
+                out.push(codec.VirtualFile { path: move rel, text: "", bytes: move bs, is_bin: true })
+                continue
+            }
+            let .Ok(text) = (try std.bytes.to_str(bs.view_of())) else {
+                return .Err("project file is not valid UTF-8: $rel")
+            }
+            out.push(codec.VirtualFile { path: move rel, text: text.clone() })
+        }
+    }
+    .Ok(())
+}
+
+priv fn load_project_dir(root: std.os.DirFd) -> Result<doc.Doc, str> needs { std.sys.Fs, std.os.Libc } {
+    let files: Vec<codec.VirtualFile> = []
+    let total: u64 = 0u64
+    collect_project_files_rec(root, "", 0u32, false, CLI_MAX_DIR_ASSET_TOTAL_BYTES, mut total, mut files)?
+    let d = codec.import_project_files(files.view_of())?
+    let i: u64 = 0u64
+    while i < d.pages.len() {
+        layout.layout_page(mut d, d.pages[i])
+        i += 1u64
+    }
+    d.recompute_all_transforms()
+    .Ok(move d)
+}
+
+priv fn save_project_dir(root: std.os.DirFd, d: doc.Doc) -> Result<u64, str> needs { std.os.Libc, std.sys.Random } {
+    cli_check_project_dirs(root)?
+    let pages = cli_open_child(root, "pages", true)?
+    defer std.os.DirFd.close_quiet(move pages)
+    let files = codec.export_project_files(d)
+    let written_pages: Set<str> = Set.new()
+    for i in 0u64..files.len() {
+        let rel = files[i].path.clone()
+        let text: [u8] = files[i].text
+        let bytes = if files[i].is_bin { files[i].bytes.view_of() } else { text }
+        if rel.starts_with("pages/") {
+            let leaf = rel[6u64..rel.len()].clone()
+            cli_write_project_file(pages, leaf, bytes)?
+            let _ = written_pages.insert(move leaf)
+        } else {
+            cli_write_project_file(root, rel, bytes)?
+        }
+    }
+    // List, recheck and unlink on the very same descriptor used for the writes.
+    let entries = cli_list_dir(pages, "pages")?
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        if !name.ends_with(".jsonl") || written_pages.contains(name) { continue }
+        if entries[i].kind is .Symlink { return .Err("refusing to remove symlink: 'pages/$name'") }
+        if !(entries[i].kind is .File) { continue }
+        if codec.sanitize_rel_path("pages/$name") is .None { return .Err("unsafe page name '$name'") }
+        if !cli_check_at(pages, name, false)? { continue }
+        if (try pages.unlink_at(name, 0i32)) is .Err(e) && e.code != std.os.ENOENT {
+            return .Err("failed to remove stale page 'pages/$name': ${e.message()}")
+        }
+    }
+    .Ok(files.len())
+}
+
+/// Loads and decodes image assets from `<dir>/assets/`, indexed by filename stem (hash),
+/// full filename, and any matching `doc.AssetMeta.hash`.
+priv fn load_project_assets(root: std.os.DirFd, d: doc.Doc) -> Result<Map<str, raster.DecodedImage>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let images: Map<str, raster.DecodedImage> = Map.new()
+    if !cli_check_at(root, "assets", true)? { return .Ok(move images) }
+    let assets_dir = cli_open_child(root, "assets", false)?
+    defer std.os.DirFd.close_quiet(move assets_dir)
+    let entries = cli_list_dir(assets_dir, "assets")?
+    if entries.len() > CLI_MAX_DIR_ASSET_ENTRIES {
+        return .Err("too many entries in assets/")
+    }
+    let live_hashes = d.asset_hashes_for_nodes(d.share_live_ids(), true)
+    let by_name: Map<str, str> = Map.new()
+    let metas = d.assets.values_view()
+    let m: u64 = 0u64
+    while m < metas.len() {
+        if !metas[m].name.is_empty() && !metas[m].hash.is_empty() {
+            by_name.insert(metas[m].name.clone(), metas[m].hash.clone())
+        }
+        m += 1u64
+    }
+    let loaded_count: u64 = 0u64
+    let raw_total: u64 = 0u64
+    let decoded_total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        i += 1u64
+        if kind is .Symlink { return .Err("refusing to follow symlink: 'assets/$name'") }
+        if !(kind is .File) || name.starts_with(".") { continue }
+        let stem = file_stem(name)
+        if codec.sanitize_rel_path(name) is .None || codec.sanitize_rel_path(stem) is .None {
+            return .Err("unsafe asset name '$name'")
+        }
+        let mapped = by_name.lookup_str(name) ?? ""
+        let want_stem = live_hashes.contains(stem)
+        let want_name = stem != name && live_hashes.contains(name)
+        let want_mapped = !mapped.is_empty() && mapped != stem && live_hashes.contains(mapped)
+        if !want_stem && !want_name && !want_mapped { continue }
+        if loaded_count >= CLI_MAX_DIR_ASSETS || raw_total >= CLI_MAX_DIR_ASSET_TOTAL_BYTES {
+            return .Err("referenced assets exceed CLI render limit")
+        }
+        let rem = CLI_MAX_DIR_ASSET_TOTAL_BYTES - raw_total
+        let cap = if rem < MAX_ASSET_FILE_BYTES { rem } else { MAX_ASSET_FILE_BYTES }
+        let bytes = cli_read_file_at(assets_dir, name, cap)?
+        raw_total += bytes.len()
+        loaded_count += 1u64
+        if raster.decode_image_bytes(bytes.view_of()) is .Ok(img) {
+            let px = img.rgba.len()
+            if px > CLI_MAX_DECODED_IMAGE_BYTES || decoded_total > CLI_MAX_DECODED_IMAGE_BYTES - px {
+                return .Err("decoded assets exceed 256 MiB CLI render limit")
+            }
+            decoded_total += px
+            if want_mapped {
+                if want_stem || want_name { images.insert(mapped.clone(), img.clone()) }
+                else { images.insert(mapped.clone(), move img); continue }
+            }
+            if want_name {
+                if want_stem { images.insert(name.clone(), img.clone()) }
+                else { images.insert(name.clone(), move img); continue }
+            }
+            images.insert(move stem, move img)
+        }
+    }
+    .Ok(move images)
+}
+
+// ---------------------------------------------------------------------------
+// Headless `pkg/raster` fulfillment for `render`, `exec`, and `mcp`
+// ---------------------------------------------------------------------------
+
+priv struct RenderedImage {
+    pub w: u32
+    pub h: u32
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+priv fn fulfill_render_req(
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    rreq: agent.RenderReq,
+) -> Result<RenderedImage, str> {
+    let opts = raster.RenderOpts {
+        scale: if std.f64.is_finite(rreq.scale) && rreq.scale > 0.0 { rreq.scale } else { 1.0 },
+        bg: .None,
+        max_dim: 4096u32,
+        set_of_marks: rreq.som,
+    }
+    let out = if rreq.node_id.is_some() {
+        raster.render_node(d, rreq.node_id, store, images, opts)
+    } else {
+        let pid = if rreq.page_id.is_some() {
+            rreq.page_id
+        } else if !d.pages.is_empty() {
+            d.pages[0u64]
+        } else {
+            return .Err("document has no pages")
+        }
+        raster.render_page(d, pid, store, images, opts)
+    }
+    let w = out.w
+    let h = out.h
+    if rreq.format == "image/jpeg" {
+        let bs = raster.encode_jpeg(out, rreq.quality)?
+        .Ok(RenderedImage { w, h, mime: "image/jpeg", bytes: move bs })
+    } else {
+        let bs = raster.encode_png(out)?
+        .Ok(RenderedImage { w, h, mime: "image/png", bytes: move bs })
+    }
+}
+
+/// Injects `png_base64` (and actual `width`/`height`/`format`) into an RPC `reply_ok` JSON string.
+priv fn inject_rpc_render_result(reply_json: str, img: RenderedImage) -> str {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(reply_json, opts)) else { return reply_json.clone() }
+    let root = jd.root()
+    if !root.is_object() { return reply_json.clone() }
+    let .Some(res_n) = root.get("result") else { return reply_json.clone() }
+    if !res_n.is_object() { return reply_json.clone() }
+
+    let b64 = std.enc.base64_str(img.bytes.view_of(), .Standard)
+    let out = std.bytes.Bytes.with_capacity(sat_add_u64(reply_json.len(), sat_add_u64(b64.len(), 96u64)))
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        let k = f.key_str()
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        if k == "result" {
+            out.push_byte('{')
+            let rf = true
+            let rit = f.value.fields()
+            while rit.next(f.value) is .Some(sf) {
+                let sk = sf.key_str()
+                if sk == "width" || sk == "height" || sk == "format" || sk == "png_base64" || sk == "data_base64" {
+                    continue
+                }
+                if !rf { out.push_byte(',') }
+                rf = false
+                doc.push_json_str(mut out, sk)
+                out.push_byte(':')
+                sf.value.encode_into(mut out)
+            }
+            if !rf { out.push_byte(',') }
+            out.push_str("\"width\":")
+            out.push_u64(img.w.to_u64())
+            out.push_str(",\"height\":")
+            out.push_u64(img.h.to_u64())
+            out.push_str(",\"format\":")
+            doc.push_json_str(mut out, img.mime)
+            if img.mime == "image/png" {
+                out.push_str(",\"png_base64\":\"")
+            } else {
+                out.push_str(",\"data_base64\":\"")
+            }
+            out.push_str(b64)
+            out.push_str("\"}")
+        } else {
+            f.value.encode_into(mut out)
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Appends an MCP `{"type":"image","data":"...","mimeType":"..."}` block to `result.content`.
+priv fn inject_mcp_render_image(reply_json: str, img: RenderedImage) -> str {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(reply_json, opts)) else { return reply_json.clone() }
+    let root = jd.root()
+    if !root.is_object() { return reply_json.clone() }
+    let .Some(res_n) = root.get("result") else { return reply_json.clone() }
+    if !res_n.is_object() { return reply_json.clone() }
+
+    let b64 = std.enc.base64_str(img.bytes.view_of(), .Standard)
+    let out = std.bytes.Bytes.with_capacity(sat_add_u64(reply_json.len(), sat_add_u64(b64.len(), 128u64)))
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        let k = f.key_str()
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        if k == "result" {
+            out.push_byte('{')
+            let rf = true
+            let saw_content = false
+            let rit = f.value.fields()
+            while rit.next(f.value) is .Some(sf) {
+                if !rf { out.push_byte(',') }
+                rf = false
+                let sk = sf.key_str()
+                doc.push_json_str(mut out, sk)
+                out.push_byte(':')
+                if sk == "content" && sf.value.is_array() {
+                    saw_content = true
+                    out.push_byte('[')
+                    let cf = true
+                    let cit = sf.value.elems()
+                    while cit.next(sf.value) is .Some(el) {
+                        if !cf { out.push_byte(',') }
+                        cf = false
+                        el.encode_into(mut out)
+                    }
+                    if !cf { out.push_byte(',') }
+                    out.push_str("{\"type\":\"image\",\"data\":\"")
+                    out.push_str(b64)
+                    out.push_str("\",\"mimeType\":")
+                    doc.push_json_str(mut out, img.mime)
+                    out.push_str("}]")
+                } else {
+                    sf.value.encode_into(mut out)
+                }
+            }
+            if !saw_content {
+                if !rf { out.push_byte(',') }
+                out.push_str("\"content\":[{\"type\":\"image\",\"data\":\"")
+                out.push_str(b64)
+                out.push_str("\",\"mimeType\":")
+                doc.push_json_str(mut out, img.mime)
+                out.push_str("}]")
+            }
+            out.push_byte('}')
+        } else {
+            f.value.encode_into(mut out)
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Headless local-directory subcommands
+// ---------------------------------------------------------------------------
+
+priv fn cli_project_root(dir: str, create: bool) -> Option<std.os.DirFd>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }
+{
+    match cli_open_dir_nofollow(dir, create) {
+        .Ok(fd) => .Some(move fd),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            .None
+        }
+    }
+}
+
+priv fn run_local_init(dir: str, sample: str, name: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    let key = std.text.ascii_lower_str(sample.trim())
+    let d = match key {
+        "" | "empty" => {
+            let title = if name.trim().is_empty() { "Untitled" } else { name.trim() }
+            doc.Doc.new("proj_1", title, 1u64)
+        }
+        "teslanav" => samples.build_teslanav(),
+        "showcase" => samples.build_showcase(),
+        "photo" | "photo_lab" | "photo-lab" => samples.build_photo_lab(),
+        _ => {
+            std.sys.Stdio.eprintln("error: unknown sample '$sample' (expected: teslanav, showcase, photo, empty)")
+            return 2u8
+        }
+    }
+    if !name.trim().is_empty() {
+        d.name = name.trim().clone()
+    }
+    let .Some(root) = cli_project_root(dir, true) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move root)
+    let count = match save_project_dir(root, d) {
+        .Ok(n) => n,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    match cli_open_child(root, "assets", true) {
+        .Ok(fd) => std.os.DirFd.close_quiet(move fd),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let label = if key.is_empty() { "empty" } else { key }
+    let _ = write_stdout_line("initialized $dir (sample: $label, $count files)")
+    0u8
+}
+
+priv fn run_local_exec(dir: str, cmd: str, params_json: str) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    let req_json = match build_cli_rpc_request(cmd, params_json) {
+        .Ok(s) => move s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let .Some(root) = cli_project_root(dir, false) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move root)
+    let d = match load_project_dir(root) {
+        .Ok(loaded) => move loaded,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let page_id = if !d.pages.is_empty() { d.pages[0u64] } else { geom.NodeId.none() }
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = agent.SessionStore.new()
+    let ctx = agent.AgentCtx {
+        page_id,
+        scope: .Edit,
+        is_headless: true,
+        now_ms: wall_now_ms(),
+        agent_peer: 0x636c_6901u64,
+        agent_name: "CLI",
+    }
+
+    let reply = agent.dispatch_rpc(req_json, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    if ctx.pending_render is .Some(rreq) {
+        let images = match load_project_assets(root, d) {
+            .Ok(imgs) => move imgs,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        match fulfill_render_req(d, store, images, rreq) {
+            .Ok(img) => { reply = inject_rpc_render_result(reply, img) }
+            .Err(err) => {
+                let out = std.bytes.Bytes.with_capacity(err.len() + 80u64)
+                out.push_str("{\"v\":1,\"id\":\"cli-1\",\"ok\":false,\"error\":{\"code\":\"render_failed\",\"message\":")
+                doc.push_json_str(mut out, err)
+                out.push_str("}}")
+                reply = std.bytes.Bytes.into_str_lossy(move out)
+            }
+        }
+    }
+    if ctx.doc_mutated {
+        if save_project_dir(root, d) is .Err(msg) {
+            std.sys.Stdio.eprintln("error: failed to save project: $msg")
+            return 1u8
+        }
+    }
+    let ok = rpc_reply_is_ok(reply)
+    let _ = write_stdout_line(reply)
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn cli_resolve_render_req(
+    d: doc.Doc,
+    node_str: str,
+    page_str: str,
+    scale: f64,
+    som: bool,
+    out_path: str,
+) -> Result<agent.RenderReq, (u8, str)> {
+    let node_id = geom.NodeId.none()
+    let page_id = geom.NodeId.none()
+    if !node_str.trim().is_empty() {
+        let .Some(nid) = geom.NodeId.parse(node_str.trim()) else {
+            return .Err((2u8, "invalid node ID '$node_str'"))
+        }
+        if d.idx_of(nid) is .None {
+            return .Err((1u8, "node not found: $node_str"))
+        }
+        node_id = nid
+    } else if !page_str.trim().is_empty() {
+        let .Some(pid) = geom.NodeId.parse(page_str.trim()) else {
+            return .Err((2u8, "invalid page ID '$page_str'"))
+        }
+        if d.idx_of(pid) is .None {
+            return .Err((1u8, "page not found: $page_str"))
+        }
+        page_id = pid
+    } else if !d.pages.is_empty() {
+        page_id = d.pages[0u64]
+    } else {
+        return .Err((1u8, "project has no pages"))
+    }
+    let ext = path_ext_lower(out_path)
+    let fmt = if ext == "jpg" || ext == "jpeg" {
+        "image/jpeg"
+    } else if ext == "webp" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+    .Ok(agent.RenderReq {
+        node_id,
+        page_id,
+        scale,
+        som,
+        format: fmt,
+        quality: 92u8,
+        w: 0u32,
+        h: 0u32,
+    })
+}
+
+priv fn cli_render_with_mode(
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    node_str: str,
+    page_str: str,
+    scale: f64,
+    som: bool,
+    out_path: str,
+    renderer: CrRendererMode,
+    dist_opt: str,
+    chrome_opt: str,
+    home_dir: str,
+    tmp_dir: str,
+    argv0: str,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+{
+    let rreq = match cli_resolve_render_req(d, node_str, page_str, scale, som, out_path) {
+        .Ok(r) => move r,
+        .Err((rc, msg)) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return rc
+        }
+    }
+    if !(renderer is .Cpu) {
+        let dist_dir = cr_find_dist(dist_opt, argv0, home_dir)
+        match cr_render_once(
+            renderer, chrome_opt, dist_dir, tmp_dir,
+            d, store, assets, fonts_v, luts, rules_json, rreq, 8192u32,
+        ) {
+            .Ok(rr) => {
+                if cli_write_file_nofollow(out_path, rr.bytes.view_of()) is .Err(msg) {
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1u8
+                }
+                let _ = write_stdout_line("rendered ${rr.w}x${rr.h} -> $out_path (${rr.bytes.len()} bytes, ${rr.backend})")
+                return 0u8
+            }
+            .Err(err) => {
+                if renderer is .Browser {
+                    std.sys.Stdio.eprintln("error: browser renderer failed: $err")
+                    return 1u8
+                }
+                std.sys.Stdio.eprintln("warning: browser renderer unavailable ($err); falling back to cpu")
+            }
+        }
+    }
+    let images = cli_bleed_decode_assets(assets.view_of(), d)
+    cli_render_doc_to_file(d, store, images, node_str, page_str, scale, som, out_path)
+}
+
+priv fn run_local_render(
+    dir: str,
+    node_str: str,
+    page_str: str,
+    scale: f64,
+    som: bool,
+    out_path: str,
+    renderer: CrRendererMode,
+    dist_opt: str,
+    chrome_opt: str,
+    home_dir: str,
+    tmp_dir: str,
+    argv0: str,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+{
+    if out_path.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: render requires -o <out.png>")
+        return 2u8
+    }
+    let .Some(root) = cli_project_root(dir, false) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move root)
+    let d = match load_project_dir(root) {
+        .Ok(loaded) => move loaded,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let store = photo.PhotoStore.new()
+    if cli_read_optional_file_nofollow(root, "surfaces.json", MAX_PROJECT_TEXT_BYTES) is .Ok(.Some(sfb)) {
+        if (try std.bytes.to_str(sfb.view_of())) is .Ok(sft) && !sft.trim().is_empty() {
+            let tiles: Vec<codec.VirtualFile> = []
+            if cli_bleed_collect_extra(root, "tiles", mut tiles) is .Ok(()) {
+                let _ = codec.import_bleed_surfaces(sft, tiles.view_of(), mut d, mut store)
+            }
+        }
+    }
+    let assets = match cli_load_dir_asset_blobs(root, d) {
+        .Ok(a) => move a,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let fonts_v: Vec<codec.VirtualFile> = []
+    let luts: Vec<codec.VirtualFile> = []
+    let _ = cli_bleed_collect_extra(root, "fonts", mut fonts_v)
+    let _ = cli_bleed_collect_extra(root, "luts", mut luts)
+    cli_render_with_mode(
+        d, store, assets, fonts_v, luts, "",
+        node_str, page_str, scale, som, out_path,
+        renderer, dist_opt, chrome_opt, home_dir, tmp_dir, argv0,
+    )
+}
+
+priv fn cli_render_doc_to_file(
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    images: Map<str, raster.DecodedImage>,
+    node_str: str,
+    page_str: str,
+    scale: f64,
+    som: bool,
+    out_path: str,
+) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    let opts = raster.RenderOpts {
+        scale,
+        bg: .None,
+        max_dim: 8192u32,
+        set_of_marks: som,
+    }
+    let out = if !node_str.trim().is_empty() {
+        let .Some(nid) = geom.NodeId.parse(node_str.trim()) else {
+            std.sys.Stdio.eprintln("error: invalid node ID '$node_str'")
+            return 2u8
+        }
+        if d.idx_of(nid) is .None {
+            std.sys.Stdio.eprintln("error: node not found: $node_str")
+            return 1u8
+        }
+        raster.render_node(d, nid, store, images, opts)
+    } else {
+        let pid = if !page_str.trim().is_empty() {
+            let .Some(p) = geom.NodeId.parse(page_str.trim()) else {
+                std.sys.Stdio.eprintln("error: invalid page ID '$page_str'")
+                return 2u8
+            }
+            if d.idx_of(p) is .None {
+                std.sys.Stdio.eprintln("error: page not found: $page_str")
+                return 1u8
+            }
+            p
+        } else if !d.pages.is_empty() {
+            d.pages[0u64]
+        } else {
+            std.sys.Stdio.eprintln("error: project has no pages")
+            return 1u8
+        }
+        raster.render_page(d, pid, store, images, opts)
+    }
+
+    let w = out.w
+    let h = out.h
+    if out.clamped {
+        std.sys.Stdio.eprintln("warning: render output clamped to ${w}x${h} (max edge ${opts.max_dim}px)")
+    }
+    let ext = path_ext_lower(out_path)
+    let encoded = if ext == "jpg" || ext == "jpeg" {
+        raster.encode_jpeg(out, 92u8)
+    } else {
+        raster.encode_png(out)
+    }
+    let bytes = match move encoded {
+        .Ok(bs) => move bs,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: encode failed: $msg")
+            return 1u8
+        }
+    }
+    if cli_write_file_nofollow(out_path, bytes.view_of()) is .Err(msg) {
+        std.sys.Stdio.eprintln("error: $msg")
+        return 1u8
+    }
+    let _ = write_stdout_line("rendered ${w}x${h} -> $out_path (${bytes.len()} bytes)")
+    0u8
+}
+
+priv fn run_local_lint(dir: str, page_str: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some(root) = cli_project_root(dir, false) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move root)
+    let d = match load_project_dir(root) {
+        .Ok(loaded) => move loaded,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    cli_lint_doc_to_stdout(d, page_str)
+}
+
+priv fn cli_lint_doc_to_stdout(d: doc.Doc, page_str: str) -> u8 needs { std.sys.Stdio } {
+    let targets: Vec<geom.NodeId> = []
+    if !page_str.trim().is_empty() {
+        let .Some(pid) = geom.NodeId.parse(page_str.trim()) else {
+            std.sys.Stdio.eprintln("error: invalid page ID '$page_str'")
+            return 2u8
+        }
+        if d.idx_of(pid) is .None {
+            std.sys.Stdio.eprintln("error: page not found: $page_str")
+            return 1u8
+        }
+        targets.push(pid)
+    } else {
+        let i: u64 = 0u64
+        while i < d.pages.len() {
+            targets.push(d.pages[i])
+            i += 1u64
+        }
+    }
+
+    let total_checked: u64 = 0u64
+    let total_errors: u64 = 0u64
+    let total_warnings: u64 = 0u64
+    let total_infos: u64 = 0u64
+    let issues_buf = std.bytes.Bytes.with_capacity(512u64)
+    let first_issue = true
+
+    let p: u64 = 0u64
+    while p < targets.len() {
+        let pid = targets[p]
+        let rep = lint.run(d, pid)
+        total_checked += rep.checked_nodes.to_u64()
+        total_errors += rep.errors.to_u64()
+        total_warnings += rep.warnings.to_u64()
+        total_infos += rep.infos.to_u64()
+        let pkey = pid.to_key()
+        let k: u64 = 0u64
+        while k < rep.issues.len() {
+            let iss = rep.issues[k]
+            if !first_issue { issues_buf.push_byte(',') }
+            first_issue = false
+            issues_buf.push_str("{\"id\":")
+            issues_buf.push_u64(iss.id.to_u64())
+            issues_buf.push_str(",\"page_id\":")
+            doc.push_json_str(mut issues_buf, pkey)
+            issues_buf.push_str(",\"rule\":")
+            doc.push_json_str(mut issues_buf, iss.rule)
+            issues_buf.push_str(",\"severity\":")
+            doc.push_json_str(mut issues_buf, iss.severity.tag())
+            issues_buf.push_str(",\"node_id\":")
+            doc.push_json_str(mut issues_buf, iss.node_id.to_key())
+            issues_buf.push_str(",\"node_name\":")
+            doc.push_json_str(mut issues_buf, iss.node_name)
+            issues_buf.push_str(",\"message\":")
+            doc.push_json_str(mut issues_buf, iss.message)
+            issues_buf.push_str(",\"detail\":")
+            doc.push_json_str(mut issues_buf, iss.detail)
+            issues_buf.push_str(",\"fix\":")
+            doc.push_json_str(mut issues_buf, iss.fix.tag())
+            issues_buf.push_byte('}')
+            k += 1u64
+        }
+        p += 1u64
+    }
+
+    let ok = total_errors == 0u64
+    let out = std.bytes.Bytes.with_capacity(issues_buf.len() + 160u64)
+    out.push_str("{\"ok\":")
+    out.push_str(if ok { "true" } else { "false" })
+    out.push_str(",\"pages\":")
+    out.push_u64(targets.len())
+    out.push_str(",\"checked_nodes\":")
+    out.push_u64(total_checked)
+    out.push_str(",\"errors\":")
+    out.push_u64(total_errors)
+    out.push_str(",\"warnings\":")
+    out.push_u64(total_warnings)
+    out.push_str(",\"infos\":")
+    out.push_u64(total_infos)
+    out.push_str(",\"issues\":[")
+    out.push_bytes(issues_buf.view_of())
+    out.push_str("]}")
+    let _ = write_stdout_line(std.bytes.Bytes.into_str_lossy(move out))
+    std.sys.Stdio.eprintln("lint: $total_errors error(s), $total_warnings warning(s), $total_infos info(s) across $total_checked node(s)")
+    if ok { 0u8 } else { 1u8 }
+}
+
+
+// ---------------------------------------------------------------------------
+// Headless `.bleed` archive subcommands (`--file` and `pack`)
+// ---------------------------------------------------------------------------
+
+priv const MAX_BLEED_FILE_BYTES: u64 = 268_435_456u64
+priv const CLI_SNAP_KEY_MAX: u64 = 80u64
+
+priv fn cli_bleed_read_bytes(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.os.Libc } {
+    cli_read_file_nofollow(path, MAX_BLEED_FILE_BYTES)
+}
+
+/// Keep the input parent pinned through subsequent --file exec / MCP saves.
+priv fn cli_archive_input(file: str) -> Option<(std.os.DirFd, str)>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Stdio }
+{
+    match cli_open_file_parent(file, false) {
+        .Ok(pair) => .Some(move pair),
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            .None
+        }
+    }
+}
+
+priv fn cli_bleed_load(parent: std.os.DirFd, leaf: str) -> Result<(codec.BleedImportResult, photo.PhotoStore), str> needs { std.sys.Fs, std.os.Libc } {
+    let bytes = cli_read_file_at(parent, leaf, MAX_BLEED_FILE_BYTES)?
+    let store = photo.PhotoStore.new()
+    let res = codec.import_bleed(bytes.view_of(), mut store)?
+    let i: u64 = 0u64
+    while i < res.doc.pages.len() {
+        layout.layout_page(mut res.doc, res.doc.pages[i])
+        i += 1u64
+    }
+    res.doc.recompute_all_transforms()
+    .Ok((move res, move store))
+}
+
+priv fn cli_bleed_decode_assets(assets: [codec.BleedAssetBlob], d: doc.Doc) -> Map<str, raster.DecodedImage> {
+    let images: Map<str, raster.DecodedImage> = Map.new()
+    let by_name: Map<str, str> = Map.new()
+    let metas = d.assets.values_view()
+    let m: u64 = 0u64
+    while m < metas.len() {
+        if !metas[m].name.is_empty() && !metas[m].hash.is_empty() {
+            by_name.insert(metas[m].name.clone(), metas[m].hash.clone())
+        }
+        m += 1u64
+    }
+    let i: u64 = 0u64
+    while i < assets.len() {
+        let a = assets[i]
+        i += 1u64
+        if a.bytes.is_empty() || a.bytes.len() > MAX_ASSET_FILE_BYTES { continue }
+        if raster.decode_image_bytes(a.bytes.view_of()) is .Ok(img) {
+            let fname = if a.ext.is_empty() { a.hash.clone() } else { "${a.hash}.${a.ext}" }
+            if by_name.lookup_str(fname) is .Some(h) && h != a.hash {
+                images.insert(move h, img.clone())
+            }
+            if fname != a.hash {
+                images.insert(move fname, img.clone())
+            }
+            images.insert(a.hash.clone(), move img)
+        }
+    }
+    images
+}
+
+priv fn cli_bleed_merge_pending_assets(
+    mut assets: Vec<codec.BleedAssetBlob>,
+    pending: [agent.PendingAsset],
+) -> bool {
+    if pending.is_empty() { return false }
+    let i: u64 = 0u64
+    while i < pending.len() {
+        let pa = pending[i]
+        let blob = codec.BleedAssetBlob {
+            hash: pa.hash.clone(),
+            ext: pa.ext.clone(),
+            mime: pa.mime.clone(),
+            bytes: pa.bytes.clone(),
+        }
+        let replaced = false
+        let j: u64 = 0u64
+        while j < assets.len() {
+            if assets[j].hash == pa.hash && assets[j].ext == pa.ext {
+                assets[j] = blob.clone()
+                replaced = true
+                break
+            }
+            j += 1u64
+        }
+        if !replaced {
+            assets.push(move blob)
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cli_bleed_restore_snaps(d: doc.Doc, history_files: [codec.VirtualFile], mut snaps: crdt.SnapshotStore) {
+    if history_files.is_empty() || d.snapshots.is_empty() { return }
+    let by_key: Map<str, u64> = Map.with_capacity(d.snapshots.len())
+    let i: u64 = 0u64
+    while i < d.snapshots.len() {
+        by_key.insert(codec.safe_key_name(d.snapshots[i].id, CLI_SNAP_KEY_MAX), i)
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < history_files.len() {
+        let hf = history_files[k]
+        k += 1u64
+        let base = if hf.path.starts_with("history/") { hf.path[8u64..hf.path.len()].clone() } else { hf.path.clone() }
+        if !base.ends_with(".json") { continue }
+        let stem = base[0u64..base.len() - 5u64].clone()
+        let .Some(si) = by_key.lookup(stem) else { continue }
+        let dj = if hf.is_bin {
+            match try std.text.from_utf8_slice(hf.bytes.view_of()) {
+                .Ok(s) => s,
+                .Err(_) => continue,
+            }
+        } else {
+            hf.text.clone()
+        }
+        if !dj.trim().is_empty() {
+            snaps.put(crdt.NamedSnapshot { meta: d.snapshots[si].clone(), doc_json: move dj })
+        }
+    }
+}
+
+priv fn cli_bleed_merge_snaps(mut history_files: Vec<codec.VirtualFile>, snaps: crdt.SnapshotStore) {
+    let i: u64 = 0u64
+    while i < snaps.items.len() {
+        let s = snaps.items[i]
+        let sk = codec.safe_key_name(s.meta.id, CLI_SNAP_KEY_MAX)
+        let path = "history/$sk.json"
+        let vf = codec.VirtualFile { path: path.clone(), text: s.doc_json.clone(), bytes: [], is_bin: false }
+        let found = false
+        let j: u64 = 0u64
+        while j < history_files.len() {
+            if history_files[j].path == path {
+                history_files[j] = vf.clone()
+                found = true
+                break
+            }
+            j += 1u64
+        }
+        if !found { history_files.push(move vf) }
+        i += 1u64
+    }
+}
+
+priv fn cli_bleed_save(
+    parent: std.os.DirFd,
+    leaf: str,
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    history: Vec<codec.VirtualFile>,
+    thumbnail_png: Vec<u8>,
+    rules_json: str,
+    now_ms: u64,
+) -> Result<u64, str> needs { std.os.Libc, std.sys.Random } {
+    let opts = codec.BleedExportOpts {
+        assets: assets.clone(),
+        fonts: fonts_v.clone(),
+        luts: luts.clone(),
+        history: history.clone(),
+        thumbnail_png: thumbnail_png.clone(),
+        rules_json: rules_json.clone(),
+        now_ms,
+    }
+    let bytes = codec.export_bleed(d, store, opts)?
+    cli_write_atomic_at(parent, leaf, bytes.view_of())?
+    .Ok(bytes.len())
+}
+
+priv fn cli_bleed_collect_extra(root: std.os.DirFd, name: str, mut out: Vec<codec.VirtualFile>)
+    -> Result<(), str> needs { std.sys.Fs, std.os.Libc }
+{
+    if !cli_check_at(root, name, true)? { return .Ok(()) }
+    let dir = cli_open_child(root, name, false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cap = if name == "fonts" { CLI_MAX_DIR_FONTS_BYTES } else if name == "luts" { CLI_MAX_DIR_LUTS_BYTES } else { CLI_MAX_DIR_ASSET_TOTAL_BYTES }
+    let total: u64 = 0u64
+    collect_project_files_rec(dir, "", 0u32, true, cap, mut total, mut out)
+}
+
+priv fn run_file_inspect(file: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let bytes = match cli_bleed_read_bytes(file) {
+        .Ok(bs) => move bs,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    match codec.inspect_bleed(bytes.view_of()) {
+        .Ok(mf) => {
+            let _ = write_stdout_line(mf.encode_json())
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn run_file_exec(file: str, cmd: str, params_json: str) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    let req_json = match build_cli_rpc_request(cmd, params_json) {
+        .Ok(s) => move s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 2u8
+        }
+    }
+    let .Some((parent, leaf)) = cli_archive_input(file) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move parent)
+    let (bundle, store) = match cli_bleed_load(parent, leaf) {
+        .Ok(pair) => move pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let d = bundle.doc.clone()
+    let assets = bundle.assets.clone()
+    let fonts_v = bundle.fonts.clone()
+    let luts = bundle.luts.clone()
+    let history = bundle.history.clone()
+    let thumbnail_png = bundle.thumbnail_png.clone()
+    let rules_json = bundle.rules_json.clone()
+
+    let page_id = if !d.pages.is_empty() { d.pages[0u64] } else { geom.NodeId.none() }
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    cli_bleed_restore_snaps(d, history.view_of(), mut snaps)
+    let catalog = fonts.FontCatalog.new()
+    let sessions = agent.SessionStore.new()
+    if !rules_json.trim().is_empty() {
+        if lint.RulesConfig.decode_json(rules_json) is .Ok(rc) {
+            sessions.rules_cfg = move rc
+        }
+    }
+    let init_rules = sessions.rules_cfg.encode_json()
+    let now_ms = wall_now_ms()
+    let ctx = agent.AgentCtx {
+        page_id,
+        scope: .Edit,
+        is_headless: true,
+        now_ms,
+        agent_peer: 0x636c_6901u64,
+        agent_name: "CLI",
+    }
+
+    let reply = agent.dispatch_rpc(req_json, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    let added_assets = cli_bleed_merge_pending_assets(mut assets, ctx.pending_assets.view_of())
+    if ctx.pending_render is .Some(rreq) {
+        let images = cli_bleed_decode_assets(assets.view_of(), d)
+        match fulfill_render_req(d, store, images, rreq) {
+            .Ok(img) => { reply = inject_rpc_render_result(reply, img) }
+            .Err(err) => {
+                let out = std.bytes.Bytes.with_capacity(err.len() + 80u64)
+                out.push_str("{\"v\":1,\"id\":\"cli-1\",\"ok\":false,\"error\":{\"code\":\"render_failed\",\"message\":")
+                doc.push_json_str(mut out, err)
+                out.push_str("}}")
+                reply = std.bytes.Bytes.into_str_lossy(move out)
+            }
+        }
+    }
+    if ctx.doc_mutated || added_assets {
+        cli_bleed_merge_snaps(mut history, snaps)
+        let cur_rules = sessions.rules_cfg.encode_json()
+        let out_rules = if cur_rules != init_rules { cur_rules } else { rules_json }
+        if cli_bleed_save(parent, leaf, d, store, assets, fonts_v, luts, history, thumbnail_png, out_rules, now_ms) is .Err(msg) {
+            std.sys.Stdio.eprintln("error: failed to save '$file': $msg")
+            return 1u8
+        }
+    }
+    let ok = rpc_reply_is_ok(reply)
+    let _ = write_stdout_line(reply)
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn run_file_render(
+    file: str,
+    node_str: str,
+    page_str: str,
+    scale: f64,
+    som: bool,
+    out_path: str,
+    renderer: CrRendererMode,
+    dist_opt: str,
+    chrome_opt: str,
+    home_dir: str,
+    tmp_dir: str,
+    argv0: str,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+{
+    if out_path.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: render requires -o <out.png>")
+        return 2u8
+    }
+    let .Some((parent, leaf)) = cli_archive_input(file) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move parent)
+    let (bundle, store) = match cli_bleed_load(parent, leaf) {
+        .Ok(pair) => move pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    cli_render_with_mode(
+        bundle.doc, store, bundle.assets, bundle.fonts, bundle.luts, bundle.rules_json,
+        node_str, page_str, scale, som, out_path,
+        renderer, dist_opt, chrome_opt, home_dir, tmp_dir, argv0,
+    )
+}
+
+priv fn run_file_lint(file: str, page_str: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    let .Some((parent, leaf)) = cli_archive_input(file) else { return 1u8 }
+    defer std.os.DirFd.close_quiet(move parent)
+    let (bundle, _) = match cli_bleed_load(parent, leaf) {
+        .Ok(pair) => move pair,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    cli_lint_doc_to_stdout(bundle.doc, page_str)
+}
+
+priv fn cli_unpack(file: str, out_dir: str) -> Result<u64, str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+{
+    let bytes = cli_bleed_read_bytes(file)?
+    let entries = codec.unpack_bleed_entries(bytes.view_of())?
+    let root = cli_open_dir_nofollow(out_dir, true)?
+    defer std.os.DirFd.close_quiet(move root)
+    cli_check_project_dirs(root)?
+    for i in 0u64..entries.len() {
+        cli_write_project_file(root, entries[i].path, entries[i].bytes.view_of())?
+    }
+    .Ok(entries.len())
+}
+
+priv fn run_file_unpack(file: str, out_dir: str) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio }
+{
+    if out_dir.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: unpack requires --out <dir>")
+        return 2u8
+    }
+    match cli_unpack(file, out_dir) {
+        .Ok(n) => {
+            let _ = write_stdout_line("unpacked $file -> $out_dir ($n files)")
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cli_pack(dir: str, out_path: str) -> Result<u64, str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+{
+    let root = cli_open_dir_nofollow(dir, false)?
+    defer std.os.DirFd.close_quiet(move root)
+    let d = load_project_dir(root)?
+    let store = photo.PhotoStore.new()
+    if cli_read_optional_file_nofollow(root, "surfaces.json", MAX_PROJECT_TEXT_BYTES)? is .Some(sf_bytes) {
+        let .Ok(sf_text) = (try std.bytes.to_str(sf_bytes.view_of())) else {
+            return .Err("surfaces.json is not valid UTF-8")
+        }
+        let tile_files: Vec<codec.VirtualFile> = []
+        cli_bleed_collect_extra(root, "tiles", mut tile_files)?
+        if !sf_text.trim().is_empty() {
+            let _ = codec.import_bleed_surfaces(sf_text, tile_files.view_of(), mut d, mut store)?
+        }
+    }
+
+    let assets = cli_load_dir_asset_blobs(root, d)?
+
+    let fonts_v: Vec<codec.VirtualFile> = []
+    let luts: Vec<codec.VirtualFile> = []
+    let history: Vec<codec.VirtualFile> = []
+    cli_bleed_collect_extra(root, "fonts", mut fonts_v)?
+    cli_bleed_collect_extra(root, "luts", mut luts)?
+    cli_bleed_collect_extra(root, "history", mut history)?
+
+    let thumbnail_png = cli_read_optional_file_nofollow(root, "thumbnail.png", MAX_ASSET_FILE_BYTES)? ?? []
+    let rules_json = match cli_read_optional_file_nofollow(root, "rules.json", MAX_PROJECT_TEXT_BYTES)? {
+        .Some(bs) => match try std.bytes.to_str(bs.view_of()) {
+            .Ok(s) => s.clone(),
+            .Err(_) => return .Err("rules.json is not valid UTF-8"),
+        },
+        .None => "",
+    }
+    let (parent, leaf) = cli_open_file_parent(out_path, true)?
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_bleed_save(parent, leaf, d, store, assets, fonts_v, luts, history, thumbnail_png, rules_json, d.updated_ms)
+}
+
+priv fn run_pack(dir: str, out_path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+    if out_path.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: pack requires -o <out.bleed>")
+        return 2u8
+    }
+    match cli_pack(dir, out_path) {
+        .Ok(n) => {
+            let _ = write_stdout_line("packed $dir -> $out_path ($n bytes)")
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn cli_load_dir_asset_blobs_with_limits(
+    root: std.os.DirFd,
+    d: doc.Doc,
+    max_assets: u64,
+    max_entries: u64,
+    max_total_bytes: u64,
+) -> Result<Vec<codec.BleedAssetBlob>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let assets: Vec<codec.BleedAssetBlob> = []
+    if !cli_check_at(root, "assets", true)? { return .Ok(move assets) }
+    let assets_dir = cli_open_child(root, "assets", false)?
+    defer std.os.DirFd.close_quiet(move assets_dir)
+    let entries = cli_list_dir(assets_dir, "assets")?
+    if entries.len() > max_entries {
+        return .Err("too many entries in assets/")
+    }
+    let live_hashes = d.asset_hashes_for_nodes(d.share_live_ids(), true)
+    let total_bytes: u64 = 0u64
+    for i in 0u64..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if kind is .Symlink { return .Err("refusing to follow symlink: 'assets/$name'") }
+        if !(kind is .File) || name.starts_with(".") { continue }
+        let stem = file_stem(name)
+        if codec.sanitize_rel_path(name) is .None || codec.sanitize_rel_path(stem) is .None {
+            return .Err("unsafe asset name '$name'")
+        }
+        if !live_hashes.contains(stem) { continue }
+        if assets.len() >= max_assets {
+            return .Err("too many referenced assets in assets/ (limit $max_assets)")
+        }
+        if total_bytes >= max_total_bytes {
+            return .Err("referenced assets exceed total byte limit ($max_total_bytes bytes)")
+        }
+        let remaining = max_total_bytes - total_bytes
+        let per_file_cap = if remaining < MAX_ASSET_FILE_BYTES { remaining } else { MAX_ASSET_FILE_BYTES }
+        let raw_st = match try assets_dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+            .Ok(s) => s,
+            .Err(e) => return .Err("failed to stat 'assets/$name': ${e.message()}"),
+        }
+        let meta_st = std.sys.stat_meta(raw_st)
+        if meta_st.kind is .Symlink { return .Err("refusing to follow symlink: 'assets/$name'") }
+        if !(meta_st.kind is .File) { return .Err("not a regular file: 'assets/$name'") }
+        let sz = std.sys.stat_size(raw_st)
+        if sz < 0i64 || sz.to_u64() > per_file_cap {
+            return .Err("asset 'assets/$name' exceeds allowed byte limit ($per_file_cap bytes)")
+        }
+        let bs = cli_read_file_at(assets_dir, name, per_file_cap)?
+        if bs.len() > remaining {
+            return .Err("referenced assets exceed total byte limit ($max_total_bytes bytes)")
+        }
+        total_bytes += bs.len()
+        let ext = path_ext_lower(name)
+        let mime = if d.assets.lookup(stem) is .Some(meta) { meta.mime.clone() } else { "" }
+        assets.push(codec.BleedAssetBlob { hash: move stem, ext: move ext, mime: move mime, bytes: move bs })
+    }
+    .Ok(move assets)
+}
+
+priv fn cli_load_dir_asset_blobs(root: std.os.DirFd, d: doc.Doc) -> Result<Vec<codec.BleedAssetBlob>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    cli_load_dir_asset_blobs_with_limits(
+        root, d, CLI_MAX_DIR_ASSETS, CLI_MAX_DIR_ASSET_ENTRIES, CLI_MAX_DIR_ASSET_TOTAL_BYTES,
+    )
+}
+
+priv fn run_new(target: str, sample: str, name: str, format: str) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    if target.trim().is_empty() {
+        std.sys.Stdio.eprintln("error: new requires a non-empty <path_or_name>")
+        return 2u8
+    }
+    match cm_create_local_project(target, name, format, sample, ".") {
+        .Ok((created, _, _)) => {
+            let _ = write_stdout_line(created)
+            0u8
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1u8
+        }
+    }
+}
+
+priv fn run_share(
+    target: str,
+    mode: str,
+    open_browser: bool,
+    keep: bool,
+    relay: str,
+    allow_insecure_http: bool,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let is_dir = match cli_path_is_dir_nofollow(target) {
+        .Ok(v) => v,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let eff_mode = std.text.ascii_lower_str(if mode.trim().is_empty() { "auto" } else { mode.trim() })
+    let eff_relay = if relay.trim().is_empty() { CLI_DEFAULT_RELAY } else { relay }
+
+    if is_dir {
+        let .Some(root) = cli_project_root(target, false) else { return 1u8 }
+        let d = match load_project_dir(root) {
+            .Ok(ld) => move ld,
+            .Err(msg) => {
+                std.os.DirFd.close_quiet(move root)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        let store = photo.PhotoStore.new()
+        if cli_read_optional_file_nofollow(root, "surfaces.json", MAX_PROJECT_TEXT_BYTES) is .Ok(.Some(sfb)) {
+            if (try std.bytes.to_str(sfb.view_of())) is .Ok(sft) && !sft.trim().is_empty() {
+                let tiles: Vec<codec.VirtualFile> = []
+                if cli_bleed_collect_extra(root, "tiles", mut tiles) is .Ok(()) {
+                    let _ = codec.import_bleed_surfaces(sft, tiles.view_of(), mut d, mut store)
+                }
+            }
+        }
+        let assets = match cli_load_dir_asset_blobs(root, d) {
+            .Ok(a) => move a,
+            .Err(msg) => {
+                std.os.DirFd.close_quiet(move root)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        let fonts_v: Vec<codec.VirtualFile> = []
+        let luts: Vec<codec.VirtualFile> = []
+        if cli_bleed_collect_extra(root, "fonts", mut fonts_v) is .Err(_) { fonts_v.clear() }
+        if cli_bleed_collect_extra(root, "luts", mut luts) is .Err(_) { luts.clear() }
+        let rules_json = match cli_read_optional_file_nofollow(root, "rules.json", MAX_PROJECT_TEXT_BYTES) {
+            .Ok(.Some(rb)) => match try std.bytes.to_str(rb.view_of()) {
+                .Ok(s) => s.clone(),
+                .Err(_) => "",
+            },
+            _ => "",
+        }
+        if eff_mode == "live" {
+            let (dev, ino) = match cli_dir_identity(root) {
+                .Ok(id) => id,
+                .Err(msg) => {
+                    std.os.DirFd.close_quiet(move root)
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 1u8
+                }
+            }
+            let rcfg = match cl_make_room_config(eff_relay, allow_insecure_http, d.id, "Bleed CLI") {
+                .Ok(c) => move c,
+                .Err(msg) => {
+                    std.os.DirFd.close_quiet(move root)
+                    std.sys.Stdio.eprintln("error: $msg")
+                    return 2u8
+                }
+            }
+            let pinned = ClPinnedTarget.ProjectDir { dir: move root, dev, ino }
+            return cl_run_live_foreground(move rcfg, move pinned, d, assets, .None, open_browser)
+        }
+        std.os.DirFd.close_quiet(move root)
+        let sr = match cm_share_snapshot_or_drop(d, store, assets, fonts_v, luts, rules_json, eff_mode, keep, eff_relay, allow_insecure_http) {
+            .Ok(r) => move r,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        let _ = write_stdout_line(sr.url)
+        if open_browser {
+            if cm_open_url_in_browser(sr.url) is .Err(e) {
+                std.sys.Stdio.eprintln("warning: could not open browser: $e")
+            }
+        }
+        return 0u8
+    }
+
+    let .Some((parent, leaf)) = cli_archive_input(target) else { return 1u8 }
+    let (bundle, store) = match cli_bleed_load(parent, leaf) {
+        .Ok(pair) => move pair,
+        .Err(msg) => {
+            std.os.DirFd.close_quiet(move parent)
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    if eff_mode == "live" {
+        let (dev, ino) = match cli_dir_identity(parent) {
+            .Ok(id) => id,
+            .Err(msg) => {
+                std.os.DirFd.close_quiet(move parent)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 1u8
+            }
+        }
+        let rcfg = match cl_make_room_config(eff_relay, allow_insecure_http, bundle.doc.id, "Bleed CLI") {
+            .Ok(c) => move c,
+            .Err(msg) => {
+                std.os.DirFd.close_quiet(move parent)
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2u8
+            }
+        }
+        let rb = ClRoomBundle {
+            store: move store,
+            fonts_v: bundle.fonts.clone(),
+            luts: bundle.luts.clone(),
+            history: bundle.history.clone(),
+            thumbnail_png: bundle.thumbnail_png.clone(),
+            rules_json: bundle.rules_json.clone(),
+        }
+        let pinned = ClPinnedTarget.BleedFile { dir: move parent, dev, ino, leaf: move leaf }
+        return cl_run_live_foreground(move rcfg, move pinned, bundle.doc, bundle.assets, .Some(move rb), open_browser)
+    }
+    std.os.DirFd.close_quiet(move parent)
+    let sr = match cm_share_snapshot_or_drop(
+        bundle.doc, store, bundle.assets, bundle.fonts, bundle.luts, bundle.rules_json,
+        eff_mode, keep, eff_relay, allow_insecure_http,
+    ) {
+        .Ok(r) => move r,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: $msg")
+            return 1u8
+        }
+    }
+    let _ = write_stdout_line(sr.url)
+    if open_browser {
+        if cm_open_url_in_browser(sr.url) is .Err(e) {
+            std.sys.Stdio.eprintln("warning: could not open browser: $e")
+        }
+    }
+    0u8
+}
+
+priv fn run_open(file: str, web: bool, relay: str, allow_insecure_http: bool, home_dir: str) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    if std.os.macos() && !web {
+        let app_path = if cr_file_exists("/Applications/Bleed.app") {
+            "/Applications/Bleed.app"
+        } else if !home_dir.trim().is_empty() && cr_file_exists(std.path.join(home_dir.trim(), "Applications/Bleed.app")) {
+            std.path.join(home_dir.trim(), "Applications/Bleed.app")
+        } else {
+            ""
+        }
+        if !app_path.is_empty() {
+            let cmd = std.sys.argv_command(["open", "-a", app_path.clone(), file.clone()])
+            std.sys.timeout(mut cmd, CM_OPEN_TIMEOUT_NS)
+            let ok: bool = try {
+                let _ = std.sys.Process.run(cmd)?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok {
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("error: failed to open '$file' with $app_path")
+            return 1u8
+        }
+    }
+    run_share(file, "auto", true, false, relay, allow_insecure_http)
+}
+
+test "cli HTTP limits and loopback plain-http bearer policy" {
+    assert CLI_MAX_RESP_BYTES == 71_303_168u64
+    assert CLI_HTTP_HEADERS_MS == 100_000u64
+    assert CLI_HTTP_IDLE_MS == 100_000u64
+    assert CLI_HTTP_TOTAL_MS == 120_000u64
+    assert cli_strip_trailing_slashes("https://bleed.build///") == "https://bleed.build"
+    assert check_cli_bearer_url("http://127.0.0.1:48995/agent/s/rpc", false) == .Ok(true)
+    assert check_cli_bearer_url("http://localhost:48995/agent/s/rpc", false) == .Ok(true)
+    assert check_cli_bearer_url("http://[::1]:48995/agent/s/rpc", false) == .Ok(true)
+    assert check_cli_bearer_url("http://10.0.0.2:48995/agent/s/rpc", false) is .Err(_)
+    assert check_cli_bearer_url("http://10.0.0.2:48995/agent/s/rpc", true) == .Ok(true)
+    assert check_cli_bearer_url("https://bleed.build/agent/s/rpc", false) == .Ok(false)
+
+    // Strict rpc_reply_is_ok (Finding #11).
+    assert rpc_reply_is_ok("{\"ok\":true}")
+    assert !rpc_reply_is_ok("")
+    assert !rpc_reply_is_ok("   ")
+    assert !rpc_reply_is_ok("not json")
+    assert !rpc_reply_is_ok("[]")
+    assert !rpc_reply_is_ok("{}")
+    assert !rpc_reply_is_ok("{\"ok\":false}")
+    assert !rpc_reply_is_ok("{\"ok\":\"true\"}")
+    assert !rpc_reply_is_ok("{\"ok\":null}")
+
+    // Strict E2EE reply verification + kind AAD (Findings #11 & #14).
+    let key: [u8; 32] = [7u8; 32]
+    let iv: [u8; 12] = [3u8; 12]
+    let nonce = crdt.to_base64url([9u8; 16][0u64..16u64])
+    assert cli_verify_e2ee_reply(202u16, "", key, "sid1", "rpc", nonce) is .Err(_)
+    assert cli_verify_e2ee_reply(204u16, "", key, "sid1", "mcp", nonce) is .Err(_)
+    assert cli_verify_e2ee_reply(200u16, "   ", key, "sid1", "rpc", nonce) is .Err(_)
+    assert cli_verify_e2ee_reply(201u16, "{}", key, "sid1", "rpc", nonce) is .Err(_)
+    assert cli_verify_e2ee_reply(401u16, "unauthorized", key, "sid1", "rpc", nonce) == .Ok((401u16, "unauthorized"))
+    let .Ok(env) = crdt.seal_agent_rpc(key[0u64..32u64], "sid1", "rpc", true, nonce, iv[0u64..12u64], "{\"ok\":true}") else {
+        assert false; return
+    }
+    assert cli_verify_e2ee_reply(200u16, env.clone(), key, "sid1", "rpc", nonce) == .Ok((200u16, "{\"ok\":true}"))
+    assert cli_verify_e2ee_reply(200u16, env, key, "sid1", "mcp", nonce) is .Err(_)
+}
+
+test "inject_rpc_render_result and inject_mcp_render_image embed base64 cleanly" {
+    let img = RenderedImage { w: 2u32, h: 3u32, mime: "image/png", bytes: [0x89u8, 0x50u8, 0x4eu8, 0x47u8] }
+    let rpc_in = "{\"v\":1,\"id\":\"cli-1\",\"ok\":true,\"rev\":1,\"result\":{\"width\":1,\"height\":1,\"format\":\"image/png\",\"headless\":true}}"
+    let rpc_out = inject_rpc_render_result(rpc_in, img)
+    assert rpc_out.contains("\"width\":2")
+    assert rpc_out.contains("\"height\":3")
+    assert rpc_out.contains("\"png_base64\":\"iVBORw==\"")
+    assert (try std.json.Doc.parse(rpc_out)) is .Ok(_)
+
+    let mcp_in = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{}\"}]}}"
+    let mcp_out = inject_mcp_render_image(mcp_in, img)
+    assert mcp_out.contains("\"type\":\"image\"")
+    assert mcp_out.contains("\"data\":\"iVBORw==\"")
+    assert mcp_out.contains("\"mimeType\":\"image/png\"")
+    assert (try std.json.Doc.parse(mcp_out)) is .Ok(_)
+}
+
+test "project I/O pins swapped parents, refuses links, and cleans up atomic writes" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let rand = std.sys.Random.bytes(16u64)?
+        let name = "bleed-r15-${std.enc.hex_str(rand.view_of())}"
+        base.mkdir_at_bytes(name, 448u32)?
+        defer base.remove_tree_at_bytes(name)?
+        let dir = base.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move dir)
+        let path = std.path.join(tmp, name)
+        let project = "$path/project"
+        let archive = "$path/output/doc.bleed"
+        let unpacked = "$path/unpacked"
+        let d = doc.Doc.new("id", "test", 1u64)
+        let img_node = doc.Node.new(geom.NodeId.none(), .Rect, "Img")
+        img_node.fills.push(doc.Paint.image("data", 1u32, 1u32, .Fill))
+        let _ = d.add_node(d.pages[0u64], move img_node)
+        let .Ok(root) = cli_open_dir_nofollow("$project///", true) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move root)
+        assert cli_write_project_file(dir, "outside/data.bin", b"secret") is .Ok(_)
+        assert cli_write_project_file(dir, "outside/pages/old.jsonl", b"keep") is .Ok(_)
+        assert cli_write_project_file(root, "../outside/data.bin", b"bad") is .Err(_)
+        assert cli_write_project_file(root, "assets/../../outside/data.bin", b"bad") is .Err(_)
+        assert cli_read_file_at(root, "../outside/data.bin", 64u64) is .Err(_)
+        if std.os.macos() {
+            assert cli_expand_os_prefix("/var/test") == "/private/var/test"
+            assert cli_expand_os_prefix("/tmp/test") == "/private/tmp/test"
+            assert cli_expand_os_prefix("/variable") == "/variable"
+        }
+
+        for link in ["assets", "pages", "tiles"] {
+            std.os.symlinkat("../outside", root, link)?
+            assert save_project_dir(root, d) is .Err(_)
+            assert cli_write_project_file(root, "$link/data.bin", b"bad") is .Err(_)
+            assert cli_read_file_nofollow("$project/$link/data.bin", 64u64) is .Err(_)
+            if link == "assets" { assert load_project_assets(root, d) is .Err(_) }
+            root.unlink_at(link, 0i32)?
+        }
+        assert save_project_dir(root, d) is .Ok(_)
+        assert cli_write_project_file(root, "assets/data.bin", b"inside") is .Ok(_)
+        assert cli_write_project_file(root, "assets/orphan.bin", b"unreferenced-secret") is .Ok(_)
+        assert cli_write_project_file(root, "fonts/nested/test.bin", b"font") is .Ok(_)
+        assert cli_read_file_nofollow("$project/assets/data.bin", 6u64) == .Ok(std.bytes.of_str("inside"))
+        assert cli_read_file_nofollow("$project/assets/data.bin", 5u64) is .Err(_)
+        assert cli_read_optional_file_nofollow(root, "absent", 0u64) == .Ok(.None)
+        let .Ok(loaded) = load_project_dir(root) else { assert false; return }
+        assert loaded.id == d.id && loaded.pages.len() == 1u64
+        // Finding #7: unreferenced files skipped; entry/count/byte caps enforced.
+        let .Ok(live_only) = cli_load_dir_asset_blobs_with_limits(root, loaded, 1u64, 16u64, 6u64) else { assert false; return }
+        assert live_only.len() == 1u64 && live_only[0u64].hash == "data"
+        assert cli_load_dir_asset_blobs_with_limits(root, loaded, 1u64, 16u64, 5u64) is .Err(_)
+        assert cli_load_dir_asset_blobs_with_limits(root, loaded, 0u64, 16u64, 64u64) is .Err(_)
+        assert cli_load_dir_asset_blobs_with_limits(root, loaded, 1u64, 1u64, 64u64) is .Err(_)
+        assert cli_pack(project, archive) is .Ok(_)
+        let .Ok(blob) = cli_bleed_read_bytes(archive) else { assert false; return }
+        assert codec.inspect_bleed(blob.view_of()) is .Ok(_)
+        assert cli_unpack(archive, unpacked) is .Ok(_)
+        assert cli_read_file_nofollow("$unpacked/assets/data.bin", 6u64) == .Ok(std.bytes.of_str("inside"))
+        assert cli_read_file_nofollow("$unpacked/assets/orphan.bin", 64u64) is .Err(_)
+
+        let pages = root.open_dir_at_nofollow("pages")?
+        defer std.os.DirFd.close_quiet(move pages)
+        std.os.symlinkat("../../outside/data.bin", pages, "old.jsonl")?
+        assert save_project_dir(root, d) is .Err(_)
+        pages.unlink_at("old.jsonl", 0i32)?
+        assert cli_write_atomic_at(pages, "old.jsonl", b"stale") is .Ok(_)
+
+        // Swap a checked leaf before publication. The failed second check must
+        // remove the exclusive sibling without replacing the symlink.
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+        assert cli_check_at(root, "data.bin", false) == .Ok(false)
+        let pending = root.open_at_bytes(".bleed-test.tmp", flags, 420u32)?
+        if (try std.os.symlinkat("../outside/data.bin", root, "data.bin")) is .Err(e) {
+            std.os.close_quiet(move pending)
+            fail e
+        }
+        assert cli_publish_temp(root, "data.bin", ".bleed-test.tmp", move pending, b"bad") is .Err(_)
+        assert cli_check_at(root, ".bleed-test.tmp", false) == .Ok(false)
+        assert cli_read_optional_file_nofollow(root, "data.bin", 64u64) is .Err(_)
+        assert cli_bleed_read_bytes("$project/data.bin") is .Err(_)
+        assert cli_write_file_nofollow("$project/data.bin", b"bad") is .Err(_)
+        root.unlink_at("data.bin", 0i32)?
+
+        // Deterministic parent swap between opening the directory and I/O.
+        assert cli_write_atomic_at(root, "data.bin", b"inside") is .Ok(_)
+        dir.rename_at_bytes("project", dir, "pinned")?
+        std.os.symlinkat("outside", dir, "project")?
+        assert cli_bleed_read_bytes("$project/data.bin") is .Err(_)
+        assert cli_write_file_nofollow("$project/data.bin", b"bad") is .Err(_)
+        assert cli_unpack(archive, "$project/") is .Err(_)
+        assert cli_read_file_at(root, "data.bin", 6u64) == .Ok(std.bytes.of_str("inside"))
+        assert cli_write_atomic_at(root, "data.bin", b"updated") is .Ok(_)
+        assert save_project_dir(root, d) is .Ok(_)
+        assert cli_check_at(pages, "old.jsonl", false) == .Ok(false)
+        assert cli_read_file_nofollow("$path/pinned/data.bin", 7u64) == .Ok(std.bytes.of_str("updated"))
+        assert cli_read_file_nofollow("$path/outside/data.bin", 6u64) == .Ok(std.bytes.of_str("secret"))
+        assert cli_read_file_nofollow("$path/outside/pages/old.jsonl", 4u64) == .Ok(std.bytes.of_str("keep"))
+
+        let .Ok((input, leaf)) = cli_open_file_parent(archive, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move input)
+        dir.rename_at_bytes("output", dir, "original")?
+        std.os.symlinkat("outside", dir, "output")?
+        assert cli_write_project_file(dir, "outside/doc.bleed", b"outside") is .Ok(_)
+        assert cli_bleed_read_bytes(archive) is .Err(_)
+        assert cli_read_file_at(input, leaf, MAX_BLEED_FILE_BYTES) == .Ok(blob)
+        assert cli_write_atomic_at(input, leaf, b"updated") is .Ok(_)
+        assert cli_bleed_read_bytes("$path/original/doc.bleed") == .Ok(std.bytes.of_str("updated"))
+        assert cli_bleed_read_bytes("$path/outside/doc.bleed") == .Ok(std.bytes.of_str("outside"))
+
+        // Check the entire fixture, including output and failed writes. Never
+        // descend through the symlinks left by the swaps above.
+        let dirs: Vec<str> = [path.clone()]
+        let i = 0u64
+        while i < dirs.len() {
+            let current = dirs[i].clone()
+            i += 1u64
+            let .Ok(scan) = cli_open_dir_nofollow(current, false) else { assert false; return }
+            defer std.os.DirFd.close_quiet(move scan)
+            let entries = scan.list_dir()?
+            for entry in entries {
+                assert !entry.name.starts_with(".bleed-")
+                if entry.kind is .Dir { dirs.push(std.path.join(current, entry.name)) }
+            }
+        }
+    }
+}

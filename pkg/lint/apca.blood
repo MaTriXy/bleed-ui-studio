@@ -1,0 +1,2484 @@
+/// Perceptual color distance, APCA-W3 0.0.98G-4g contrast (sRGB and Display P3),
+/// fontMatrixAscend lookup, gamut-safe OKLCH contrast solver, effective 3x3
+/// background sampler (ancestors, earlier siblings, gradients, scrims), and
+/// linear-sRGB CVD simulation (Vienot 1999 + Brettel 1997).
+namespace lint
+
+priv const AP_MAX_DEPTH: u32 = 256u32
+priv const AP_MAX_SIB_VISITS: u32 = 512u32
+priv const AP_MAX_EXTRA_STOPS: u64 = 32u64
+priv const AP_BLK_THRS: f64 = 0.022
+priv const AP_BLK_CLMP: f64 = 1.414
+priv const AP_SCALE: f64 = 1.14
+priv const AP_LO_CLIP: f64 = 0.1
+priv const AP_LO_OFFSET: f64 = 0.027
+priv const AP_DELTA_Y_MIN: f64 = 0.0005
+priv const AP_DYNAMIC_MIN_ALPHA: f32 = 0.12f32
+priv const AP_SCRIM_MIN_ALPHA: f32 = 0.15f32
+priv const AP_OPAQUE_ALPHA: f32 = 0.999f32
+
+// ============================================================================
+// OKLab distance & circular hue delta
+// ============================================================================
+
+/// Euclidean distance in OKLab (JND is roughly 0.02; 0.01 is roughly 1 CIELAB dE).
+pub fn de_ok(a: geom.Color, b: geom.Color) -> f64 {
+    let la = a.to_oklab()
+    let lb = b.to_oklab()
+    let dl = la.l - lb.l
+    let da = la.a - lb.a
+    let db = la.b - lb.b
+    std.f64.sqrt(dl * dl + da * da + db * db)
+}
+
+/// Shortest angular distance between two hue angles in degrees, in `[0.0, 180.0]`.
+pub fn dh_deg(h1: f64, h2: f64) -> f64 {
+    if !std.f64.is_finite(h1) || !std.f64.is_finite(h2) { return 0.0 }
+    let d = std.f64.rem_euclid(std.f64.abs(h1 - h2), 360.0)
+    geom.min_f64(d, 360.0 - d)
+}
+
+// ============================================================================
+// APCA-W3 0.0.98G-4g (sRGB & Display P3) + fontMatrixAscend LUT
+// ============================================================================
+
+@inline
+priv fn ap_pow24(c: f32) -> f64 {
+    let x = geom.clamp_f64(c.to_f64(), 0.0, 1.0)
+    if x <= 0.0 { 0.0 } else { std.f64.pow(x, 2.4) }
+}
+
+@inline
+priv fn ap_soft_clamp(y: f64) -> f64 {
+    if y < 0.0 { 0.0 }
+    else if y < AP_BLK_THRS { y + std.f64.pow(AP_BLK_THRS - y, AP_BLK_CLMP) }
+    else { y }
+}
+
+priv fn ap_apca_with_coeffs(
+    fg: geom.Color,
+    bg: geom.Color,
+    r_co: f64,
+    g_co: f64,
+    b_co: f64,
+) -> f64 {
+    let bg_op = if bg.a < 1.0f32 { bg.over_srgb(geom.Color.white()) } else { bg }
+    let fg_op = if fg.a < 1.0f32 { fg.over_srgb(bg_op) } else { fg }
+    let y_txt = r_co * ap_pow24(fg_op.r) + g_co * ap_pow24(fg_op.g) + b_co * ap_pow24(fg_op.b)
+    let y_bg = r_co * ap_pow24(bg_op.r) + g_co * ap_pow24(bg_op.g) + b_co * ap_pow24(bg_op.b)
+    let yt = ap_soft_clamp(y_txt)
+    let yb = ap_soft_clamp(y_bg)
+    if std.f64.abs(yb - yt) < AP_DELTA_Y_MIN { return 0.0 }
+    let sapc = if yb > yt {
+        (std.f64.pow(yb, 0.56) - std.f64.pow(yt, 0.57)) * AP_SCALE
+    } else {
+        (std.f64.pow(yb, 0.65) - std.f64.pow(yt, 0.62)) * AP_SCALE
+    }
+    if std.f64.abs(sapc) < AP_LO_CLIP { 0.0 }
+    else if sapc > 0.0 { (sapc - AP_LO_OFFSET) * 100.0 }
+    else { (sapc + AP_LO_OFFSET) * 100.0 }
+}
+
+/// Exact APCA-W3 0.0.98G-4g signed lightness contrast `Lc` in sRGB.
+/// Positive is dark-on-light (BoW); negative is light-on-dark (WoB).
+pub fn apca_contrast(fg: geom.Color, bg: geom.Color) -> f64 {
+    ap_apca_with_coeffs(fg, bg, 0.2126729, 0.7151522, 0.0721750)
+}
+
+/// Exact APCA-W3 0.0.98G-4g signed lightness contrast `Lc` in Display P3.
+pub fn apca_contrast_p3(fg: geom.Color, bg: geom.Color) -> f64 {
+    ap_apca_with_coeffs(
+        fg,
+        bg,
+        0.2289829594805780,
+        0.6917492625852380,
+        0.0792677779341829,
+    )
+}
+
+priv fn ap_lut_lc(row: u64) -> f64 {
+    match row {
+        0u64 => 30.0,
+        1u64 => 45.0,
+        2u64 => 60.0,
+        3u64 => 75.0,
+        4u64 => 90.0,
+        _ => 105.0,
+    }
+}
+
+/// Returns minimum CSS px from APCA `fontMatrixAscend` (777.0 = non-text/spot only).
+priv fn ap_lut_px(row: u64, col: u64) -> f64 {
+    match row {
+        0u64 => match col {
+            0u64 => 777.0, 1u64 => 777.0, 2u64 => 120.0, 3u64 => 108.0, 4u64 => 108.0,
+            5u64 => 96.0, 6u64 => 72.0, 7u64 => 72.0, _ => 72.0,
+        },
+        1u64 => match col {
+            0u64 => 108.0, 1u64 => 96.0, 2u64 => 72.0, 3u64 => 42.0, 4u64 => 32.0,
+            5u64 => 28.0, 6u64 => 24.0, 7u64 => 24.0, _ => 24.0,
+        },
+        2u64 => match col {
+            0u64 => 72.0, 1u64 => 48.0, 2u64 => 42.0, 3u64 => 24.0, 4u64 => 21.0,
+            5u64 => 18.0, 6u64 => 16.0, 7u64 => 16.0, _ => 18.0,
+        },
+        3u64 => match col {
+            0u64 => 60.0, 1u64 => 42.0, 2u64 => 24.0, 3u64 => 18.0, 4u64 => 16.0,
+            5u64 => 15.0, 6u64 => 14.0, 7u64 => 16.0, _ => 18.0,
+        },
+        4u64 => match col {
+            0u64 => 48.0, 1u64 => 32.0, 2u64 => 21.0, 3u64 => 16.0, 4u64 => 15.5,
+            5u64 => 14.5, 6u64 => 14.0, 7u64 => 16.0, _ => 18.0,
+        },
+        _ => match col {
+            0u64 => 39.0, 1u64 => 25.0, 2u64 => 18.0, 3u64 => 14.5, 4u64 => 14.0,
+            5u64 => 13.0, 6u64 => 12.0, 7u64 => 16.0, _ => 18.0,
+        },
+    }
+}
+
+priv fn ap_lut_px_for_weight(row: u64, w_clamped: f64) -> f64 {
+    let pos = (w_clamped - 100.0) / 100.0
+    let c0 = std.f64.floor(pos).to_u64()
+    if c0 >= 8u64 { return ap_lut_px(row, 8u64) }
+    let frac = pos - c0.to_f64()
+    let p0 = ap_lut_px(row, c0)
+    if frac <= 1.0e-6 { return p0 }
+    let p1 = ap_lut_px(row, c0 + 1u64)
+    if p0 >= 700.0 || p1 >= 700.0 { return 777.0 }
+    geom.lerp_f64(p0, p1, frac)
+}
+
+/// Minimum required `abs(Lc)` for `(font_size_px, weight)` linearly interpolated
+/// from APCA `fontMatrixAscend`. Body text enforces a floor of `75.0`.
+pub fn apca_min_lc(font_size_px: f64, weight: u16, is_body: bool) -> f64 {
+    if !std.f64.is_finite(font_size_px) || font_size_px <= 0.0 { return 105.0 }
+    let w = geom.clamp_f64(weight.to_f64(), 100.0, 900.0)
+    let lc: f64 = 105.0
+    let prev_px: f64 = 777.0
+    let prev_lc: f64 = 30.0
+    for row in 0u64..6u64 {
+        let cur_px = ap_lut_px_for_weight(row, w)
+        let cur_lc = ap_lut_lc(row)
+        if cur_px < 700.0 && font_size_px >= cur_px {
+            if row == 0u64 || prev_px >= 700.0 {
+                lc = cur_lc
+            } else if prev_px <= cur_px {
+                lc = prev_lc
+            } else {
+                let t = (prev_px - font_size_px) / (prev_px - cur_px)
+                lc = prev_lc + geom.clamp_f64(t, 0.0, 1.0) * (cur_lc - prev_lc)
+            }
+            break
+        }
+        prev_px = cur_px
+        prev_lc = cur_lc
+    }
+    if is_body && lc < 75.0 { 75.0 } else { lc }
+}
+
+// ============================================================================
+// Gamut-safe OKLCH mapping & contrast solver
+// ============================================================================
+
+priv fn ap_oklch_to_linear_srgb(l: f64, c: f64, h_deg: f64) -> (f64, f64, f64) {
+    let (sh, ch) = std.f64.sin_cos(h_deg * geom.DEG_TO_RAD)
+    let a = c * ch
+    let b = c * sh
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+    let lc = l_ * l_ * l_
+    let mc = m_ * m_ * m_
+    let sc = s_ * s_ * s_
+    let r = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
+    let g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
+    let bl = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
+    (r, g, bl)
+}
+
+@inline
+priv fn ap_in_srgb_gamut(r: f64, g: f64, b: f64) -> bool {
+    let eps = 1.0e-4
+    r >= -eps && r <= 1.0 + eps && g >= -eps && g <= 1.0 + eps && b >= -eps && b <= 1.0 + eps
+}
+
+/// 12-iteration chroma binary search holding `(l, h_deg)` fixed (Ottosson 2021).
+priv fn ap_from_oklch_gamut(l: f64, c: f64, h_deg: f64, alpha: f32) -> geom.Color {
+    let lc = geom.clamp_f64(l, 0.0, 1.0)
+    if lc <= 0.0 { return geom.Color.new(0.0, 0.0, 0.0, alpha) }
+    if lc >= 1.0 { return geom.Color.new(1.0, 1.0, 1.0, alpha) }
+    let cc = geom.max_f64(0.0, c)
+    let (r0, g0, b0) = ap_oklch_to_linear_srgb(lc, cc, h_deg)
+    if ap_in_srgb_gamut(r0, g0, b0) {
+        return geom.Color.new(
+            geom.linear_to_srgb(r0).to_f32(),
+            geom.linear_to_srgb(g0).to_f32(),
+            geom.linear_to_srgb(b0).to_f32(),
+            alpha,
+        )
+    }
+    let lo = 0.0
+    let hi = cc
+    for _ in 0u32..12u32 {
+        let mid = (lo + hi) * 0.5
+        let (rm, gm, bm) = ap_oklch_to_linear_srgb(lc, mid, h_deg)
+        if ap_in_srgb_gamut(rm, gm, bm) { lo = mid } else { hi = mid }
+    }
+    let (rf, gf, bf) = ap_oklch_to_linear_srgb(lc, lo, h_deg)
+    geom.Color.new(
+        geom.linear_to_srgb(rf).to_f32(),
+        geom.linear_to_srgb(gf).to_f32(),
+        geom.linear_to_srgb(bf).to_f32(),
+        alpha,
+    )
+}
+
+@inline
+priv fn ap_meets_contrast(fg: geom.Color, bg: geom.Color, req_cr: f64, req_lc: f64) -> bool {
+    geom.wcag_contrast(fg, bg) >= req_cr && std.f64.abs(apca_contrast(fg, bg)) >= req_lc
+}
+
+priv fn ap_search_oklch_dir(
+    lch: geom.Oklch,
+    bg: geom.Color,
+    req_cr: f64,
+    req_lc: f64,
+    alpha: f32,
+    lighten: bool,
+) -> Option<geom.Color> {
+    let end_l = if lighten { 1.0 } else { 0.0 }
+    let end_c = ap_from_oklch_gamut(end_l, 0.0, lch.h, alpha)
+    if !ap_meets_contrast(end_c, bg, req_cr, req_lc) { return .None }
+    let fail_l = geom.clamp_f64(lch.l, 0.0, 1.0)
+    let pass_l = end_l
+    let best = end_c
+    for _ in 0u32..24u32 {
+        let mid = (fail_l + pass_l) * 0.5
+        let cand = ap_from_oklch_gamut(mid, lch.c, lch.h, alpha)
+        if ap_meets_contrast(cand, bg, req_cr, req_lc) {
+            pass_l = mid
+            best = cand
+        } else {
+            fail_l = mid
+        }
+    }
+    .Some(best)
+}
+
+priv fn ap_pick_closer(
+    fg: geom.Color,
+    a: Option<geom.Color>,
+    b: Option<geom.Color>,
+) -> Option<geom.Color> {
+    match a {
+        .Some(ca) => match b {
+            .Some(cb) => if de_ok(ca, fg) <= de_ok(cb, fg) { .Some(ca) } else { .Some(cb) },
+            .None => .Some(ca),
+        },
+        .None => b,
+    }
+}
+
+/// 24-iteration gamut-safe OKLCH lightness binary search toward both `0` and `1`,
+/// returning the candidate closest to `fg` in OKLab that meets both `min_wcag`
+/// (with `+0.05` safety margin) and `min_lc` (with `+1.0` margin), falling back
+/// to the unpadded target and finally the higher-contrast black/white extreme.
+pub fn solve_contrast_oklch(
+    fg: geom.Color,
+    bg: geom.Color,
+    min_wcag: f64,
+    min_lc: f64,
+) -> geom.Color {
+    let bg_op = if bg.a < 1.0f32 { bg.over_srgb(geom.Color.white()) } else { bg }
+    let req_cr = geom.clamp_f64(geom.finite_or(min_wcag, 1.0), 1.0, 21.0)
+    let req_lc = geom.max_f64(0.0, geom.finite_or(min_lc, 0.0))
+    let goal_cr = if req_cr > 1.0 { geom.min_f64(21.0, req_cr + 0.05) } else { 1.0 }
+    let goal_lc = if req_lc > 0.0 { req_lc + 1.0 } else { 0.0 }
+
+    if ap_meets_contrast(fg, bg_op, goal_cr, goal_lc) { return fg }
+
+    let lch = fg.to_oklch()
+    let try_alpha = if fg.a >= 0.99f32 { 1.0f32 } else { fg.a }
+
+    // 1. Preserve alpha if feasible with padded margin.
+    if try_alpha < 1.0f32 {
+        let d0 = ap_search_oklch_dir(lch, bg_op, goal_cr, goal_lc, try_alpha, false)
+        let l0 = ap_search_oklch_dir(lch, bg_op, goal_cr, goal_lc, try_alpha, true)
+        if ap_pick_closer(fg, d0, l0) is .Some(c) { return c }
+    }
+
+    // 2. Opaque search with padded margin.
+    let d1 = ap_search_oklch_dir(lch, bg_op, goal_cr, goal_lc, 1.0f32, false)
+    let l1 = ap_search_oklch_dir(lch, bg_op, goal_cr, goal_lc, 1.0f32, true)
+    if ap_pick_closer(fg, d1, l1) is .Some(c) { return c }
+
+    // 3. Opaque search with exact unpadded target (e.g. tight mid-gray backgrounds).
+    let d2 = ap_search_oklch_dir(lch, bg_op, req_cr, req_lc, 1.0f32, false)
+    let l2 = ap_search_oklch_dir(lch, bg_op, req_cr, req_lc, 1.0f32, true)
+    if ap_pick_closer(fg, d2, l2) is .Some(c) { return c }
+
+    // 4. Unreachable target: return whichever of black or white gives stronger contrast.
+    let blk = geom.Color.black()
+    let wht = geom.Color.white()
+    let cr_b = geom.wcag_contrast(blk, bg_op)
+    let cr_w = geom.wcag_contrast(wht, bg_op)
+    if cr_b > cr_w + 1.0e-6 { blk }
+    else if cr_w > cr_b + 1.0e-6 { wht }
+    else if std.f64.abs(apca_contrast(blk, bg_op)) >= std.f64.abs(apca_contrast(wht, bg_op)) { blk }
+    else { wht }
+}
+
+// ============================================================================
+// Exact sRGB scrim alpha
+// ============================================================================
+
+/// Exact minimum encoded-sRGB alpha for a black scrim (when `fg_is_light`, white
+/// text over worst-case `#FFFFFF`) or white scrim (when `!fg_is_light`, black text
+/// over worst-case `#000000`) to achieve at least `min_wcag` WCAG contrast.
+pub fn required_scrim_alpha(fg_is_light: bool, min_wcag: f64) -> f32 {
+    if !std.f64.is_finite(min_wcag) || min_wcag <= 1.0 { return 0.0f32 }
+    if min_wcag >= 21.0 { return 1.0f32 }
+    let a = if fg_is_light {
+        let y_max = 1.05 / min_wcag - 0.05
+        if y_max <= 0.0 { return 1.0f32 }
+        1.0 - geom.linear_to_srgb(y_max)
+    } else {
+        let y_min = 0.05 * (min_wcag - 1.0)
+        if y_min >= 1.0 { return 1.0f32 }
+        geom.linear_to_srgb(y_min)
+    }
+    let rounded_up = std.f64.ceil(a * 10000.0) / 10000.0
+    geom.clamp_f32(rounded_up.to_f32(), 0.0f32, 1.0f32)
+}
+
+// ============================================================================
+// Effective 3x3 background sampler
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct BgSample {
+    pub avg: geom.Color
+    pub min_lum: geom.Color
+    pub max_lum: geom.Color
+    pub has_gradient: bool
+    pub has_image_or_shader: bool
+    pub has_backdrop_blur: bool
+    pub has_scrim: bool
+    pub samples: Vec<geom.Color>
+    /// True when `has_image_or_shader` is set solely by `.Pixel` layers carrying
+    /// an enabled raster mask (`mask_surface_id != 0`), whose per-pixel mask
+    /// alpha lives in `pkg/photo` outside `doc.Doc`.
+    pub has_masked_dynamic_only: bool = false
+}
+
+@derive(Copy)
+priv struct ApMask {
+    idx: u64
+    xf: geom.Affine
+    bounds: geom.Rect
+}
+
+priv struct ApSampleState {
+    pts: Vec<geom.Pt>
+    target_bounds: geom.Rect
+    grid: Vec<geom.Color>
+    grid_lo: Vec<geom.Color>
+    grid_hi: Vec<geom.Color>
+    dyn_pt: Vec<bool>
+    dyn_unmasked_pt: Vec<bool>
+    masks: Vec<ApMask>
+    extra: Vec<geom.Color>
+    has_gradient: bool
+    has_backdrop_blur: bool
+    has_scrim: bool
+    scrim_acc: geom.Color
+    visits: u32
+}
+
+/// Returns the aligned local glyph-ink box inside `[0..n.w, 0..n.h]` for a
+/// `.Text` node using cached `measured_w`/`measured_h` and `align_h`/`align_v`.
+/// Falls back to the full node box when unmeasured or for non-text nodes.
+pub fn text_glyph_local_rect(n: doc.Node) -> geom.Rect {
+    let tw = geom.max_f64(0.0, geom.finite_or(n.w, 0.0))
+    let th = geom.max_f64(0.0, geom.finite_or(n.h, 0.0))
+    if !(n.kind is .Text) { return geom.Rect.new(0.0, 0.0, tw, th) }
+    let .Some(td) = n.text else { return geom.Rect.new(0.0, 0.0, tw, th) }
+    let gw = if std.f64.is_finite(td.measured_w) && td.measured_w > 0.0 {
+        geom.min_f64(tw, td.measured_w)
+    } else {
+        tw
+    }
+    let gh = if std.f64.is_finite(td.measured_h) && td.measured_h > 0.0 {
+        geom.min_f64(th, td.measured_h)
+    } else {
+        th
+    }
+    let gx = match td.align_h {
+        .Center => (tw - gw) * 0.5,
+        .Right => tw - gw,
+        _ => 0.0,
+    }
+    let gy = match td.align_v {
+        .Middle => (th - gh) * 0.5,
+        .Bottom => th - gh,
+        .Top => 0.0,
+    }
+    geom.Rect.new(gx, gy, gw, gh)
+}
+
+/// Computes the exact world transform of `d.nodes[idx]` by composing
+/// `local_transform()` top-down from the enclosing `.Page`.
+pub fn node_world_xf(d: doc.Doc, idx: u64) -> geom.Affine {
+    let chain: Vec<u64> = []
+    let cur = idx
+    let steps: u32 = 0u32
+    while steps < AP_MAX_DEPTH {
+        if d.nodes[cur].deleted || (d.nodes[cur].kind is .Page) { break }
+        chain.push(cur)
+        let pid = d.nodes[cur].parent
+        if pid.is_none() { break }
+        let .Some(pi) = d.idx_of(pid) else { break }
+        cur = pi
+        steps += 1u32
+    }
+    let xf = geom.Affine.identity()
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        xf = xf.mul(d.nodes[chain[k]].local_transform())
+    }
+    xf
+}
+
+priv fn ap_solid_bg_sample(c: geom.Color) -> BgSample {
+    let samples = Vec.filled(9u64, c)
+    BgSample {
+        avg: c,
+        min_lum: c,
+        max_lum: c,
+        has_gradient: false,
+        has_image_or_shader: false,
+        has_backdrop_blur: false,
+        has_scrim: false,
+        samples,
+    }
+}
+
+priv fn ap_resolve_stop(d: doc.Doc, st: doc.GradStop, ctx_node: geom.NodeId) -> geom.Color {
+    if st.var_id.is_some() {
+        if d.resolve_var_color(st.var_id, ctx_node) is .Some(c) { return c }
+    }
+    st.color
+}
+
+priv fn ap_eval_grad_t(p: doc.Paint, uv: geom.Pt) -> f64 {
+    let rel = uv.sub(p.p0)
+    let e1 = p.p1.sub(p.p0)
+    match p.kind {
+        .Linear => {
+            let lsq = e1.len_sq()
+            if lsq <= 1.0e-12 { 0.0 } else { geom.clamp_f64(rel.dot(e1) / lsq, 0.0, 1.0) }
+        },
+        .Radial | .Diamond => {
+            let e2 = p.p2.sub(p.p0)
+            let det = e1.x * e2.y - e1.y * e2.x
+            if std.f64.abs(det) > 1.0e-9 {
+                let s = (rel.x * e2.y - rel.y * e2.x) / det
+                let q = (e1.x * rel.y - e1.y * rel.x) / det
+                let raw = if p.kind is .Radial { std.f64.hypot(s, q) }
+                    else { std.f64.abs(s) + std.f64.abs(q) }
+                geom.clamp_f64(raw, 0.0, 1.0)
+            } else {
+                let r = e1.len()
+                if r <= 1.0e-9 { 0.0 } else { geom.clamp_f64(rel.len() / r, 0.0, 1.0) }
+            }
+        },
+        .Angular => {
+            let a0 = std.f64.atan2(e1.y, e1.x)
+            let a1 = std.f64.atan2(rel.y, rel.x)
+            std.f64.rem_euclid(a1 - a0, geom.TAU) / geom.TAU
+        },
+        _ => 0.0,
+    }
+}
+
+/// Evaluates a gradient's stop list at `t` in `[0, 1]`, even if stops are unsorted.
+priv fn ap_eval_grad_color(d: doc.Doc, p: doc.Paint, nid: geom.NodeId, t: f64) -> geom.Color {
+    let n = p.stops.len()
+    if n == 0u64 { return d.resolve_paint_color(p, nid) }
+    if n == 1u64 { return ap_resolve_stop(d, p.stops[0u64], nid) }
+
+    let has_lo = false
+    let lo_pos = -1.0e30
+    let lo_idx = 0u64
+    let has_hi = false
+    let hi_pos = 1.0e30
+    let hi_idx = 0u64
+    let min_pos = 1.0e30
+    let min_idx = 0u64
+    let max_pos = -1.0e30
+    let max_idx = 0u64
+
+    for i in 0u64..n {
+        let sp = p.stops[i].pos.to_f64()
+        if sp < min_pos { min_pos = sp; min_idx = i }
+        if sp > max_pos { max_pos = sp; max_idx = i }
+        if sp <= t && (!has_lo || sp >= lo_pos) {
+            has_lo = true; lo_pos = sp; lo_idx = i
+        }
+        if sp >= t && (!has_hi || sp <= hi_pos) {
+            has_hi = true; hi_pos = sp; hi_idx = i
+        }
+    }
+    if !has_lo { return ap_resolve_stop(d, p.stops[min_idx], nid) }
+    if !has_hi { return ap_resolve_stop(d, p.stops[max_idx], nid) }
+    if lo_idx == hi_idx || hi_pos - lo_pos <= 1.0e-9 {
+        return ap_resolve_stop(d, p.stops[lo_idx], nid)
+    }
+    let c0 = ap_resolve_stop(d, p.stops[lo_idx], nid)
+    let c1 = ap_resolve_stop(d, p.stops[hi_idx], nid)
+    let k = ((t - lo_pos) / (hi_pos - lo_pos)).to_f32()
+    c0.lerp(c1, k)
+}
+
+priv fn ap_has_visible_bg_blur(d: doc.Doc, idx: u64) -> bool {
+    for i in 0u64..d.nodes[idx].effects.len() {
+        let e = d.nodes[idx].effects[i]
+        if e.visible && e.kind is .BackgroundBlur && e.radius > 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+/// True only for visible adjustments that materially alter surface luminance or
+/// color in a way the static sampler cannot evaluate (e.g. Invert, Levels,
+/// Curves, GradientMap, Threshold, Halftone). Subtle grain, noise, vignette,
+/// blur, sharpen, denoise, and chromatic aberration do not turn a static fill
+/// into an unbounded `#000..#FFF` backdrop.
+priv fn ap_has_tonal_adjustment(d: doc.Doc, idx: u64) -> bool {
+    for i in 0u64..d.nodes[idx].adjustments.len() {
+        let a = d.nodes[idx].adjustments[i]
+        if !a.visible || a.opacity < 0.20f32 { continue }
+        let op = a.opacity.to_f64()
+        let p0 = std.f64.abs(a.params.p0.to_f64())
+        let tonal = match a.kind {
+            .GaussianBlur | .BoxBlur | .LensBlur | .BilateralBlur | .UnsharpMask | .Denoise |
+            .Median | .OilPaint | .ChromaticAberration | .Spherize | .Twirl | .Ripple |
+            .Wave | .PolarCoords | .Pixelate => false,
+            .FilmGrain => p0 * op > 0.25,
+            .AddNoise => p0 * op > 0.20,
+            .Vignette => p0 * op > 0.45,
+            .Bloom => std.f64.abs(a.params.p1.to_f64()) * op > 0.35,
+            .LensFlare => std.f64.abs(a.params.p2.to_f64()) * op > 0.35,
+            .Vibrance | .TempTint => a.opacity >= 0.35f32,
+            _ => true,
+        }
+        if tonal { return true }
+    }
+    false
+}
+
+priv fn ap_is_normal_blend(b: doc.BlendMode) -> bool {
+    b is .Normal || b is .PassThrough
+}
+
+@inline
+priv fn ap_w3c_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.3 * r + 0.59 * g + 0.11 * b
+}
+
+priv fn ap_clip_color(r0: f64, g0: f64, b0: f64) -> (f64, f64, f64) {
+    let l = ap_w3c_lum(r0, g0, b0)
+    let n = geom.min_f64(r0, geom.min_f64(g0, b0))
+    let x = geom.max_f64(r0, geom.max_f64(g0, b0))
+    let r = r0
+    let g = g0
+    let b = b0
+    if n < 0.0 && l - n > 1.0e-9 {
+        let k = l / (l - n)
+        r = l + (r - l) * k
+        g = l + (g - l) * k
+        b = l + (b - l) * k
+    }
+    if x > 1.0 && x - l > 1.0e-9 {
+        let k = (1.0 - l) / (x - l)
+        r = l + (r - l) * k
+        g = l + (g - l) * k
+        b = l + (b - l) * k
+    }
+    (geom.clamp_f64(r, 0.0, 1.0), geom.clamp_f64(g, 0.0, 1.0), geom.clamp_f64(b, 0.0, 1.0))
+}
+
+priv fn ap_set_lum(r: f64, g: f64, b: f64, l: f64) -> (f64, f64, f64) {
+    let d = l - ap_w3c_lum(r, g, b)
+    ap_clip_color(r + d, g + d, b + d)
+}
+
+@inline
+priv fn ap_w3c_sat(r: f64, g: f64, b: f64) -> f64 {
+    geom.max_f64(r, geom.max_f64(g, b)) - geom.min_f64(r, geom.min_f64(g, b))
+}
+
+priv fn ap_set_sat(r: f64, g: f64, b: f64, s: f64) -> (f64, f64, f64) {
+    let mn = geom.min_f64(r, geom.min_f64(g, b))
+    let mx = geom.max_f64(r, geom.max_f64(g, b))
+    if mx - mn <= 1.0e-9 { return (0.0, 0.0, 0.0) }
+    let k = s / (mx - mn)
+    ((r - mn) * k, (g - mn) * k, (b - mn) * k)
+}
+
+@inline
+priv fn ap_color_dodge(cb: f64, cs: f64) -> f64 {
+    if cb <= 0.0 { 0.0 }
+    else if cs >= 1.0 - 1.0e-6 { 1.0 }
+    else { geom.min_f64(1.0, cb / (1.0 - cs)) }
+}
+
+@inline
+priv fn ap_color_burn(cb: f64, cs: f64) -> f64 {
+    if cb >= 1.0 { 1.0 }
+    else if cs <= 1.0e-6 { 0.0 }
+    else { 1.0 - geom.min_f64(1.0, (1.0 - cb) / cs) }
+}
+
+priv fn ap_blend_ch(cb: f64, cs: f64, mode: doc.BlendMode) -> f64 {
+    let v = match mode {
+        .Darken => geom.min_f64(cb, cs),
+        .Multiply => cb * cs,
+        .ColorBurn => ap_color_burn(cb, cs),
+        .LinearBurn => cb + cs - 1.0,
+        .Lighten => geom.max_f64(cb, cs),
+        .Screen => cb + cs - cb * cs,
+        .ColorDodge => ap_color_dodge(cb, cs),
+        .LinearDodge => cb + cs,
+        .Overlay => if cb <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) },
+        .SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 { ((16.0 * cb - 12.0) * cb + 4.0) * cb } else { std.f64.sqrt(cb) }
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        },
+        .HardLight => if cs <= 0.5 { 2.0 * cb * cs } else { 1.0 - 2.0 * (1.0 - cb) * (1.0 - cs) },
+        .VividLight => if cs <= 0.5 { ap_color_burn(cb, 2.0 * cs) } else { ap_color_dodge(cb, 2.0 * cs - 1.0) },
+        .LinearLight => cb + 2.0 * cs - 1.0,
+        .PinLight => if cs <= 0.5 { geom.min_f64(cb, 2.0 * cs) } else { geom.max_f64(cb, 2.0 * cs - 1.0) },
+        .HardMix => if cb + cs >= 1.0 { 1.0 } else { 0.0 },
+        .Difference => std.f64.abs(cb - cs),
+        .Exclusion => cb + cs - 2.0 * cb * cs,
+        .Subtract => cb - cs,
+        .Divide => if cs <= 1.0e-6 { if cb <= 0.0 { 0.0 } else { 1.0 } } else { cb / cs },
+        _ => cs,
+    }
+    geom.clamp_f64(v, 0.0, 1.0)
+}
+
+/// Composites straight-alpha sRGB `src` over `dst` using `mode` (W3C blending).
+priv fn ap_blend_srgb(src: geom.Color, dst: geom.Color, mode: doc.BlendMode) -> geom.Color {
+    if ap_is_normal_blend(mode) || mode is .Dissolve {
+        return src.over_srgb(dst)
+    }
+    let sa = geom.clamp_f64(src.a.to_f64(), 0.0, 1.0)
+    if sa <= 0.0 { return dst }
+    let da = geom.clamp_f64(dst.a.to_f64(), 0.0, 1.0)
+    let sr = geom.clamp_f64(src.r.to_f64(), 0.0, 1.0)
+    let sg = geom.clamp_f64(src.g.to_f64(), 0.0, 1.0)
+    let sb = geom.clamp_f64(src.b.to_f64(), 0.0, 1.0)
+    let dr = geom.clamp_f64(dst.r.to_f64(), 0.0, 1.0)
+    let dg = geom.clamp_f64(dst.g.to_f64(), 0.0, 1.0)
+    let db = geom.clamp_f64(dst.b.to_f64(), 0.0, 1.0)
+
+    let (br, bg, bb): (f64, f64, f64) = match mode {
+        .DarkerColor => if ap_w3c_lum(sr, sg, sb) <= ap_w3c_lum(dr, dg, db) { (sr, sg, sb) } else { (dr, dg, db) },
+        .LighterColor => if ap_w3c_lum(sr, sg, sb) >= ap_w3c_lum(dr, dg, db) { (sr, sg, sb) } else { (dr, dg, db) },
+        .Hue => {
+            let (tr, tg, tb) = ap_set_sat(sr, sg, sb, ap_w3c_sat(dr, dg, db))
+            ap_set_lum(tr, tg, tb, ap_w3c_lum(dr, dg, db))
+        },
+        .Saturation => {
+            let (tr, tg, tb) = ap_set_sat(dr, dg, db, ap_w3c_sat(sr, sg, sb))
+            ap_set_lum(tr, tg, tb, ap_w3c_lum(dr, dg, db))
+        },
+        .Color => ap_set_lum(sr, sg, sb, ap_w3c_lum(dr, dg, db)),
+        .Luminosity => ap_set_lum(dr, dg, db, ap_w3c_lum(sr, sg, sb)),
+        _ => (ap_blend_ch(dr, sr, mode), ap_blend_ch(dg, sg, mode), ap_blend_ch(db, sb, mode)),
+    }
+
+    let oa = sa + da * (1.0 - sa)
+    if oa <= 1.0e-9 { return geom.Color.clear() }
+    let or_ = (sa * (1.0 - da) * sr + sa * da * br + (1.0 - sa) * da * dr) / oa
+    let og = (sa * (1.0 - da) * sg + sa * da * bg + (1.0 - sa) * da * dg) / oa
+    let ob = (sa * (1.0 - da) * sb + sa * da * bb + (1.0 - sa) * da * db) / oa
+    geom.Color.new(
+        geom.clamp_f64(or_, 0.0, 1.0).to_f32(),
+        geom.clamp_f64(og, 0.0, 1.0).to_f32(),
+        geom.clamp_f64(ob, 0.0, 1.0).to_f32(),
+        geom.clamp_f64(oa, 0.0, 1.0).to_f32(),
+    )
+}
+
+/// Composites straight-alpha sRGB `src` over `dst` using W3C `mode`.
+pub fn blend_srgb(src: geom.Color, dst: geom.Color, mode: doc.BlendMode) -> geom.Color {
+    ap_blend_srgb(src, dst, mode)
+}
+
+@inline
+priv fn ap_min_f32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+@inline
+priv fn ap_max_f32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+@inline
+priv fn ap_color_min(a: geom.Color, b: geom.Color) -> geom.Color {
+    geom.Color.new(ap_min_f32(a.r, b.r), ap_min_f32(a.g, b.g), ap_min_f32(a.b, b.b), 1.0f32)
+}
+
+@inline
+priv fn ap_color_max(a: geom.Color, b: geom.Color) -> geom.Color {
+    geom.Color.new(ap_max_f32(a.r, b.r), ap_max_f32(a.g, b.g), ap_max_f32(a.b, b.b), 1.0f32)
+}
+
+/// Propagates a known `src` paint over a per-channel sRGB backdrop interval `[lo, hi]`.
+priv fn ap_blend_interval_known(
+    src: geom.Color,
+    lo: geom.Color,
+    hi: geom.Color,
+    mode: doc.BlendMode,
+) -> (geom.Color, geom.Color) {
+    let c0 = ap_blend_srgb(src, lo, mode)
+    let c1 = ap_blend_srgb(src, hi, mode)
+    let mn = ap_color_min(c0, c1)
+    let mx = ap_color_max(c0, c1)
+    if mode is .Difference {
+        let mid_cb = geom.Color.new(
+            geom.clamp_f32(src.r, lo.r, hi.r),
+            geom.clamp_f32(src.g, lo.g, hi.g),
+            geom.clamp_f32(src.b, lo.b, hi.b),
+            1.0f32,
+        )
+        let cm = ap_blend_srgb(src, mid_cb, mode)
+        return (ap_color_min(mn, cm), ap_color_max(mx, cm))
+    }
+    (mn, mx)
+}
+
+/// Sound per-channel sRGB interval bound when compositing an unknown RGB in
+/// `[0, 1]^3` (possibly also transparent, `a in [0, alpha]`) over `[lo, hi]`.
+priv fn ap_blend_interval_unknown(
+    alpha: f32,
+    lo: geom.Color,
+    hi: geom.Color,
+    mode: doc.BlendMode,
+) -> (geom.Color, geom.Color) {
+    let s0 = geom.Color.black().with_alpha(alpha)
+    let s1 = geom.Color.white().with_alpha(alpha)
+    let mono = mode is .Normal | .PassThrough | .Darken | .Multiply | .ColorBurn |
+        .LinearBurn | .Lighten | .Screen | .ColorDodge | .LinearDodge |
+        .Overlay | .SoftLight | .HardLight | .VividLight | .LinearLight |
+        .PinLight | .HardMix | .Subtract
+    let use_mode = if mono { mode } else { doc.BlendMode.Normal }
+    let (a0, a1) = ap_blend_interval_known(s0, lo, hi, use_mode)
+    let (b0, b1) = ap_blend_interval_known(s1, lo, hi, use_mode)
+    let mn = ap_color_min(lo, ap_color_min(a0, b0))
+    let mx = ap_color_max(hi, ap_color_max(a1, b1))
+    (mn, mx)
+}
+
+/// Returns `(hi_bound, mid, lo_bound, alt_mix)` for bounded built-in static
+/// shader presets (`paper_texture`, and calm `noise_field` with `speed == 0`
+/// or low contrast), matching `pkg/shaders/presets.blood`.
+priv fn ap_paper_texture_colors(p: doc.Paint) -> Option<(geom.Color, geom.Color, geom.Color, geom.Color)> {
+    if !(p.kind is .Shader) || !p.shader_code.is_empty() { return .None }
+    if p.shader_id == "noise_field" || p.shader_id == "noise-field" {
+        let c1 = geom.Color.rgb_u32(0x16161au32)
+        let c2 = geom.Color.rgb_u32(0xe8dfd1u32)
+        let speed = 0.3f32
+        let seen: u32 = 0u32
+        for i in 0u64..p.shader_params.len() {
+            let sp = p.shader_params[i]
+            if sp.kind is .Color {
+                let c = geom.Color.new(
+                    geom.clamp_f32(sp.x, 0.0f32, 1.0f32),
+                    geom.clamp_f32(sp.y, 0.0f32, 1.0f32),
+                    geom.clamp_f32(sp.z, 0.0f32, 1.0f32),
+                    geom.clamp_f32(sp.w, 0.0f32, 1.0f32),
+                )
+                if sp.name == "color1" || (sp.name.is_empty() && seen == 0u32) { c1 = c }
+                else if sp.name == "color2" || (sp.name.is_empty() && seen == 1u32) { c2 = c }
+                seen += 1u32
+            } else if sp.name == "speed" {
+                speed = sp.x
+            }
+        }
+        let dy = std.f64.abs(c1.luminance() - c2.luminance())
+        if std.f64.abs(speed.to_f64()) > 0.001 && dy > 0.15 { return .None }
+        if dy > 0.25 { return .None }
+        let ca = ap_max_f32(c1.a, c2.a)
+        let lo = ap_color_min(c1, c2).with_alpha(ca)
+        let hi = ap_color_max(c1, c2).with_alpha(ca)
+        let mid = c1.lerp(c2, 0.5f32).with_alpha(ca)
+        return .Some((hi, mid, lo, lo))
+    }
+    if p.shader_id != "paper_texture" && p.shader_id != "paper-texture" { return .None }
+    let base = geom.Color.rgb_u32(0xf3ede2u32)
+    let fiber = geom.Color.rgb_u32(0xc9bda8u32)
+    let roughness = 0.55f32
+    let vignette = 0.22f32
+    let color_seen: u32 = 0u32
+    for i in 0u64..p.shader_params.len() {
+        let sp = p.shader_params[i]
+        if sp.kind is .Color {
+            let c = geom.Color.new(
+                geom.clamp_f32(sp.x, 0.0f32, 1.0f32),
+                geom.clamp_f32(sp.y, 0.0f32, 1.0f32),
+                geom.clamp_f32(sp.z, 0.0f32, 1.0f32),
+                geom.clamp_f32(sp.w, 0.0f32, 1.0f32),
+            )
+            if sp.name == "base" || (sp.name.is_empty() && color_seen == 0u32) { base = c }
+            else if sp.name == "fiber" || (sp.name.is_empty() && color_seen == 1u32) { fiber = c }
+            color_seen += 1u32
+        } else if sp.name == "roughness" {
+            roughness = geom.clamp_f32(sp.x, 0.0f32, 1.0f32)
+        } else if sp.name == "vignette" {
+            vignette = geom.clamp_f32(sp.x, 0.0f32, 1.0f32)
+        }
+    }
+    let fiber_mix = base.lerp(fiber, roughness).with_alpha(base.a)
+    let mid = base.lerp(fiber, roughness * 0.5f32).with_alpha(base.a)
+    let vig_k = geom.clamp_f32(1.0f32 - vignette * 0.55f32, 0.0f32, 1.0f32)
+    let hi = ap_color_max(base, fiber_mix).with_alpha(base.a)
+    let dark = ap_color_min(base, fiber_mix)
+    let lo = geom.Color.new(dark.r * vig_k, dark.g * vig_k, dark.b * vig_k, base.a)
+    .Some((hi, mid, lo, dark.with_alpha(base.a)))
+}
+
+@inline
+priv fn ap_seg_winding(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> i32 {
+    if ay <= py {
+        if by > py && (bx - ax) * (py - ay) - (px - ax) * (by - ay) > 0.0 {
+            return 1i32
+        }
+    } else if by <= py && (bx - ax) * (py - ay) - (px - ax) * (by - ay) < 0.0 {
+        return -1i32
+    }
+    0i32
+}
+
+priv fn ap_quad_winding(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, px: f64, py: f64) -> i32 {
+    let min_y = geom.min_f64(p0.y, geom.min_f64(p1.y, p2.y))
+    let max_y = geom.max_f64(p0.y, geom.max_f64(p1.y, p2.y))
+    if min_y > py || max_y <= py { return 0i32 }
+    let max_x = geom.max_f64(p0.x, geom.max_f64(p1.x, p2.x))
+    if max_x <= px { return 0i32 }
+    let min_x = geom.min_f64(p0.x, geom.min_f64(p1.x, p2.x))
+    if min_x > px { return ap_seg_winding(p0.x, p0.y, p2.x, p2.y, px, py) }
+    let wn: i32 = 0i32
+    let ax = p0.x
+    let ay = p0.y
+    for s in 1u32..=8u32 {
+        let (bx, by) = if s == 8u32 {
+            (p2.x, p2.y)
+        } else {
+            let t = s.to_f64() * 0.125
+            let u = 1.0 - t
+            let uu = u * u
+            let ut2 = 2.0 * u * t
+            let tt = t * t
+            (uu * p0.x + ut2 * p1.x + tt * p2.x, uu * p0.y + ut2 * p1.y + tt * p2.y)
+        }
+        wn += ap_seg_winding(ax, ay, bx, by, px, py)
+        ax = bx
+        ay = by
+    }
+    wn
+}
+
+priv fn ap_cubic_winding(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, px: f64, py: f64) -> i32 {
+    let min_y = geom.min_f64(geom.min_f64(p0.y, p1.y), geom.min_f64(p2.y, p3.y))
+    let max_y = geom.max_f64(geom.max_f64(p0.y, p1.y), geom.max_f64(p2.y, p3.y))
+    if min_y > py || max_y <= py { return 0i32 }
+    let max_x = geom.max_f64(geom.max_f64(p0.x, p1.x), geom.max_f64(p2.x, p3.x))
+    if max_x <= px { return 0i32 }
+    let min_x = geom.min_f64(geom.min_f64(p0.x, p1.x), geom.min_f64(p2.x, p3.x))
+    if min_x > px { return ap_seg_winding(p0.x, p0.y, p3.x, p3.y, px, py) }
+    let wn: i32 = 0i32
+    let ax = p0.x
+    let ay = p0.y
+    for s in 1u32..=12u32 {
+        let (bx, by) = if s == 12u32 {
+            (p3.x, p3.y)
+        } else {
+            let t = s.to_f64() / 12.0
+            let u = 1.0 - t
+            let u2 = u * u
+            let t2 = t * t
+            let b0 = u2 * u
+            let b1 = 3.0 * u2 * t
+            let b2 = 3.0 * u * t2
+            let b3 = t2 * t
+            (
+                b0 * p0.x + b1 * p1.x + b2 * p2.x + b3 * p3.x,
+                b0 * p0.y + b1 * p1.y + b2 * p2.y + b3 * p3.y,
+            )
+        }
+        wn += ap_seg_winding(ax, ay, bx, by, px, py)
+        ax = bx
+        ay = by
+    }
+    wn
+}
+
+@inline
+priv fn ap_finite_pt(p: geom.Pt) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+/// Zero-allocation winding/even-odd point-in-path test so sparse compound vectors
+/// (e.g. full-canvas dust/speck SVGs) are not treated as solid bounding-box rects.
+priv fn ap_point_in_vector(v: doc.VectorData, px: f64, py: f64) -> bool {
+    if v.verbs.is_empty() || !std.f64.is_finite(px) || !std.f64.is_finite(py) { return false }
+    let wn: i32 = 0i32
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let has_cur = false
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !ap_finite_pt(p) { continue }
+            if has_cur {
+                wn += ap_seg_winding(cur.x, cur.y, start.x, start.y, px, py)
+            }
+            cur = p
+            start = p
+            has_cur = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !ap_finite_pt(p) { continue }
+            if has_cur {
+                wn += ap_seg_winding(cur.x, cur.y, p.x, p.y, px, py)
+            } else {
+                start = p
+                has_cur = true
+            }
+            cur = p
+        } else if vb == doc.VERB_QUAD {
+            if pi + 1u64 >= npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !ap_finite_pt(c) || !ap_finite_pt(p) { continue }
+            if has_cur {
+                wn += ap_quad_winding(cur, c, p, px, py)
+            } else {
+                start = p
+                has_cur = true
+            }
+            cur = p
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 2u64 >= npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !ap_finite_pt(c1) || !ap_finite_pt(c2) || !ap_finite_pt(p) { continue }
+            if has_cur {
+                wn += ap_cubic_winding(cur, c1, c2, p, px, py)
+            } else {
+                start = p
+                has_cur = true
+            }
+            cur = p
+        } else if vb == doc.VERB_CLOSE {
+            if has_cur {
+                wn += ap_seg_winding(cur.x, cur.y, start.x, start.y, px, py)
+                cur = start
+                has_cur = false
+            }
+        }
+    }
+    if has_cur {
+        wn += ap_seg_winding(cur.x, cur.y, start.x, start.y, px, py)
+    }
+    match v.fill_rule {
+        .NonZero => wn != 0i32,
+        .EvenOdd => (wn % 2i32) != 0i32,
+    }
+}
+
+priv fn ap_point_in_node_local(d: doc.Doc, idx: u64, kind: doc.NodeKind, lx: f64, ly: f64, w: f64, h: f64) -> bool {
+    if w <= 0.0 || h <= 0.0 { return false }
+    if lx < 0.0 || ly < 0.0 || lx > w || ly > h { return false }
+    if kind is .Ellipse {
+        let nx = (lx / w) * 2.0 - 1.0
+        let ny = (ly / h) * 2.0 - 1.0
+        let r2 = nx * nx + ny * ny
+        if r2 > 1.0 { return false }
+        let inner = d.nodes[idx].shape.arc_inner
+        if inner > 0.0 && r2 < inner * inner { return false }
+        return true
+    }
+    if kind is .Vector | .Boolean {
+        if d.nodes[idx].vector is .Some(vd) {
+            return ap_point_in_vector(vd, lx, ly)
+        }
+        return !(kind is .Vector)
+    }
+    true
+}
+
+priv fn ap_point_in_masks(d: doc.Doc, masks: [ApMask], wp: geom.Pt) -> bool {
+    for i in 0u64..masks.len() {
+        let mk = masks[i]
+        if !mk.bounds.contains(wp) { return false }
+        let .Some(inv) = mk.xf.invert() else { return false }
+        let lp = inv.apply(wp)
+        let mn = d.nodes[mk.idx]
+        if !ap_point_in_node_local(d, mk.idx, mn.kind, lp.x, lp.y, mn.w, mn.h) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ap_is_rotated_xf(xf: geom.Affine) -> bool {
+    std.f64.abs(xf.b) > 1.0e-4 || std.f64.abs(xf.c) > 1.0e-4
+}
+
+priv fn ap_pop_masks_to(mut masks: Vec<ApMask>, target_len: u64) {
+    while masks.len() > target_len {
+        let .Ok(_) = (try masks.pop()) else { break }
+    }
+}
+
+priv fn ap_pixel_has_tile(pr: doc.PixelRef, uv: geom.Pt) -> bool {
+    if pr.tile_hashes.is_empty() || pr.width == 0u32 || pr.height == 0u32 {
+        return true
+    }
+    let px = geom.clamp_f64(uv.x, 0.0, 0.999999) * pr.width.to_f64()
+    let py = geom.clamp_f64(uv.y, 0.0, 0.999999) * pr.height.to_f64()
+    let tx = std.f64.floor(px / 256.0).to_i32()
+    let ty = std.f64.floor(py / 256.0).to_i32()
+    for i in 0u64..pr.tile_hashes.len() {
+        if pr.tile_hashes[i].tx == tx && pr.tile_hashes[i].ty == ty {
+            return true
+        }
+    }
+    false
+}
+
+/// Applies an unknown dynamic layer at sample point `p`, returning `true` when
+/// it marks `p` as a true dynamic backdrop (rather than a subtle low-opacity
+/// texture overlay whose conservative bounds are still recorded in `grid_lo/hi`).
+priv fn ap_mark_dynamic_pt(
+    mut st: ApSampleState,
+    p: u64,
+    alpha: f32,
+    mode: doc.BlendMode,
+    is_masked: bool,
+    is_noise: bool,
+) -> bool {
+    if alpha < AP_DYNAMIC_MIN_ALPHA { return false }
+    let (nlo, nhi) = ap_blend_interval_unknown(alpha, st.grid_lo[p], st.grid_hi[p], mode)
+    st.grid_lo[p] = nlo
+    st.grid_hi[p] = nhi
+    let is_subtle_tex = alpha <= 0.25f32 &&
+        (is_noise || (mode is .Multiply | .SoftLight | .Overlay | .Screen | .Darken | .Lighten))
+    if is_subtle_tex { return false }
+    st.dyn_pt[p] = true
+    if !is_masked { st.dyn_unmasked_pt[p] = true }
+    true
+}
+
+priv fn ap_covers_all_dyn(st: ApSampleState, covered: [bool]) -> bool {
+    let any_dyn = false
+    for p in 0u64..9u64 {
+        if st.dyn_pt[p] {
+            any_dyn = true
+            if !covered[p] { return false }
+        }
+    }
+    any_dyn
+}
+
+priv fn ap_record_scrim(mut st: ApSampleState, src: geom.Color, mode: doc.BlendMode) {
+    if ap_is_normal_blend(mode) {
+        if src.a > 0.001f32 {
+            st.scrim_acc = src.over_srgb(st.scrim_acc)
+            if st.scrim_acc.a >= AP_SCRIM_MIN_ALPHA {
+                st.has_scrim = true
+            }
+        }
+    } else if (mode is .Multiply | .Darken) && src.a >= AP_SCRIM_MIN_ALPHA && src.luminance() <= 0.35 {
+        st.has_scrim = true
+    } else if (mode is .Screen | .Lighten) && src.a >= AP_SCRIM_MIN_ALPHA && src.luminance() >= 0.65 {
+        st.has_scrim = true
+    }
+}
+
+priv fn ap_apply_node_surface(
+    d: doc.Doc,
+    idx: u64,
+    xf: geom.Affine,
+    eff_op: f32,
+    clip: Option<geom.Rect>,
+    is_ancestor: bool,
+    in_tonal_adj: bool,
+    mut st: ApSampleState,
+) {
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    if w <= 0.0 || h <= 0.0 { return }
+    let kind = d.nodes[idx].kind
+    if kind is .Text | .Line | .Arrow | .Slice | .Adjustment | .Page { return }
+
+    let inv_opt = xf.invert()
+    let covered = Vec.filled(9u64, false)
+    let uvs = Vec.filled(9u64, geom.Pt.zero())
+    let cov_count: u64 = 0u64
+
+    for p in 0u64..9u64 {
+        let wp = st.pts[p]
+        if clip is .Some(cr) && !cr.contains(wp) { continue }
+        if !st.masks.is_empty() && !ap_point_in_masks(d, st.masks.view_of(), wp) { continue }
+        if inv_opt is .Some(inv) {
+            let lp = inv.apply(wp)
+            if ap_point_in_node_local(d, idx, kind, lp.x, lp.y, w, h) {
+                covered[p] = true
+                uvs[p] = geom.Pt.new(lp.x / w, lp.y / h)
+                cov_count += 1u64
+            }
+        }
+    }
+    if cov_count == 0u64 { return }
+    let full_cov = cov_count == 9u64
+
+    if ap_has_visible_bg_blur(d, idx) {
+        st.has_backdrop_blur = true
+    }
+
+    let node_fill_op = geom.clamp_f32(eff_op * d.nodes[idx].fill_opacity, 0.0f32, 1.0f32)
+    let nid = d.nodes[idx].id
+    let node_blend = d.nodes[idx].blend
+    let n_fills = d.nodes[idx].fills.len()
+    // Ancestor-level adjustments apply to the rendered subtree (both text and
+    // background); only earlier-sibling tonal adjustments invalidate a fill's
+    // static color, and only on nodes that actually paint a surface.
+    let tonal_adj = !is_ancestor && (in_tonal_adj || ap_has_tonal_adjustment(d, idx))
+
+    let node_has_raster_mask = if d.nodes[idx].pixel is .Some(pr) {
+        pr.mask_enabled && pr.mask_surface_id != 0u64 && pr.mask_density >= 0.5f32
+    } else {
+        false
+    }
+
+    if kind is .Pixel && node_fill_op >= AP_DYNAMIC_MIN_ALPHA {
+        let skip_empty = false
+        if d.nodes[idx].pixel is .Some(pr) {
+            if pr.surface_id == 0u64 && pr.source_asset.is_empty() {
+                skip_empty = true
+            }
+        }
+        if !skip_empty {
+            let marked = false
+            for p in 0u64..9u64 {
+                if !covered[p] { continue }
+                if d.nodes[idx].pixel is .Some(pr) && !ap_pixel_has_tile(pr, uvs[p]) {
+                    continue
+                }
+                if ap_mark_dynamic_pt(mut st, p, node_fill_op, node_blend, node_has_raster_mask, false) {
+                    marked = true
+                }
+            }
+            // A raster-masked cutout's bounding box may be mostly transparent over the text;
+            // keep its interval bounds in grid_lo/hi without wiping an underlying scrim flag.
+            if marked && !node_has_raster_mask {
+                st.scrim_acc = geom.Color.clear()
+                st.has_scrim = false
+            }
+        }
+    } else if kind is .Shader && n_fills == 0u64 && node_fill_op >= AP_DYNAMIC_MIN_ALPHA {
+        // Empty Shader nodes fall back to a default mesh_gradient.
+        let marked = false
+        for p in 0u64..9u64 {
+            if covered[p] && ap_mark_dynamic_pt(mut st, p, node_fill_op, node_blend, node_has_raster_mask, false) {
+                marked = true
+            }
+        }
+        if marked && !node_has_raster_mask {
+            st.scrim_acc = geom.Color.clear()
+            st.has_scrim = false
+        }
+    }
+
+    for f in 0u64..n_fills {
+        if !d.nodes[idx].fills[f].visible { continue }
+        let p_op = geom.clamp_f32(d.nodes[idx].fills[f].opacity * node_fill_op, 0.0f32, 1.0f32)
+        if p_op <= 0.001f32 { continue }
+        let pk = d.nodes[idx].fills[f].kind
+        let p_blend = d.nodes[idx].fills[f].blend
+        let eff_blend = if !ap_is_normal_blend(p_blend) { p_blend } else { node_blend }
+        let is_norm = ap_is_normal_blend(eff_blend)
+        let is_dissolve = (eff_blend is .Dissolve) && p_op >= AP_DYNAMIC_MIN_ALPHA && p_op < AP_OPAQUE_ALPHA
+
+        match pk {
+            .Solid => {
+                let c = d.resolve_paint_color(d.nodes[idx].fills[f], nid)
+                let a = geom.clamp_f32(c.a * p_op, 0.0f32, 1.0f32)
+                if a <= 0.001f32 { continue }
+                if tonal_adj || is_dissolve {
+                    let marked = false
+                    for p in 0u64..9u64 {
+                        if covered[p] && ap_mark_dynamic_pt(mut st, p, a, eff_blend, false, false) {
+                            marked = true
+                        }
+                    }
+                    if marked {
+                        st.scrim_acc = geom.Color.clear()
+                        st.has_scrim = false
+                    }
+                    continue
+                }
+                let src = c.with_alpha(a)
+                let cov_dyn = ap_covers_all_dyn(st, covered.view_of())
+                let opaque_norm = a >= AP_OPAQUE_ALPHA && is_norm
+                for p in 0u64..9u64 {
+                    if !covered[p] { continue }
+                    st.grid[p] = ap_blend_srgb(src, st.grid[p], eff_blend)
+                    if opaque_norm {
+                        st.grid_lo[p] = st.grid[p]
+                        st.grid_hi[p] = st.grid[p]
+                        st.dyn_pt[p] = false
+                        st.dyn_unmasked_pt[p] = false
+                    } else {
+                        let (nlo, nhi) = ap_blend_interval_known(src, st.grid_lo[p], st.grid_hi[p], eff_blend)
+                        st.grid_lo[p] = nlo
+                        st.grid_hi[p] = nhi
+                    }
+                }
+                if full_cov && opaque_norm {
+                    st.extra.clear()
+                    st.has_gradient = false
+                    st.has_scrim = false
+                    st.scrim_acc = geom.Color.clear()
+                } else {
+                    if full_cov {
+                        for e in 0u64..st.extra.len() {
+                            st.extra[e] = ap_blend_srgb(src, st.extra[e], eff_blend)
+                        }
+                    }
+                    if cov_dyn && !opaque_norm {
+                        ap_record_scrim(mut st, src, eff_blend)
+                    }
+                }
+            },
+            .Linear | .Radial | .Angular | .Diamond => {
+                if tonal_adj || is_dissolve {
+                    let marked = false
+                    for p in 0u64..9u64 {
+                        if !covered[p] { continue }
+                        let t = ap_eval_grad_t(d.nodes[idx].fills[f], uvs[p])
+                        let gc = ap_eval_grad_color(d, d.nodes[idx].fills[f], nid, t)
+                        let a = geom.clamp_f32(gc.a * p_op, 0.0f32, 1.0f32)
+                        if ap_mark_dynamic_pt(mut st, p, a, eff_blend, false, false) {
+                            marked = true
+                        }
+                    }
+                    if marked {
+                        st.scrim_acc = geom.Color.clear()
+                        st.has_scrim = false
+                    }
+                    continue
+                }
+                let t_min = 1.0
+                let t_max = 0.0
+                let min_a = 1.0f32
+                let max_a = 0.0f32
+                let sum_r = 0.0
+                let sum_g = 0.0
+                let sum_b = 0.0
+                let sum_a = 0.0
+                let pre_lo = st.grid[0u64]
+                let pre_hi = st.grid[0u64]
+                let pre_lo_y = 2.0
+                let pre_hi_y = -1.0
+                let cov_dyn = ap_covers_all_dyn(st, covered.view_of())
+
+                for p in 0u64..9u64 {
+                    if !covered[p] { continue }
+                    let py = st.grid[p].luminance()
+                    if py < pre_lo_y { pre_lo_y = py; pre_lo = st.grid[p] }
+                    if py > pre_hi_y { pre_hi_y = py; pre_hi = st.grid[p] }
+                    let t = ap_eval_grad_t(d.nodes[idx].fills[f], uvs[p])
+                    if t < t_min { t_min = t }
+                    if t > t_max { t_max = t }
+                    let gc = ap_eval_grad_color(d, d.nodes[idx].fills[f], nid, t)
+                    let a = geom.clamp_f32(gc.a * p_op, 0.0f32, 1.0f32)
+                    if a < min_a { min_a = a }
+                    if a > max_a { max_a = a }
+                    sum_r += gc.r.to_f64()
+                    sum_g += gc.g.to_f64()
+                    sum_b += gc.b.to_f64()
+                    sum_a += a.to_f64()
+                    let src = gc.with_alpha(a)
+                    st.grid[p] = ap_blend_srgb(src, st.grid[p], eff_blend)
+                    if a >= AP_OPAQUE_ALPHA && is_norm {
+                        st.grid_lo[p] = st.grid[p]
+                        st.grid_hi[p] = st.grid[p]
+                        st.dyn_pt[p] = false
+                        st.dyn_unmasked_pt[p] = false
+                    } else {
+                        let (nlo, nhi) = ap_blend_interval_known(src, st.grid_lo[p], st.grid_hi[p], eff_blend)
+                        st.grid_lo[p] = nlo
+                        st.grid_hi[p] = nhi
+                    }
+                }
+
+                if max_a > 0.01f32 && d.nodes[idx].fills[f].stops.len() >= 2u64 {
+                    st.has_gradient = true
+                }
+
+                let inv_n = 1.0 / cov_count.to_f64()
+                let mean_gc = geom.Color.new(
+                    (sum_r * inv_n).to_f32(),
+                    (sum_g * inv_n).to_f32(),
+                    (sum_b * inv_n).to_f32(),
+                    min_a,
+                )
+
+                if full_cov && min_a >= AP_OPAQUE_ALPHA && is_norm {
+                    st.extra.clear()
+                    st.has_scrim = false
+                    st.scrim_acc = geom.Color.clear()
+                } else {
+                    if full_cov {
+                        for e in 0u64..st.extra.len() {
+                            st.extra[e] = ap_blend_srgb(mean_gc, st.extra[e], eff_blend)
+                        }
+                    }
+                    let avg_a = (sum_a * inv_n).to_f32()
+                    if cov_dyn && avg_a > 0.001f32 {
+                        // grid_lo/grid_hi already use exact per-point alpha; use mean alpha over
+                        // the text box to recognize fading gradient scrims as partial scrims.
+                        ap_record_scrim(mut st, mean_gc.with_alpha(avg_a), eff_blend)
+                    }
+                }
+
+                // Also sample every interior stop in [t_min, t_max] to catch narrow bands.
+                let n_stops = d.nodes[idx].fills[f].stops.len()
+                for s in 0u64..n_stops {
+                    if st.extra.len() >= AP_MAX_EXTRA_STOPS { break }
+                    let sp = d.nodes[idx].fills[f].stops[s].pos.to_f64()
+                    if sp >= t_min - 1.0e-6 && sp <= t_max + 1.0e-6 {
+                        let sc = ap_resolve_stop(d, d.nodes[idx].fills[f].stops[s], nid)
+                        let sa = geom.clamp_f32(sc.a * p_op, 0.0f32, 1.0f32)
+                        let src = sc.with_alpha(sa)
+                        st.extra.push(ap_blend_srgb(src, pre_lo, eff_blend))
+                        if st.extra.len() < AP_MAX_EXTRA_STOPS && pre_hi_y - pre_lo_y > 0.005 {
+                            st.extra.push(ap_blend_srgb(src, pre_hi, eff_blend))
+                        }
+                    }
+                }
+            },
+            .Shader => {
+                let handled_paper = false
+                if !tonal_adj && !is_dissolve &&
+                    ap_paper_texture_colors(d.nodes[idx].fills[f]) is .Some((pt_hi, pt_mid, pt_lo, pt_fib)) {
+                    let a = geom.clamp_f32(pt_hi.a * p_op, 0.0f32, 1.0f32)
+                    let dy = std.f64.abs(pt_hi.luminance() - pt_fib.luminance())
+                    if a <= 0.50f32 || dy <= 0.35 {
+                        handled_paper = true
+                        if a > 0.001f32 {
+                            let pre_lo = st.grid[0u64]
+                            let pre_hi = st.grid[0u64]
+                            let pre_lo_y = 2.0
+                            let pre_hi_y = -1.0
+                            let src_mid = pt_mid.with_alpha(a)
+                            let src_lo = pt_lo.with_alpha(a)
+                            let src_hi = pt_hi.with_alpha(a)
+                            let opaque_norm = a >= AP_OPAQUE_ALPHA && is_norm
+                            for p in 0u64..9u64 {
+                                if !covered[p] { continue }
+                                let py = st.grid[p].luminance()
+                                if py < pre_lo_y { pre_lo_y = py; pre_lo = st.grid[p] }
+                                if py > pre_hi_y { pre_hi_y = py; pre_hi = st.grid[p] }
+                                st.grid[p] = ap_blend_srgb(src_mid, st.grid[p], eff_blend)
+                                if opaque_norm {
+                                    st.grid_lo[p] = pt_lo.with_alpha(1.0f32)
+                                    st.grid_hi[p] = pt_hi.with_alpha(1.0f32)
+                                    st.dyn_pt[p] = false
+                                    st.dyn_unmasked_pt[p] = false
+                                } else {
+                                    let (l0, l1) = ap_blend_interval_known(src_lo, st.grid_lo[p], st.grid_hi[p], eff_blend)
+                                    let (h0, h1) = ap_blend_interval_known(src_hi, st.grid_lo[p], st.grid_hi[p], eff_blend)
+                                    st.grid_lo[p] = ap_color_min(l0, h0)
+                                    st.grid_hi[p] = ap_color_max(l1, h1)
+                                }
+                            }
+                            if full_cov && opaque_norm {
+                                st.extra.clear()
+                                st.has_gradient = false
+                                st.has_scrim = false
+                                st.scrim_acc = geom.Color.clear()
+                            } else if full_cov {
+                                for e in 0u64..st.extra.len() {
+                                    st.extra[e] = ap_blend_srgb(src_mid, st.extra[e], eff_blend)
+                                }
+                            }
+                            if st.extra.len() < AP_MAX_EXTRA_STOPS {
+                                st.extra.push(ap_blend_srgb(src_lo, pre_lo, eff_blend))
+                            }
+                            if st.extra.len() < AP_MAX_EXTRA_STOPS {
+                                st.extra.push(ap_blend_srgb(src_hi, pre_hi, eff_blend))
+                            }
+                        }
+                    }
+                }
+                if !handled_paper && p_op >= AP_DYNAMIC_MIN_ALPHA {
+                    let marked = false
+                    for p in 0u64..9u64 {
+                        if covered[p] && ap_mark_dynamic_pt(mut st, p, p_op, eff_blend, node_has_raster_mask, false) {
+                            marked = true
+                        }
+                    }
+                    if marked && !node_has_raster_mask {
+                        st.scrim_acc = geom.Color.clear()
+                        st.has_scrim = false
+                    }
+                }
+            },
+            .Image | .Noise => {
+                if p_op >= AP_DYNAMIC_MIN_ALPHA {
+                    let is_noise = pk is .Noise
+                    let marked = false
+                    for p in 0u64..9u64 {
+                        if covered[p] && ap_mark_dynamic_pt(mut st, p, p_op, eff_blend, node_has_raster_mask, is_noise) {
+                            marked = true
+                        }
+                    }
+                    if marked && !node_has_raster_mask {
+                        st.scrim_acc = geom.Color.clear()
+                        st.has_scrim = false
+                    }
+                }
+            },
+        }
+    }
+}
+
+priv fn ap_intersect_clip(a: Option<geom.Rect>, b: geom.Rect) -> Option<geom.Rect> {
+    match a {
+        .Some(ra) => .Some(ra.intersect(b)),
+        .None => .Some(b),
+    }
+}
+
+priv fn ap_visit_children_range(
+    d: doc.Doc,
+    parent_idx: u64,
+    stop_child_id: geom.NodeId,
+    parent_xf: geom.Affine,
+    parent_op: f32,
+    clip: Option<geom.Rect>,
+    in_tonal_adj: bool,
+    depth: u32,
+    mut st: ApSampleState,
+) {
+    let n_kids = d.nodes[parent_idx].children.len()
+    let rev = d.nodes[parent_idx].layout.first_on_top
+    let active_mask: Option<ApMask> = .None
+    let prev_base: Option<ApMask> = .None
+    for k in 0u64..n_kids {
+        let ci = if rev { n_kids - 1u64 - k } else { k }
+        let cid = d.nodes[parent_idx].children[ci]
+        if stop_child_id.is_some() && cid == stop_child_id { break }
+        let .Some(cidx) = d.idx_of(cid) else { continue }
+        if d.nodes[cidx].deleted || !d.nodes[cidx].visible { continue }
+        let cxf = parent_xf.mul(d.nodes[cidx].local_transform())
+        let cb = cxf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[cidx].w, d.nodes[cidx].h))
+        if !(d.nodes[cidx].mask is .None) {
+            active_mask = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+            prev_base = .None
+            continue
+        }
+        let saved_masks = st.masks.len()
+        let eff_clip = clip
+        if active_mask is .Some(am) {
+            eff_clip = ap_intersect_clip(eff_clip, am.bounds)
+            st.masks.push(am)
+        }
+        if d.nodes[cidx].clipped_to_below {
+            let .Some(pb) = prev_base else {
+                ap_pop_masks_to(mut st.masks, saved_masks)
+                continue
+            }
+            eff_clip = ap_intersect_clip(eff_clip, pb.bounds)
+            st.masks.push(pb)
+        } else {
+            prev_base = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+        }
+        ap_visit_subtree(d, cid, parent_xf, parent_op, eff_clip, in_tonal_adj, depth + 1u32, mut st)
+        ap_pop_masks_to(mut st.masks, saved_masks)
+    }
+}
+
+priv fn ap_visit_subtree(
+    d: doc.Doc,
+    id: geom.NodeId,
+    parent_xf: geom.Affine,
+    parent_op: f32,
+    clip: Option<geom.Rect>,
+    in_tonal_adj: bool,
+    depth: u32,
+    mut st: ApSampleState,
+) {
+    if depth >= AP_MAX_DEPTH || st.visits >= AP_MAX_SIB_VISITS { return }
+    let .Some(idx) = d.idx_of(id) else { return }
+    if d.nodes[idx].deleted || !d.nodes[idx].visible { return }
+    let eff_op = geom.clamp_f32(parent_op * d.nodes[idx].opacity, 0.0f32, 1.0f32)
+    if eff_op <= 0.001f32 { return }
+    let kind = d.nodes[idx].kind
+    if kind is .Slice | .Adjustment { return }
+
+    let xf = parent_xf.mul(d.nodes[idx].local_transform())
+    let bounds = xf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[idx].w, d.nodes[idx].h))
+    let hits = bounds.intersects(st.target_bounds)
+    let has_kids = !d.nodes[idx].children.is_empty()
+    let clips = d.nodes[idx].clip_content
+
+    if !hits && (clips || !has_kids) { return }
+    if clip is .Some(cr) && !cr.intersects(st.target_bounds) { return }
+
+    let sub_tonal = in_tonal_adj || ap_has_tonal_adjustment(d, idx)
+    st.visits += 1u32
+    if hits {
+        ap_apply_node_surface(d, idx, xf, eff_op, clip, false, sub_tonal, mut st)
+    }
+
+    if !has_kids { return }
+    let child_clip = if clips { ap_intersect_clip(clip, bounds) } else { clip }
+    let saved_masks = st.masks.len()
+    if clips && ap_is_rotated_xf(xf) {
+        st.masks.push(ApMask { idx, xf, bounds })
+    }
+    ap_visit_children_range(d, idx, geom.NodeId.none(), xf, eff_op, child_clip, sub_tonal, depth, mut st)
+    ap_pop_masks_to(mut st.masks, saved_masks)
+}
+
+priv fn ap_visit_earlier_siblings(
+    d: doc.Doc,
+    parent_idx: u64,
+    stop_child_id: geom.NodeId,
+    parent_xf: geom.Affine,
+    parent_op: f32,
+    clip: Option<geom.Rect>,
+    depth: u32,
+    mut st: ApSampleState,
+) {
+    ap_visit_children_range(d, parent_idx, stop_child_id, parent_xf, parent_op, clip, false, depth, mut st)
+}
+
+/// Composites the effective background behind `node_id` in painter's order:
+/// page background -> ancestors -> earlier overlapping siblings (with `clip_content`
+/// and `mask` respected) across a `3x3` grid (`u, v in {0.1, 0.5, 0.9}`) plus
+/// interior gradient stops. Flags gradients, image/shader/noise/pixel layers,
+/// backdrop blur, and intervening scrims (`alpha >= 0.15`).
+pub fn sample_effective_bg(d: doc.Doc, node_id: geom.NodeId) -> BgSample {
+    let .Some(target_idx) = d.idx_of(node_id) else {
+        return ap_solid_bg_sample(geom.Color.white())
+    }
+    if d.nodes[target_idx].deleted {
+        return ap_solid_bg_sample(geom.Color.white())
+    }
+    if d.nodes[target_idx].kind is .Page {
+        let bg = if d.nodes[target_idx].page_bg_visible {
+            d.nodes[target_idx].page_bg.over_srgb(geom.Color.white())
+        } else {
+            geom.Color.white()
+        }
+        return ap_solid_bg_sample(bg)
+    }
+
+    // Build chain bottom-up: chain[0] = target_idx, ..., chain[m-1] = top-level under page.
+    let chain: Vec<u64> = []
+    let page_idx: Option<u64> = .None
+    let base = geom.Color.white()
+    let cur = node_id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < AP_MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].deleted { break }
+        if d.nodes[i].kind is .Page {
+            page_idx = .Some(i)
+            if d.nodes[i].page_bg_visible {
+                base = d.nodes[i].page_bg.over_srgb(geom.Color.white())
+            }
+            break
+        }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    let m = chain.len()
+    if m == 0u64 { return ap_solid_bg_sample(base) }
+
+    // Compute exact world transforms top-down along the ancestor chain.
+    let xfs = Vec.filled(m, geom.Affine.identity())
+    let running_xf = geom.Affine.identity()
+    let k = m
+    while k > 0u64 {
+        k -= 1u64
+        let ni = chain[k]
+        running_xf = running_xf.mul(d.nodes[ni].local_transform())
+        xfs[k] = running_xf
+    }
+
+    let target_xf = xfs[0u64]
+    let local_r = text_glyph_local_rect(d.nodes[target_idx])
+    let target_bounds = target_xf.transform_rect(local_r)
+
+    let fracs: [f64; 3] = [0.1, 0.5, 0.9]
+    let pts: Vec<geom.Pt> = Vec.with_capacity(9u64)
+    for vy in 0u64..3u64 {
+        for ux in 0u64..3u64 {
+            pts.push(target_xf.apply(geom.Pt.new(
+                local_r.x + fracs[ux] * local_r.w,
+                local_r.y + fracs[vy] * local_r.h,
+            )))
+        }
+    }
+
+    let st = ApSampleState {
+        pts,
+        target_bounds,
+        grid: Vec.filled(9u64, base),
+        grid_lo: Vec.filled(9u64, base),
+        grid_hi: Vec.filled(9u64, base),
+        dyn_pt: Vec.filled(9u64, false),
+        dyn_unmasked_pt: Vec.filled(9u64, false),
+        masks: [],
+        extra: [],
+        has_gradient: false,
+        has_backdrop_blur: false,
+        has_scrim: false,
+        scrim_acc: geom.Color.clear(),
+        visits: 0u32,
+    }
+
+    // Earlier top-level siblings on the page.
+    if page_idx is .Some(pi) {
+        let top_id = d.nodes[chain[m - 1u64]].id
+        ap_visit_earlier_siblings(d, pi, top_id, geom.Affine.identity(), 1.0f32, .None, 0u32, mut st)
+    }
+
+    // Walk ancestors top-down (excluding target itself at index 0).
+    let anc_op = 1.0f32
+    let anc_clip: Option<geom.Rect> = .None
+    let a = m
+    while a > 1u64 {
+        a -= 1u64
+        let ai = chain[a]
+        let axf = xfs[a]
+        let next_id = d.nodes[chain[a - 1u64]].id
+        if d.nodes[ai].visible {
+            anc_op = geom.clamp_f32(anc_op * d.nodes[ai].opacity, 0.0f32, 1.0f32)
+            if anc_op > 0.001f32 {
+                ap_apply_node_surface(d, ai, axf, anc_op, anc_clip, true, false, mut st)
+            }
+            if d.nodes[ai].clip_content {
+                let ab = axf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[ai].w, d.nodes[ai].h))
+                anc_clip = ap_intersect_clip(anc_clip, ab)
+                if ap_is_rotated_xf(axf) {
+                    st.masks.push(ApMask { idx: ai, xf: axf, bounds: ab })
+                }
+            }
+            if anc_op > 0.001f32 {
+                ap_visit_earlier_siblings(d, ai, next_id, axf, anc_op, anc_clip, (m - a).to_u32(), mut st)
+            }
+        }
+    }
+
+    if ap_has_visible_bg_blur(d, target_idx) {
+        st.has_backdrop_blur = true
+    }
+
+    // Compute average over the 9 spatial grid samples and aggregate interval bounds.
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let has_dyn = false
+    let has_unmasked_dyn = false
+    let has_interval_spread = false
+    let worst_lo = st.grid_lo[0u64]
+    let worst_hi = st.grid_hi[0u64]
+    let worst_lo_y = worst_lo.luminance()
+    let worst_hi_y = worst_hi.luminance()
+    let samples: Vec<geom.Color> = Vec.with_capacity(9u64 + st.extra.len() + 2u64)
+    for p in 0u64..9u64 {
+        let c = st.grid[p]
+        sr += c.r.to_f64()
+        sg += c.g.to_f64()
+        sb += c.b.to_f64()
+        samples.push(c)
+        if st.dyn_pt[p] { has_dyn = true }
+        if st.dyn_unmasked_pt[p] { has_unmasked_dyn = true }
+        let ly = st.grid_lo[p].luminance()
+        let hy = st.grid_hi[p].luminance()
+        let cy = c.luminance()
+        if ly < worst_lo_y { worst_lo_y = ly; worst_lo = st.grid_lo[p] }
+        if hy > worst_hi_y { worst_hi_y = hy; worst_hi = st.grid_hi[p] }
+        if std.f64.abs(ly - cy) > 0.002 || std.f64.abs(hy - cy) > 0.002 {
+            has_interval_spread = true
+        }
+    }
+    for e in 0u64..st.extra.len() {
+        samples.push(st.extra[e])
+    }
+    // Append exact interval-bounded worst-case endpoints (accounting for layer
+    // opacity, blend mode, and intervening scrims) as the final two entries.
+    if has_dyn || has_interval_spread {
+        samples.push(worst_lo)
+        samples.push(worst_hi)
+    }
+
+    let avg = geom.Color.new((sr / 9.0).to_f32(), (sg / 9.0).to_f32(), (sb / 9.0).to_f32(), 1.0f32)
+    let min_c = samples[0u64]
+    let max_c = samples[0u64]
+    let min_y = min_c.luminance()
+    let max_y = min_y
+    for i in 1u64..samples.len() {
+        let y = samples[i].luminance()
+        if y < min_y { min_y = y; min_c = samples[i] }
+        if y > max_y { max_y = y; max_c = samples[i] }
+    }
+
+    BgSample {
+        avg,
+        min_lum: min_c,
+        max_lum: max_c,
+        has_gradient: st.has_gradient,
+        has_image_or_shader: has_dyn,
+        has_backdrop_blur: st.has_backdrop_blur,
+        has_scrim: has_dyn && st.has_scrim,
+        samples,
+        has_masked_dynamic_only: has_dyn && !has_unmasked_dyn,
+    }
+}
+
+priv struct ApOverState {
+    pts: Vec<geom.Pt>
+    target_bounds: geom.Rect
+    masks: Vec<ApMask>
+    tints: Vec<(geom.Color, doc.BlendMode)>
+    visits: u32
+}
+
+priv fn ap_collect_over_node(
+    d: doc.Doc,
+    id: geom.NodeId,
+    parent_xf: geom.Affine,
+    parent_op: f32,
+    clip: Option<geom.Rect>,
+    depth: u32,
+    mut st: ApOverState,
+) {
+    if depth >= AP_MAX_DEPTH || st.visits >= 256u32 || st.tints.len() >= 16u64 { return }
+    let .Some(idx) = d.idx_of(id) else { return }
+    if d.nodes[idx].deleted || !d.nodes[idx].visible { return }
+    let eff_op = geom.clamp_f32(parent_op * d.nodes[idx].opacity, 0.0f32, 1.0f32)
+    if eff_op <= 0.02f32 { return }
+    let kind = d.nodes[idx].kind
+    if kind is .Slice | .Adjustment { return }
+
+    let xf = parent_xf.mul(d.nodes[idx].local_transform())
+    let w = d.nodes[idx].w
+    let h = d.nodes[idx].h
+    let bounds = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    let hits = bounds.intersects(st.target_bounds)
+    let has_kids = !d.nodes[idx].children.is_empty()
+    let clips = d.nodes[idx].clip_content
+    if !hits && (clips || !has_kids) { return }
+    if clip is .Some(cr) && !cr.intersects(st.target_bounds) { return }
+
+    st.visits += 1u32
+    if hits && w > 0.0 && h > 0.0 && !(kind is .Text | .Line | .Arrow | .Page | .Pixel) &&
+        !d.nodes[idx].fills.is_empty() {
+        if xf.invert() is .Some(inv) {
+            let uvs: Vec<geom.Pt> = []
+            for p in 0u64..9u64 {
+                let wp = st.pts[p]
+                if clip is .Some(cr) && !cr.contains(wp) { continue }
+                if !st.masks.is_empty() && !ap_point_in_masks(d, st.masks.view_of(), wp) { continue }
+                let lp = inv.apply(wp)
+                if ap_point_in_node_local(d, idx, kind, lp.x, lp.y, w, h) {
+                    uvs.push(geom.Pt.new(lp.x / w, lp.y / h))
+                }
+            }
+            if uvs.len() >= 5u64 {
+                let node_fill_op = geom.clamp_f32(eff_op * d.nodes[idx].fill_opacity, 0.0f32, 1.0f32)
+                let node_blend = d.nodes[idx].blend
+                let nid = d.nodes[idx].id
+                for f in 0u64..d.nodes[idx].fills.len() {
+                    if st.tints.len() >= 16u64 { break }
+                    let fl = d.nodes[idx].fills[f]
+                    if !fl.visible { continue }
+                    let p_op = geom.clamp_f32(fl.opacity * node_fill_op, 0.0f32, 1.0f32)
+                    if p_op <= 0.02f32 { continue }
+                    let eff_blend = if !ap_is_normal_blend(fl.blend) { fl.blend } else { node_blend }
+                    match fl.kind {
+                        .Solid => {
+                            let c = d.resolve_paint_color(fl, nid)
+                            let a = geom.clamp_f32(c.a * p_op, 0.0f32, 1.0f32)
+                            if a > 0.02f32 && (a < 0.85f32 || !ap_is_normal_blend(eff_blend)) {
+                                st.tints.push((c.with_alpha(a), eff_blend))
+                            }
+                        },
+                        .Linear | .Radial | .Angular | .Diamond => {
+                            let best = geom.Color.clear()
+                            let best_a = 0.0f32
+                            let best_y = 2.0
+                            let is_dark_blend = eff_blend is .Multiply | .Darken
+                            for ui in 0u64..uvs.len() {
+                                let t = ap_eval_grad_t(fl, uvs[ui])
+                                let gc = ap_eval_grad_color(d, fl, nid, t)
+                                let a = geom.clamp_f32(gc.a * p_op, 0.0f32, 1.0f32)
+                                if a > best_a + 0.001f32 ||
+                                    (is_dark_blend && std.f64.abs((a - best_a).to_f64()) <= 0.001 && gc.luminance() < best_y) {
+                                    best_a = a
+                                    best_y = gc.luminance()
+                                    best = gc.with_alpha(a)
+                                }
+                            }
+                            if best_a > 0.02f32 && (best_a < 0.85f32 || !ap_is_normal_blend(eff_blend)) {
+                                st.tints.push((best, eff_blend))
+                            }
+                        },
+                        .Shader => {
+                            if ap_paper_texture_colors(fl) is .Some((pt_hi, pt_mid, _, _)) {
+                                let a = geom.clamp_f32(pt_hi.a * p_op, 0.0f32, 1.0f32)
+                                if a > 0.02f32 && (a < 0.85f32 || !ap_is_normal_blend(eff_blend)) {
+                                    st.tints.push((pt_mid.with_alpha(a), eff_blend))
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_kids { return }
+    let child_clip = if clips { ap_intersect_clip(clip, bounds) } else { clip }
+    let saved_root = st.masks.len()
+    if clips && ap_is_rotated_xf(xf) {
+        st.masks.push(ApMask { idx, xf, bounds })
+    }
+    let n_kids = d.nodes[idx].children.len()
+    let rev = d.nodes[idx].layout.first_on_top
+    let active_mask: Option<ApMask> = .None
+    let prev_base: Option<ApMask> = .None
+    for k in 0u64..n_kids {
+        let ci = if rev { n_kids - 1u64 - k } else { k }
+        let cid = d.nodes[idx].children[ci]
+        let .Some(cidx) = d.idx_of(cid) else { continue }
+        if d.nodes[cidx].deleted || !d.nodes[cidx].visible { continue }
+        let cxf = xf.mul(d.nodes[cidx].local_transform())
+        let cb = cxf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[cidx].w, d.nodes[cidx].h))
+        if !(d.nodes[cidx].mask is .None) {
+            active_mask = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+            prev_base = .None
+            continue
+        }
+        let saved = st.masks.len()
+        let eff_clip = child_clip
+        if active_mask is .Some(am) {
+            eff_clip = ap_intersect_clip(eff_clip, am.bounds)
+            st.masks.push(am)
+        }
+        if d.nodes[cidx].clipped_to_below {
+            let .Some(pb) = prev_base else {
+                ap_pop_masks_to(mut st.masks, saved)
+                continue
+            }
+            eff_clip = ap_intersect_clip(eff_clip, pb.bounds)
+            st.masks.push(pb)
+        } else {
+            prev_base = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+        }
+        ap_collect_over_node(d, cid, xf, eff_op, eff_clip, depth + 1u32, mut st)
+        ap_pop_masks_to(mut st.masks, saved)
+    }
+    ap_pop_masks_to(mut st.masks, saved_root)
+}
+
+/// Collects semi-transparent (or non-normal-blend, e.g. `Multiply`) solid,
+/// gradient, and `paper_texture` layers painted *above* `node_id` within the
+/// same top-level frame that cover at least 5 of 9 aligned glyph sample points.
+/// Callers composite each returned `(color, blend)` over BOTH foreground and
+/// background when computing effective perceived contrast (e.g. scrims/vignettes).
+pub fn sample_overlying_tints(d: doc.Doc, node_id: geom.NodeId) -> Vec<(geom.Color, doc.BlendMode)> {
+    let .Some(target_idx) = d.idx_of(node_id) else { return [] }
+    if d.nodes[target_idx].deleted || (d.nodes[target_idx].kind is .Page) { return [] }
+    let chain: Vec<u64> = []
+    let cur = node_id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < AP_MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].deleted || (d.nodes[i].kind is .Page) { break }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    let m = chain.len()
+    if m < 2u64 { return [] }
+
+    let xfs = Vec.filled(m, geom.Affine.identity())
+    let ops = Vec.filled(m, 1.0f32)
+    let running_xf = geom.Affine.identity()
+    let running_op = 1.0f32
+    let k = m
+    while k > 0u64 {
+        k -= 1u64
+        let ni = chain[k]
+        running_xf = running_xf.mul(d.nodes[ni].local_transform())
+        xfs[k] = running_xf
+        running_op = geom.clamp_f32(running_op * d.nodes[ni].opacity, 0.0f32, 1.0f32)
+        ops[k] = running_op
+    }
+
+    let target_xf = xfs[0u64]
+    let local_r = text_glyph_local_rect(d.nodes[target_idx])
+    let target_bounds = target_xf.transform_rect(local_r)
+    let fracs: [f64; 3] = [0.1, 0.5, 0.9]
+    let pts: Vec<geom.Pt> = Vec.with_capacity(9u64)
+    for vy in 0u64..3u64 {
+        for ux in 0u64..3u64 {
+            pts.push(target_xf.apply(geom.Pt.new(
+                local_r.x + fracs[ux] * local_r.w,
+                local_r.y + fracs[vy] * local_r.h,
+            )))
+        }
+    }
+
+    let st = ApOverState { pts, target_bounds, masks: [], tints: [], visits: 0u32 }
+    // Walk ancestors bottom-up (painter's order of layers drawn after target).
+    for a in 1u64..m {
+        let ai = chain[a]
+        if !d.nodes[ai].visible { continue }
+        let axf = xfs[a]
+        let aop = ops[a]
+        let child_id = d.nodes[chain[a - 1u64]].id
+        let aclip: Option<geom.Rect> = if d.nodes[ai].clip_content {
+            .Some(axf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[ai].w, d.nodes[ai].h)))
+        } else {
+            .None
+        }
+        let n_kids = d.nodes[ai].children.len()
+        let rev = d.nodes[ai].layout.first_on_top
+        let seen_self = false
+        let active_mask: Option<ApMask> = .None
+        let prev_base: Option<ApMask> = .None
+        for ki in 0u64..n_kids {
+            let ci = if rev { n_kids - 1u64 - ki } else { ki }
+            let cid = d.nodes[ai].children[ci]
+            let .Some(cidx) = d.idx_of(cid) else { continue }
+            if d.nodes[cidx].deleted || !d.nodes[cidx].visible {
+                if cid == child_id { seen_self = true }
+                continue
+            }
+            let cxf = axf.mul(d.nodes[cidx].local_transform())
+            let cb = cxf.transform_rect(geom.Rect.new(0.0, 0.0, d.nodes[cidx].w, d.nodes[cidx].h))
+            if !(d.nodes[cidx].mask is .None) {
+                active_mask = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+                prev_base = .None
+                if cid == child_id { seen_self = true }
+                continue
+            }
+            if cid == child_id {
+                seen_self = true
+                if !d.nodes[cidx].clipped_to_below {
+                    prev_base = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+                }
+                continue
+            }
+            if !seen_self {
+                if !d.nodes[cidx].clipped_to_below {
+                    prev_base = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+                }
+                continue
+            }
+            let saved = st.masks.len()
+            let eff_clip = aclip
+            if active_mask is .Some(am) {
+                eff_clip = ap_intersect_clip(eff_clip, am.bounds)
+                st.masks.push(am)
+            }
+            if d.nodes[cidx].clipped_to_below {
+                let .Some(pb) = prev_base else {
+                    ap_pop_masks_to(mut st.masks, saved)
+                    continue
+                }
+                eff_clip = ap_intersect_clip(eff_clip, pb.bounds)
+                st.masks.push(pb)
+            } else {
+                prev_base = .Some(ApMask { idx: cidx, xf: cxf, bounds: cb })
+            }
+            ap_collect_over_node(d, cid, axf, aop, eff_clip, 1u32, mut st)
+            ap_pop_masks_to(mut st.masks, saved)
+        }
+    }
+    st.tints
+}
+
+// ============================================================================
+// Color-vision deficiency (CVD) simulation (linear sRGB)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum CvdKind {
+    Protan
+    Deutan
+    Tritan
+}
+
+/// Simulates dichromacy strictly in linear sRGB using Vienot, Brettel & Mollon
+/// (1999) for Protan/Deutan and Brettel et al. (1997) 2-plane projection for Tritan.
+pub fn simulate_cvd(c: geom.Color, kind: CvdKind) -> geom.Color {
+    let r = geom.srgb_to_linear(c.r.to_f64())
+    let g = geom.srgb_to_linear(c.g.to_f64())
+    let b = geom.srgb_to_linear(c.b.to_f64())
+    let (sr, sg, sb): (f64, f64, f64) = match kind {
+        .Protan => (
+            0.10889 * r + 0.89111 * g,
+            0.10889 * r + 0.89111 * g,
+            0.00447 * r - 0.00447 * g + b,
+        ),
+        .Deutan => (
+            0.29031 * r + 0.70969 * g,
+            0.29031 * r + 0.70969 * g,
+            -0.02197 * r + 0.02197 * g + b,
+        ),
+        .Tritan => {
+            let dot = 7.92482 * r - 5.66475 * g - 2.26007 * b
+            if dot > 0.0 {
+                (
+                    1.01354 * r + 0.14268 * g - 0.15622 * b,
+                    -0.01181 * r + 0.87561 * g + 0.13619 * b,
+                    0.07707 * r + 0.81208 * g + 0.11085 * b,
+                )
+            } else {
+                (
+                    0.93337 * r + 0.19999 * g - 0.13336 * b,
+                    0.05809 * r + 0.82565 * g + 0.11626 * b,
+                    -0.37923 * r + 1.13825 * g + 0.24098 * b,
+                )
+            }
+        },
+    }
+    geom.Color.new(
+        geom.linear_to_srgb(geom.clamp_f64(sr, 0.0, 1.0)).to_f32(),
+        geom.linear_to_srgb(geom.clamp_f64(sg, 0.0, 1.0)).to_f32(),
+        geom.linear_to_srgb(geom.clamp_f64(sb, 0.0, 1.0)).to_f32(),
+        c.a,
+    )
+}
+
+/// Minimum OKLab distance between `a` and `b` across Protan, Deutan, and Tritan.
+pub fn cvd_min_de(a: geom.Color, b: geom.Color) -> (f64, CvdKind) {
+    let dp = de_ok(simulate_cvd(a, .Protan), simulate_cvd(b, .Protan))
+    let dd = de_ok(simulate_cvd(a, .Deutan), simulate_cvd(b, .Deutan))
+    let dt = de_ok(simulate_cvd(a, .Tritan), simulate_cvd(b, .Tritan))
+    let best_d = dp
+    let best_k = CvdKind.Protan
+    if dd < best_d { best_d = dd; best_k = .Deutan }
+    if dt < best_d { best_d = dt; best_k = .Tritan }
+    (best_d, best_k)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "apca anchors, p3, de_ok, dh_deg, and lut" {
+    let blk = geom.Color.black()
+    let wht = geom.Color.white()
+    let red = geom.Color.rgb_u32(0xe12631u32)
+    let orange = geom.Color.rgb_u32(0xea580cu32)
+    let e5 = geom.Color.rgb_u32(0xe5e5e5u32)
+    let d12 = geom.Color.rgb_u32(0x121212u32)
+    let d1e = geom.Color.rgb_u32(0x1e1e1eu32)
+
+    assert geom.approx_eq(apca_contrast(blk, wht), 106.04, 0.15)
+    assert geom.approx_eq(apca_contrast(wht, blk), -107.88, 0.15)
+    assert geom.approx_eq(geom.wcag_contrast(wht, red), 4.64, 0.02)
+    assert geom.approx_eq(apca_contrast(wht, red), -75.8, 0.15)
+    assert geom.approx_eq(geom.wcag_contrast(wht, orange), 3.56, 0.02)
+    assert geom.approx_eq(apca_contrast(wht, orange), -67.6, 0.15)
+    assert geom.approx_eq(apca_contrast(e5, d12), -90.45, 0.15)
+    assert geom.approx_eq(apca_contrast(wht, d1e), -106.04, 0.15)
+    assert apca_contrast(red, red) == 0.0
+
+    // Display P3 uses slightly higher red weight than sRGB, shifting red Lc slightly.
+    let p3_red = apca_contrast_p3(wht, red)
+    assert p3_red < -70.0 && p3_red > apca_contrast(wht, red)
+
+    assert geom.approx_eq(de_ok(blk, wht), 1.0, 0.001)
+    assert geom.approx_eq(dh_deg(350.0, 10.0), 20.0, 1.0e-6)
+    assert geom.approx_eq(dh_deg(10.0, 190.0), 180.0, 1.0e-6)
+
+    // fontMatrixAscend checks
+    assert geom.approx_eq(apca_min_lc(24.0, 400u16, false), 60.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(24.0, 400u16, true), 75.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(18.0, 400u16, true), 75.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(16.0, 400u16, true), 90.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(24.0, 700u16, false), 45.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(33.0, 400u16, false), 52.5, 0.01)
+    assert geom.approx_eq(apca_min_lc(120.0, 100u16, false), 45.0, 0.01)
+    assert geom.approx_eq(apca_min_lc(10.0, 400u16, false), 105.0, 0.01)
+}
+
+test "cvd simulation and scrim alpha" {
+    let red = geom.Color.rgb_u32(0xef4444u32)
+    let green = geom.Color.rgb_u32(0x16a34au32)
+    assert de_ok(red, green) > 0.30
+    let dr = simulate_cvd(red, .Deutan)
+    let dg = simulate_cvd(green, .Deutan)
+    let de_d = de_ok(dr, dg)
+    assert de_d < 0.05
+    let (min_de, min_kind) = cvd_min_de(red, green)
+    assert min_de < 0.05 && min_kind is .Deutan
+
+    // Okabe-Ito orange vs blue stays well separated across all CVD types.
+    let (oi_de, _) = cvd_min_de(geom.Color.rgb_u32(0xe69f00u32), geom.Color.rgb_u32(0x0072b2u32))
+    assert oi_de > 0.25
+
+    // Neutral gray is invariant under dichromacy.
+    let gray = geom.Color.rgb_u32(0x808080u32)
+    assert de_ok(gray, simulate_cvd(gray, .Protan)) < 0.005
+    assert de_ok(gray, simulate_cvd(gray, .Tritan)) < 0.005
+
+    // Exact sRGB scrim alphas (~0.54, 0.42, 0.46, 0.35).
+    let a_l45 = required_scrim_alpha(true, 4.5)
+    let a_l30 = required_scrim_alpha(true, 3.0)
+    let a_d45 = required_scrim_alpha(false, 4.5)
+    let a_d30 = required_scrim_alpha(false, 3.0)
+    assert a_l45 > 0.53f32 && a_l45 <= 0.54f32
+    assert a_l30 > 0.41f32 && a_l30 <= 0.42f32
+    assert a_d45 > 0.45f32 && a_d45 <= 0.46f32
+    assert a_d30 > 0.34f32 && a_d30 <= 0.35f32
+    assert geom.wcag_contrast(geom.Color.white(), geom.Color.black().with_alpha(a_l45).over_srgb(geom.Color.white())) >= 4.5
+    assert geom.wcag_contrast(geom.Color.black(), geom.Color.white().with_alpha(a_d45).over_srgb(geom.Color.black())) >= 4.5
+}
+
+test "solve_contrast_oklch preserves hue and hits wcag and apca" {
+    let bg_light = geom.Color.white()
+    let pale_blue = geom.Color.rgb_u32(0x93c5fdu32)
+    let fixed_dark = solve_contrast_oklch(pale_blue, bg_light, 4.5, 60.0)
+    assert geom.wcag_contrast(fixed_dark, bg_light) >= 4.5
+    assert std.f64.abs(apca_contrast(fixed_dark, bg_light)) >= 60.0
+    assert dh_deg(fixed_dark.to_oklch().h, pale_blue.to_oklch().h) < 5.0
+
+    let bg_dark = geom.Color.rgb_u32(0x121212u32)
+    let dim_red = geom.Color.rgb_u32(0x7f1d1du32)
+    let fixed_light = solve_contrast_oklch(dim_red, bg_dark, 4.5, 75.0)
+    assert geom.wcag_contrast(fixed_light, bg_dark) >= 4.5
+    assert std.f64.abs(apca_contrast(fixed_light, bg_dark)) >= 75.0
+
+    // Translucent low-contrast text resolves to opaque passing color.
+    let faint = geom.Color.white().with_alpha(0.25f32)
+    let fixed_faint = solve_contrast_oklch(faint, bg_dark, 4.5, 60.0)
+    assert geom.wcag_contrast(fixed_faint, bg_dark) >= 4.5
+}
+
+test "sample_effective_bg over gradient, earlier sibling, image, and scrim" {
+    let d = doc.Doc.new("ap1", "BG", 1u64)
+    let page = d.pages[0u64]
+
+    // 1. Gradient frame with a narrow bright white band at pos 0.3 between 0.1 and 0.5.
+    let gf = doc.Node.new(geom.NodeId.none(), .Frame, "GradFrame")
+    gf.x = 0.0; gf.y = 0.0; gf.w = 200.0; gf.h = 200.0
+    let gp = doc.Paint.linear(
+        geom.Color.black(),
+        geom.Color.rgb_u32(0x202020u32),
+        geom.Pt.new(0.5, 0.0),
+        geom.Pt.new(0.5, 1.0),
+    )
+    gp.stops = [
+        doc.GradStop.new(0.0f32, geom.Color.black()),
+        doc.GradStop.new(0.3f32, geom.Color.white()),
+        doc.GradStop.new(0.5f32, geom.Color.black()),
+        doc.GradStop.new(1.0f32, geom.Color.rgb_u32(0x202020u32)),
+    ]
+    gf.fills.push(move gp)
+    let gf_id = d.add_node(page, move gf)
+
+    let gt = doc.Node.new(geom.NodeId.none(), .Text, "GradText")
+    gt.x = 10.0; gt.y = 0.0; gt.w = 180.0; gt.h = 200.0
+    let gt_id = d.add_node(gf_id, move gt)
+
+    let gs = sample_effective_bg(d, gt_id)
+    assert gs.has_gradient
+    assert !gs.has_image_or_shader
+    assert gs.min_lum.luminance() < 0.05
+    assert gs.max_lum.luminance() > 0.95
+    assert gs.samples.len() > 9u64
+
+    // 2. Earlier overlapping sibling overrides white frame; later sibling does not.
+    let wf = doc.Node.new(geom.NodeId.none(), .Frame, "WhiteFrame")
+    wf.x = 300.0; wf.y = 0.0; wf.w = 200.0; wf.h = 200.0
+    wf.fills.push(doc.Paint.solid(geom.Color.white()))
+    let wf_id = d.add_node(page, move wf)
+
+    let dark_rect = doc.Node.new(geom.NodeId.none(), .Rect, "Backdrop")
+    dark_rect.x = 10.0; dark_rect.y = 10.0; dark_rect.w = 180.0; dark_rect.h = 100.0
+    dark_rect.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x101010u32)))
+    let _ = d.add_node(wf_id, move dark_rect)
+
+    let wt = doc.Node.new(geom.NodeId.none(), .Text, "OverDark")
+    wt.x = 20.0; wt.y = 20.0; wt.w = 100.0; wt.h = 30.0
+    let wt_id = d.add_node(wf_id, move wt)
+
+    let later = doc.Node.new(geom.NodeId.none(), .Rect, "LaterCover")
+    later.x = 0.0; later.y = 0.0; later.w = 200.0; later.h = 200.0
+    later.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = d.add_node(wf_id, move later)
+
+    let ws = sample_effective_bg(d, wt_id)
+    assert ws.avg.luminance() < 0.02
+    assert ws.max_lum.luminance() < 0.02
+
+    // 3. Image + scrim + backdrop blur + opaque pill occlusion.
+    let hf = doc.Node.new(geom.NodeId.none(), .Frame, "Hero")
+    hf.x = 600.0; hf.y = 0.0; hf.w = 300.0; hf.h = 200.0
+    hf.fills.push(doc.Paint.image("abc", 300u32, 200u32, .Fill))
+    let hf_id = d.add_node(page, move hf)
+
+    let scrim = doc.Node.new(geom.NodeId.none(), .Rect, "Scrim")
+    scrim.x = 0.0; scrim.y = 0.0; scrim.w = 300.0; scrim.h = 200.0
+    scrim.fills.push(doc.Paint.solid(geom.Color.black().with_alpha(0.55f32)))
+    scrim.effects.push(doc.Effect { kind: .BackgroundBlur, radius: 12.0, visible: true })
+    let _ = d.add_node(hf_id, move scrim)
+
+    let ht = doc.Node.new(geom.NodeId.none(), .Text, "HeroTitle")
+    ht.x = 20.0; ht.y = 20.0; ht.w = 200.0; ht.h = 40.0
+    let ht_id = d.add_node(hf_id, move ht)
+
+    let hs = sample_effective_bg(d, ht_id)
+    assert hs.has_image_or_shader
+    assert hs.has_scrim
+    assert hs.has_backdrop_blur
+    assert geom.wcag_contrast(geom.Color.white(), hs.max_lum) >= 4.5
+
+    // Opaque pill over the image clears has_image_or_shader.
+    let pill = doc.Node.new(geom.NodeId.none(), .Frame, "Pill")
+    pill.x = 20.0; pill.y = 100.0; pill.w = 100.0; pill.h = 32.0
+    pill.fills.push(doc.Paint.solid(geom.Color.white()))
+    let pill_id = d.add_node(hf_id, move pill)
+    let pt = doc.Node.new(geom.NodeId.none(), .Text, "PillLabel")
+    pt.x = 8.0; pt.y = 6.0; pt.w = 80.0; pt.h = 20.0
+    let pt_id = d.add_node(pill_id, move pt)
+    let ps = sample_effective_bg(d, pt_id)
+    assert !ps.has_image_or_shader
+    assert ps.avg.luminance() > 0.99
+
+    // 4. Solid Multiply/Difference shapes and subtle paper_texture stay static (T481).
+    let pf = doc.Node.new(geom.NodeId.none(), .Frame, "Poster")
+    pf.x = 1000.0; pf.y = 0.0; pf.w = 300.0; pf.h = 300.0
+    pf.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xf4f0e8u32)))
+    let pf_id = d.add_node(page, move pf)
+
+    let disc = doc.Node.new(geom.NodeId.none(), .Ellipse, "Disc")
+    disc.x = 80.0; disc.y = 0.0; disc.w = 180.0; disc.h = 180.0
+    disc.blend = .Multiply
+    disc.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xe23a1eu32)))
+    let _ = d.add_node(pf_id, move disc)
+
+    let paper = doc.Node.new(geom.NodeId.none(), .Rect, "PaperGrain")
+    paper.x = 0.0; paper.y = 0.0; paper.w = 300.0; paper.h = 300.0
+    paper.blend = .Multiply
+    paper.opacity = 0.3f32
+    paper.fills.push(doc.Paint.shader("paper_texture", []))
+    let _ = d.add_node(pf_id, move paper)
+
+    let hl = doc.Node.new(geom.NodeId.none(), .Text, "Headline")
+    hl.x = 20.0; hl.y = 20.0; hl.w = 200.0; hl.h = 80.0
+    let hl_id = d.add_node(pf_id, move hl)
+
+    let hls = sample_effective_bg(d, hl_id)
+    assert !hls.has_image_or_shader
+    assert geom.wcag_contrast(geom.Color.rgb_u32(0x16130fu32), hls.min_lum) >= 3.0
+    assert hls.min_lum.luminance() < hls.max_lum.luminance()
+
+    let diff_r = doc.Node.new(geom.NodeId.none(), .Rect, "Diff")
+    diff_r.x = 0.0; diff_r.y = 200.0; diff_r.w = 100.0; diff_r.h = 80.0
+    diff_r.blend = .Difference
+    diff_r.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xffffffu32)))
+    let _ = d.add_node(pf_id, move diff_r)
+    let dt = doc.Node.new(geom.NodeId.none(), .Text, "OverDiff")
+    dt.x = 10.0; dt.y = 210.0; dt.w = 60.0; dt.h = 40.0
+    let dt_id = d.add_node(pf_id, move dt)
+    let dts = sample_effective_bg(d, dt_id)
+    assert !dts.has_image_or_shader
+    assert dts.avg.luminance() < 0.05
+
+    // Real photo covered by a Multiply solid and dynamic mesh_gradient still flag dynamic bg.
+    let mul_over_img = doc.Node.new(geom.NodeId.none(), .Rect, "MulTint")
+    mul_over_img.x = 0.0; mul_over_img.y = 140.0; mul_over_img.w = 300.0; mul_over_img.h = 60.0
+    mul_over_img.blend = .Multiply
+    mul_over_img.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xe23a1eu32)))
+    let _ = d.add_node(hf_id, move mul_over_img)
+    let mt = doc.Node.new(geom.NodeId.none(), .Text, "OverMulImg")
+    mt.x = 20.0; mt.y = 150.0; mt.w = 120.0; mt.h = 30.0
+    let mt_id = d.add_node(hf_id, move mt)
+    assert sample_effective_bg(d, mt_id).has_image_or_shader
+
+    let mesh = doc.Node.new(geom.NodeId.none(), .Rect, "Mesh")
+    mesh.x = 150.0; mesh.y = 200.0; mesh.w = 120.0; mesh.h = 80.0
+    mesh.fills.push(doc.Paint.shader("mesh_gradient", []))
+    let _ = d.add_node(pf_id, move mesh)
+    let mst = doc.Node.new(geom.NodeId.none(), .Text, "OverMesh")
+    mst.x = 160.0; mst.y = 210.0; mst.w = 80.0; mst.h = 40.0
+    let mst_id = d.add_node(pf_id, move mst)
+    assert sample_effective_bg(d, mst_id).has_image_or_shader
+
+    // 5. Rotated -90deg text on #121212 ignores empty interior of a sparse full-canvas .Vector dust path,
+    // while text directly over a filled .Vector region (and even-odd hole) samples the true path fill.
+    let vf = doc.Node.new(geom.NodeId.none(), .Frame, "Poster")
+    vf.x = 0.0; vf.y = 400.0; vf.w = 948.0; vf.h = 1326.0
+    vf.clip_content = true
+    vf.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x121212u32)))
+    let vf_id = d.add_node(page, move vf)
+
+    let dust = doc.Node.new(geom.NodeId.none(), .Vector, "Dust")
+    dust.x = 0.0; dust.y = 0.0; dust.w = 946.0; dust.h = 1320.0
+    dust.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xd8d8d8u32)))
+    dust.vector = .Some(doc.VectorData {
+        verbs: [
+            doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_CLOSE,
+            doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_CLOSE,
+        ],
+        pts: [
+            geom.Pt.new(2.0, 2.0), geom.Pt.new(4.0, 2.0), geom.Pt.new(4.0, 4.0), geom.Pt.new(2.0, 4.0),
+            geom.Pt.new(940.0, 1310.0), geom.Pt.new(944.0, 1310.0), geom.Pt.new(944.0, 1314.0), geom.Pt.new(940.0, 1314.0),
+        ],
+        fill_rule: .NonZero,
+        closed: true,
+    })
+    let _ = d.add_node(vf_id, move dust)
+
+    let rt = doc.Node.new(geom.NodeId.none(), .Text, "support-credit")
+    rt.x = -104.5; rt.y = 650.0; rt.w = 309.0; rt.h = 23.0; rt.rotation = -90.0
+    let rt_id = d.add_node(vf_id, move rt)
+    let rts = sample_effective_bg(d, rt_id)
+    assert geom.wcag_contrast(geom.Color.rgb_u32(0xf4f3f1u32), rts.max_lum) > 15.0
+
+    let ring = doc.Node.new(geom.NodeId.none(), .Vector, "Ring")
+    ring.x = 200.0; ring.y = 200.0; ring.w = 200.0; ring.h = 200.0
+    ring.fills.push(doc.Paint.solid(geom.Color.white()))
+    ring.vector = .Some(doc.VectorData {
+        verbs: [
+            doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_CLOSE,
+            doc.VERB_MOVE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_LINE, doc.VERB_CLOSE,
+        ],
+        pts: [
+            geom.Pt.new(0.0, 0.0), geom.Pt.new(200.0, 0.0), geom.Pt.new(200.0, 200.0), geom.Pt.new(0.0, 200.0),
+            geom.Pt.new(50.0, 50.0), geom.Pt.new(150.0, 50.0), geom.Pt.new(150.0, 150.0), geom.Pt.new(50.0, 150.0),
+        ],
+        fill_rule: .EvenOdd,
+        closed: true,
+    })
+    let _ = d.add_node(vf_id, move ring)
+    let in_hole = doc.Node.new(geom.NodeId.none(), .Text, "InHole")
+    in_hole.x = 270.0; in_hole.y = 270.0; in_hole.w = 60.0; in_hole.h = 60.0
+    let ih_id = d.add_node(vf_id, move in_hole)
+    assert sample_effective_bg(d, ih_id).max_lum.luminance() < 0.02
+    let on_rim = doc.Node.new(geom.NodeId.none(), .Text, "OnRim")
+    on_rim.x = 210.0; on_rim.y = 210.0; on_rim.w = 30.0; on_rim.h = 30.0
+    let or_id = d.add_node(vf_id, move on_rim)
+    assert sample_effective_bg(d, or_id).min_lum.luminance() > 0.95
+
+    // 6. Centered glyph inside a white circle (C045): aligned glyph bounds stay inside the circle
+    //    instead of sampling the magenta background at the empty fixed-box corners.
+    let cf = doc.Node.new(geom.NodeId.none(), .Frame, "Keypad")
+    cf.x = 1400.0; cf.y = 0.0; cf.w = 200.0; cf.h = 200.0
+    cf.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xdf2154u32)))
+    let cf_id = d.add_node(page, move cf)
+    let cg = doc.Node.new(geom.NodeId.none(), .Group, "Circles")
+    cg.x = 0.0; cg.y = 0.0; cg.w = 0.0; cg.h = 0.0
+    let cg_id = d.add_node(cf_id, move cg)
+    let circ = doc.Node.new(geom.NodeId.none(), .Ellipse, "KeyCircle")
+    circ.x = 50.0; circ.y = 50.0; circ.w = 73.0; circ.h = 73.0
+    circ.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xf3f3f1u32)))
+    let _ = d.add_node(cg_id, move circ)
+    let tg = doc.Node.new(geom.NodeId.none(), .Group, "Labels")
+    tg.x = 0.0; tg.y = 0.0; tg.w = 0.0; tg.h = 0.0
+    let tg_id = d.add_node(cf_id, move tg)
+    let kt = doc.Node.new(geom.NodeId.none(), .Text, "Key s")
+    kt.x = 52.5; kt.y = 48.4; kt.w = 68.0; kt.h = 72.0
+    kt.text = .Some(doc.TextData {
+        content: "s",
+        style: doc.TextStyle { font_size: 56.0 },
+        align_h: .Center,
+        align_v: .Middle,
+        auto_resize: .Fixed,
+        measured_w: 29.4,
+        measured_h: 67.2,
+    })
+    let kt_id = d.add_node(tg_id, move kt)
+    let ks = sample_effective_bg(d, kt_id)
+    assert ks.min_lum.luminance() > 0.85
+
+    // 7. Non-tonal blur/grain adjustments on groups/root + paper_texture stay static (C049).
+    let bf = doc.Node.new(geom.NodeId.none(), .Frame, "Bauhaus")
+    bf.x = 1700.0; bf.y = 0.0; bf.w = 300.0; bf.h = 300.0
+    bf.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xf3efe6u32)))
+    bf.adjustments.push(doc.Adjustment { kind: .FilmGrain, visible: true, opacity: 1.0f32, params: doc.AdjParams { p0: 0.085f32 } })
+    bf.adjustments.push(doc.Adjustment { kind: .Vignette, visible: true, opacity: 1.0f32, params: doc.AdjParams { p0: -0.14f32 } })
+    let bf_id = d.add_node(page, move bf)
+    let bg_grp = doc.Node.new(geom.NodeId.none(), .Group, "Litho")
+    bg_grp.w = 300.0; bg_grp.h = 300.0
+    bg_grp.adjustments.push(doc.Adjustment { kind: .GaussianBlur, visible: true, opacity: 1.0f32, params: doc.AdjParams { p0: 0.75f32 } })
+    let _ = d.add_node(bf_id, move bg_grp)
+    let bt_grp = doc.Node.new(geom.NodeId.none(), .Group, "Type")
+    bt_grp.w = 300.0; bt_grp.h = 300.0
+    bt_grp.adjustments.push(doc.Adjustment { kind: .GaussianBlur, visible: true, opacity: 1.0f32, params: doc.AdjParams { p0: 0.35f32 } })
+    let bt_grp_id = d.add_node(bf_id, move bt_grp)
+    let bt = doc.Node.new(geom.NodeId.none(), .Text, "BAUHAUS")
+    bt.x = 20.0; bt.y = 20.0; bt.w = 200.0; bt.h = 50.0
+    let bt_id = d.add_node(bt_grp_id, move bt)
+    let bs = sample_effective_bg(d, bt_id)
+    assert !bs.has_image_or_shader
+    assert bs.min_lum.luminance() > 0.80
+
+    // 8. Low-opacity multiply texture stays bounded (not #000..#FFF), and ellipse mask clips pixel layer.
+    let mf = doc.Node.new(geom.NodeId.none(), .Frame, "Masked")
+    mf.x = 2100.0; mf.y = 0.0; mf.w = 300.0; mf.h = 300.0
+    mf.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xf3efe6u32)))
+    let mf_id = d.add_node(page, move mf)
+    let tex = doc.Node.new(geom.NodeId.none(), .Rect, "Kraft")
+    tex.w = 300.0; tex.h = 300.0; tex.opacity = 0.16f32; tex.blend = .Multiply
+    tex.fills.push(doc.Paint.image("kraft", 300u32, 300u32, .Fill))
+    let _ = d.add_node(mf_id, move tex)
+    let em = doc.Node.new(geom.NodeId.none(), .Ellipse, "SunMask")
+    em.x = 0.0; em.y = 0.0; em.w = 200.0; em.h = 200.0; em.mask = .Alpha
+    let _ = d.add_node(mf_id, move em)
+    let mpx = doc.Node.new(geom.NodeId.none(), .Pixel, "Canopy")
+    mpx.x = 0.0; mpx.y = 0.0; mpx.w = 200.0; mpx.h = 200.0
+    let _ = d.add_node(mf_id, move mpx)
+    let corner_t = doc.Node.new(geom.NodeId.none(), .Text, "OutsideEllipse")
+    corner_t.x = 2.0; corner_t.y = 2.0; corner_t.w = 16.0; corner_t.h = 16.0
+    let ct_id = d.add_node(mf_id, move corner_t)
+    let cts = sample_effective_bg(d, ct_id)
+    assert !cts.has_image_or_shader
+    assert geom.wcag_contrast(geom.Color.rgb_u32(0x16161au32), cts.min_lum) > 8.0
+}

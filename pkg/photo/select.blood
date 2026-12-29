@@ -1,0 +1,4231 @@
+/// Raster selection tools, modifiers, 6-stage Refine Edge, edge color decontamination,
+/// and marching-squares contour extraction (pure Blood, zero FFI, wasm32 + native).
+namespace photo
+
+priv const SL_NONE_U32: u32 = 4294967295u32
+priv const SL_DIAL_BUCKETS: u64 = 362u64
+priv const SL_MAX_UNBOUNDED: i64 = 65536i64
+priv const SL_EDT_INF: f64 = 1.0e20f64
+
+priv const SL_DX8: [i32; 8] = [1i32, 1i32, 0i32, -1i32, -1i32, -1i32, 0i32, 1i32]
+priv const SL_DY8: [i32; 8] = [0i32, 1i32, 1i32, 1i32, 0i32, -1i32, -1i32, -1i32]
+priv const SL_STEP8: [f32; 8] = [
+    1.0f32, 1.41421356f32, 1.0f32, 1.41421356f32,
+    1.0f32, 1.41421356f32, 1.0f32, 1.41421356f32,
+]
+priv const SL_UX8: [f32; 8] = [
+    1.0f32, 0.70710678f32, 0.0f32, -0.70710678f32,
+    -1.0f32, -0.70710678f32, 0.0f32, 0.70710678f32,
+]
+priv const SL_UY8: [f32; 8] = [
+    0.0f32, 0.70710678f32, 1.0f32, 0.70710678f32,
+    0.0f32, -0.70710678f32, -1.0f32, -0.70710678f32,
+]
+
+// ---------------------------------------------------------------------------
+// Shared sparse-mask helpers (also reused by segment.blood)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sl_clamp01_f64(x: f64) -> f64 {
+    if !(x > 0.0f64) { 0.0f64 }
+    else if x >= 1.0f64 { 1.0f64 }
+    else { x }
+}
+
+@inline(always)
+priv fn sl_f64_to_u8(x: f64) -> u8 {
+    let c = sl_clamp01_f64(x)
+    (c * 255.0f64 + 0.5f64).to_u32().to_u8()
+}
+
+@inline(always)
+priv fn sl_clip_bounds_i64(w: u32, h: u32) -> (i64, i64, i64, i64) {
+    if w > 0u32 && h > 0u32 {
+        (0i64, 0i64, w.to_i64(), h.to_i64())
+    } else {
+        (-SL_MAX_UNBOUNDED, -SL_MAX_UNBOUNDED, SL_MAX_UNBOUNDED, SL_MAX_UNBOUNDED)
+    }
+}
+
+priv fn sl_surface_bounds(s: TileSurface, fallback_w: u32, fallback_h: u32) -> IRect {
+    if s.width > 0u32 && s.height > 0u32 {
+        return IRect.new(0i32, 0i32, tl_clamp_i64_to_i32(s.width.to_i64()), tl_clamp_i64_to_i32(s.height.to_i64()))
+    }
+    if fallback_w > 0u32 && fallback_h > 0u32 {
+        return IRect.new(0i32, 0i32, tl_clamp_i64_to_i32(fallback_w.to_i64()), tl_clamp_i64_to_i32(fallback_h.to_i64()))
+    }
+    s.content_bounds()
+}
+
+/// Applies an empty (all-zero) selection into `dst` under `op`.
+priv fn sl_apply_empty(mut dst: MaskSurface, op: SelectOp) {
+    match op {
+        .Replace => dst.clear(),
+        .Intersect => dst.clear(),
+        .Add => {},
+        .Subtract => {},
+    }
+}
+
+/// Fast sparse combine of a newly constructed `src` mask into `dst` (moves tiles when replacing).
+priv fn sl_combine_into(mut dst: MaskSurface, mut src: MaskSurface, op: SelectOp) {
+    if src.default_val != 0u8 {
+        dst.combine(src, op)
+        return
+    }
+    if src.map.is_empty() {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    match op {
+        .Replace => {
+            dst.clear()
+            let keys = src.map.keys()
+            keys.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                if src.map.lookup(k) is .Some(s_idx) {
+                    let buf = std.mem.replace(mut src.tiles[s_idx], Vec.new<u8>())
+                    if !tl_is_all_byte(buf.view_of(), 0u8) {
+                        let (tx, ty) = unpack_tile_key(k)
+                        dst.put_tile(tx, ty, move buf)
+                    }
+                }
+                i += 1u64
+            }
+            dst.bounds_hint = src.bounds_hint
+            dst.rev += 1u64
+        },
+        .Add => {
+            let def = dst.default_val
+            let keys = src.map.keys()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let (tx, ty) = unpack_tile_key(k)
+                if src.map.lookup(k) is .Some(s_idx) {
+                    let st = src.tiles[s_idx].view_of()
+                    if dst.map.lookup(k) is .Some(d_idx) {
+                        let all_def = true
+                        let dt = dst.tiles[d_idx].view_of_mut()
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let sum = dt[p].to_u32() + st[p].to_u32()
+                            let v = if sum > 255u32 { 255u8 } else { sum.to_u8() }
+                            dt[p] = v
+                            if v != def { all_def = false }
+                            p += 1u64
+                        }
+                        if all_def { dst.remove_tile(tx, ty) } else { dst.mark_dirty(tx, ty) }
+                    } else if def < 255u8 {
+                        let buf = Vec.zeroed_u8(TILE_PIXELS)
+                        let all_def = true
+                        let def_u = def.to_u32()
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let sum = def_u + st[p].to_u32()
+                            let v = if sum > 255u32 { 255u8 } else { sum.to_u8() }
+                            buf[p] = v
+                            if v != def { all_def = false }
+                            p += 1u64
+                        }
+                        if !all_def { dst.put_tile(tx, ty, move buf) }
+                    }
+                }
+                i += 1u64
+            }
+            dst.bounds_hint = dst.bounds_hint.union(src.bounds_hint)
+            dst.rev += 1u64
+        },
+        .Subtract => {
+            let def = dst.default_val
+            let keys = src.map.keys()
+            let i: u64 = 0u64
+            while i < keys.len() {
+                let k = keys[i]
+                let (tx, ty) = unpack_tile_key(k)
+                if src.map.lookup(k) is .Some(s_idx) {
+                    let st = src.tiles[s_idx].view_of()
+                    if dst.map.lookup(k) is .Some(d_idx) {
+                        let all_def = true
+                        let dt = dst.tiles[d_idx].view_of_mut()
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let dv = dt[p]
+                            let sv = st[p]
+                            let v = if dv > sv { dv - sv } else { 0u8 }
+                            dt[p] = v
+                            if v != def { all_def = false }
+                            p += 1u64
+                        }
+                        if all_def { dst.remove_tile(tx, ty) } else { dst.mark_dirty(tx, ty) }
+                    } else if def > 0u8 {
+                        let buf = Vec.zeroed_u8(TILE_PIXELS)
+                        let all_def = true
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let sv = st[p]
+                            let v = if def > sv { def - sv } else { 0u8 }
+                            buf[p] = v
+                            if v != def { all_def = false }
+                            p += 1u64
+                        }
+                        if !all_def { dst.put_tile(tx, ty, move buf) }
+                    }
+                }
+                i += 1u64
+            }
+            dst.rev += 1u64
+        },
+        .Intersect => {
+            let old_def = dst.default_val
+            let old_hint = dst.bounds_hint
+            // Remove dst tiles absent from src (since src.default_val == 0).
+            let dkeys = dst.map.keys()
+            dkeys.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+            let di: u64 = 0u64
+            while di < dkeys.len() {
+                let k = dkeys[di]
+                if !src.map.contains(k) {
+                    let (tx, ty) = unpack_tile_key(k)
+                    dst.remove_tile(tx, ty)
+                }
+                di += 1u64
+            }
+            let skeys = src.map.keys()
+            skeys.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+            let si: u64 = 0u64
+            while si < skeys.len() {
+                let k = skeys[si]
+                let (tx, ty) = unpack_tile_key(k)
+                if src.map.lookup(k) is .Some(s_idx) {
+                    let st = src.tiles[s_idx].view_of()
+                    if dst.map.lookup(k) is .Some(d_idx) {
+                        let all_zero = true
+                        let dt = dst.tiles[d_idx].view_of_mut()
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let dv = dt[p]
+                            let sv = st[p]
+                            let v = if dv < sv { dv } else { sv }
+                            dt[p] = v
+                            if v != 0u8 { all_zero = false }
+                            p += 1u64
+                        }
+                        if all_zero { dst.remove_tile(tx, ty) } else { dst.mark_dirty(tx, ty) }
+                    } else if old_def > 0u8 {
+                        let buf = Vec.zeroed_u8(TILE_PIXELS)
+                        let all_zero = true
+                        let p: u64 = 0u64
+                        while p < TILE_PIXELS {
+                            let sv = st[p]
+                            let v = if old_def < sv { old_def } else { sv }
+                            buf[p] = v
+                            if v != 0u8 { all_zero = false }
+                            p += 1u64
+                        }
+                        if !all_zero { dst.put_tile(tx, ty, move buf) }
+                    }
+                }
+                si += 1u64
+            }
+            if old_def != 0u8 {
+                dst.default_val = 0u8
+                dst.default_dirty = true
+            }
+            dst.bounds_hint = if old_def > 0u8 { src.bounds_hint } else { old_hint.intersect(src.bounds_hint) }
+            dst.rev += 1u64
+        },
+    }
+}
+
+/// Writes a contiguous `u8` sub-rectangle `(src_x0, src_y0, rect.w, rect.h)` from a buffer of
+/// width `src_stride` into `m` at `rect`, skipping tiles that remain equal to `m.default_val`.
+priv fn sl_write_mask_rect(
+    mut m: MaskSurface,
+    rect: IRect,
+    data: [u8],
+    src_stride: u64,
+    src_x0: u64,
+    src_y0: u64,
+) {
+    if rect.is_empty() { return }
+    let def = m.default_val
+    let rx0 = rect.x.to_i64()
+    let ry0 = rect.y.to_i64()
+    let rx1 = rx0 + rect.w.to_i64()
+    let ry1 = ry0 + rect.h.to_i64()
+    let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(rect)
+    let ty = ty0
+    while ty <= ty1 {
+        let by = ty.to_i64() * 256i64
+        let iy0 = if ry0 > by { ry0 } else { by }
+        let iy1 = if ry1 < by + 256i64 { ry1 } else { by + 256i64 }
+        let rows = (iy1 - iy0).to_u64()
+        let ly0 = (iy0 - by).to_u64()
+        let sy_base = src_y0 + (iy0 - ry0).to_u64()
+        let tx = tx0
+        while tx <= tx1 {
+            let bx = tx.to_i64() * 256i64
+            let ix0 = if rx0 > bx { rx0 } else { bx }
+            let ix1 = if rx1 < bx + 256i64 { rx1 } else { bx + 256i64 }
+            let cols = (ix1 - ix0).to_u64()
+            let lx0 = (ix0 - bx).to_u64()
+            let sx_base = src_x0 + (ix0 - rx0).to_u64()
+            let has_tile = m.has_tile(tx, ty)
+            if !has_tile {
+                let any_diff = false
+                let r: u64 = 0u64
+                while r < rows && !any_diff {
+                    let off = (sy_base + r) * src_stride + sx_base
+                    if !tl_is_all_byte(data[off..(off + cols)], def) {
+                        any_diff = true
+                    }
+                    r += 1u64
+                }
+                if any_diff {
+                    let idx = m.ensure_tile(tx, ty)
+                    let rr: u64 = 0u64
+                    while rr < rows {
+                        let soff = (sy_base + rr) * src_stride + sx_base
+                        let doff = (ly0 + rr) * 256u64 + lx0
+                        m.tiles[idx].copy_from_slice(doff, data, soff, cols)
+                        rr += 1u64
+                    }
+                    m.mark_dirty(tx, ty)
+                }
+            } else {
+                let idx = m.ensure_tile(tx, ty)
+                let rr: u64 = 0u64
+                while rr < rows {
+                    let soff = (sy_base + rr) * src_stride + sx_base
+                    let doff = (ly0 + rr) * 256u64 + lx0
+                    m.tiles[idx].copy_from_slice(doff, data, soff, cols)
+                    rr += 1u64
+                }
+                if tl_is_all_byte(m.tiles[idx].view_of(), def) {
+                    m.remove_tile(tx, ty)
+                } else {
+                    m.mark_dirty(tx, ty)
+                }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+}
+
+/// Tight bounding box of pixels in `m` differing from `m.default_val`.
+priv fn sl_non_default_bounds(m: MaskSurface) -> IRect {
+    let def = m.default_val
+    let has = false
+    let min_x: i64 = 0i64
+    let min_y: i64 = 0i64
+    let max_x: i64 = 0i64
+    let max_y: i64 = 0i64
+    let keys = m.map.keys_view()
+    let vals = m.map.values_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let bx = tx.to_i64() * 256i64
+        let by = ty.to_i64() * 256i64
+        if !has || bx < min_x || bx + 255i64 > max_x || by < min_y || by + 255i64 > max_y {
+            let t = m.tiles[vals[ki]].view_of()
+            let ly: u64 = 0u64
+            while ly < 256u64 {
+                let row_off = ly * 256u64
+                if !tl_is_all_byte(t[row_off..(row_off + 256u64)], def) {
+                    let py = by + ly.to_i64()
+                    let lx: u64 = 0u64
+                    while lx < 256u64 {
+                        if t[row_off + lx] != def {
+                            let px = bx + lx.to_i64()
+                            if !has {
+                                min_x = px; max_x = px; min_y = py; max_y = py; has = true
+                            } else {
+                                if px < min_x { min_x = px }
+                                if px > max_x { max_x = px }
+                                if py < min_y { min_y = py }
+                                if py > max_y { max_y = py }
+                            }
+                        }
+                        lx += 1u64
+                    }
+                }
+                ly += 1u64
+            }
+        }
+        ki += 1u64
+    }
+    if !has { return IRect.empty() }
+    IRect.new(
+        tl_clamp_i64_to_i32(min_x),
+        tl_clamp_i64_to_i32(min_y),
+        tl_clamp_i64_to_i32(max_x - min_x + 1i64),
+        tl_clamp_i64_to_i32(max_y - min_y + 1i64),
+    )
+}
+
+/// Replaces `dst`'s contents with `src` (preserving `dst.id`, tracking dirty/removed tiles).
+priv fn sl_replace_mask_contents(mut dst: MaskSurface, mut src: MaskSurface) {
+    let old_def = dst.default_val
+    let new_def = src.default_val
+    let dkeys = dst.map.keys()
+    let di: u64 = 0u64
+    while di < dkeys.len() {
+        let k = dkeys[di]
+        if !src.map.contains(k) {
+            let (tx, ty) = unpack_tile_key(k)
+            dst.remove_tile(tx, ty)
+        }
+        di += 1u64
+    }
+    dst.default_val = new_def
+    if new_def != old_def { dst.default_dirty = true }
+    let skeys = src.map.keys()
+    let si: u64 = 0u64
+    while si < skeys.len() {
+        let k = skeys[si]
+        if src.map.lookup(k) is .Some(s_idx) {
+            let buf = std.mem.replace(mut src.tiles[s_idx], Vec.new<u8>())
+            let (tx, ty) = unpack_tile_key(k)
+            if tl_is_all_byte(buf.view_of(), new_def) {
+                dst.remove_tile(tx, ty)
+            } else {
+                dst.put_tile(tx, ty, move buf)
+            }
+        }
+        si += 1u64
+    }
+    dst.bounds_hint = src.bounds_hint
+    if new_def > 0u8 && dst.width > 0u32 && dst.height > 0u32 {
+        dst.bounds_hint = dst.bounds_hint.union(IRect.new(0i32, 0i32, dst.width.to_i32(), dst.height.to_i32()))
+    }
+    dst.rev += 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. Marquee: Rectangle & Ellipse
+// ---------------------------------------------------------------------------
+
+/// Rasterizes a rectangle selection with optional exact sub-pixel box-overlap AA.
+pub fn select_rect(mut dst: MaskSurface, r: geom.Rect, op: SelectOp, aa: bool) {
+    if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y) ||
+       !std.f64.is_finite(r.w) || !std.f64.is_finite(r.h) ||
+       !(r.w > 0.0f64) || !(r.h > 0.0f64) {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let (cx0, cy0, cx1, cy1) = sl_clip_bounds_i64(dst.width, dst.height)
+    let x0 = std.f64.max(r.x, cx0.to_f64())
+    let y0 = std.f64.max(r.y, cy0.to_f64())
+    let x1 = std.f64.min(r.x + r.w, cx1.to_f64())
+    let y1 = std.f64.min(r.y + r.h, cy1.to_f64())
+    if !(x1 > x0) || !(y1 > y0) {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let ix0 = std.f64.floor(x0).to_i64()
+    let iy0 = std.f64.floor(y0).to_i64()
+    let ix1 = std.f64.ceil(x1).to_i64()
+    let iy1 = std.f64.ceil(y1).to_i64()
+    let bx0 = if ix0 < cx0 { cx0 } else { ix0 }
+    let by0 = if iy0 < cy0 { cy0 } else { iy0 }
+    let bx1 = if ix1 > cx1 { cx1 } else { ix1 }
+    let by1 = if iy1 > cy1 { cy1 } else { iy1 }
+    if bx1 <= bx0 || by1 <= by0 {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+
+    let tmp = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+    let tx0 = (bx0 >> 8i64).to_i32()
+    let ty0 = (by0 >> 8i64).to_i32()
+    let tx1 = ((bx1 - 1i64) >> 8i64).to_i32()
+    let ty1 = ((by1 - 1i64) >> 8i64).to_i32()
+    let ty = ty0
+    while ty <= ty1 {
+        let tby = ty.to_i64() * 256i64
+        let tby_f = tby.to_f64()
+        let full_y = tby_f >= y0 && (tby_f + 256.0f64) <= y1
+        let py0 = if by0 > tby { by0 } else { tby }
+        let py1 = if by1 < tby + 256i64 { by1 } else { tby + 256i64 }
+        let tx = tx0
+        while tx <= tx1 {
+            let tbx = tx.to_i64() * 256i64
+            let tbx_f = tbx.to_f64()
+            if full_y && tbx_f >= x0 && (tbx_f + 256.0f64) <= x1 {
+                tmp.put_tile(tx, ty, Vec.filled(TILE_PIXELS, 255u8))
+            } else {
+                let px0 = if bx0 > tbx { bx0 } else { tbx }
+                let px1 = if bx1 < tbx + 256i64 { bx1 } else { tbx + 256i64 }
+                let buf = Vec.zeroed_u8(TILE_PIXELS)
+                let any_nz = false
+                if aa {
+                    // Precompute horizontal coverage for the 256 columns of this tile.
+                    let xcov: [f64; 256] = [0.0f64; 256]
+                    let px = px0
+                    while px < px1 {
+                        let pxf = px.to_f64()
+                        let c = sl_clamp01_f64(std.f64.min(pxf + 1.0f64, x1) - std.f64.max(pxf, x0))
+                        xcov[(px - tbx).to_u64()] = c
+                        px += 1i64
+                    }
+                    let py = py0
+                    while py < py1 {
+                        let pyf = py.to_f64()
+                        let cy = sl_clamp01_f64(std.f64.min(pyf + 1.0f64, y1) - std.f64.max(pyf, y0))
+                        if cy > 0.0f64 {
+                            let row = (py - tby).to_u64() * 256u64
+                            let lx0 = (px0 - tbx).to_u64()
+                            let lx1 = (px1 - tbx).to_u64()
+                            let lx = lx0
+                            while lx < lx1 {
+                                let v = sl_f64_to_u8(xcov[lx] * cy)
+                                if v != 0u8 {
+                                    buf[row + lx] = v
+                                    any_nz = true
+                                }
+                                lx += 1u64
+                            }
+                        }
+                        py += 1i64
+                    }
+                } else {
+                    let py = py0
+                    while py < py1 {
+                        let pyc = py.to_f64() + 0.5f64
+                        if pyc >= y0 && pyc < y1 {
+                            let row = (py - tby).to_u64() * 256u64
+                            let px = px0
+                            while px < px1 {
+                                let pxc = px.to_f64() + 0.5f64
+                                if pxc >= x0 && pxc < x1 {
+                                    buf[row + (px - tbx).to_u64()] = 255u8
+                                    any_nz = true
+                                }
+                                px += 1i64
+                            }
+                        }
+                        py += 1i64
+                    }
+                }
+                if any_nz { tmp.put_tile(tx, ty, move buf) }
+            }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    sl_combine_into(mut dst, mut tmp, op)
+}
+
+/// Rasterizes an ellipse inscribed in `r` using a gradient-normalized SDF (or 4x4 stratified
+/// supersampling for tiny/extreme-aspect ellipses) when `aa` is true.
+pub fn select_ellipse(mut dst: MaskSurface, r: geom.Rect, op: SelectOp, aa: bool) {
+    if !std.f64.is_finite(r.x) || !std.f64.is_finite(r.y) ||
+       !std.f64.is_finite(r.w) || !std.f64.is_finite(r.h) ||
+       !(r.w > 0.0f64) || !(r.h > 0.0f64) {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let rx = r.w * 0.5f64
+    let ry = r.h * 0.5f64
+    let cx = r.x + rx
+    let cy = r.y + ry
+    let (clx0, cly0, clx1, cly1) = sl_clip_bounds_i64(dst.width, dst.height)
+    let pad = if aa { 1.0f64 } else { 0.0f64 }
+    let bx0 = std.f64.floor(std.f64.max(r.x - pad, clx0.to_f64())).to_i64()
+    let by0 = std.f64.floor(std.f64.max(r.y - pad, cly0.to_f64())).to_i64()
+    let bx1 = std.f64.ceil(std.f64.min(r.x + r.w + pad, clx1.to_f64())).to_i64()
+    let by1 = std.f64.ceil(std.f64.min(r.y + r.h + pad, cly1.to_f64())).to_i64()
+    let x0 = if bx0 < clx0 { clx0 } else { bx0 }
+    let y0 = if by0 < cly0 { cly0 } else { by0 }
+    let x1 = if bx1 > clx1 { clx1 } else { bx1 }
+    let y1 = if by1 > cly1 { cly1 } else { by1 }
+    if x1 <= x0 || y1 <= y0 {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+
+    let min_r = if rx < ry { rx } else { ry }
+    let max_r = if rx > ry { rx } else { ry }
+    let use_sdf = aa && min_r >= 2.0f64 && (max_r / min_r) <= 8.0f64
+    let inv_rx = 1.0f64 / rx
+    let inv_ry = 1.0f64 / ry
+    let inv_rx2 = inv_rx * inv_rx
+    let inv_ry2 = inv_ry * inv_ry
+    let srx = rx - 1.5f64
+    let sry = ry - 1.5f64
+    let grx = rx + 1.5f64
+    let gry = ry + 1.5f64
+
+    let tmp = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+    let tx0 = (x0 >> 8i64).to_i32()
+    let ty0 = (y0 >> 8i64).to_i32()
+    let tx1 = ((x1 - 1i64) >> 8i64).to_i32()
+    let ty1 = ((y1 - 1i64) >> 8i64).to_i32()
+    let ty = ty0
+    while ty <= ty1 {
+        let tby = ty.to_i64() * 256i64
+        let py0 = if y0 > tby { y0 } else { tby }
+        let py1 = if y1 < tby + 256i64 { y1 } else { tby + 256i64 }
+        let fy0 = py0.to_f64()
+        let fy1 = py1.to_f64()
+        let near_dy = if cy < fy0 { fy0 - cy } else if cy > fy1 { cy - fy1 } else { 0.0f64 }
+        let far_dy = std.f64.max(std.f64.abs(fy0 - cy), std.f64.abs(fy1 - cy))
+        let tx = tx0
+        while tx <= tx1 {
+            let tbx = tx.to_i64() * 256i64
+            let px0 = if x0 > tbx { x0 } else { tbx }
+            let px1 = if x1 < tbx + 256i64 { x1 } else { tbx + 256i64 }
+            let fx0 = px0.to_f64()
+            let fx1 = px1.to_f64()
+            let near_dx = if cx < fx0 { fx0 - cx } else if cx > fx1 { cx - fx1 } else { 0.0f64 }
+            let nx = near_dx / grx
+            let ny = near_dy / gry
+            if nx * nx + ny * ny > 1.0f64 {
+                tx += 1i32
+                continue
+            }
+            let full_tile = px0 == tbx && px1 == tbx + 256i64 && py0 == tby && py1 == tby + 256i64
+            if full_tile && srx > 0.0f64 && sry > 0.0f64 {
+                let far_dx = std.f64.max(std.f64.abs(fx0 - cx), std.f64.abs(fx1 - cx))
+                let sx = far_dx / srx
+                let sy = far_dy / sry
+                if sx * sx + sy * sy <= 1.0f64 {
+                    tmp.put_tile(tx, ty, Vec.filled(TILE_PIXELS, 255u8))
+                    tx += 1i32
+                    continue
+                }
+            }
+            let buf = Vec.zeroed_u8(TILE_PIXELS)
+            let any_nz = false
+            let py = py0
+            while py < py1 {
+                let row = (py - tby).to_u64() * 256u64
+                if use_sdf {
+                    let dy = py.to_f64() + 0.5f64 - cy
+                    let uy = dy * inv_ry
+                    let uy2 = uy * uy
+                    let vy = dy * inv_ry2
+                    let vy2 = vy * vy
+                    let px = px0
+                    while px < px1 {
+                        let dx = px.to_f64() + 0.5f64 - cx
+                        let ux = dx * inv_rx
+                        let k0 = std.f64.sqrt(ux * ux + uy2)
+                        let cov = if k0 <= 1.0e-6f64 {
+                            1.0f64
+                        } else {
+                            let vx = dx * inv_rx2
+                            let k1 = std.f64.sqrt(vx * vx + vy2)
+                            if k1 <= 1.0e-12f64 {
+                                1.0f64
+                            } else {
+                                let sd = k0 * (k0 - 1.0f64) / k1
+                                sl_clamp01_f64(0.5f64 - sd)
+                            }
+                        }
+                        let v = sl_f64_to_u8(cov)
+                        if v != 0u8 {
+                            buf[row + (px - tbx).to_u64()] = v
+                            any_nz = true
+                        }
+                        px += 1i64
+                    }
+                } else if aa {
+                    // 4x4 stratified supersampling for tiny or extreme-aspect ellipses.
+                    let pyf = py.to_f64()
+                    let px = px0
+                    while px < px1 {
+                        let pxf = px.to_f64()
+                        let hits: u32 = 0u32
+                        let sy: u32 = 0u32
+                        while sy < 4u32 {
+                            let dy = (pyf + (sy.to_f64() + 0.5f64) * 0.25f64 - cy) * inv_ry
+                            let dy2 = dy * dy
+                            if dy2 <= 1.0f64 {
+                                let sx: u32 = 0u32
+                                while sx < 4u32 {
+                                    let dx = (pxf + (sx.to_f64() + 0.5f64) * 0.25f64 - cx) * inv_rx
+                                    if dx * dx + dy2 <= 1.0f64 { hits += 1u32 }
+                                    sx += 1u32
+                                }
+                            }
+                            sy += 1u32
+                        }
+                        if hits > 0u32 {
+                            let v = ((hits * 255u32 + 8u32) / 16u32).to_u8()
+                            buf[row + (px - tbx).to_u64()] = v
+                            any_nz = true
+                        }
+                        px += 1i64
+                    }
+                } else {
+                    let dy = (py.to_f64() + 0.5f64 - cy) * inv_ry
+                    let dy2 = dy * dy
+                    if dy2 <= 1.0f64 {
+                        let px = px0
+                        while px < px1 {
+                            let dx = (px.to_f64() + 0.5f64 - cx) * inv_rx
+                            if dx * dx + dy2 <= 1.0f64 {
+                                buf[row + (px - tbx).to_u64()] = 255u8
+                                any_nz = true
+                            }
+                            px += 1i64
+                        }
+                    }
+                }
+                py += 1i64
+            }
+            if any_nz { tmp.put_tile(tx, ty, move buf) }
+            tx += 1i32
+        }
+        ty += 1i32
+    }
+    sl_combine_into(mut dst, mut tmp, op)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Polygon / Lasso (exact analytic signed-area scanline AA)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SlEdge {
+    y_min: f64
+    y_max: f64
+    x_at_min: f64
+    dx_dy: f64
+    dir: f64 // +1.0 going down, -1.0 going up
+}
+
+@derive(Copy)
+priv struct SlHit {
+    x: f64
+    dir: i32
+}
+
+@inline(always)
+priv fn sl_accum_cell(mut delta: Vec<f32>, mut cov: Vec<f32>, bx0: i64, w: u64, ix: i64, d: f64, fx: f64) {
+    if ix < bx0 {
+        delta[0u64] = delta[0u64] + d.to_f32()
+    } else {
+        let u = (ix - bx0).to_u64()
+        if u < w {
+            cov[u] = cov[u] + (d * (1.0f64 - fx)).to_f32()
+            delta[u + 1u64] = delta[u + 1u64] + d.to_f32()
+        }
+    }
+}
+
+priv fn sl_accum_row_seg(
+    mut delta: Vec<f32>,
+    mut cov: Vec<f32>,
+    bx0: i64,
+    w: u64,
+    ax_in: f64,
+    bx_in: f64,
+    dy_in: f64,
+) {
+    if dy_in == 0.0f64 || w == 0u64 { return }
+    let bx0_f = bx0.to_f64()
+    let bx1_f = (bx0 + w.to_i64()).to_f64()
+    let ax = ax_in
+    let bx = bx_in
+    let dy = dy_in
+    if ax <= bx0_f && bx <= bx0_f {
+        delta[0u64] = delta[0u64] + dy.to_f32()
+        return
+    }
+    if ax >= bx1_f && bx >= bx1_f { return }
+    let span_x = bx - ax
+    if std.f64.abs(span_x) > 1.0e-12f64 {
+        let dy_dx = dy / span_x
+        if ax < bx0_f {
+            let dl = (bx0_f - ax) * dy_dx
+            delta[0u64] = delta[0u64] + dl.to_f32()
+            dy -= dl
+            ax = bx0_f
+        }
+        if bx < bx0_f {
+            let dl = (bx - bx0_f) * dy_dx
+            delta[0u64] = delta[0u64] + dl.to_f32()
+            dy -= dl
+            bx = bx0_f
+        }
+        if ax > bx1_f {
+            let dr = (bx1_f - ax) * dy_dx
+            dy -= dr
+            ax = bx1_f
+        }
+        if bx > bx1_f {
+            let dr = (bx - bx1_f) * dy_dx
+            dy -= dr
+            bx = bx1_f
+        }
+    }
+    let ix0 = std.f64.floor(ax).to_i64()
+    let ix1 = std.f64.floor(bx).to_i64()
+    if ix0 == ix1 || std.f64.abs(bx - ax) <= 1.0e-12f64 {
+        let fx = 0.5f64 * (ax + bx) - ix0.to_f64()
+        sl_accum_cell(mut delta, mut cov, bx0, w, ix0, dy, fx)
+        return
+    }
+    let step: i64 = if bx > ax { 1i64 } else { -1i64 }
+    let dy_dx = dy / (bx - ax)
+    let x_first = if step > 0i64 { (ix0 + 1i64).to_f64() } else { ix0.to_f64() }
+    let d0 = (x_first - ax) * dy_dx
+    sl_accum_cell(mut delta, mut cov, bx0, w, ix0, d0, 0.5f64 * (ax + x_first) - ix0.to_f64())
+    let d_mid = step.to_f64() * dy_dx
+    let x = ix0 + step
+    while x != ix1 {
+        sl_accum_cell(mut delta, mut cov, bx0, w, x, d_mid, 0.5f64)
+        x += step
+    }
+    let x_last = if step > 0i64 { ix1.to_f64() } else { (ix1 + 1i64).to_f64() }
+    let d1 = (bx - x_last) * dy_dx
+    sl_accum_cell(mut delta, mut cov, bx0, w, ix1, d1, 0.5f64 * (x_last + bx) - ix1.to_f64())
+}
+
+/// Rasterizes a closed polygon (Freehand / Polygonal Lasso) using exact analytic signed-area
+/// scanline coverage when `aa` is true, supporting both even-odd and non-zero fill rules.
+pub fn select_polygon(mut dst: MaskSurface, pts: [geom.Pt], op: SelectOp, aa: bool, even_odd: bool) {
+    if pts.len() < 3u64 {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let clean: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    let pi: u64 = 0u64
+    while pi < pts.len() {
+        let p = pts[pi]
+        if std.f64.is_finite(p.x) && std.f64.is_finite(p.y) {
+            clean.push(p)
+        }
+        pi += 1u64
+    }
+    let n = clean.len()
+    if n < 3u64 {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+
+    let min_x = clean[0u64].x
+    let max_x = min_x
+    let min_y = clean[0u64].y
+    let max_y = min_y
+    let edges: Vec<SlEdge> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let a = clean[i]
+        let b = clean[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        if a.x < min_x { min_x = a.x }
+        if a.x > max_x { max_x = a.x }
+        if a.y < min_y { min_y = a.y }
+        if a.y > max_y { max_y = a.y }
+        let dy = b.y - a.y
+        if std.f64.abs(dy) > 1.0e-12f64 {
+            if a.y < b.y {
+                edges.push(SlEdge { y_min: a.y, y_max: b.y, x_at_min: a.x, dx_dy: (b.x - a.x) / dy, dir: 1.0f64 })
+            } else {
+                edges.push(SlEdge { y_min: b.y, y_max: a.y, x_at_min: b.x, dx_dy: (a.x - b.x) / (a.y - b.y), dir: -1.0f64 })
+            }
+        }
+        i += 1u64
+    }
+    if edges.is_empty() {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+
+    let (clx0, cly0, clx1, cly1) = sl_clip_bounds_i64(dst.width, dst.height)
+    let rx0 = std.f64.floor(std.f64.max(min_x, clx0.to_f64())).to_i64()
+    let ry0 = std.f64.floor(std.f64.max(min_y, cly0.to_f64())).to_i64()
+    let rx1 = std.f64.ceil(std.f64.min(max_x, clx1.to_f64())).to_i64()
+    let ry1 = std.f64.ceil(std.f64.min(max_y, cly1.to_f64())).to_i64()
+    let bx0 = if rx0 < clx0 { clx0 } else { rx0 }
+    let by0 = if ry0 < cly0 { cly0 } else { ry0 }
+    let bx1 = if rx1 > clx1 { clx1 } else { rx1 }
+    let by1 = if ry1 > cly1 { cly1 } else { ry1 }
+    if bx1 <= bx0 || by1 <= by0 {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+
+    edges.sort_by({ a, b =>
+        if a.y_min < b.y_min { .Less }
+        else if a.y_min > b.y_min { .Greater }
+        else { .Equal }
+    })
+
+    let w = (bx1 - bx0).to_u64()
+    let tmp = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+    let active: Vec<SlEdge> = []
+    let next_edge: u64 = 0u64
+    let num_edges = edges.len()
+    let delta = if aa { Vec.filled(w + 1u64, 0.0f32) } else { Vec.new<f32>() }
+    let cov = if aa { Vec.filled(w + 1u64, 0.0f32) } else { Vec.new<f32>() }
+    let hits: Vec<SlHit> = []
+
+    // Process in 256-row tile bands to keep scratch memory small.
+    let band_y0 = by0
+    while band_y0 < by1 {
+        let next_tile_y = ((band_y0 >> 8i64) + 1i64) * 256i64
+        let band_y1 = if next_tile_y < by1 { next_tile_y } else { by1 }
+        let bh = (band_y1 - band_y0).to_u64()
+        let band = Vec.zeroed_u8(w * bh)
+        let band_nz = false
+
+        let y = band_y0
+        while y < band_y1 {
+            let yf0 = y.to_f64()
+            let yf1 = yf0 + 1.0f64
+            while next_edge < num_edges && edges[next_edge].y_min < yf1 {
+                let e = edges[next_edge]
+                if e.y_max > yf0 { active.push(e) }
+                next_edge += 1u64
+            }
+            // Compact out edges that finished at or above yf0.
+            let keep: u64 = 0u64
+            let ai: u64 = 0u64
+            while ai < active.len() {
+                if active[ai].y_max > yf0 {
+                    if keep != ai { active[keep] = active[ai] }
+                    keep += 1u64
+                }
+                ai += 1u64
+            }
+            active.truncate(keep)
+
+            let row_off = (y - band_y0).to_u64() * w
+            if !active.is_empty() {
+                if aa {
+                    let ci: u64 = 0u64
+                    while ci <= w {
+                        delta[ci] = 0.0f32
+                        cov[ci] = 0.0f32
+                        ci += 1u64
+                    }
+                    let ei: u64 = 0u64
+                    while ei < active.len() {
+                        let e = active[ei]
+                        let ay = if e.y_min > yf0 { e.y_min } else { yf0 }
+                        let by = if e.y_max < yf1 { e.y_max } else { yf1 }
+                        if by > ay {
+                            let ax = e.x_at_min + (ay - e.y_min) * e.dx_dy
+                            let bx = e.x_at_min + (by - e.y_min) * e.dx_dy
+                            let sdy = (by - ay) * e.dir
+                            if e.dir > 0.0f64 {
+                                sl_accum_row_seg(mut delta, mut cov, bx0, w, ax, bx, sdy)
+                            } else {
+                                sl_accum_row_seg(mut delta, mut cov, bx0, w, bx, ax, sdy)
+                            }
+                        }
+                        ei += 1u64
+                    }
+                    let wind = 0.0f32
+                    let xi: u64 = 0u64
+                    while xi < w {
+                        wind += delta[xi]
+                        let aw = std.f32.abs(wind + cov[xi])
+                        let alpha = if even_odd {
+                            let m = aw - 2.0f32 * std.f32.floor(0.5f32 * aw)
+                            if m <= 1.0f32 { m } else { 2.0f32 - m }
+                        } else {
+                            if aw >= 1.0f32 { 1.0f32 } else { aw }
+                        }
+                        let v = f32_to_u8(alpha)
+                        if v != 0u8 {
+                            band[row_off + xi] = v
+                            band_nz = true
+                        }
+                        xi += 1u64
+                    }
+                } else {
+                    let yc = yf0 + 0.5f64
+                    hits.clear()
+                    let ei: u64 = 0u64
+                    while ei < active.len() {
+                        let e = active[ei]
+                        if e.y_min <= yc && yc < e.y_max {
+                            let hx = e.x_at_min + (yc - e.y_min) * e.dx_dy
+                            let hd = if e.dir > 0.0f64 { 1i32 } else { -1i32 }
+                            hits.push(SlHit { x: hx, dir: hd })
+                        }
+                        ei += 1u64
+                    }
+                    if hits.len() >= 2u64 {
+                        hits.sort_by({ a, b =>
+                            if a.x < b.x { .Less }
+                            else if a.x > b.x { .Greater }
+                            else { .Equal }
+                        })
+                        let wind: i32 = 0i32
+                        let hi: u64 = 0u64
+                        while hi + 1u64 < hits.len() {
+                            wind += hits[hi].dir
+                            let inside = if even_odd { (wind & 1i32) != 0i32 } else { wind != 0i32 }
+                            if inside {
+                                let sx0 = std.f64.ceil(hits[hi].x - 0.5f64).to_i64()
+                                let sx1 = std.f64.ceil(hits[hi + 1u64].x - 0.5f64).to_i64()
+                                let fx0 = if sx0 < bx0 { bx0 } else { sx0 }
+                                let fx1 = if sx1 > bx1 { bx1 } else { sx1 }
+                                let fx = fx0
+                                while fx < fx1 {
+                                    band[row_off + (fx - bx0).to_u64()] = 255u8
+                                    band_nz = true
+                                    fx += 1i64
+                                }
+                            }
+                            hi += 1u64
+                        }
+                    }
+                }
+            }
+            y += 1i64
+        }
+
+        if band_nz {
+            let br = IRect.new(bx0.to_i32(), band_y0.to_i32(), w.to_i32(), bh.to_i32())
+            sl_write_mask_rect(mut tmp, br, band.view_of(), w, 0u64, 0u64)
+        }
+        band_y0 = band_y1
+    }
+
+    sl_combine_into(mut dst, mut tmp, op)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Magnetic Lasso (Live-Wire / Intelligent Scissors, Mortensen & Barrett)
+// ---------------------------------------------------------------------------
+
+/// Parameters controlling the Magnetic Lasso (Live-Wire) edge tracker.
+@derive(Copy, Eq, Show)
+pub struct MagneticParams {
+    /// Edge-detection & cursor-snap half-width in pixels (`1..=256`).
+    pub width: u32 = 20u32
+    /// Normalized edge-strength threshold (`0.01..=1.0`).
+    pub contrast: f32 = 0.1f32
+    /// Auto-anchor arc-length spacing in pixels (`0` disables auto-anchoring).
+    pub freq: u32 = 40u32
+}
+
+/// Stateful interactive Magnetic Lasso session using windowed color-aware Sobel,
+/// Laplacian zero-crossings, gradient direction, and Dial's circular bucket queue.
+pub struct MagneticSession {
+    pub params: MagneticParams
+    priv proxy: ProxyImage
+    priv anchors: Vec<(i32, i32)>
+    priv segments: Vec<Vec<(i32, i32)>>
+    priv preview: Vec<(i32, i32)>
+    priv win: IRect
+    priv parent_dir: Vec<u8> // 0..7 direction from node to parent; 255 = root/unreached
+    priv grad_mag: Vec<f32>  // normalized [0, 1] inside win
+    priv g_max: f32
+}
+
+priv fn sl_mag_to_proxy(p: ProxyImage, x: f64, y: f64) -> (i32, i32) {
+    if p.w == 0u32 || p.h == 0u32 {
+        return (std.f64.round(x).to_i32(), std.f64.round(y).to_i32())
+    }
+    let px = std.f64.round((x - p.ox.to_f64()) * p.scale_x).to_i64()
+    let py = std.f64.round((y - p.oy.to_f64()) * p.scale_y).to_i64()
+    let mw = p.w.to_i64() - 1i64
+    let mh = p.h.to_i64() - 1i64
+    let cx = if px < 0i64 { 0i64 } else if px > mw { mw } else { px }
+    let cy = if py < 0i64 { 0i64 } else if py > mh { mh } else { py }
+    (cx.to_i32(), cy.to_i32())
+}
+
+@inline(always)
+priv fn sl_mag_to_world(p: ProxyImage, px: i32, py: i32) -> geom.Pt {
+    if p.w == 0u32 || p.h == 0u32 {
+        return geom.Pt.new(px.to_f64(), py.to_f64())
+    }
+    let wx = p.ox.to_f64() + (px.to_f64() + 0.5f64) / p.scale_x
+    let wy = p.oy.to_f64() + (py.to_f64() + 0.5f64) / p.scale_y
+    geom.Pt.new(wx, wy)
+}
+
+@inline(always)
+priv fn sl_mag_px_rgba(p: ProxyImage, x: i32, y: i32) -> (f32, f32, f32, f32) {
+    let mw = p.w.to_i32() - 1i32
+    let mh = p.h.to_i32() - 1i32
+    let cx = if x < 0i32 { 0i32 } else if x > mw { mw } else { x }
+    let cy = if y < 0i32 { 0i32 } else if y > mh { mh } else { y }
+    let off = (cy.to_u64() * p.w.to_u64() + cx.to_u64()) * 4u64
+    (
+        u8_to_f32(p.rgba[off]),
+        u8_to_f32(p.rgba[off + 1u64]),
+        u8_to_f32(p.rgba[off + 2u64]),
+        u8_to_f32(p.rgba[off + 3u64]),
+    )
+}
+
+/// Snaps a proxy coordinate to the strongest nearby edge within `width` pixels.
+priv fn sl_mag_snap_point(p: ProxyImage, params: MagneticParams, cx: i32, cy: i32) -> (i32, i32) {
+    if p.w < 3u32 || p.h < 3u32 { return (cx, cy) }
+    let scale = std.f64.min(p.scale_x, p.scale_y)
+    let rw = std.f64.round(params.width.to_f64() * scale).to_i32()
+    let rad = if rw < 1i32 { 1i32 } else if rw > 64i32 { 64i32 } else { rw }
+    let contrast = safe_clamp_f32(params.contrast, 0.01f32, 1.0f32, 0.1f32)
+    let mw = p.w.to_i32() - 1i32
+    let mh = p.h.to_i32() - 1i32
+    // Keep anchors placed on a frame border pinned to that border so they snap along the edge crossing.
+    let x0 = if cx == 0i32 || cx == mw { cx } else if cx - rad < 0i32 { 0i32 } else { cx - rad }
+    let y0 = if cy == 0i32 || cy == mh { cy } else if cy - rad < 0i32 { 0i32 } else { cy - rad }
+    let x1 = if cx == 0i32 || cx == mw { cx } else if cx + rad > mw { mw } else { cx + rad }
+    let y1 = if cy == 0i32 || cy == mh { cy } else if cy + rad > mh { mh } else { cy + rad }
+    let bw = (x1 - x0 + 1i32).to_u64()
+    let bh = (y1 - y0 + 1i32).to_u64()
+    let gm = Vec.filled(bw * bh, 0.0f32)
+    let gmax = 0.0f32
+    let y = y0
+    while y <= y1 {
+        let x = x0
+        while x <= x1 {
+            let (r00, g00, b00, a00) = sl_mag_px_rgba(p, x - 1i32, y - 1i32)
+            let (r10, g10, b10, a10) = sl_mag_px_rgba(p, x, y - 1i32)
+            let (r20, g20, b20, a20) = sl_mag_px_rgba(p, x + 1i32, y - 1i32)
+            let (r01, g01, b01, a01) = sl_mag_px_rgba(p, x - 1i32, y)
+            let (r21, g21, b21, a21) = sl_mag_px_rgba(p, x + 1i32, y)
+            let (r02, g02, b02, a02) = sl_mag_px_rgba(p, x - 1i32, y + 1i32)
+            let (r12, g12, b12, a12) = sl_mag_px_rgba(p, x, y + 1i32)
+            let (r22, g22, b22, a22) = sl_mag_px_rgba(p, x + 1i32, y + 1i32)
+            let gxr = (r20 + 2.0f32 * r21 + r22) - (r00 + 2.0f32 * r01 + r02)
+            let gyr = (r02 + 2.0f32 * r12 + r22) - (r00 + 2.0f32 * r10 + r20)
+            let gxg = (g20 + 2.0f32 * g21 + g22) - (g00 + 2.0f32 * g01 + g02)
+            let gyg = (g02 + 2.0f32 * g12 + g22) - (g00 + 2.0f32 * g10 + g20)
+            let gxb = (b20 + 2.0f32 * b21 + b22) - (b00 + 2.0f32 * b01 + b02)
+            let gyb = (b02 + 2.0f32 * b12 + b22) - (b00 + 2.0f32 * b10 + b20)
+            let gxa = (a20 + 2.0f32 * a21 + a22) - (a00 + 2.0f32 * a01 + a02)
+            let gya = (a02 + 2.0f32 * a12 + a22) - (a00 + 2.0f32 * a10 + a20)
+            let m2 = std.f32.max(
+                std.f32.max(gxr * gxr + gyr * gyr, gxg * gxg + gyg * gyg),
+                std.f32.max(gxb * gxb + gyb * gyb, gxa * gxa + gya * gya),
+            )
+            let mag = std.f32.sqrt(m2)
+            gm[(y - y0).to_u64() * bw + (x - x0).to_u64()] = mag
+            if mag > gmax { gmax = mag }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    // Require a meaningful edge (Sobel max on a 0->1 step is 4.0).
+    if gmax < 0.08f32 { return (cx, cy) }
+    let thresh = contrast * gmax
+    let inv_rad = 1.0f32 / rad.to_f32()
+    let best_x = cx
+    let best_y = cy
+    let best_score = -1.0e9f32
+    let yy = y0
+    while yy <= y1 {
+        let xx = x0
+        while xx <= x1 {
+            let mag = gm[(yy - y0).to_u64() * bw + (xx - x0).to_u64()]
+            if mag >= thresh {
+                let dx = (xx - cx).to_f32()
+                let dy = (yy - cy).to_f32()
+                let d = std.f32.sqrt(dx * dx + dy * dy)
+                if d <= rad.to_f32() {
+                    let score = mag - 0.08f32 * gmax * d * inv_rad
+                    if score > best_score {
+                        best_score = score
+                        best_x = xx
+                        best_y = yy
+                    }
+                }
+            }
+            xx += 1i32
+        }
+        yy += 1i32
+    }
+    (best_x, best_y)
+}
+
+/// Computes the Live-Wire cost map and Dial's-algorithm shortest-path tree centered at `(ax, ay)`.
+priv fn sl_mag_build_window(
+    p: ProxyImage,
+    params: MagneticParams,
+    ax: i32,
+    ay: i32,
+) -> (IRect, Vec<u8>, Vec<f32>, f32) {
+    if p.w == 0u32 || p.h == 0u32 {
+        return (IRect.empty(), Vec.new<u8>(), Vec.new<f32>(), 0.0f32)
+    }
+    let scale = std.f64.min(p.scale_x, p.scale_y)
+    let w_px = std.f64.round(params.width.to_f64() * scale).to_i32()
+    let half_raw = if w_px * 2i32 > 96i32 { w_px * 2i32 } else { 96i32 }
+    let half = if half_raw > 192i32 { 192i32 } else { half_raw }
+    let pw = p.w.to_i32()
+    let ph = p.h.to_i32()
+    let wx0 = if ax - half < 0i32 { 0i32 } else { ax - half }
+    let wy0 = if ay - half < 0i32 { 0i32 } else { ay - half }
+    let wx1 = if ax + half + 1i32 > pw { pw } else { ax + half + 1i32 }
+    let wy1 = if ay + half + 1i32 > ph { ph } else { ay + half + 1i32 }
+    let ww = (wx1 - wx0).to_u64()
+    let wh = (wy1 - wy0).to_u64()
+    let win = IRect.new(wx0, wy0, ww.to_i32(), wh.to_i32())
+    let n = ww * wh
+    if n == 0u64 {
+        return (IRect.empty(), Vec.new<u8>(), Vec.new<f32>(), 0.0f32)
+    }
+
+    // Load padded RGBA (pad = 2) and smooth with separable 3x3 [1, 2, 1] / 4 into (pad = 1).
+    let sw = ww + 2u64
+    let sh = wh + 2u64
+    let tmp_h = Vec.filled((ww + 2u64) * (wh + 4u64) * 4u64, 0.0f32)
+    let ry: u64 = 0u64
+    while ry < wh + 4u64 {
+        let py = wy0 + ry.to_i32() - 2i32
+        let rx: u64 = 0u64
+        while rx < sw {
+            let px = wx0 + rx.to_i32() - 1i32
+            let (r0, g0, b0, a0) = sl_mag_px_rgba(p, px - 1i32, py)
+            let (r1, g1, b1, a1) = sl_mag_px_rgba(p, px, py)
+            let (r2, g2, b2, a2) = sl_mag_px_rgba(p, px + 1i32, py)
+            let off = (ry * sw + rx) * 4u64
+            tmp_h[off] = (r0 + 2.0f32 * r1 + r2) * 0.25f32
+            tmp_h[off + 1u64] = (g0 + 2.0f32 * g1 + g2) * 0.25f32
+            tmp_h[off + 2u64] = (b0 + 2.0f32 * b1 + b2) * 0.25f32
+            tmp_h[off + 3u64] = (a0 + 2.0f32 * a1 + a2) * 0.25f32
+            rx += 1u64
+        }
+        ry += 1u64
+    }
+    let sm = Vec.filled(sw * sh * 4u64, 0.0f32)
+    let luma = Vec.filled(sw * sh, 0.0f32)
+    let sy: u64 = 0u64
+    while sy < sh {
+        let sx: u64 = 0u64
+        while sx < sw {
+            let o0 = (sy * sw + sx) * 4u64
+            let o1 = ((sy + 1u64) * sw + sx) * 4u64
+            let o2 = ((sy + 2u64) * sw + sx) * 4u64
+            let rr = (tmp_h[o0] + 2.0f32 * tmp_h[o1] + tmp_h[o2]) * 0.25f32
+            let gg = (tmp_h[o0 + 1u64] + 2.0f32 * tmp_h[o1 + 1u64] + tmp_h[o2 + 1u64]) * 0.25f32
+            let bb = (tmp_h[o0 + 2u64] + 2.0f32 * tmp_h[o1 + 2u64] + tmp_h[o2 + 2u64]) * 0.25f32
+            let aa = (tmp_h[o0 + 3u64] + 2.0f32 * tmp_h[o1 + 3u64] + tmp_h[o2 + 3u64]) * 0.25f32
+            sm[o0] = rr
+            sm[o0 + 1u64] = gg
+            sm[o0 + 2u64] = bb
+            sm[o0 + 3u64] = aa
+            luma[sy * sw + sx] = luma_709_f32(rr, gg, bb) * aa
+            sx += 1u64
+        }
+        sy += 1u64
+    }
+
+    // Color-aware Sobel + Laplacian on smoothed luma.
+    let grad = Vec.filled(n, 0.0f32)
+    let tx_vec = Vec.filled(n, 0.0f32) // unit edge tangent D'(p) = (Iy, -Ix) / G
+    let ty_vec = Vec.filled(n, 0.0f32)
+    let lap = Vec.filled(n, 0.0f32)
+    let g_max = 0.0f32
+    let y: u64 = 0u64
+    while y < wh {
+        let x: u64 = 0u64
+        while x < ww {
+            let best_m2 = -1.0f32
+            let best_gx = 0.0f32
+            let best_gy = 0.0f32
+            let c: u64 = 0u64
+            while c < 4u64 {
+                let v00 = sm[(y * sw + x) * 4u64 + c]
+                let v10 = sm[(y * sw + x + 1u64) * 4u64 + c]
+                let v20 = sm[(y * sw + x + 2u64) * 4u64 + c]
+                let v01 = sm[((y + 1u64) * sw + x) * 4u64 + c]
+                let v21 = sm[((y + 1u64) * sw + x + 2u64) * 4u64 + c]
+                let v02 = sm[((y + 2u64) * sw + x) * 4u64 + c]
+                let v12 = sm[((y + 2u64) * sw + x + 1u64) * 4u64 + c]
+                let v22 = sm[((y + 2u64) * sw + x + 2u64) * 4u64 + c]
+                let gx = (v20 + 2.0f32 * v21 + v22) - (v00 + 2.0f32 * v01 + v02)
+                let gy = (v02 + 2.0f32 * v12 + v22) - (v00 + 2.0f32 * v10 + v20)
+                let m2 = gx * gx + gy * gy
+                if m2 > best_m2 {
+                    best_m2 = m2
+                    best_gx = gx
+                    best_gy = gy
+                }
+                c += 1u64
+            }
+            let idx = y * ww + x
+            let gm = std.f32.sqrt(if best_m2 > 0.0f32 { best_m2 } else { 0.0f32 })
+            grad[idx] = gm
+            if gm > 1.0e-6f32 {
+                let inv = 1.0f32 / gm
+                tx_vec[idx] = best_gy * inv
+                ty_vec[idx] = -best_gx * inv
+            }
+            if gm > g_max { g_max = gm }
+            let lc = luma[(y + 1u64) * sw + (x + 1u64)]
+            let ll = luma[(y + 1u64) * sw + x]
+            let lr = luma[(y + 1u64) * sw + (x + 2u64)]
+            let lu = luma[y * sw + (x + 1u64)]
+            let ld = luma[(y + 2u64) * sw + (x + 1u64)]
+            lap[idx] = ll + lr + lu + ld - 4.0f32 * lc
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let contrast = safe_clamp_f32(params.contrast, 0.01f32, 0.99f32, 0.1f32)
+    let g_denom = if g_max > 1.0e-5f32 { g_max } else { 1.0e-5f32 }
+    let inv_c = 1.0f32 / std.f32.max(1.0f32 - contrast, 1.0e-4f32)
+    let f_g = Vec.filled(n, 1.0f32)
+    let f_z = Vec.filled(n, 1.0f32)
+    let yy: u64 = 0u64
+    while yy < wh {
+        let xx: u64 = 0u64
+        while xx < ww {
+            let idx = yy * ww + xx
+            let gn = grad[idx] / g_denom
+            grad[idx] = gn
+            let g_eff = if gn < contrast { 0.0f32 } else { clamp01_f32((gn - contrast) * inv_c) }
+            f_g[idx] = 1.0f32 - g_eff
+            let lv = lap[idx]
+            let alv = std.f32.abs(lv)
+            let zc = if alv < 1.0e-6f32 && gn >= contrast {
+                true
+            } else {
+                let hit = false
+                if xx > 0u64 {
+                    let ln = lap[idx - 1u64]
+                    if lv * ln < 0.0f32 && alv <= std.f32.abs(ln) { hit = true }
+                }
+                if !hit && xx + 1u64 < ww {
+                    let ln = lap[idx + 1u64]
+                    if lv * ln < 0.0f32 && alv <= std.f32.abs(ln) { hit = true }
+                }
+                if !hit && yy > 0u64 {
+                    let ln = lap[idx - ww]
+                    if lv * ln < 0.0f32 && alv <= std.f32.abs(ln) { hit = true }
+                }
+                if !hit && yy + 1u64 < wh {
+                    let ln = lap[idx + ww]
+                    if lv * ln < 0.0f32 && alv <= std.f32.abs(ln) { hit = true }
+                }
+                hit
+            }
+            if zc { f_z[idx] = 0.0f32 }
+            xx += 1u64
+        }
+        yy += 1u64
+    }
+
+    // Dial's circular bucket queue (max link cost = 361).
+    let head = Vec.filled(SL_DIAL_BUCKETS, SL_NONE_U32)
+    let prev = Vec.filled(n, SL_NONE_U32)
+    let next = Vec.filled(n, SL_NONE_U32)
+    let dist = Vec.filled(n, SL_NONE_U32)
+    let done = Vec.zeroed_u8(n)
+    let parent_dir = Vec.filled(n, 255u8)
+
+    let root = ((ay - wy0).to_u64() * ww + (ax - wx0).to_u64()).to_u32()
+    dist[root.to_u64()] = 0u32
+    head[0u64] = root
+    let queued: u64 = 1u64
+    let cur_b: u64 = 0u64
+    let inv_3pi_2 = 2.0f32 / (3.0f32 * std.f32.PI)
+    let wwi = ww.to_i32()
+    let whi = wh.to_i32()
+
+    while queued > 0u64 {
+        while head[cur_b] == SL_NONE_U32 {
+            cur_b += 1u64
+            if cur_b >= SL_DIAL_BUCKETS { cur_b = 0u64 }
+        }
+        let u = head[cur_b]
+        let uu = u.to_u64()
+        let nxt = next[uu]
+        head[cur_b] = nxt
+        if nxt != SL_NONE_U32 { prev[nxt.to_u64()] = SL_NONE_U32 }
+        prev[uu] = SL_NONE_U32
+        next[uu] = SL_NONE_U32
+        queued -= 1u64
+        if done[uu] != 0u8 { continue }
+        done[uu] = 1u8
+
+        let du = dist[uu]
+        let ux = (uu % ww).to_i32()
+        let uy = (uu / ww).to_i32()
+        let dpx = tx_vec[uu]
+        let dpy = ty_vec[uu]
+        let has_dp = dpx != 0.0f32 || dpy != 0.0f32
+
+        let k: u64 = 0u64
+        while k < 8u64 {
+            let vx = ux + SL_DX8[k]
+            let vy = uy + SL_DY8[k]
+            if vx >= 0i32 && vx < wwi && vy >= 0i32 && vy < whi {
+                let vu = vy.to_u64() * ww + vx.to_u64()
+                if done[vu] == 0u8 {
+                    let fd = if !has_dp {
+                        1.0f32
+                    } else {
+                        let sx = SL_UX8[k]
+                        let sy = SL_UY8[k]
+                        let dot_p = dpx * sx + dpy * sy
+                        let (lx, ly, dp_raw) = if dot_p >= 0.0f32 {
+                            (sx, sy, dot_p)
+                        } else {
+                            (-sx, -sy, -dot_p)
+                        }
+                        let dp = clamp01_f32(dp_raw)
+                        let dqx = tx_vec[vu]
+                        let dqy = ty_vec[vu]
+                        let dq = safe_clamp_f32(lx * dqx + ly * dqy, -1.0f32, 1.0f32, 0.0f32)
+                        clamp01_f32(inv_3pi_2 * (std.f32.acos(dp) + std.f32.acos(dq)))
+                    }
+                    let w_raw = 0.25f32 * f_z[vu] + 0.50f32 * f_g[vu] + 0.25f32 * fd
+                    // Treat steps along the same image frame border as a mild boundary edge (clamped
+                    // Sobel otherwise gives zero gradient there, causing border-to-border segments to
+                    // detour into interior curves and cut diagonally back across flat regions).
+                    let gux = wx0 + ux
+                    let guy = wy0 + uy
+                    let gvx = wx0 + vx
+                    let gvy = wy0 + vy
+                    let on_same_border = (guy == 0i32 && gvy == 0i32)
+                        || (guy == ph - 1i32 && gvy == ph - 1i32)
+                        || (gux == 0i32 && gvx == 0i32)
+                        || (gux == pw - 1i32 && gvx == pw - 1i32)
+                    let w_cost = if on_same_border && w_raw > 0.12f32 { 0.12f32 } else { w_raw }
+                    let c_raw = std.f32.round(255.0f32 * SL_STEP8[k] * w_cost).to_u32()
+                    let c = if c_raw < 1u32 { 1u32 } else if c_raw > 361u32 { 361u32 } else { c_raw }
+                    let nd = du + c
+                    let old_d = dist[vu]
+                    if nd < old_d {
+                        let v = vu.to_u32()
+                        if old_d != SL_NONE_U32 {
+                            let ob = (old_d.to_u64()) % SL_DIAL_BUCKETS
+                            let pv = prev[vu]
+                            let nv = next[vu]
+                            if pv != SL_NONE_U32 { next[pv.to_u64()] = nv } else { head[ob] = nv }
+                            if nv != SL_NONE_U32 { prev[nv.to_u64()] = pv }
+                            queued -= 1u64
+                        }
+                        dist[vu] = nd
+                        // Store reverse direction (from v back to u).
+                        parent_dir[vu] = ((k + 4u64) & 7u64).to_u8()
+                        let nb = (nd.to_u64()) % SL_DIAL_BUCKETS
+                        let oh = head[nb]
+                        prev[vu] = SL_NONE_U32
+                        next[vu] = oh
+                        if oh != SL_NONE_U32 { prev[oh.to_u64()] = v }
+                        head[nb] = v
+                        queued += 1u64
+                    }
+                }
+            }
+            k += 1u64
+        }
+    }
+
+    (win, move parent_dir, move grad, g_max)
+}
+
+priv fn sl_mag_backtrack(win: IRect, parent_dir: [u8], ax: i32, ay: i32, tx: i32, ty: i32) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    if win.is_empty() || !win.contains(tx, ty) {
+        out.push((ax, ay))
+        if tx != ax || ty != ay { out.push((tx, ty)) }
+        return out
+    }
+    let ww = win.w.to_u64()
+    let limit = ww * win.h.to_u64() + 1u64
+    let cx = tx
+    let cy = ty
+    let steps: u64 = 0u64
+    while steps < limit {
+        out.push((cx, cy))
+        if cx == ax && cy == ay { break }
+        let idx = (cy - win.y).to_u64() * ww + (cx - win.x).to_u64()
+        let d = parent_dir[idx]
+        if d >= 8u8 {
+            out.push((ax, ay))
+            break
+        }
+        cx += SL_DX8[d.to_u64()]
+        cy += SL_DY8[d.to_u64()]
+        steps += 1u64
+    }
+    out.reverse()
+    out
+}
+
+priv fn sl_mag_refresh_window(mut ms: MagneticSession) {
+    if ms.anchors.is_empty() {
+        ms.win = IRect.empty()
+        ms.parent_dir.clear()
+        ms.grad_mag.clear()
+        ms.g_max = 0.0f32
+        return
+    }
+    let (ax, ay) = ms.anchors[ms.anchors.len() - 1u64]
+    let (w, pd, gm, gmax) = sl_mag_build_window(ms.proxy, ms.params, ax, ay)
+    ms.win = w
+    ms.parent_dir = move pd
+    ms.grad_mag = move gm
+    ms.g_max = gmax
+}
+
+priv fn sl_mag_path_between(ms: MagneticSession, ax: i32, ay: i32, tx: i32, ty: i32) -> Vec<(i32, i32)> {
+    if ms.proxy.w == 0u32 || ms.proxy.h == 0u32 {
+        return [(ax, ay), (tx, ty)]
+    }
+    if ms.win.contains(tx, ty) && !ms.anchors.is_empty() {
+        let (la_x, la_y) = ms.anchors[ms.anchors.len() - 1u64]
+        if la_x == ax && la_y == ay {
+            return sl_mag_backtrack(ms.win, ms.parent_dir.view_of(), ax, ay, tx, ty)
+        }
+    }
+    let (w, pd, _, _) = sl_mag_build_window(ms.proxy, ms.params, ax, ay)
+    if w.contains(tx, ty) {
+        return sl_mag_backtrack(w, pd.view_of(), ax, ay, tx, ty)
+    }
+    // Step along straight line when target is outside a single window.
+    let out: Vec<(i32, i32)> = [(ax, ay)]
+    let cur_x = ax
+    let cur_y = ay
+    let guard: u32 = 0u32
+    while (cur_x != tx || cur_y != ty) && guard < 32u32 {
+        let (cw, cpd, _, _) = sl_mag_build_window(ms.proxy, ms.params, cur_x, cur_y)
+        if cw.is_empty() { break }
+        let rdx = (tx - cur_x).to_f64()
+        let rdy = (ty - cur_y).to_f64()
+        let t_hit = 1.0f64
+        let wx_min = cw.x.to_f64()
+        let wx_max = (cw.x + cw.w - 1i32).to_f64()
+        let wy_min = cw.y.to_f64()
+        let wy_max = (cw.y + cw.h - 1i32).to_f64()
+        if rdx < 0.0f64 { t_hit = std.f64.min(t_hit, (wx_min - cur_x.to_f64()) / rdx) }
+        else if rdx > 0.0f64 { t_hit = std.f64.min(t_hit, (wx_max - cur_x.to_f64()) / rdx) }
+        if rdy < 0.0f64 { t_hit = std.f64.min(t_hit, (wy_min - cur_y.to_f64()) / rdy) }
+        else if rdy > 0.0f64 { t_hit = std.f64.min(t_hit, (wy_max - cur_y.to_f64()) / rdy) }
+        let rx_i = std.f64.round(cur_x.to_f64() + rdx * t_hit).to_i32()
+        let ry_i = std.f64.round(cur_y.to_f64() + rdy * t_hit).to_i32()
+        let nx = if rx_i < cw.x { cw.x } else if rx_i >= cw.x + cw.w { cw.x + cw.w - 1i32 } else { rx_i }
+        let ny = if ry_i < cw.y { cw.y } else if ry_i >= cw.y + cw.h { cw.y + cw.h - 1i32 } else { ry_i }
+        if nx == cur_x && ny == cur_y { break }
+        let (sx, sy) = if nx == tx && ny == ty {
+            (tx, ty)
+        } else {
+            let (qx, qy) = sl_mag_snap_point(ms.proxy, ms.params, nx, ny)
+            if cw.contains(qx, qy) && (qx != cur_x || qy != cur_y) { (qx, qy) } else { (nx, ny) }
+        }
+        let seg = sl_mag_backtrack(cw, cpd.view_of(), cur_x, cur_y, sx, sy)
+        let i: u64 = 1u64
+        while i < seg.len() {
+            out.push(seg[i])
+            i += 1u64
+        }
+        cur_x = sx
+        cur_y = sy
+        guard += 1u32
+    }
+    if cur_x != tx || cur_y != ty { out.push((tx, ty)) }
+    out
+}
+
+/// Creates a new Magnetic Lasso session over a snapshot proxy (1:1 up to 2048 px) of `s`.
+pub fn MagneticSession.new(s: TileSurface, params: MagneticParams) -> MagneticSession {
+    let p = MagneticParams {
+        width: if params.width < 1u32 { 1u32 } else if params.width > 256u32 { 256u32 } else { params.width },
+        contrast: safe_clamp_f32(params.contrast, 0.01f32, 1.0f32, 0.1f32),
+        freq: params.freq,
+    }
+    MagneticSession {
+        params: p,
+        proxy: s.to_proxy(2048u32),
+        anchors: [],
+        segments: [],
+        preview: [],
+        win: IRect.empty(),
+        parent_dir: [],
+        grad_mag: [],
+        g_max: 0.0f32,
+    }
+}
+
+/// Adds a user anchor (snapped to the strongest nearby edge within `params.width`).
+pub fn MagneticSession.add_anchor(mut ms: MagneticSession, x: f64, y: f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return }
+    let (rx, ry) = sl_mag_to_proxy(ms.proxy, x, y)
+    let (sx, sy) = sl_mag_snap_point(ms.proxy, ms.params, rx, ry)
+    if !ms.anchors.is_empty() {
+        let (ax, ay) = ms.anchors[ms.anchors.len() - 1u64]
+        let seg = sl_mag_path_between(ms, ax, ay, sx, sy)
+        ms.segments.push(move seg)
+    }
+    ms.anchors.push((sx, sy))
+    ms.preview.clear()
+    sl_mag_refresh_window(mut ms)
+}
+
+/// Removes the most recent anchor (Backspace). Returns `false` if no anchors exist.
+pub fn MagneticSession.pop_anchor(mut ms: MagneticSession) -> bool {
+    if ms.anchors.is_empty() { return false }
+    ms.anchors.truncate(ms.anchors.len() - 1u64)
+    if !ms.segments.is_empty() {
+        ms.segments.truncate(ms.segments.len() - 1u64)
+    }
+    ms.preview.clear()
+    sl_mag_refresh_window(mut ms)
+    true
+}
+
+/// Traces the live-wire path from the active anchor to `(x, y)`, auto-dropping intermediate
+/// anchors whenever the traced arc length exceeds `params.freq` pixels (or exits the window).
+pub fn MagneticSession.trace_to(mut ms: MagneticSession, x: f64, y: f64) -> Vec<geom.Pt> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || ms.anchors.is_empty() {
+        return []
+    }
+    let (rx, ry) = sl_mag_to_proxy(ms.proxy, x, y)
+    let (tx, ty) = sl_mag_snap_point(ms.proxy, ms.params, rx, ry)
+    let scale = if ms.proxy.w > 0u32 { std.f64.min(ms.proxy.scale_x, ms.proxy.scale_y) } else { 1.0f64 }
+    let step_px = if ms.params.freq == 0u32 {
+        0.0f64
+    } else {
+        std.f64.max(8.0f64, ms.params.freq.to_f64() * scale)
+    }
+
+    let traced: Vec<(i32, i32)> = []
+    let guard: u32 = 0u32
+    while guard < 32u32 {
+        let (ax, ay) = ms.anchors[ms.anchors.len() - 1u64]
+        let path = sl_mag_path_between(ms, ax, ay, tx, ty)
+        // Check whether to auto-drop an anchor at `step_px`.
+        let drop_idx: u64 = 0u64
+        if step_px > 0.0f64 && path.len() >= 3u64 {
+            let acc = 0.0f64
+            let i: u64 = 1u64
+            while i < path.len() {
+                let (px0, py0) = path[i - 1u64]
+                let (px1, py1) = path[i]
+                let dx = (px1 - px0).to_f64()
+                let dy = (py1 - py0).to_f64()
+                acc += std.f64.sqrt(dx * dx + dy * dy)
+                if acc >= step_px && i + 1u64 < path.len() {
+                    drop_idx = i
+                    break
+                }
+                i += 1u64
+            }
+        }
+        if drop_idx > 0u64 {
+            let seg: Vec<(i32, i32)> = Vec.with_capacity(drop_idx + 1u64)
+            let i: u64 = 0u64
+            while i <= drop_idx {
+                let pt = path[i]
+                seg.push(pt)
+                if i > 0u64 || traced.is_empty() { traced.push(pt) }
+                i += 1u64
+            }
+            let anchor_pt = path[drop_idx]
+            ms.segments.push(move seg)
+            ms.anchors.push(anchor_pt)
+            sl_mag_refresh_window(mut ms)
+            guard += 1u32
+            continue
+        }
+        let i: u64 = 0u64
+        while i < path.len() {
+            if i > 0u64 || traced.is_empty() { traced.push(path[i]) }
+            i += 1u64
+        }
+        ms.preview = move path
+        break
+    }
+
+    let out: Vec<geom.Pt> = Vec.with_capacity(traced.len())
+    let i: u64 = 0u64
+    while i < traced.len() {
+        let (px, py) = traced[i]
+        out.push(sl_mag_to_world(ms.proxy, px, py))
+        i += 1u64
+    }
+    out
+}
+
+/// Returns all committed live-wire vertices followed by the current preview segment.
+pub fn MagneticSession.all_points(ms: MagneticSession) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = []
+    if ms.anchors.is_empty() { return out }
+    let si: u64 = 0u64
+    while si < ms.segments.len() {
+        let seg = ms.segments[si].view_of()
+        let start: u64 = if out.is_empty() { 0u64 } else { 1u64 }
+        let i = start
+        while i < seg.len() {
+            let (px, py) = seg[i]
+            out.push(sl_mag_to_world(ms.proxy, px, py))
+            i += 1u64
+        }
+        si += 1u64
+    }
+    if out.is_empty() {
+        let (ax, ay) = ms.anchors[0u64]
+        out.push(sl_mag_to_world(ms.proxy, ax, ay))
+    }
+    let pi: u64 = 1u64
+    while pi < ms.preview.len() {
+        let (px, py) = ms.preview[pi]
+        out.push(sl_mag_to_world(ms.proxy, px, py))
+        pi += 1u64
+    }
+    out
+}
+
+/// Closes the live-wire loop back to the first anchor and rasterizes it into `dst`.
+pub fn MagneticSession.finish(ms: MagneticSession, mut dst: MaskSurface, op: SelectOp, aa: bool) {
+    let pts = ms.all_points()
+    if ms.anchors.len() >= 2u64 {
+        let (fx, fy) = ms.anchors[0u64]
+        let (lx, ly) = if !ms.preview.is_empty() {
+            ms.preview[ms.preview.len() - 1u64]
+        } else {
+            ms.anchors[ms.anchors.len() - 1u64]
+        }
+        if lx != fx || ly != fy {
+            let close_seg = sl_mag_path_between(ms, lx, ly, fx, fy)
+            let i: u64 = 1u64
+            while i + 1u64 < close_seg.len() {
+                let (px, py) = close_seg[i]
+                pts.push(sl_mag_to_world(ms.proxy, px, py))
+                i += 1u64
+            }
+        }
+    }
+    select_polygon(mut dst, pts.view_of(), op, aa, false)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Magic Wand (perceptual Oklab + alpha, Heckbert scanline flood fill)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SlSpan {
+    y: i32
+    x1: i32
+    x2: i32
+    dy: i32
+}
+
+@inline(always)
+priv fn sl_wand_dist(
+    r: u8, g: u8, b: u8, a: u8,
+    sl: f32, sa_ok: f32, sb_ok: f32, sa: u8,
+) -> f32 {
+    if sa == 0u8 { return a.to_f32() }
+    if a == 0u8 { return sa.to_f32() }
+    let (pl, pa_ok, pb_ok) = rgb_to_oklab_f32(r, g, b)
+    let dl = pl - sl
+    let da = pa_ok - sa_ok
+    let db = pb_ok - sb_ok
+    let dc = 255.0f32 * std.f32.sqrt(dl * dl + da * da + db * db)
+    let dalpha = std.f32.abs(a.to_f32() - sa.to_f32())
+    if dc > dalpha { dc } else { dalpha }
+}
+
+@inline(always)
+priv fn sl_wand_dist_at(
+    s: TileSurface, x: i32, y: i32,
+    sl: f32, sa_ok: f32, sb_ok: f32, sa: u8,
+) -> f32 {
+    let (r, g, b, a) = s.get_px(x, y)
+    sl_wand_dist(r, g, b, a, sl, sa_ok, sb_ok, sa)
+}
+
+priv fn sl_vis_get(vmap: Map<u64, u64>, vtiles: Vec<Vec<u64>>, x: i32, y: i32) -> bool {
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    if vmap.lookup(tile_key(tx, ty)) is .Some(idx) {
+        let bit = ly.to_u64() * 256u64 + lx.to_u64()
+        ((vtiles[idx][bit >> 6u64] >> (bit & 63u64)) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+priv fn sl_vis_set(mut vmap: Map<u64, u64>, mut vtiles: Vec<Vec<u64>>, x: i32, y: i32) {
+    let (tx, lx) = px_to_tile(x)
+    let (ty, ly) = px_to_tile(y)
+    let k = tile_key(tx, ty)
+    let idx = if vmap.lookup(k) is .Some(i) {
+        i
+    } else {
+        let ni = vtiles.len()
+        vtiles.push(Vec.filled(1024u64, 0u64))
+        vmap.insert(k, ni)
+        ni
+    }
+    let bit = ly.to_u64() * 256u64 + lx.to_u64()
+    let wi = bit >> 6u64
+    vtiles[idx][wi] = vtiles[idx][wi] | (1u64 << (bit & 63u64))
+}
+
+priv fn sl_wand_apply_aa_fringe(
+    s: TileSurface,
+    mut tmp: MaskSurface,
+    bounds: IRect,
+    sl: f32, sa_ok: f32, sb_ok: f32, sa: u8,
+    tol: f32,
+) {
+    let fringe = safe_clamp_f32(tol * 0.35f32, 4.0f32, 32.0f32, 4.0f32)
+    let max_d = tol + fringe
+    let inv_f = 1.0f32 / fringe
+    let bx0 = bounds.x
+    let by0 = bounds.y
+    let bx1 = (bounds.x.to_i64() + bounds.w.to_i64()).to_i32()
+    let by1 = (bounds.y.to_i64() + bounds.h.to_i64()).to_i32()
+    let keys = tmp.map.keys()
+    let updates: Vec<(i32, i32, u8)> = []
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        // Scan this tile plus 1-px exterior halo to catch cross-tile neighbors of 255 pixels.
+        let y0 = (if tby - 1i64 < by0.to_i64() { by0.to_i64() } else { tby - 1i64 }).to_i32()
+        let y1 = (if tby + 257i64 > by1.to_i64() { by1.to_i64() } else { tby + 257i64 }).to_i32()
+        let x0 = (if tbx - 1i64 < bx0.to_i64() { bx0.to_i64() } else { tbx - 1i64 }).to_i32()
+        let x1 = (if tbx + 257i64 > bx1.to_i64() { bx1.to_i64() } else { tbx + 257i64 }).to_i32()
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                if tmp.get(x, y) == 0u8 {
+                    let adj = (x > bx0 && tmp.get(x - 1i32, y) == 255u8) ||
+                              (x + 1i32 < bx1 && tmp.get(x + 1i32, y) == 255u8) ||
+                              (y > by0 && tmp.get(x, y - 1i32) == 255u8) ||
+                              (y + 1i32 < by1 && tmp.get(x, y + 1i32) == 255u8)
+                    if adj {
+                        let d = sl_wand_dist_at(s, x, y, sl, sa_ok, sb_ok, sa)
+                        if d < max_d {
+                            let cov = clamp01_f32(1.0f32 - (d - tol) * inv_f)
+                            let v = f32_to_u8(cov)
+                            if v > 0u8 {
+                                updates.push((x, y, if v == 255u8 { 254u8 } else { v }))
+                            }
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        ki += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < updates.len() {
+        let (ux, uy, uv) = updates[ui]
+        if tmp.get(ux, uy) < uv { tmp.set(ux, uy, uv) }
+        ui += 1u64
+    }
+}
+
+/// Magic Wand selection using perceptual Oklab + alpha distance (`tolerance` in `0..=255`).
+/// Uses a non-recursive Heckbert scanline flood fill when `contiguous` is true, or a sparse
+/// global tile scan otherwise, with an optional smooth AA fringe along the perimeter.
+pub fn select_wand(
+    s: TileSurface,
+    mut dst: MaskSurface,
+    x: i32,
+    y: i32,
+    tolerance: f32,
+    contiguous: bool,
+    aa: bool,
+    op: SelectOp,
+) {
+    let bounds = sl_surface_bounds(s, dst.width, dst.height)
+    if bounds.is_empty() || !bounds.contains(x, y) {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let tol = safe_clamp_f32(tolerance, 0.0f32, 255.0f32, 0.0f32)
+    let (sr, sg, sb, sa) = s.get_px(x, y)
+    let (sl, sa_ok, sb_ok) = rgb_to_oklab_f32(sr, sg, sb)
+    let bx0 = bounds.x
+    let by0 = bounds.y
+    let bx1 = (bounds.x.to_i64() + bounds.w.to_i64()).to_i32()
+    let by1 = (bounds.y.to_i64() + bounds.h.to_i64()).to_i32()
+
+    if contiguous {
+        let tmp = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+        let vmap = Map.new<u64, u64>()
+        let vtiles: Vec<Vec<u64>> = []
+        let stack: Vec<SlSpan> = []
+        stack.push(SlSpan { y, x1: x, x2: x, dy: 1i32 })
+        if y - 1i32 >= by0 {
+            stack.push(SlSpan { y: y - 1i32, x1: x, x2: x, dy: -1i32 })
+        }
+        while !stack.is_empty() {
+            let sp = stack[stack.len() - 1u64]
+            stack.truncate(stack.len() - 1u64)
+            let sy = sp.y
+            if sy < by0 || sy >= by1 { continue }
+            let sx = sp.x1
+            while sx >= bx0 && !sl_vis_get(vmap, vtiles, sx, sy) &&
+                  sl_wand_dist_at(s, sx, sy, sl, sa_ok, sb_ok, sa) <= tol {
+                sl_vis_set(mut vmap, mut vtiles, sx, sy)
+                tmp.set(sx, sy, 255u8)
+                sx -= 1i32
+            }
+            let l_start = sx + 1i32
+            let skip_first = false
+            if l_start < sp.x1 {
+                // Overhang on the left: push back onto opposite row.
+                let oy = sy - sp.dy
+                if oy >= by0 && oy < by1 {
+                    stack.push(SlSpan { y: oy, x1: l_start, x2: sp.x1 - 1i32, dy: -sp.dy })
+                }
+            } else if l_start > sp.x1 {
+                skip_first = true
+            }
+            let cx = sp.x1 + 1i32
+            if skip_first {
+                cx = sp.x1
+                while cx <= sp.x2 && (sl_vis_get(vmap, vtiles, cx, sy) ||
+                      sl_wand_dist_at(s, cx, sy, sl, sa_ok, sb_ok, sa) > tol) {
+                    cx += 1i32
+                }
+                l_start = cx
+            }
+            while l_start <= sp.x2 {
+                while cx < bx1 && !sl_vis_get(vmap, vtiles, cx, sy) &&
+                      sl_wand_dist_at(s, cx, sy, sl, sa_ok, sb_ok, sa) <= tol {
+                    sl_vis_set(mut vmap, mut vtiles, cx, sy)
+                    tmp.set(cx, sy, 255u8)
+                    cx += 1i32
+                }
+                if cx > l_start {
+                    let ny = sy + sp.dy
+                    if ny >= by0 && ny < by1 {
+                        stack.push(SlSpan { y: ny, x1: l_start, x2: cx - 1i32, dy: sp.dy })
+                    }
+                    if cx - 1i32 > sp.x2 {
+                        let oy = sy - sp.dy
+                        if oy >= by0 && oy < by1 {
+                            stack.push(SlSpan { y: oy, x1: sp.x2 + 1i32, x2: cx - 1i32, dy: -sp.dy })
+                        }
+                    }
+                }
+                cx += 1i32
+                while cx <= sp.x2 && (sl_vis_get(vmap, vtiles, cx, sy) ||
+                      sl_wand_dist_at(s, cx, sy, sl, sa_ok, sb_ok, sa) > tol) {
+                    cx += 1i32
+                }
+                l_start = cx
+            }
+        }
+        if aa {
+            sl_wand_apply_aa_fringe(s, mut tmp, bounds, sl, sa_ok, sb_ok, sa, tol)
+        }
+        sl_combine_into(mut dst, mut tmp, op)
+        return
+    }
+
+    // Global (non-contiguous) scan.
+    let zero_match = sl_wand_dist(0u8, 0u8, 0u8, 0u8, sl, sa_ok, sb_ok, sa) <= tol
+    let def_val = if zero_match { 255u8 } else { 0u8 }
+    let tmp = MaskSurface.new(0u64, dst.width, dst.height, def_val)
+    let keys = s.map.keys_view()
+    let vals = s.map.values_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        let ix0 = if bx0.to_i64() > tbx { bx0.to_i64() } else { tbx }
+        let iy0 = if by0.to_i64() > tby { by0.to_i64() } else { tby }
+        let ix1 = if bx1.to_i64() < tbx + 256i64 { bx1.to_i64() } else { tbx + 256i64 }
+        let iy1 = if by1.to_i64() < tby + 256i64 { by1.to_i64() } else { tby + 256i64 }
+        if ix1 > ix0 && iy1 > iy0 {
+            let st = s.tiles[vals[ki]].view_of()
+            let buf = if def_val == 0u8 { Vec.zeroed_u8(TILE_PIXELS) } else { Vec.filled(TILE_PIXELS, def_val) }
+            let any_diff = false
+            let py = iy0
+            while py < iy1 {
+                let ly = (py - tby).to_u64()
+                let mrow = ly * 256u64
+                let srow = ly * 1024u64
+                let px = ix0
+                while px < ix1 {
+                    let lx = (px - tbx).to_u64()
+                    let off = srow + lx * 4u64
+                    let d = sl_wand_dist(st[off], st[off + 1u64], st[off + 2u64], st[off + 3u64], sl, sa_ok, sb_ok, sa)
+                    let v = if d <= tol { 255u8 } else { 0u8 }
+                    buf[mrow + lx] = v
+                    if v != def_val { any_diff = true }
+                    px += 1i64
+                }
+                py += 1i64
+            }
+            if any_diff { tmp.put_tile(tx, ty, move buf) }
+        }
+        ki += 1u64
+    }
+    if aa {
+        sl_wand_apply_aa_fringe(s, mut tmp, bounds, sl, sa_ok, sb_ok, sa, tol)
+    }
+    sl_combine_into(mut dst, mut tmp, op)
+}
+
+// ---------------------------------------------------------------------------
+// 5. Color Range
+// ---------------------------------------------------------------------------
+
+/// Preset modes for `select_color_range`.
+@derive(Copy, Eq, Show)
+pub enum ColorRangePreset {
+    Sampled
+    Highlights
+    Midtones
+    Shadows
+    Reds
+    Yellows
+    Greens
+    Cyans
+    Blues
+    Magentas
+    SkinTones
+}
+
+@inline(always)
+priv fn sl_hue_band_weight(r: f32, g: f32, b: f32, center_deg: f32, fz: f32) -> f32 {
+    let chroma = max3_f32(r, g, b) - min3_f32(r, g, b)
+    if chroma <= 0.04f32 { return 0.0f32 }
+    let (h, _, _) = aj_rgb_to_hsl(r, g, b)
+    let raw = std.f32.abs(h - center_deg)
+    let dh = if raw > 180.0f32 { 360.0f32 - raw } else { raw }
+    let outer = 30.0f32 + fz * 0.15f32
+    let wh = 1.0f32 - smoothstep_f32(15.0f32, outer, dh)
+    let ws = smoothstep_f32(0.04f32, 0.25f32, chroma)
+    wh * ws
+}
+
+/// Selects pixels matching a sampled color, tonal range, hue band, or inclusive Oklch skin-tone
+/// model with smooth soft-alpha falloff (`fuzziness` in `0..=200`).
+pub fn select_color_range(
+    s: TileSurface,
+    mut dst: MaskSurface,
+    preset: ColorRangePreset,
+    sample: geom.Color,
+    fuzziness: f32,
+    op: SelectOp,
+) {
+    let bounds = sl_surface_bounds(s, dst.width, dst.height)
+    if bounds.is_empty() || s.map.is_empty() {
+        sl_apply_empty(mut dst, op)
+        return
+    }
+    let fz = safe_clamp_f32(fuzziness, 0.0f32, 200.0f32, 40.0f32)
+    let (sl, sa_ok, sb_ok) = lin_to_oklab_f32(
+        srgb_to_lin_f32(sample.r),
+        srgb_to_lin_f32(sample.g),
+        srgb_to_lin_f32(sample.b),
+    )
+    let samp_f = std.f32.max(fz / 200.0f32 * 0.65f32, 1.0e-4f32)
+    let tone_fz = std.f32.max(fz / 200.0f32 * 0.25f32, 1.0e-4f32)
+    let skin_s = 0.5f32 + fz / 200.0f32
+
+    let bx0 = bounds.x.to_i64()
+    let by0 = bounds.y.to_i64()
+    let bx1 = bx0 + bounds.w.to_i64()
+    let by1 = by0 + bounds.h.to_i64()
+    let tmp = MaskSurface.new(0u64, dst.width, dst.height, 0u8)
+
+    let keys = s.map.keys_view()
+    let vals = s.map.values_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        let ix0 = if bx0 > tbx { bx0 } else { tbx }
+        let iy0 = if by0 > tby { by0 } else { tby }
+        let ix1 = if bx1 < tbx + 256i64 { bx1 } else { tbx + 256i64 }
+        let iy1 = if by1 < tby + 256i64 { by1 } else { tby + 256i64 }
+        if ix1 > ix0 && iy1 > iy0 {
+            let st = s.tiles[vals[ki]].view_of()
+            let buf = Vec.zeroed_u8(TILE_PIXELS)
+            let any_nz = false
+            let py = iy0
+            while py < iy1 {
+                let ly = (py - tby).to_u64()
+                let mrow = ly * 256u64
+                let srow = ly * 1024u64
+                let px = ix0
+                while px < ix1 {
+                    let lx = (px - tbx).to_u64()
+                    let off = srow + lx * 4u64
+                    let au = st[off + 3u64]
+                    if au != 0u8 {
+                        let ru = st[off]
+                        let gu = st[off + 1u64]
+                        let bu = st[off + 2u64]
+                        let mv = match preset {
+                            .Sampled => {
+                                let (pl, pa, pb) = rgb_to_oklab_f32(ru, gu, bu)
+                                let dl = pl - sl
+                                let da = pa - sa_ok
+                                let db = pb - sb_ok
+                                let d = std.f32.sqrt(dl * dl + da * da + db * db)
+                                if fz <= 0.0f32 {
+                                    if d <= 0.004f32 { 1.0f32 } else { 0.0f32 }
+                                } else {
+                                    1.0f32 - smoothstep_f32(0.2f32 * samp_f, samp_f, d)
+                                }
+                            },
+                            .Shadows => {
+                                let yv = luma_709_f32(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu))
+                                let t = 65.0f32 / 255.0f32
+                                1.0f32 - smoothstep_f32(t - tone_fz, t + tone_fz, yv)
+                            },
+                            .Midtones => {
+                                let yv = luma_709_f32(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu))
+                                let lo = 95.0f32 / 255.0f32
+                                let hi = 160.0f32 / 255.0f32
+                                smoothstep_f32(lo - tone_fz, lo + tone_fz, yv) *
+                                    (1.0f32 - smoothstep_f32(hi - tone_fz, hi + tone_fz, yv))
+                            },
+                            .Highlights => {
+                                let yv = luma_709_f32(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu))
+                                let t = 190.0f32 / 255.0f32
+                                smoothstep_f32(t - tone_fz, t + tone_fz, yv)
+                            },
+                            .Reds => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 0.0f32, fz),
+                            .Yellows => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 60.0f32, fz),
+                            .Greens => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 120.0f32, fz),
+                            .Cyans => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 180.0f32, fz),
+                            .Blues => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 240.0f32, fz),
+                            .Magentas => sl_hue_band_weight(u8_to_f32(ru), u8_to_f32(gu), u8_to_f32(bu), 300.0f32, fz),
+                            .SkinTones => {
+                                let (pl, pa, pb) = rgb_to_oklab_f32(ru, gu, bu)
+                                let c = std.f32.hypot(pa, pb)
+                                let h = std.f32.atan2(pb, pa)
+                                let wl = smoothstep_f32(0.12f32, 0.22f32, pl) *
+                                    (1.0f32 - smoothstep_f32(0.88f32, 0.96f32, pl))
+                                let wc = smoothstep_f32(0.015f32, 0.035f32, c) *
+                                    (1.0f32 - smoothstep_f32(0.16f32 * skin_s, 0.24f32 * skin_s, c))
+                                let dh = std.f32.abs(aj_wrap_pi(h - 0.8378f32))
+                                let wh = 1.0f32 - smoothstep_f32(0.25f32 * skin_s, 0.52f32 * skin_s, dh)
+                                wl * wc * wh
+                            },
+                        }
+                        let v = f32_to_u8(mv * u8_to_f32(au))
+                        if v != 0u8 {
+                            buf[mrow + lx] = v
+                            any_nz = true
+                        }
+                    }
+                    px += 1i64
+                }
+                py += 1i64
+            }
+            if any_nz { tmp.put_tile(tx, ty, move buf) }
+        }
+        ki += 1u64
+    }
+    sl_combine_into(mut dst, mut tmp, op)
+}
+
+// ---------------------------------------------------------------------------
+// 6. Scalar Gaussian Blur & Exact 2D Felzenszwalb-Huttenlocher EDT
+// ---------------------------------------------------------------------------
+
+/// O(N) separable 1-channel box blur with constant `border_val` outside `[0, w) x [0, h)`.
+priv fn sl_box_blur_f32(src: [f32], w: u64, h: u64, radius: u64, border_val: f32) -> Vec<f32> {
+    let n = w * h
+    if n == 0u64 || radius == 0u64 { return std.slice.to_vec(src) }
+    let r = radius.to_i64()
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let inv = 1.0f64 / (2i64 * r + 1i64).to_f64()
+    let bv = border_val.to_f64()
+
+    let tmp = Vec.filled(n, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let row = y * w
+        let acc = 0.0f64
+        let k = -r
+        while k <= r {
+            acc += if k >= 0i64 && k < wi { src[row + k.to_u64()].to_f64() } else { bv }
+            k += 1i64
+        }
+        let x: i64 = 0i64
+        while x < wi {
+            tmp[row + x.to_u64()] = (acc * inv).to_f32()
+            let rem = x - r
+            let add = x + r + 1i64
+            acc -= if rem >= 0i64 && rem < wi { src[row + rem.to_u64()].to_f64() } else { bv }
+            acc += if add >= 0i64 && add < wi { src[row + add.to_u64()].to_f64() } else { bv }
+            x += 1i64
+        }
+        y += 1u64
+    }
+
+    let out = Vec.filled(n, 0.0f32)
+    let x: u64 = 0u64
+    while x < w {
+        let acc = 0.0f64
+        let k = -r
+        while k <= r {
+            acc += if k >= 0i64 && k < hi { tmp[k.to_u64() * w + x].to_f64() } else { bv }
+            k += 1i64
+        }
+        let yy: i64 = 0i64
+        while yy < hi {
+            out[yy.to_u64() * w + x] = (acc * inv).to_f32()
+            let rem = yy - r
+            let add = yy + r + 1i64
+            acc -= if rem >= 0i64 && rem < hi { tmp[rem.to_u64() * w + x].to_f64() } else { bv }
+            acc += if add >= 0i64 && add < hi { tmp[add.to_u64() * w + x].to_f64() } else { bv }
+            yy += 1i64
+        }
+        x += 1u64
+    }
+    out
+}
+
+/// 1-channel Gaussian blur: exact separable FIR for `sigma <= 8`, 3-pass Kovesi box for `sigma > 8`.
+priv fn sl_gaussian_f32(src: [f32], w: u64, h: u64, sigma_in: f32, border_val: f32) -> Vec<f32> {
+    let n = w * h
+    let sigma = safe_clamp_f32(sigma_in, 0.0f32, 250.0f32, 0.0f32)
+    if n == 0u64 || sigma <= 0.05f32 { return std.slice.to_vec(src) }
+    if sigma > 8.0f32 {
+        let (r0, r1, r2) = fl_kovesi_radii(sigma)
+        let b1 = sl_box_blur_f32(src, w, h, r0, border_val)
+        let b2 = sl_box_blur_f32(b1.view_of(), w, h, r1, border_val)
+        return sl_box_blur_f32(b2.view_of(), w, h, r2, border_val)
+    }
+    let rad = std.f32.ceil(3.0f32 * sigma).to_i64()
+    let klen = (2i64 * rad + 1i64).to_u64()
+    let kern: Vec<f32> = Vec.with_capacity(klen)
+    let inv_2s2 = 1.0f32 / (2.0f32 * sigma * sigma)
+    let wsum = 0.0f32
+    let k = -rad
+    while k <= rad {
+        let kf = k.to_f32()
+        let kv = std.f32.exp(-(kf * kf) * inv_2s2)
+        kern.push(kv)
+        wsum += kv
+        k += 1i64
+    }
+    let inv_w = 1.0f32 / wsum
+    let ki: u64 = 0u64
+    while ki < klen {
+        kern[ki] = kern[ki] * inv_w
+        ki += 1u64
+    }
+    let wi = w.to_i64()
+    let hi = h.to_i64()
+    let tmp = Vec.filled(n, 0.0f32)
+    let y: u64 = 0u64
+    while y < h {
+        let row = y * w
+        let x: i64 = 0i64
+        while x < wi {
+            let acc = 0.0f32
+            let j = -rad
+            while j <= rad {
+                let sx = x + j
+                let sv = if sx >= 0i64 && sx < wi { src[row + sx.to_u64()] } else { border_val }
+                acc += sv * kern[(j + rad).to_u64()]
+                j += 1i64
+            }
+            tmp[row + x.to_u64()] = acc
+            x += 1i64
+        }
+        y += 1u64
+    }
+    let out = Vec.filled(n, 0.0f32)
+    let yy: i64 = 0i64
+    while yy < hi {
+        let row = yy.to_u64() * w
+        let x: u64 = 0u64
+        while x < w {
+            let acc = 0.0f32
+            let j = -rad
+            while j <= rad {
+                let sy = yy + j
+                let sv = if sy >= 0i64 && sy < hi { tmp[sy.to_u64() * w + x] } else { border_val }
+                acc += sv * kern[(j + rad).to_u64()]
+                j += 1i64
+            }
+            out[row + x] = acc
+            x += 1u64
+        }
+        yy += 1i64
+    }
+    out
+}
+
+priv fn sl_gauss_halo(sigma: f32) -> i32 {
+    if sigma <= 0.05f32 { return 0i32 }
+    if sigma > 8.0f32 {
+        let (r0, r1, r2) = fl_kovesi_radii(sigma)
+        (r0 + r1 + r2 + 2u64).to_i32()
+    } else {
+        std.f32.ceil(3.0f32 * sigma).to_i32() + 1i32
+    }
+}
+
+/// Exact 1D squared Euclidean distance transform (Felzenszwalb & Huttenlocher 2012, `f64`).
+priv fn sl_edt_1d(f: [f64], n: u64, mut d: Vec<f64>, mut v: Vec<u64>, mut z: Vec<f64>) {
+    if n == 0u64 { return }
+    let k: u64 = 0u64
+    v[0u64] = 0u64
+    z[0u64] = -1.0e30f64
+    z[1u64] = 1.0e30f64
+    let q: u64 = 1u64
+    while q < n {
+        let qf = q.to_f64()
+        let fq = f[q] + qf * qf
+        while true {
+            let r = v[k]
+            let rf = r.to_f64()
+            let s = (fq - (f[r] + rf * rf)) / (2.0f64 * (qf - rf))
+            if k > 0u64 && s <= z[k] {
+                k -= 1u64
+                continue
+            }
+            k += 1u64
+            v[k] = q
+            z[k] = s
+            z[k + 1u64] = 1.0e30f64
+            break
+        }
+        q += 1u64
+    }
+    let k_max = k
+    k = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let inf = i.to_f64()
+        while k < k_max && z[k + 1u64] < inf { k += 1u64 }
+        let vk = v[k]
+        let dx = inf - vk.to_f64()
+        d[i] = dx * dx + f[vk]
+        i += 1u64
+    }
+}
+
+/// Exact 2D squared EDT of pixels where `(mask[i] >= 128) == feat_fg`.
+priv fn sl_edt_2d_sq(mask: [u8], w: u64, h: u64, feat_fg: bool) -> Vec<f64> {
+    let n = w * h
+    let g = Vec.filled(n, SL_EDT_INF)
+    if n == 0u64 { return g }
+    let mx = if w > h { w } else { h }
+    let f = Vec.filled(mx, 0.0f64)
+    let d = Vec.filled(mx, 0.0f64)
+    let v = Vec.filled(mx, 0u64)
+    let z = Vec.filled(mx + 1u64, 0.0f64)
+
+    // Column pass.
+    let x: u64 = 0u64
+    while x < w {
+        let y: u64 = 0u64
+        while y < h {
+            let is_fg = mask[y * w + x] >= 128u8
+            f[y] = if is_fg == feat_fg { 0.0f64 } else { SL_EDT_INF }
+            y += 1u64
+        }
+        sl_edt_1d(f.view_of(), h, mut d, mut v, mut z)
+        let yy: u64 = 0u64
+        while yy < h {
+            g[yy * w + x] = d[yy]
+            yy += 1u64
+        }
+        x += 1u64
+    }
+    // Row pass.
+    let y: u64 = 0u64
+    while y < h {
+        let row = y * w
+        let xx: u64 = 0u64
+        while xx < w {
+            f[xx] = g[row + xx]
+            xx += 1u64
+        }
+        sl_edt_1d(f.view_of(), w, mut d, mut v, mut z)
+        let xr: u64 = 0u64
+        while xr < w {
+            g[row + xr] = d[xr]
+            xr += 1u64
+        }
+        y += 1u64
+    }
+    g
+}
+
+/// Computes signed Euclidean distance (positive inside `mask >= 128`, negative outside).
+priv fn sl_signed_dist(mask: [u8], w: u64, h: u64) -> Vec<f32> {
+    let n = w * h
+    let d_out = sl_edt_2d_sq(mask, w, h, true)
+    let d_in = sl_edt_2d_sq(mask, w, h, false)
+    let sd = Vec.filled(n, 0.0f32)
+    let i: u64 = 0u64
+    while i < n {
+        if mask[i] >= 128u8 {
+            let v = if d_in[i] >= 1.0e18f64 { 1.0e6f64 } else { std.f64.sqrt(d_in[i]) - 0.5f64 }
+            sd[i] = v.to_f32()
+        } else {
+            let v = if d_out[i] >= 1.0e18f64 { 1.0e6f64 } else { std.f64.sqrt(d_out[i]) - 0.5f64 }
+            sd[i] = (-v).to_f32()
+        }
+        i += 1u64
+    }
+    sd
+}
+
+/// 1D horizontal sliding-window max (`is_dilate`) or min of half-width `k` in O(w)
+/// using van Herk / Gil-Werman block prefix/suffix scans; writes `sx0..sx0+cw` into `dst[dst_off..]`.
+priv fn sl_morph_1d_row_vh(
+    src: [u8],
+    src_off: u64,
+    w: u64,
+    k: u64,
+    is_dilate: bool,
+    sx0: u64,
+    cw: u64,
+    mut pref: Vec<u8>,
+    mut suff: Vec<u8>,
+    mut dst: Vec<u8>,
+    dst_off: u64,
+) {
+    if w == 0u64 || cw == 0u64 { return }
+    if k == 0u64 {
+        let x: u64 = 0u64
+        while x < cw {
+            dst[dst_off + x] = src[src_off + sx0 + x]
+            x += 1u64
+        }
+        return
+    }
+    let win = 2u64 * k + 1u64
+    let b: u64 = 0u64
+    while b < w {
+        let bend = if b + win < w { b + win } else { w }
+        let acc = src[src_off + b]
+        pref[b] = acc
+        let i = b + 1u64
+        while i < bend {
+            let v = src[src_off + i]
+            if (is_dilate && v > acc) || (!is_dilate && v < acc) { acc = v }
+            pref[i] = acc
+            i += 1u64
+        }
+        let j = bend - 1u64
+        let sacc = src[src_off + j]
+        suff[j] = sacc
+        while j > b {
+            j -= 1u64
+            let v = src[src_off + j]
+            if (is_dilate && v > sacc) || (!is_dilate && v < sacc) { sacc = v }
+            suff[j] = sacc
+        }
+        b = bend
+    }
+    let wm1 = w - 1u64
+    let ox: u64 = 0u64
+    while ox < cw {
+        let x = sx0 + ox
+        let lo = if x > k { x - k } else { 0u64 }
+        let hi = if x + k < wm1 { x + k } else { wm1 }
+        let v = if lo / win == hi / win {
+            if lo == 0u64 { pref[hi] } else { suff[lo] }
+        } else {
+            let a = suff[lo]
+            let c = pref[hi]
+            if (is_dilate && a >= c) || (!is_dilate && a <= c) { a } else { c }
+        }
+        dst[dst_off + ox] = v
+        ox += 1u64
+    }
+}
+
+/// Exact Euclidean-disk grayscale morphological dilation (`is_dilate`) or erosion of integer
+/// radius `ri`, preserving soft alpha ramps. Evaluates only the output window `[sx0..sx0+cw, sy0..sy0+ch]`.
+priv fn sl_gray_morph_disk(
+    src: [u8],
+    rw: u64,
+    rh: u64,
+    ri: u64,
+    is_dilate: bool,
+    sx0: u64,
+    sy0: u64,
+    cw: u64,
+    ch: u64,
+) -> Vec<u8> {
+    let cn = cw * ch
+    if cn == 0u64 || rw == 0u64 || rh == 0u64 { return Vec.zeroed_u8(cn) }
+    if ri == 0u64 {
+        let out = Vec.zeroed_u8(cn)
+        let oy: u64 = 0u64
+        while oy < ch {
+            let so = (sy0 + oy) * rw + sx0
+            let doff = oy * cw
+            let ox: u64 = 0u64
+            while ox < cw {
+                out[doff + ox] = src[so + ox]
+                ox += 1u64
+            }
+            oy += 1u64
+        }
+        return out
+    }
+    let init_v = if is_dilate { 0u8 } else { 255u8 }
+    let acc = Vec.filled(cn, init_v)
+    let hbuf = Vec.zeroed_u8(rh * cw)
+    let pref = Vec.zeroed_u8(rw)
+    let suff = Vec.zeroed_u8(rw)
+    let r2 = (ri * ri).to_f64()
+    let prev_k = std.u64.MAX
+    let rhm1 = rh - 1u64
+    let dy: u64 = 0u64
+    while dy <= ri {
+        let rem = r2 - (dy * dy).to_f64()
+        let k = if rem > 0.0f64 { std.f64.floor(std.f64.sqrt(rem) + 1.0e-9f64).to_u64() } else { 0u64 }
+        if k != prev_k {
+            let y: u64 = 0u64
+            while y < rh {
+                sl_morph_1d_row_vh(src, y * rw, rw, k, is_dilate, sx0, cw, mut pref, mut suff, mut hbuf, y * cw)
+                y += 1u64
+            }
+            prev_k = k
+        }
+        let oy: u64 = 0u64
+        while oy < ch {
+            let sy = sy0 + oy
+            let y_up = if sy > dy { sy - dy } else { 0u64 }
+            let y_dn = if sy + dy < rhm1 { sy + dy } else { rhm1 }
+            let ao = oy * cw
+            let uo = y_up * cw
+            let ox: u64 = 0u64
+            if dy == 0u64 || y_up == y_dn {
+                while ox < cw {
+                    let v = hbuf[uo + ox]
+                    let cur = acc[ao + ox]
+                    if (is_dilate && v > cur) || (!is_dilate && v < cur) { acc[ao + ox] = v }
+                    ox += 1u64
+                }
+            } else {
+                let dno = y_dn * cw
+                while ox < cw {
+                    let vu = hbuf[uo + ox]
+                    let vd = hbuf[dno + ox]
+                    let v = if (is_dilate && vu >= vd) || (!is_dilate && vu <= vd) { vu } else { vd }
+                    let cur = acc[ao + ox]
+                    if (is_dilate && v > cur) || (!is_dilate && v < cur) { acc[ao + ox] = v }
+                    ox += 1u64
+                }
+            }
+            oy += 1u64
+        }
+        dy += 1u64
+    }
+    acc
+}
+
+priv fn sl_clip_to_mask_canvas(m: MaskSurface, r: IRect) -> IRect {
+    if m.width > 0u32 && m.height > 0u32 {
+        r.intersect(IRect.new(0i32, 0i32, m.width.to_i32(), m.height.to_i32()))
+    } else {
+        r
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Selection Modifiers
+// ---------------------------------------------------------------------------
+
+/// Runs a chunked (512x512 + halo) mask modifier to keep memory bounded even on 8K masks.
+/// `mode`: 0 = feather, 1 = smooth, 2 = edt_shift (`p0` = delta_r), 3 = border (`p0` = half_w, `flag` = soft).
+priv fn sl_run_mask_mod(mut m: MaskSurface, mode: u32, p0: f32, flag: bool, halo: i32, new_def: u8) {
+    let nb = sl_non_default_bounds(m)
+    if nb.is_empty() {
+        if new_def != m.default_val {
+            let empty = MaskSurface.new(m.id, m.width, m.height, new_def)
+            sl_replace_mask_contents(mut m, mut empty)
+        }
+        return
+    }
+    let out_bounds = sl_clip_to_mask_canvas(m, nb.expand(halo))
+    if out_bounds.is_empty() { return }
+    let out = MaskSurface.new(m.id, m.width, m.height, new_def)
+    let def_f = u8_to_f32(m.default_val)
+    let chunk: i32 = 512i32
+    let ox1 = (out_bounds.x.to_i64() + out_bounds.w.to_i64()).to_i32()
+    let oy1 = (out_bounds.y.to_i64() + out_bounds.h.to_i64()).to_i32()
+
+    let cy = out_bounds.y
+    while cy < oy1 {
+        let ch = if cy + chunk < oy1 { chunk } else { oy1 - cy }
+        let cx = out_bounds.x
+        while cx < ox1 {
+            let cw = if cx + chunk < ox1 { chunk } else { ox1 - cx }
+            let out_r = IRect.new(cx, cy, cw, ch)
+            let read_r = out_r.expand(halo)
+            let rw = read_r.w.to_u64()
+            let rh = read_r.h.to_u64()
+            let rn = rw * rh
+            let src_u8 = m.to_u8(read_r)
+            let res_u8 = Vec.zeroed_u8(rn)
+            if mode == 0u32 || mode == 1u32 {
+                let sf = Vec.filled(rn, 0.0f32)
+                let i: u64 = 0u64
+                while i < rn { sf[i] = u8_to_f32(src_u8[i]); i += 1u64 }
+                let blurred = sl_gaussian_f32(sf.view_of(), rw, rh, p0, def_f)
+                if mode == 0u32 {
+                    let j: u64 = 0u64
+                    while j < rn { res_u8[j] = f32_to_u8(blurred[j]); j += 1u64 }
+                } else {
+                    let gain = std.f32.max(1.0f32, 2.0f32 * p0)
+                    let j: u64 = 0u64
+                    while j < rn {
+                        res_u8[j] = f32_to_u8((blurred[j] - 0.5f32) * gain + 0.5f32)
+                        j += 1u64
+                    }
+                }
+            } else if mode == 2u32 {
+                let is_dilate = p0 >= 0.0f32
+                let ar = std.f32.abs(p0)
+                let use_edt = if ar > 12.0f32 {
+                    let all_bin = true
+                    let bi: u64 = 0u64
+                    while bi < rn {
+                        let sv = src_u8[bi]
+                        if sv != 0u8 && sv != 255u8 { all_bin = false; break }
+                        bi += 1u64
+                    }
+                    all_bin
+                } else {
+                    false
+                }
+                if use_edt {
+                    let sd = sl_signed_dist(src_u8.view_of(), rw, rh)
+                    let j: u64 = 0u64
+                    while j < rn {
+                        res_u8[j] = f32_to_u8(sd[j] + p0 + 0.5f32)
+                        j += 1u64
+                    }
+                } else {
+                    let sx0_m = (out_r.x.to_i64() - read_r.x.to_i64()).to_u64()
+                    let sy0_m = (out_r.y.to_i64() - read_r.y.to_i64()).to_u64()
+                    let cwu = cw.to_u64()
+                    let chu = ch.to_u64()
+                    let r0 = std.f32.floor(ar).to_u64()
+                    let frac = ar - r0.to_f32()
+                    let m0 = sl_gray_morph_disk(src_u8.view_of(), rw, rh, r0, is_dilate, sx0_m, sy0_m, cwu, chu)
+                    if frac > 1.0e-3f32 {
+                        let m1 = sl_gray_morph_disk(src_u8.view_of(), rw, rh, r0 + 1u64, is_dilate, sx0_m, sy0_m, cwu, chu)
+                        let inv_f = 1.0f32 - frac
+                        let cn = cwu * chu
+                        let j: u64 = 0u64
+                        while j < cn {
+                            let v = m0[j].to_f32() * inv_f + m1[j].to_f32() * frac
+                            m0[j] = std.f32.round(safe_clamp_f32(v, 0.0f32, 255.0f32, 0.0f32)).to_u8()
+                            j += 1u64
+                        }
+                    }
+                    sl_write_mask_rect(mut out, out_r, m0.view_of(), cwu, 0u64, 0u64)
+                    cx += chunk
+                    continue
+                }
+            } else {
+                let sd = sl_signed_dist(src_u8.view_of(), rw, rh)
+                let hw = std.f32.max(p0, 0.5f32)
+                let j: u64 = 0u64
+                while j < rn {
+                    let asd = std.f32.abs(sd[j])
+                    let v = if flag {
+                        1.0f32 - asd / hw
+                    } else {
+                        p0 + 0.5f32 - asd
+                    }
+                    res_u8[j] = f32_to_u8(v)
+                    j += 1u64
+                }
+            }
+            let sx0 = (out_r.x.to_i64() - read_r.x.to_i64()).to_u64()
+            let sy0 = (out_r.y.to_i64() - read_r.y.to_i64()).to_u64()
+            sl_write_mask_rect(mut out, out_r, res_u8.view_of(), rw, sx0, sy0)
+            cx += chunk
+        }
+        cy += chunk
+    }
+    sl_replace_mask_contents(mut m, mut out)
+}
+
+/// Feathers `m` with a Gaussian blur of `sigma = radius_px` (FIR for `<= 8`, 3-pass box for `> 8`).
+pub fn mask_feather(mut m: MaskSurface, radius_px: f32) {
+    let r = safe_clamp_f32(radius_px, 0.0f32, 250.0f32, 0.0f32)
+    if r <= 0.05f32 { return }
+    let halo = sl_gauss_halo(r)
+    sl_run_mask_mod(mut m, 0u32, r, false, halo, m.default_val)
+}
+
+/// Expands `m` outward by `radius_px` using Euclidean-disk grayscale morphological dilation
+/// (preserving soft alpha ramps, with fractional-radius blending; O(N) EDT fast path for large binary masks).
+pub fn mask_expand(mut m: MaskSurface, radius_px: f32) {
+    let r = safe_clamp_f32(radius_px, 0.0f32, 250.0f32, 0.0f32)
+    if r <= 0.0f32 { return }
+    let halo = std.f32.ceil(r).to_i32() + 2i32
+    sl_run_mask_mod(mut m, 2u32, r, false, halo, m.default_val)
+}
+
+/// Contracts `m` inward by `radius_px` using Euclidean-disk grayscale morphological erosion
+/// (preserving soft alpha ramps, with fractional-radius blending; O(N) EDT fast path for large binary masks).
+pub fn mask_contract(mut m: MaskSurface, radius_px: f32) {
+    let r = safe_clamp_f32(radius_px, 0.0f32, 250.0f32, 0.0f32)
+    if r <= 0.0f32 { return }
+    let halo = std.f32.ceil(r).to_i32() + 2i32
+    sl_run_mask_mod(mut m, 2u32, -r, false, halo, m.default_val)
+}
+
+/// Smooths sharp corners and jagged edges of `m` by `radius_px`.
+pub fn mask_smooth(mut m: MaskSurface, radius_px: f32) {
+    let r = safe_clamp_f32(radius_px, 0.0f32, 100.0f32, 0.0f32)
+    let sigma = 0.6f32 * r
+    if sigma <= 0.05f32 { return }
+    let halo = sl_gauss_halo(sigma)
+    let gain = std.f32.max(1.0f32, 2.0f32 * sigma)
+    let new_def = f32_to_u8((u8_to_f32(m.default_val) - 0.5f32) * gain + 0.5f32)
+    sl_run_mask_mod(mut m, 1u32, sigma, false, halo, new_def)
+}
+
+/// Converts `m` into a border ring of total `width_px` centered on the selection boundary.
+pub fn mask_border(mut m: MaskSurface, width_px: f32, soft: bool) {
+    let w = safe_clamp_f32(width_px, 0.0f32, 200.0f32, 0.0f32)
+    if w <= 0.0f32 {
+        m.clear()
+        return
+    }
+    let hw = 0.5f32 * w
+    let halo = std.f32.ceil(hw).to_i32() + 2i32
+    sl_run_mask_mod(mut m, 3u32, hw, soft, halo, 0u8)
+}
+
+/// Builds a dilated 32x32x32 RGB bitset (1024 `u32` words = 4 KiB) of selected pixels (`m >= 128`).
+/// Returns `(bitset, selected_any_transparent, selected_any)`.
+priv fn sl_build_rgb_bitset(s: TileSurface, m: MaskSurface, bounds: IRect, tolerance: f32) -> (Vec<u32>, bool, bool) {
+    let bits = Vec.filled(1024u64, 0u32)
+    let sel_trans = false
+    let sel_any = false
+    if bounds.is_empty() { return (move bits, false, false) }
+    let bx0 = bounds.x.to_i64()
+    let by0 = bounds.y.to_i64()
+    let bx1 = bx0 + bounds.w.to_i64()
+    let by1 = by0 + bounds.h.to_i64()
+
+    if m.default_val >= 128u8 {
+        // Scan all allocated surface tiles + detect if any unallocated area is selected.
+        let (tx0, ty0, tx1, ty1) = tl_rect_tile_span(bounds)
+        let ty = ty0
+        while ty <= ty1 {
+            let tby = ty.to_i64() * 256i64
+            let iy0 = if by0 > tby { by0 } else { tby }
+            let iy1 = if by1 < tby + 256i64 { by1 } else { tby + 256i64 }
+            let tx = tx0
+            while tx <= tx1 {
+                let k = tile_key(tx, ty)
+                let s_opt = s.map.lookup(k)
+                let m_opt = m.map.lookup(k)
+                if s_opt is .None && m_opt is .None {
+                    sel_trans = true
+                    sel_any = true
+                } else {
+                    let tbx = tx.to_i64() * 256i64
+                    let ix0 = if bx0 > tbx { bx0 } else { tbx }
+                    let ix1 = if bx1 < tbx + 256i64 { bx1 } else { tbx + 256i64 }
+                    let py = iy0
+                    while py < iy1 {
+                        let px = ix0
+                        while px < ix1 {
+                            if m.get(px.to_i32(), py.to_i32()) >= 128u8 {
+                                sel_any = true
+                                let (r, g, b, a) = s.get_px(px.to_i32(), py.to_i32())
+                                if a == 0u8 { sel_trans = true }
+                                else {
+                                    let wi = (r.to_u64() >> 3u64) * 32u64 + (g.to_u64() >> 3u64)
+                                    bits[wi] = bits[wi] | (1u32 << (b.to_u32() >> 3u32))
+                                }
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                }
+                tx += 1i32
+            }
+            ty += 1i32
+        }
+    } else {
+        let keys = m.map.keys_view()
+        let vals = m.map.values_view()
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            let k = keys[ki]
+            let (tx, ty) = unpack_tile_key(k)
+            let tbx = tx.to_i64() * 256i64
+            let tby = ty.to_i64() * 256i64
+            let ix0 = if bx0 > tbx { bx0 } else { tbx }
+            let iy0 = if by0 > tby { by0 } else { tby }
+            let ix1 = if bx1 < tbx + 256i64 { bx1 } else { tbx + 256i64 }
+            let iy1 = if by1 < tby + 256i64 { by1 } else { tby + 256i64 }
+            if ix1 > ix0 && iy1 > iy0 {
+                let mt = m.tiles[vals[ki]].view_of()
+                let s_opt = s.map.lookup(k)
+                if s_opt is .Some(s_idx) {
+                    let st = s.tiles[s_idx].view_of()
+                    let py = iy0
+                    while py < iy1 {
+                        let ly = (py - tby).to_u64()
+                        let mrow = ly * 256u64
+                        let srow = ly * 1024u64
+                        let px = ix0
+                        while px < ix1 {
+                            let lx = (px - tbx).to_u64()
+                            if mt[mrow + lx] >= 128u8 {
+                                sel_any = true
+                                let off = srow + lx * 4u64
+                                if st[off + 3u64] == 0u8 {
+                                    sel_trans = true
+                                } else {
+                                    let wi = (st[off].to_u64() >> 3u64) * 32u64 + (st[off + 1u64].to_u64() >> 3u64)
+                                    bits[wi] = bits[wi] | (1u32 << (st[off + 2u64].to_u32() >> 3u32))
+                                }
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                } else {
+                    let py = iy0
+                    while py < iy1 && !sel_trans {
+                        let mrow = (py - tby).to_u64() * 256u64
+                        let px = ix0
+                        while px < ix1 {
+                            if mt[mrow + (px - tbx).to_u64()] >= 128u8 {
+                                sel_any = true
+                                sel_trans = true
+                                break
+                            }
+                            px += 1i64
+                        }
+                        py += 1i64
+                    }
+                }
+            }
+            ki += 1u64
+        }
+    }
+
+    let tol = safe_clamp_f32(tolerance, 0.0f32, 255.0f32, 0.0f32)
+    let rad_u = std.f32.ceil(tol / 8.0f32).to_u32()
+    let rad = if rad_u > 31u32 { 31u32 } else { rad_u }
+    if rad > 0u32 && sel_any {
+        // Dilate along B (bit-shifts inside each u32).
+        let i: u64 = 0u64
+        while i < 1024u64 {
+            let w0 = bits[i]
+            if w0 != 0u32 {
+                let acc = w0
+                let d: u32 = 1u32
+                while d <= rad {
+                    acc = acc | (w0 << d) | (w0 >> d)
+                    d += 1u32
+                }
+                bits[i] = acc
+            }
+            i += 1u64
+        }
+        // Dilate along G.
+        let tmp_g = Vec.filled(1024u64, 0u32)
+        let ri = rad.to_i32()
+        let r: i32 = 0i32
+        while r < 32i32 {
+            let base = r.to_u64() * 32u64
+            let g: i32 = 0i32
+            while g < 32i32 {
+                let g0 = if g - ri < 0i32 { 0i32 } else { g - ri }
+                let g1 = if g + ri > 31i32 { 31i32 } else { g + ri }
+                let acc = 0u32
+                let gg = g0
+                while gg <= g1 { acc = acc | bits[base + gg.to_u64()]; gg += 1i32 }
+                tmp_g[base + g.to_u64()] = acc
+                g += 1i32
+            }
+            r += 1i32
+        }
+        // Dilate along R.
+        let r2: i32 = 0i32
+        while r2 < 32i32 {
+            let r0 = if r2 - ri < 0i32 { 0i32 } else { r2 - ri }
+            let r1 = if r2 + ri > 31i32 { 31i32 } else { r2 + ri }
+            let g: u64 = 0u64
+            while g < 32u64 {
+                let acc = 0u32
+                let rr = r0
+                while rr <= r1 { acc = acc | tmp_g[rr.to_u64() * 32u64 + g]; rr += 1i32 }
+                bits[r2.to_u64() * 32u64 + g] = acc
+                g += 1u64
+            }
+            r2 += 1i32
+        }
+    }
+    (move bits, sel_trans, sel_any)
+}
+
+@inline(always)
+priv fn sl_bitset_matches(bits: [u32], sel_trans: bool, r: u8, g: u8, b: u8, a: u8) -> bool {
+    if a == 0u8 { return sel_trans }
+    let wi = (r.to_u64() >> 3u64) * 32u64 + (g.to_u64() >> 3u64)
+    ((bits[wi] >> (b.to_u32() >> 3u32)) & 1u32) != 0u32
+}
+
+/// Grows `m` contiguously into adjacent pixels matching any already-selected color within `tolerance`.
+pub fn mask_grow(s: TileSurface, mut m: MaskSurface, tolerance: f32) {
+    let bounds = sl_surface_bounds(s, m.width, m.height)
+    if bounds.is_empty() { return }
+    let (bits, sel_trans, sel_any) = sl_build_rgb_bitset(s, m, bounds, tolerance)
+    if !sel_any { return }
+    let bx0 = bounds.x
+    let by0 = bounds.y
+    let bx1 = (bounds.x.to_i64() + bounds.w.to_i64()).to_i32()
+    let by1 = (bounds.y.to_i64() + bounds.h.to_i64()).to_i32()
+
+    let q = std.VecDeque.new<(i32, i32)>()
+    let vmap = Map.new<u64, u64>()
+    let vtiles: Vec<Vec<u64>> = []
+    let keys = m.map.keys()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        let x0 = (if tbx < bx0.to_i64() { bx0.to_i64() } else { tbx }).to_i32()
+        let y0 = (if tby < by0.to_i64() { by0.to_i64() } else { tby }).to_i32()
+        let x1 = (if tbx + 256i64 > bx1.to_i64() { bx1.to_i64() } else { tbx + 256i64 }).to_i32()
+        let y1 = (if tby + 256i64 > by1.to_i64() { by1.to_i64() } else { tby + 256i64 }).to_i32()
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                if m.get(x, y) >= 128u8 {
+                    let is_bnd = (x > bx0 && m.get(x - 1i32, y) < 128u8) ||
+                                 (x + 1i32 < bx1 && m.get(x + 1i32, y) < 128u8) ||
+                                 (y > by0 && m.get(x, y - 1i32) < 128u8) ||
+                                 (y + 1i32 < by1 && m.get(x, y + 1i32) < 128u8)
+                    if is_bnd {
+                        q.push_back((x, y))
+                    }
+                } else if m.default_val >= 128u8 {
+                    // Catch boundary pixels where the selected neighbor sits in an unallocated tile.
+                    let adj_sel = (x > bx0 && m.get(x - 1i32, y) >= 128u8) ||
+                                  (x + 1i32 < bx1 && m.get(x + 1i32, y) >= 128u8) ||
+                                  (y > by0 && m.get(x, y - 1i32) >= 128u8) ||
+                                  (y + 1i32 < by1 && m.get(x, y + 1i32) >= 128u8)
+                    if adj_sel && !sl_vis_get(vmap, vtiles, x, y) {
+                        sl_vis_set(mut vmap, mut vtiles, x, y)
+                        let (r, g, b, a) = s.get_px(x, y)
+                        if sl_bitset_matches(bits.view_of(), sel_trans, r, g, b, a) {
+                            m.set(x, y, 255u8)
+                            q.push_back((x, y))
+                        }
+                    }
+                }
+                x += 1i32
+            }
+            y += 1i32
+        }
+        ki += 1u64
+    }
+
+    let dx4: [i32; 4] = [1i32, -1i32, 0i32, 0i32]
+    let dy4: [i32; 4] = [0i32, 0i32, 1i32, -1i32]
+    let bv = bits.view_of()
+    while q.pop_front() is .Some(pt) {
+        let (cx, cy) = pt
+        let d: u64 = 0u64
+        while d < 4u64 {
+            let nx = cx + dx4[d]
+            let ny = cy + dy4[d]
+            if nx >= bx0 && nx < bx1 && ny >= by0 && ny < by1 {
+                if m.get(nx, ny) < 128u8 && !sl_vis_get(vmap, vtiles, nx, ny) {
+                    sl_vis_set(mut vmap, mut vtiles, nx, ny)
+                    let (r, g, b, a) = s.get_px(nx, ny)
+                    if sl_bitset_matches(bv, sel_trans, r, g, b, a) {
+                        m.set(nx, ny, 255u8)
+                        q.push_back((nx, ny))
+                    }
+                }
+            }
+            d += 1u64
+        }
+    }
+    m.prune_default_tiles()
+}
+
+/// Expands `m` globally to include all pixels in `s` matching any selected color within `tolerance`.
+pub fn mask_similar(s: TileSurface, mut m: MaskSurface, tolerance: f32) {
+    let bounds = sl_surface_bounds(s, m.width, m.height)
+    if bounds.is_empty() { return }
+    let (bits, sel_trans, sel_any) = sl_build_rgb_bitset(s, m, bounds, tolerance)
+    if !sel_any { return }
+    let def_val = if sel_trans { 255u8 } else { 0u8 }
+    let tmp = MaskSurface.new(0u64, m.width, m.height, def_val)
+    let bx0 = bounds.x.to_i64()
+    let by0 = bounds.y.to_i64()
+    let bx1 = bx0 + bounds.w.to_i64()
+    let by1 = by0 + bounds.h.to_i64()
+    let bv = bits.view_of()
+
+    let keys = s.map.keys_view()
+    let vals = s.map.values_view()
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let (tx, ty) = unpack_tile_key(keys[ki])
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        let ix0 = if bx0 > tbx { bx0 } else { tbx }
+        let iy0 = if by0 > tby { by0 } else { tby }
+        let ix1 = if bx1 < tbx + 256i64 { bx1 } else { tbx + 256i64 }
+        let iy1 = if by1 < tby + 256i64 { by1 } else { tby + 256i64 }
+        if ix1 > ix0 && iy1 > iy0 {
+            let st = s.tiles[vals[ki]].view_of()
+            let buf = if def_val == 0u8 { Vec.zeroed_u8(TILE_PIXELS) } else { Vec.filled(TILE_PIXELS, def_val) }
+            let any_diff = false
+            let py = iy0
+            while py < iy1 {
+                let ly = (py - tby).to_u64()
+                let mrow = ly * 256u64
+                let srow = ly * 1024u64
+                let px = ix0
+                while px < ix1 {
+                    let lx = (px - tbx).to_u64()
+                    let off = srow + lx * 4u64
+                    let v = if sl_bitset_matches(bv, sel_trans, st[off], st[off + 1u64], st[off + 2u64], st[off + 3u64]) {
+                        255u8
+                    } else {
+                        0u8
+                    }
+                    buf[mrow + lx] = v
+                    if v != def_val { any_diff = true }
+                    px += 1i64
+                }
+                py += 1i64
+            }
+            if any_diff { tmp.put_tile(tx, ty, move buf) }
+        }
+        ki += 1u64
+    }
+    sl_combine_into(mut m, mut tmp, .Add)
+}
+
+// ---------------------------------------------------------------------------
+// 8. 6-Stage Refine Edge (Select & Mask) & Color Decontamination
+// ---------------------------------------------------------------------------
+
+/// Parameters for the 6-stage Refine Edge (Select & Mask) pipeline.
+/// Note: `decontaminate` (`0..=1`) is stored for callers and applied to pixel layers via
+/// `decontaminate_colors` (stage 6), since `refine_edge` takes `s` read-only.
+@derive(Copy, Eq, Show)
+pub struct RefineEdgeParams {
+    pub radius: f32 = 0.0f32
+    pub smart_radius: bool = false
+    pub smooth: f32 = 0.0f32
+    pub feather: f32 = 0.0f32
+    pub contrast: f32 = 0.0f32
+    pub shift_edge: f32 = 0.0f32
+    pub decontaminate: f32 = 0.0f32
+}
+
+priv fn sl_sobel_luma_rgba(rgba: [u8], w: u64, h: u64) -> (Vec<f32>, f32) {
+    let n = w * h
+    let lum = Vec.filled(n, 0.0f32)
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 4u64
+        lum[i] = luma_709_f32(u8_to_f32(rgba[off]), u8_to_f32(rgba[off + 1u64]), u8_to_f32(rgba[off + 2u64]))
+        i += 1u64
+    }
+    let g = Vec.filled(n, 0.0f32)
+    let hist = Vec.filled(256u64, 0u64)
+    let gmax = 0.0f32
+    let y: u64 = 0u64
+    while y < h {
+        let ym = if y > 0u64 { y - 1u64 } else { 0u64 }
+        let yp = if y + 1u64 < h { y + 1u64 } else { h - 1u64 }
+        let x: u64 = 0u64
+        while x < w {
+            let xm = if x > 0u64 { x - 1u64 } else { 0u64 }
+            let xp = if x + 1u64 < w { x + 1u64 } else { w - 1u64 }
+            let gx = (lum[ym * w + xp] + 2.0f32 * lum[y * w + xp] + lum[yp * w + xp]) -
+                     (lum[ym * w + xm] + 2.0f32 * lum[y * w + xm] + lum[yp * w + xm])
+            let gy = (lum[yp * w + xm] + 2.0f32 * lum[yp * w + x] + lum[yp * w + xp]) -
+                     (lum[ym * w + xm] + 2.0f32 * lum[ym * w + x] + lum[ym * w + xp])
+            let mag = std.f32.sqrt(gx * gx + gy * gy)
+            g[y * w + x] = mag
+            if mag > gmax { gmax = mag }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if gmax <= 1.0e-5f32 || n == 0u64 { return (move g, 1.0f32) }
+    let inv = 255.0f32 / gmax
+    let j: u64 = 0u64
+    while j < n {
+        let b = (g[j] * inv).to_u64()
+        let bi = if b > 255u64 { 255u64 } else { b }
+        hist[bi] = hist[bi] + 1u64
+        j += 1u64
+    }
+    let target = (n * 9u64) / 10u64
+    let acc: u64 = 0u64
+    let p90_bin: u64 = 255u64
+    let b: u64 = 0u64
+    while b < 256u64 {
+        acc += hist[b]
+        if acc >= target { p90_bin = b; break }
+        b += 1u64
+    }
+    let p90 = std.f32.max((p90_bin.to_f32() / 255.0f32) * gmax, 0.05f32 * gmax)
+    (move g, p90)
+}
+
+/// Shifts a grayscale mask edge by `dr` pixels (`< 0` contracts/chokes, `> 0` expands) via
+/// fractional Euclidean-disk grayscale morphology so both crisp and soft ramps shift cleanly.
+priv fn sl_refine_shift_f32(mut mf: Vec<f32>, w: u64, h: u64, dr: f32) {
+    let ar = std.f32.abs(dr)
+    let n = w * h
+    if ar <= 1.0e-3f32 || n == 0u64 { return }
+    let is_dilate = dr > 0.0f32
+    let r0 = std.f32.floor(ar).to_u64()
+    let frac = ar - r0.to_f32()
+    let src_u8 = Vec.zeroed_u8(n)
+    let i: u64 = 0u64
+    while i < n { src_u8[i] = f32_to_u8(mf[i]); i += 1u64 }
+    if r0 == 0u64 {
+        let m1 = sl_gray_morph_disk(src_u8.view_of(), w, h, 1u64, is_dilate, 0u64, 0u64, w, h)
+        let inv_f = 1.0f32 - frac
+        let k: u64 = 0u64
+        while k < n {
+            mf[k] = mf[k] * inv_f + u8_to_f32(m1[k]) * frac
+            k += 1u64
+        }
+        return
+    }
+    let m0 = sl_gray_morph_disk(src_u8.view_of(), w, h, r0, is_dilate, 0u64, 0u64, w, h)
+    if frac > 1.0e-3f32 {
+        let m1 = sl_gray_morph_disk(src_u8.view_of(), w, h, r0 + 1u64, is_dilate, 0u64, 0u64, w, h)
+        let inv_f = 1.0f32 - frac
+        let k: u64 = 0u64
+        while k < n {
+            mf[k] = u8_to_f32(m0[k]) * inv_f + u8_to_f32(m1[k]) * frac
+            k += 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < n { mf[k] = u8_to_f32(m0[k]); k += 1u64 }
+    }
+}
+
+@inline(always)
+priv fn sl_refine_contrast(v: f32, c: f32) -> f32 {
+    let hw = 0.5f32 * (1.0f32 - 0.98f32 * c)
+    clamp01_f32((v - (0.5f32 - hw)) / (2.0f32 * hw))
+}
+
+/// Runs the Refine Edge (Select & Mask) pipeline on `src` guided by `s`:
+/// 1. Guided-filter edge matting (`radius`, `smart_radius`), 2. Smooth, 3. Shift Edge,
+/// 4. Feather, 5. Contrast. (Apply stage 6 via `decontaminate_colors` when committing pixels.)
+pub fn refine_edge(s: TileSurface, src: MaskSurface, params: RefineEdgeParams, out_id: u64) -> MaskSurface {
+    let radius = safe_clamp_f32(params.radius, 0.0f32, 100.0f32, 0.0f32)
+    let smooth = safe_clamp_f32(params.smooth, 0.0f32, 100.0f32, 0.0f32)
+    let feather = safe_clamp_f32(params.feather, 0.0f32, 250.0f32, 0.0f32)
+    let contrast = safe_clamp_f32(params.contrast, 0.0f32, 100.0f32, 0.0f32) / 100.0f32
+    let shift = safe_clamp_f32(params.shift_edge, -100.0f32, 100.0f32, 0.0f32) / 100.0f32
+
+    if radius <= 0.0f32 && smooth <= 0.0f32 && feather <= 0.0f32 &&
+       contrast <= 0.0f32 && shift == 0.0f32 {
+        return src.clone_mask(out_id)
+    }
+
+    let smooth_sig = smooth * 0.15f32
+    let def_f0 = u8_to_f32(src.default_val)
+    let def_f = if contrast > 0.0f32 { sl_refine_contrast(def_f0, contrast) } else { def_f0 }
+    let new_def = f32_to_u8(def_f)
+
+    let nb = sl_non_default_bounds(src)
+    let out = MaskSurface.new(out_id, src.width, src.height, new_def)
+    if nb.is_empty() { return out }
+
+    let h_rad = if radius > 0.0f32 { std.f32.ceil(radius).to_i32() * 2i32 + 4i32 } else { 0i32 }
+    let h_sm = sl_gauss_halo(smooth_sig)
+    let h_sh = if shift != 0.0f32 { std.f32.ceil(std.f32.abs(shift) * 10.0f32).to_i32() + 2i32 } else { 0i32 }
+    let h_fe = sl_gauss_halo(feather)
+    let halo_raw = h_rad + h_sm + h_sh + h_fe + 2i32
+    let halo = if halo_raw > 384i32 { 384i32 } else { halo_raw }
+
+    let out_bounds = sl_clip_to_mask_canvas(src, nb.expand(halo))
+    if out_bounds.is_empty() { return out }
+
+    let chunk: i32 = 512i32
+    let ox1 = (out_bounds.x.to_i64() + out_bounds.w.to_i64()).to_i32()
+    let oy1 = (out_bounds.y.to_i64() + out_bounds.h.to_i64()).to_i32()
+    let cy = out_bounds.y
+    while cy < oy1 {
+        let ch = if cy + chunk < oy1 { chunk } else { oy1 - cy }
+        let cx = out_bounds.x
+        while cx < ox1 {
+            let cw = if cx + chunk < ox1 { chunk } else { ox1 - cx }
+            let out_r = IRect.new(cx, cy, cw, ch)
+            let read_r = out_r.expand(halo)
+            let rw = read_r.w.to_u64()
+            let rh = read_r.h.to_u64()
+            let rn = rw * rh
+            let src_u8 = src.to_u8(read_r)
+            let mf = Vec.filled(rn, 0.0f32)
+            let i: u64 = 0u64
+            while i < rn { mf[i] = u8_to_f32(src_u8[i]); i += 1u64 }
+
+            let cur_def = def_f0
+            // Stage 1: Edge matting via Fast RGB Guided Filter on the smoothly feathered trimap band.
+            // Keep `gr` bounded by `floor(radius)` (min 1, since guided filter's two box means span ±2*gr)
+            // and `r_min <= radius` so `smart_radius` never widens sharp edges when `radius < 2`.
+            if radius > 0.0f32 {
+                let sd = sl_signed_dist(src_u8.view_of(), rw, rh)
+                let guide = s.to_rgba(read_r)
+                let gr_u = std.f32.floor(radius).to_u32()
+                let gr = if gr_u < 1u32 { 1u32 } else { gr_u }
+                let gf = guided_filter_mask(guide.view_of(), rw.to_u32(), rh.to_u32(), mf.view_of(), gr, 2.0e-3f32)
+                if params.smart_radius {
+                    let (gmag_raw, gp90) = sl_sobel_luma_rgba(guide.view_of(), rw, rh)
+                    let gmag = sg_box_mean_f32(gmag_raw.view_of(), rw, rh, 1u64)
+                    let r_min = std.f32.min(radius, std.f32.max(0.75f32, 0.25f32 * radius))
+                    let k: u64 = 0u64
+                    while k < rn {
+                        let ad = std.f32.abs(sd[k])
+                        if ad < radius {
+                            let t = clamp01_f32(gmag[k] / gp90)
+                            let r_loc = radius + (r_min - radius) * t
+                            if ad < r_loc {
+                                let r_in = r_loc - std.f32.min(1.0f32, 0.5f32 * r_loc)
+                                let bw = 1.0f32 - smoothstep_f32(r_in, r_loc, ad)
+                                mf[k] = mf[k] + (gf[k] - mf[k]) * bw
+                            }
+                        }
+                        k += 1u64
+                    }
+                } else {
+                    let r_in = radius - std.f32.min(1.0f32, 0.5f32 * radius)
+                    let k: u64 = 0u64
+                    while k < rn {
+                        let ad = std.f32.abs(sd[k])
+                        if ad < radius {
+                            let bw = 1.0f32 - smoothstep_f32(r_in, radius, ad)
+                            mf[k] = mf[k] + (gf[k] - mf[k]) * bw
+                        }
+                        k += 1u64
+                    }
+                }
+            }
+
+            // Stage 2: Smooth.
+            if smooth_sig > 0.05f32 {
+                mf = sl_gaussian_f32(mf.view_of(), rw, rh, smooth_sig, cur_def)
+            }
+
+            // Stage 3: Shift Edge (-100..+100 -> -10..+10 px, preserving soft alpha ramps).
+            if shift != 0.0f32 {
+                sl_refine_shift_f32(mut mf, rw, rh, shift * 10.0f32)
+            }
+
+            // Stage 4: Feather.
+            if feather > 0.05f32 {
+                mf = sl_gaussian_f32(mf.view_of(), rw, rh, feather, cur_def)
+            }
+
+            // Stage 5: Contrast.
+            if contrast > 0.0f32 {
+                let k: u64 = 0u64
+                while k < rn {
+                    mf[k] = sl_refine_contrast(mf[k], contrast)
+                    k += 1u64
+                }
+            }
+
+            let res_u8 = Vec.zeroed_u8(rn)
+            let j: u64 = 0u64
+            while j < rn { res_u8[j] = f32_to_u8(mf[j]); j += 1u64 }
+            let sx0 = (out_r.x.to_i64() - read_r.x.to_i64()).to_u64()
+            let sy0 = (out_r.y.to_i64() - read_r.y.to_i64()).to_u64()
+            sl_write_mask_rect(mut out, out_r, res_u8.view_of(), rw, sx0, sy0)
+            cx += chunk
+        }
+        cy += chunk
+    }
+    out
+}
+
+/// Smoothly samples local foreground and background RGB around `(hx, hy)` inside a circular
+/// `r = 8` disk (clamped to `[dx0..=dx1, dy0..=dy1]` canvas bounds) using a C2-smooth cubic
+/// bisquare spatial kernel and bilateral color-similarity weighting.
+///
+/// Foreground prefers confident pixels (`m >= 220`, weighted toward untouched `m == 255`) and
+/// smoothly falls back to `180 <= m < 220` only when `m >= 220` is absent/weak in the disk.
+/// Background is estimated from `m <= 20`. Returns `(fr, fg, fb, fg_conf, br, bg, bb, bg_conf)`.
+priv fn sl_decontam_sample_fg_bg(
+    mask: [u8],
+    rgba: [u8],
+    hw: u64,
+    hx: u64,
+    hy: u64,
+    dx0: i32,
+    dx1: i32,
+    dy0: i32,
+    dy1: i32,
+    ir: f32,
+    ig: f32,
+    ib: f32,
+) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
+    let fg_r = 0.0f32; let fg_g = 0.0f32; let fg_b = 0.0f32
+    let fg_w = 0.0f32; let fg_ws = 0.0f32
+    let fb_r = 0.0f32; let fb_g = 0.0f32; let fb_b = 0.0f32
+    let fb_w = 0.0f32; let fb_ws = 0.0f32
+    let bg_r = 0.0f32; let bg_g = 0.0f32; let bg_b = 0.0f32
+    let bg_w = 0.0f32; let bg_ws = 0.0f32
+    let inv_r2 = 1.0f32 / 72.0f32
+    let hxi = hx.to_i32()
+    let hyi = hy.to_i32()
+    let dy = dy0
+    while dy <= dy1 {
+        let dy2 = dy * dy
+        let row = (hyi + dy).to_u64() * hw
+        let dx = dx0
+        while dx <= dx1 {
+            let d2 = dx * dx + dy2
+            if d2 <= 64i32 {
+                let ni = row + (hxi + dx).to_u64()
+                let nmv = mask[ni]
+                if nmv >= 180u8 || nmv <= 20u8 {
+                    let noff = ni * 4u64
+                    if rgba[noff + 3u64] > 0u8 {
+                        let u = 1.0f32 - d2.to_f32() * inv_r2
+                        let ws = u * u * u
+                        let nr = u8_to_f32(rgba[noff])
+                        let ng = u8_to_f32(rgba[noff + 1u64])
+                        let nb = u8_to_f32(rgba[noff + 2u64])
+                        let cr = nr - ir
+                        let cg = ng - ig
+                        let cb = nb - ib
+                        let cd2 = cr * cr + cg * cg + cb * cb
+                        if nmv >= 220u8 {
+                            let wm = 0.25f32 + 0.75f32 * ((nmv - 220u8).to_f32() * (1.0f32 / 35.0f32))
+                            let qc = 1.0f32 / (1.0f32 + cd2 * 25.0f32)
+                            let wc = qc * qc + 1.0e-2f32
+                            let wsm = ws * wm
+                            let w = wsm * wc
+                            fg_r += nr * w; fg_g += ng * w; fg_b += nb * w
+                            fg_w += w; fg_ws += wsm
+                        } else if nmv >= 180u8 {
+                            let wm = (nmv - 179u8).to_f32() * (1.0f32 / 41.0f32)
+                            let qc = 1.0f32 / (1.0f32 + cd2 * 25.0f32)
+                            let wc = qc * qc + 1.0e-2f32
+                            let wsm = ws * wm
+                            let w = wsm * wc
+                            fb_r += nr * w; fb_g += ng * w; fb_b += nb * w
+                            fb_w += w; fb_ws += wsm
+                        } else {
+                            let wm = (21u8 - nmv).to_f32() * (1.0f32 / 21.0f32)
+                            let wc = 1.0f32 / (1.0f32 + cd2 * 6.25f32)
+                            let wsm = ws * wm
+                            let w = wsm * wc
+                            bg_r += nr * w; bg_g += ng * w; bg_b += nb * w
+                            bg_w += w; bg_ws += wsm
+                        }
+                    }
+                }
+            }
+            dx += 1i32
+        }
+        dy += 1i32
+    }
+    let fb_mix = 1.0f32 - smoothstep_f32(0.0f32, 0.5f32, fg_ws)
+    let tot_fw = fg_w + fb_w * fb_mix
+    let fg_conf = if tot_fw > 1.0e-7f32 {
+        smoothstep_f32(0.0f32, 0.25f32, fg_ws + 0.5f32 * fb_ws)
+    } else {
+        0.0f32
+    }
+    let bg_conf = if bg_w > 1.0e-7f32 {
+        smoothstep_f32(0.0f32, 0.25f32, bg_ws)
+    } else {
+        0.0f32
+    }
+    let (fr, fg, fb) = if tot_fw > 1.0e-7f32 {
+        let inv = 1.0f32 / tot_fw
+        ((fg_r + fb_r * fb_mix) * inv, (fg_g + fb_g * fb_mix) * inv, (fg_b + fb_b * fb_mix) * inv)
+    } else {
+        (ir, ig, ib)
+    }
+    let (br, bg, bb) = if bg_w > 1.0e-7f32 {
+        let inv = 1.0f32 / bg_w
+        (bg_r * inv, bg_g * inv, bg_b * inv)
+    } else {
+        (ir, ig, ib)
+    }
+    (fr, fg, fb, fg_conf, br, bg, bb, bg_conf)
+}
+
+/// Removes background color fringe on semi-transparent mask edge pixels (`3 <= m <= 247`) using
+/// smooth bilateral local FG (`m >= 220`, smooth fallback `m >= 180`) and BG (`m <= 20`) estimates
+/// within an 8 px radius, subtracting only the component of `I - FG` that points toward `BG`.
+///
+/// Strictly non-destructive to masked-out / near-zero pixels (`m <= 2`, so later mask additions
+/// reveal original photo RGB), solid-FG interior (`m >= 248`), and `s`'s alpha channel (never bakes
+/// `m` into `s`), and records modified tiles in `undo`. Reads strictly from staged original-RGB
+/// tile snapshots (no scanline/tile feedback), stays bounded and near-idempotent across repeated
+/// calls, and smoothly tapers off on low-contrast / dark-on-dark edges to avoid flat shelves.
+pub fn decontaminate_colors(mut s: TileSurface, m: MaskSurface, amount: f32, mut undo: TileUndo) {
+    let amt = safe_clamp_f32(amount, 0.0f32, 1.0f32, 0.0f32)
+    if amt <= 0.0f32 || s.map.is_empty() { return }
+    let search_r: i32 = 8i32
+    let has_bounds = s.width > 0u32 && s.height > 0u32
+    let sw_i = s.width.to_i64()
+    let sh_i = s.height.to_i64()
+    let keys = s.map.keys()
+    keys.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+    // Stage modified tile buffers first so cross-tile halos always read original RGB (tile-order independent).
+    let pending_coords: Vec<(i32, i32)> = []
+    let pending_bufs: Vec<Vec<u8>> = []
+    let lo_a = 2.0f32 / 255.0f32
+    let lo_a_hi = 20.0f32 / 255.0f32
+    let hi_a = 248.0f32 / 255.0f32
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let (tx, ty) = unpack_tile_key(k)
+        // Quick check: does this tile have any transition-band mask pixel (2 < m < 248)?
+        let has_semi = false
+        if m.map.lookup(k) is .Some(m_idx) {
+            let mt = m.tiles[m_idx].view_of()
+            let p: u64 = 0u64
+            while p < TILE_PIXELS {
+                let mv = mt[p]
+                if mv > 2u8 && mv < 248u8 { has_semi = true; break }
+                p += 1u64
+            }
+        } else {
+            has_semi = m.default_val > 2u8 && m.default_val < 248u8
+        }
+        if !has_semi {
+            ki += 1u64
+            continue
+        }
+        let .Some(s_idx) = s.map.lookup(k) else { ki += 1u64; continue }
+        let tile_r = IRect.new(tx * 256i32, ty * 256i32, 256i32, 256i32)
+        let halo_r = tile_r.expand(search_r)
+        let hw = halo_r.w.to_u64()
+        let rgba = s.to_rgba(halo_r)
+        let mask = m.to_u8(halo_r)
+        let rgba_v = rgba.view_of()
+        let mask_v = mask.view_of()
+
+        let out_tile = Vec.new<u8>()
+        let modified = false
+        let pad = search_r.to_u64()
+        let sr_i64 = search_r.to_i64()
+        let tbx = tx.to_i64() * 256i64
+        let tby = ty.to_i64() * 256i64
+        let ly: u64 = 0u64
+        while ly < 256u64 {
+            let wy = tby + ly.to_i64()
+            if !has_bounds || (wy >= 0i64 && wy < sh_i) {
+                let dy0 = if has_bounds && wy < sr_i64 { (-wy).to_i32() } else { -search_r }
+                let dy1 = if has_bounds && sh_i - 1i64 - wy < sr_i64 { (sh_i - 1i64 - wy).to_i32() } else { search_r }
+                let hy = ly + pad
+                let lx: u64 = 0u64
+                while lx < 256u64 {
+                    let wx = tbx + lx.to_i64()
+                    if !has_bounds || (wx >= 0i64 && wx < sw_i) {
+                        let hx = lx + pad
+                        let hi = hy * hw + hx
+                        let mv = mask_v[hi]
+                        if mv > 2u8 && mv < 248u8 {
+                            let hoff = hi * 4u64
+                            if rgba_v[hoff + 3u64] > 0u8 {
+                                let dx0 = if has_bounds && wx < sr_i64 { (-wx).to_i32() } else { -search_r }
+                                let dx1 = if has_bounds && sw_i - 1i64 - wx < sr_i64 { (sw_i - 1i64 - wx).to_i32() } else { search_r }
+                                let ir = u8_to_f32(rgba_v[hoff])
+                                let ig = u8_to_f32(rgba_v[hoff + 1u64])
+                                let ib = u8_to_f32(rgba_v[hoff + 2u64])
+                                let (fr, fg, fb, fg_conf, br, bg, bb, bg_conf) =
+                                    sl_decontam_sample_fg_bg(mask_v, rgba_v, hw, hx, hy, dx0, dx1, dy0, dy1, ir, ig, ib)
+                                let conf = fg_conf * bg_conf
+                                if conf > 1.0e-4f32 {
+                                    let dr = br - fr
+                                    let dg = bg - fg
+                                    let db = bb - fb
+                                    let d2 = dr * dr + dg * dg + db * db
+                                    let d_rms = std.f32.sqrt(d2 * (1.0f32 / 3.0f32))
+                                    let dl = luma_709_f32(dr, dg, db)
+                                    let dc = std.f32.max(
+                                        std.f32.abs(dr - dl),
+                                        std.f32.max(std.f32.abs(dg - dl), std.f32.abs(db - dl)),
+                                    )
+                                    let d_sep = std.f32.max(d_rms, dc * 1.2f32)
+                                    // Fade out on dark-on-dark and low-contrast B&W edges to avoid flat shelves.
+                                    let w_contrast = smoothstep_f32(0.10f32, 0.30f32, d_sep)
+                                    if w_contrast > 1.0e-4f32 && d2 > 1.0e-6f32 {
+                                        let vr = ir - fr
+                                        let vg = ig - fg
+                                        let vb = ib - fb
+                                        // Only pull when `I` actually shifts from local FG toward local BG.
+                                        let proj = (vr * dr + vg * dg + vb * db) / d2
+                                        if proj > 0.02f32 {
+                                            let v2 = vr * vr + vg * vg + vb * vb
+                                            let perp2 = std.f32.max(0.0f32, v2 - proj * proj * d2)
+                                            let qp = 1.0f32 / (1.0f32 + perp2 * 25.0f32)
+                                            let w_col = qp * qp
+                                            let w_near = smoothstep_f32(0.02f32, 0.12f32, proj)
+                                            let w_over = 1.0f32 - smoothstep_f32(1.15f32, 1.60f32, proj)
+                                            let alpha = u8_to_f32(mv)
+                                            let w_alo = smoothstep_f32(lo_a, lo_a_hi, alpha)
+                                            let w_ahi = 1.0f32 - smoothstep_f32(0.80f32, hi_a, alpha)
+                                            let proj_c = std.f32.min(proj, 1.0f32)
+                                            let max_spill = clamp01_f32((1.0f32 - alpha) * 1.15f32 + 0.02f32)
+                                            let spill_t = std.f32.min(proj_c, max_spill)
+                                            let k_spill = amt * spill_t * conf * w_contrast * w_col * w_near * w_over * w_alo * w_ahi
+                                            if k_spill > 1.0e-4f32 {
+                                                let nr = f32_to_u8(clamp01_f32(ir - dr * k_spill))
+                                                let ng = f32_to_u8(clamp01_f32(ig - dg * k_spill))
+                                                let nb = f32_to_u8(clamp01_f32(ib - db * k_spill))
+                                                if nr != rgba_v[hoff] || ng != rgba_v[hoff + 1u64] || nb != rgba_v[hoff + 2u64] {
+                                                    if !modified {
+                                                        out_tile = s.tiles[s_idx].clone()
+                                                        modified = true
+                                                    }
+                                                    let doff = (ly * 256u64 + lx) * 4u64
+                                                    out_tile[doff] = nr
+                                                    out_tile[doff + 1u64] = ng
+                                                    out_tile[doff + 2u64] = nb
+                                                    // Alpha (doff + 3) is intentionally left untouched.
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    lx += 1u64
+                }
+            }
+            ly += 1u64
+        }
+        if modified {
+            pending_coords.push((tx, ty))
+            pending_bufs.push(move out_tile)
+        }
+        ki += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < pending_coords.len() {
+        let (tx, ty) = pending_coords[pi]
+        let buf = std.mem.replace(mut pending_bufs[pi], Vec.new<u8>())
+        undo.capture_tile(s, tx, ty)
+        s.put_tile(tx, ty, move buf)
+        pi += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Marching-Squares Contour Extraction
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn sl_iso_t(v0: u8, v1: u8) -> f64 {
+    let a = v0.to_f64()
+    let b = v1.to_f64()
+    let d = b - a
+    if std.f64.abs(d) < 1.0e-6f64 { 0.5f64 }
+    else { sl_clamp01_f64((127.5f64 - a) / d) }
+}
+
+@inline(always)
+priv fn sl_push_seg(mut out: Vec<(geom.Pt, geom.Pt)>, a: geom.Pt, b: geom.Pt, max_segs: u64) {
+    if out.len() < max_segs { out.push((a, b)) }
+}
+
+/// Extracts marching-squares contour line segments at threshold `128` inside `bounds`
+/// (treating pixels outside `bounds` as `0` so edge-touching selections close cleanly).
+/// Stops once `max_segs` segments have been emitted.
+pub fn mask_to_contours(m: MaskSurface, bounds: IRect, max_segs: u64) -> Vec<(geom.Pt, geom.Pt)> {
+    let out: Vec<(geom.Pt, geom.Pt)> = []
+    if bounds.is_empty() || max_segs == 0u64 { return out }
+    if m.default_val < 128u8 && m.map.is_empty() { return out }
+
+    let bx0 = bounds.x.to_i64()
+    let by0 = bounds.y.to_i64()
+    let bx1 = bx0 + bounds.w.to_i64()
+    let by1 = by0 + bounds.h.to_i64()
+
+    // Iterate over 256x256 cell blocks covering [bx0 - 1, bx1) x [by0 - 1, by1).
+    let cx0 = bx0 - 1i64
+    let cy0 = by0 - 1i64
+    let by = cy0
+    while by < by1 && out.len() < max_segs {
+        let ny = if by + 256i64 < by1 { by + 256i64 } else { by1 }
+        let bx = cx0
+        while bx < bx1 && out.len() < max_segs {
+            let nx = if bx + 256i64 < bx1 { bx + 256i64 } else { bx1 }
+            // Fast-skip blocks strictly inside bounds with no allocated mask tiles overlapping.
+            let strictly_in = bx >= bx0 && nx < bx1 && by >= by0 && ny < by1
+            if strictly_in {
+                let tx0 = (bx >> 8i64).to_i32()
+                let ty0 = (by >> 8i64).to_i32()
+                let tx1 = (nx >> 8i64).to_i32()
+                let ty1 = (ny >> 8i64).to_i32()
+                let any_tile = false
+                let ty = ty0
+                while ty <= ty1 && !any_tile {
+                    let tx = tx0
+                    while tx <= tx1 {
+                        if m.has_tile(tx, ty) { any_tile = true; break }
+                        tx += 1i32
+                    }
+                    ty += 1i32
+                }
+                if !any_tile {
+                    bx = nx
+                    continue
+                }
+            }
+            let y = by
+            while y < ny && out.len() < max_segs {
+                let y0_in = y >= by0 && y < by1
+                let y1_in = (y + 1i64) >= by0 && (y + 1i64) < by1
+                let yf = y.to_f64() + 0.5f64
+                let x = bx
+                while x < nx && out.len() < max_segs {
+                    let x0_in = x >= bx0 && x < bx1
+                    let x1_in = (x + 1i64) >= bx0 && (x + 1i64) < bx1
+                    let tl = if x0_in && y0_in { m.get(x.to_i32(), y.to_i32()) } else { 0u8 }
+                    let tr = if x1_in && y0_in { m.get((x + 1i64).to_i32(), y.to_i32()) } else { 0u8 }
+                    let br = if x1_in && y1_in { m.get((x + 1i64).to_i32(), (y + 1i64).to_i32()) } else { 0u8 }
+                    let bl = if x0_in && y1_in { m.get(x.to_i32(), (y + 1i64).to_i32()) } else { 0u8 }
+                    let code = (if tl >= 128u8 { 8u32 } else { 0u32 }) |
+                               (if tr >= 128u8 { 4u32 } else { 0u32 }) |
+                               (if br >= 128u8 { 2u32 } else { 0u32 }) |
+                               (if bl >= 128u8 { 1u32 } else { 0u32 })
+                    if code != 0u32 && code != 15u32 {
+                        let xf = x.to_f64() + 0.5f64
+                        let top = geom.Pt.new(xf + sl_iso_t(tl, tr), yf)
+                        let right = geom.Pt.new(xf + 1.0f64, yf + sl_iso_t(tr, br))
+                        let bot = geom.Pt.new(xf + sl_iso_t(bl, br), yf + 1.0f64)
+                        let left = geom.Pt.new(xf, yf + sl_iso_t(tl, bl))
+                        match code {
+                            1u32 => sl_push_seg(mut out, left, bot, max_segs),
+                            2u32 => sl_push_seg(mut out, bot, right, max_segs),
+                            3u32 => sl_push_seg(mut out, left, right, max_segs),
+                            4u32 => sl_push_seg(mut out, top, right, max_segs),
+                            5u32 => {
+                                let avg = tl.to_u32() + tr.to_u32() + br.to_u32() + bl.to_u32()
+                                if avg >= 510u32 {
+                                    sl_push_seg(mut out, left, top, max_segs)
+                                    sl_push_seg(mut out, bot, right, max_segs)
+                                } else {
+                                    sl_push_seg(mut out, left, bot, max_segs)
+                                    sl_push_seg(mut out, top, right, max_segs)
+                                }
+                            },
+                            6u32 => sl_push_seg(mut out, top, bot, max_segs),
+                            7u32 => sl_push_seg(mut out, left, top, max_segs),
+                            8u32 => sl_push_seg(mut out, top, left, max_segs),
+                            9u32 => sl_push_seg(mut out, bot, top, max_segs),
+                            10u32 => {
+                                let avg = tl.to_u32() + tr.to_u32() + br.to_u32() + bl.to_u32()
+                                if avg >= 510u32 {
+                                    sl_push_seg(mut out, top, right, max_segs)
+                                    sl_push_seg(mut out, left, bot, max_segs)
+                                } else {
+                                    sl_push_seg(mut out, top, left, max_segs)
+                                    sl_push_seg(mut out, bot, right, max_segs)
+                                }
+                            },
+                            11u32 => sl_push_seg(mut out, right, top, max_segs),
+                            12u32 => sl_push_seg(mut out, right, left, max_segs),
+                            13u32 => sl_push_seg(mut out, right, bot, max_segs),
+                            14u32 => sl_push_seg(mut out, bot, left, max_segs),
+                            _ => {},
+                        }
+                    }
+                    x += 1i64
+                }
+                y += 1i64
+            }
+            bx = nx
+        }
+        by = ny
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline Tests
+// ---------------------------------------------------------------------------
+
+test "select: rect and ellipse marquee with AA and combine ops" {
+    let m = MaskSurface.new(1u64, 100u32, 100u32, 0u8)
+    // Sub-pixel AA rect: [10.5, 20.5) x [10.0, 20.0)
+    select_rect(mut m, geom.Rect.new(10.5f64, 10.0f64, 10.0f64, 10.0f64), .Replace, true)
+    assert m.get(9i32, 15i32) == 0u8
+    let left_edge = m.get(10i32, 15i32)
+    assert left_edge >= 126u8 && left_edge <= 129u8
+    assert m.get(15i32, 15i32) == 255u8
+    let right_edge = m.get(20i32, 15i32)
+    assert right_edge >= 126u8 && right_edge <= 129u8
+    assert m.get(21i32, 15i32) == 0u8
+
+    // Combine ops: Replace, Add, Subtract, Intersect
+    select_rect(mut m, geom.Rect.new(10.0f64, 10.0f64, 20.0f64, 20.0f64), .Replace, false)
+    select_rect(mut m, geom.Rect.new(25.0f64, 10.0f64, 20.0f64, 20.0f64), .Add, false)
+    assert m.get(12i32, 15i32) == 255u8
+    assert m.get(40i32, 15i32) == 255u8
+    select_rect(mut m, geom.Rect.new(20.0f64, 10.0f64, 10.0f64, 20.0f64), .Subtract, false)
+    assert m.get(25i32, 15i32) == 0u8
+    assert m.get(15i32, 15i32) == 255u8
+    assert m.get(35i32, 15i32) == 255u8
+    select_rect(mut m, geom.Rect.new(0.0f64, 0.0f64, 30.0f64, 100.0f64), .Intersect, false)
+    assert m.get(15i32, 15i32) == 255u8
+    assert m.get(35i32, 15i32) == 0u8
+
+    // Subtract from inverted (default_val == 255) mask
+    m.select_all()
+    select_rect(mut m, geom.Rect.new(40.0f64, 40.0f64, 10.0f64, 10.0f64), .Subtract, false)
+    assert m.get(45i32, 45i32) == 0u8
+    assert m.get(5i32, 5i32) == 255u8
+
+    // Ellipse SDF AA: exact center is 255, corners are 0, boundary has intermediate AA.
+    select_ellipse(mut m, geom.Rect.new(10.0f64, 10.0f64, 40.0f64, 40.0f64), .Replace, true)
+    assert m.get(30i32, 30i32) == 255u8
+    assert m.get(10i32, 10i32) == 0u8
+    assert m.get(49i32, 49i32) == 0u8
+    let aa_cnt: u32 = 0u32
+    let y: i32 = 10i32
+    while y < 50i32 {
+        let x: i32 = 10i32
+        while x < 50i32 {
+            let v = m.get(x, y)
+            if v > 0u8 && v < 255u8 { aa_cnt += 1u32 }
+            x += 1i32
+        }
+        y += 1i32
+    }
+    assert aa_cnt > 40u32
+
+    // Odd-diameter circle whose exact center lies on a pixel center (25.5, 25.5).
+    select_ellipse(mut m, geom.Rect.new(10.0f64, 10.0f64, 31.0f64, 31.0f64), .Replace, true)
+    assert m.get(25i32, 25i32) == 255u8
+
+    // Extreme-aspect ellipse (4x4 supersampling fallback).
+    select_ellipse(mut m, geom.Rect.new(10.0f64, 50.0f64, 60.0f64, 2.0f64), .Replace, true)
+    assert m.get(40i32, 50i32) > 200u8
+    assert m.get(40i32, 55i32) == 0u8
+
+    // Cross-tile rect & ellipse spanning (0,0)..(1,1) tile boundary at 256.
+    let big = MaskSurface.new(9u64, 600u32, 600u32, 0u8)
+    select_rect(mut big, geom.Rect.new(200.0f64, 200.0f64, 150.0f64, 150.0f64), .Replace, true)
+    assert big.get(255i32, 255i32) == 255u8 && big.get(256i32, 256i32) == 255u8
+    assert big.get(199i32, 256i32) == 0u8 && big.get(350i32, 256i32) == 0u8
+}
+
+test "select: polygon lasso AA, non-AA, and even-odd vs non-zero" {
+    let m = MaskSurface.new(2u64, 100u32, 100u32, 0u8)
+    // Right triangle (10,10)-(50,10)-(10,50): diagonal pixel (30,30) has ~50% coverage.
+    let tri: Vec<geom.Pt> = [
+        geom.Pt.new(10.0f64, 10.0f64),
+        geom.Pt.new(50.0f64, 10.0f64),
+        geom.Pt.new(10.0f64, 50.0f64),
+    ]
+    select_polygon(mut m, tri.view_of(), .Replace, true, false)
+    assert m.get(15i32, 15i32) == 255u8
+    assert m.get(40i32, 40i32) == 0u8
+    let diag = m.get(29i32, 30i32)
+    assert diag >= 120u8 && diag <= 135u8
+
+    // Non-AA polygon clipped partially past x = 0.
+    let clip_box: Vec<geom.Pt> = [
+        geom.Pt.new(-20.0f64, 10.0f64),
+        geom.Pt.new(20.0f64, 10.0f64),
+        geom.Pt.new(20.0f64, 30.0f64),
+        geom.Pt.new(-20.0f64, 30.0f64),
+    ]
+    select_polygon(mut m, clip_box.view_of(), .Replace, true, false)
+    assert m.get(0i32, 20i32) == 255u8
+    assert m.get(19i32, 20i32) == 255u8
+    assert m.get(20i32, 20i32) == 0u8
+
+    // Self-intersecting 5-point star: center is empty under even-odd, filled under non-zero.
+    let star: Vec<geom.Pt> = []
+    let k: u32 = 0u32
+    while k < 5u32 {
+        let ang = (k * 2u32).to_f64() * std.f64.TAU / 5.0f64 - std.f64.HALF_PI
+        star.push(geom.Pt.new(50.0f64 + 35.0f64 * std.f64.cos(ang), 50.0f64 + 35.0f64 * std.f64.sin(ang)))
+        k += 1u32
+    }
+    select_polygon(mut m, star.view_of(), .Replace, true, true)
+    assert m.get(50i32, 50i32) == 0u8
+    select_polygon(mut m, star.view_of(), .Replace, true, false)
+    assert m.get(50i32, 50i32) == 255u8
+    select_polygon(mut m, star.view_of(), .Replace, false, true)
+    assert m.get(50i32, 50i32) == 0u8
+    select_polygon(mut m, star.view_of(), .Replace, false, false)
+    assert m.get(50i32, 50i32) == 255u8
+}
+
+test "select: magnetic lasso snaps to sharp vertical edge and auto-anchors" {
+    let s = TileSurface.new(1u64, 120u32, 120u32)
+    s.fill_rect(IRect.new(0i32, 0i32, 60i32, 120i32), geom.Color.from_u8(10u8, 10u8, 10u8, 255u8))
+    s.fill_rect(IRect.new(60i32, 0i32, 60i32, 120i32), geom.Color.from_u8(245u8, 245u8, 245u8, 255u8))
+
+    let ms = MagneticSession.new(s, MagneticParams { width: 15u32, contrast: 0.1f32, freq: 30u32 })
+    // Click 6 px to the right of the x=60 edge, trace down 80 px offset 7 px to the left.
+    ms.add_anchor(66.0f64, 15.0f64)
+    assert ms.anchors.len() == 1u64
+    let path = ms.trace_to(53.0f64, 95.0f64)
+    assert path.len() >= 60u64
+    // Auto-anchor should have dropped at least one anchor past freq=30.
+    assert ms.anchors.len() >= 3u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        assert std.f64.abs(path[i].x - 60.0f64) <= 1.5f64
+        i += 1u64
+    }
+    let all = ms.all_points()
+    assert all.len() >= 60u64
+    let before = ms.anchors.len()
+    assert ms.pop_anchor()
+    assert ms.anchors.len() == before - 1u64
+
+    // Close a loop around a bright box and verify finish rasterizes it.
+    let sb = TileSurface.new(2u64, 80u32, 80u32)
+    sb.fill_rect(IRect.new(0i32, 0i32, 80i32, 80i32), geom.Color.black())
+    sb.fill_rect(IRect.new(20i32, 20i32, 40i32, 40i32), geom.Color.white())
+    let mb = MagneticSession.new(sb, MagneticParams { width: 8u32, contrast: 0.1f32, freq: 0u32 })
+    mb.add_anchor(20.0f64, 20.0f64)
+    mb.add_anchor(60.0f64, 20.0f64)
+    mb.add_anchor(60.0f64, 60.0f64)
+    mb.add_anchor(20.0f64, 60.0f64)
+    let dst = MaskSurface.new(3u64, 80u32, 80u32, 0u8)
+    mb.finish(mut dst, .Replace, true)
+    assert dst.get(40i32, 40i32) == 255u8
+    assert dst.get(5i32, 5i32) == 0u8
+
+    // Curved high-contrast edge meeting top/bottom frame borders (T289): no diagonal chamfer or slivers.
+    let sc = TileSurface.new(4u64, 400u32, 400u32)
+    sc.fill_rect(IRect.new(0i32, 0i32, 400i32, 400i32), geom.Color.black())
+    let cy_i: i32 = 0i32
+    while cy_i < 400i32 {
+        let edge = 150.0f64 + 100.0f64 * std.f64.sin(geom.PI * (cy_i.to_f64() + 0.5f64) / 400.0f64)
+        let ex = std.f64.ceil(edge).to_i32()
+        sc.fill_rect(IRect.new(ex, cy_i, 400i32 - ex, 1i32), geom.Color.white())
+        cy_i += 1i32
+    }
+    let mc = MagneticSession.new(sc, MagneticParams { width: 20u32, contrast: 0.1f32, freq: 40u32 })
+    let anchors: [(f64, f64); 16] = [
+        (156.0, 0.0), (187.0, 40.0), (215.0, 80.0), (237.0, 120.0),
+        (251.0, 160.0), (256.0, 200.0), (251.0, 240.0), (237.0, 280.0),
+        (214.0, 320.0), (187.0, 360.0), (156.0, 399.0), (399.0, 399.0),
+        (399.0, 300.0), (399.0, 200.0), (399.0, 100.0), (399.0, 0.0),
+    ]
+    for ai in 0u64..16u64 {
+        mc.add_anchor(anchors[ai].0, anchors[ai].1)
+    }
+    let mdst = MaskSurface.new(5u64, 400u32, 400u32, 0u8)
+    mc.finish(mut mdst, .Replace, true)
+    let inter: u64 = 0u64
+    let uni: u64 = 0u64
+    let frag_rows: u32 = 0u32
+    let ry_i: i32 = 0i32
+    while ry_i < 400i32 {
+        let edge = 150.0f64 + 100.0f64 * std.f64.sin(geom.PI * (ry_i.to_f64() + 0.5f64) / 400.0f64)
+        let ex = std.f64.ceil(edge).to_i32()
+        let runs: u32 = 0u32
+        let prev_in = false
+        let rx_i: i32 = 0i32
+        while rx_i < 400i32 {
+            let ins = mdst.get(rx_i, ry_i) >= 128u8
+            let gt = rx_i >= ex
+            if ins && !prev_in { runs += 1u32 }
+            prev_in = ins
+            if ins && gt { inter += 1u64 }
+            if ins || gt { uni += 1u64 }
+            rx_i += 1i32
+        }
+        if runs > 1u32 { frag_rows += 1u32 }
+        ry_i += 1i32
+    }
+    let iou = inter.to_f64() / uni.to_f64()
+    assert iou >= 0.985f64
+    assert frag_rows == 0u32
+    assert mdst.get(160i32, 1i32) >= 128u8
+    assert mdst.get(160i32, 398i32) >= 128u8
+}
+
+test "select: magic wand contiguous vs global and AA fringe" {
+    let s = TileSurface.new(1u64, 80u32, 60u32)
+    s.fill_rect(IRect.new(0i32, 0i32, 80i32, 60i32), geom.Color.from_u8(20u8, 20u8, 20u8, 255u8))
+    // Two disconnected red islands.
+    s.fill_rect(IRect.new(5i32, 10i32, 20i32, 20i32), geom.Color.from_u8(230u8, 20u8, 20u8, 255u8))
+    s.fill_rect(IRect.new(50i32, 10i32, 20i32, 20i32), geom.Color.from_u8(230u8, 20u8, 20u8, 255u8))
+    // Slightly shifted neighbor right beside island 1 for AA fringe check.
+    s.set_px(25i32, 15i32, 200u8, 20u8, 20u8, 255u8)
+
+    let m = MaskSurface.new(2u64, 80u32, 60u32, 0u8)
+    select_wand(s, mut m, 10i32, 15i32, 10.0f32, true, false, .Replace)
+    assert m.get(10i32, 15i32) == 255u8
+    assert m.get(24i32, 29i32) == 255u8
+    assert m.get(55i32, 15i32) == 0u8
+    assert m.get(35i32, 15i32) == 0u8
+
+    // Global selects both islands.
+    select_wand(s, mut m, 10i32, 15i32, 10.0f32, false, false, .Replace)
+    assert m.get(10i32, 15i32) == 255u8
+    assert m.get(55i32, 15i32) == 255u8
+    assert m.get(35i32, 15i32) == 0u8
+
+    // AA fringe gives partial alpha on just-outside-tolerance neighbor.
+    let (sl, sa_ok, sb_ok) = rgb_to_oklab_f32(230u8, 20u8, 20u8)
+    let d_nb = sl_wand_dist(200u8, 20u8, 20u8, 255u8, sl, sa_ok, sb_ok, 255u8)
+    select_wand(s, mut m, 10i32, 15i32, d_nb - 2.0f32, true, true, .Replace)
+    let fv = m.get(25i32, 15i32)
+    assert fv > 0u8 && fv < 255u8
+
+    // Transparent seed ignores RGB under alpha == 0.
+    let st = TileSurface.new(3u64, 40u32, 40u32)
+    st.fill_rect(IRect.new(10i32, 10i32, 20i32, 20i32), geom.Color.from_u8(200u8, 50u8, 50u8, 255u8))
+    let mt = MaskSurface.new(4u64, 40u32, 40u32, 0u8)
+    select_wand(st, mut mt, 0i32, 0i32, 5.0f32, true, false, .Replace)
+    assert mt.get(0i32, 0i32) == 255u8 && mt.get(39i32, 39i32) == 255u8 && mt.get(20i32, 20i32) == 0u8
+    select_wand(st, mut mt, 0i32, 0i32, 5.0f32, false, false, .Replace)
+    assert mt.get(0i32, 0i32) == 255u8 && mt.get(20i32, 20i32) == 0u8
+}
+
+test "select: color range presets and soft falloff" {
+    let s = TileSurface.new(1u64, 32u32, 8u32)
+    s.set_px(0i32, 0i32, 255u8, 0u8, 0u8, 255u8)   // red
+    s.set_px(1i32, 0i32, 0u8, 255u8, 0u8, 255u8)   // green
+    s.set_px(2i32, 0i32, 0u8, 0u8, 255u8, 255u8)   // blue
+    s.set_px(3i32, 0i32, 10u8, 10u8, 10u8, 255u8)  // shadow
+    s.set_px(4i32, 0i32, 128u8, 128u8, 128u8, 255u8) // midtone
+    s.set_px(5i32, 0i32, 245u8, 245u8, 245u8, 255u8) // highlight
+    s.set_px(6i32, 0i32, 198u8, 134u8, 98u8, 255u8)  // skin tone
+    s.set_px(7i32, 0i32, 220u8, 40u8, 40u8, 255u8)   // near-red
+    s.set_px(8i32, 0i32, 255u8, 0u8, 0u8, 0u8)       // transparent red
+
+    let m = MaskSurface.new(2u64, 32u32, 8u32, 0u8)
+    let red = geom.Color.from_u8(255u8, 0u8, 0u8, 255u8)
+    select_color_range(s, mut m, .Sampled, red, 40.0f32, .Replace)
+    assert m.get(0i32, 0i32) == 255u8
+    assert m.get(1i32, 0i32) == 0u8
+    assert m.get(7i32, 0i32) > 0u8 && m.get(7i32, 0i32) < 255u8
+    assert m.get(8i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .Shadows, red, 20.0f32, .Replace)
+    assert m.get(3i32, 0i32) == 255u8 && m.get(5i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .Midtones, red, 20.0f32, .Replace)
+    assert m.get(4i32, 0i32) == 255u8 && m.get(3i32, 0i32) == 0u8 && m.get(5i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .Highlights, red, 20.0f32, .Replace)
+    assert m.get(5i32, 0i32) == 255u8 && m.get(3i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .Reds, red, 40.0f32, .Replace)
+    assert m.get(0i32, 0i32) == 255u8 && m.get(1i32, 0i32) == 0u8 && m.get(4i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .Blues, red, 40.0f32, .Replace)
+    assert m.get(2i32, 0i32) == 255u8 && m.get(0i32, 0i32) == 0u8
+
+    select_color_range(s, mut m, .SkinTones, red, 60.0f32, .Replace)
+    assert m.get(6i32, 0i32) > 180u8 && m.get(2i32, 0i32) == 0u8
+}
+
+test "select: feather, expand, contract EDT, smooth, border, grow, similar, contours" {
+    let m = MaskSurface.new(1u64, 100u32, 100u32, 0u8)
+    select_rect(mut m, geom.Rect.new(30.0f64, 30.0f64, 40.0f64, 40.0f64), .Replace, false)
+
+    // Exact EDT expand by 5 px (orthogonal reaches 25, diagonal corner is rounded!).
+    let me = m.clone_mask(2u64)
+    mask_expand(mut me, 5.0f32)
+    assert me.get(25i32, 50i32) == 255u8
+    assert me.get(24i32, 50i32) == 0u8
+    assert me.get(74i32, 50i32) == 255u8
+    assert me.get(75i32, 50i32) == 0u8
+    // Corner (25, 25) is sqrt(50) = 7.07 px from (30, 30) -> outside Euclidean radius 5!
+    assert me.get(25i32, 25i32) == 0u8
+
+    // Exact Euclidean-disk contract by 5 px.
+    let mc = m.clone_mask(3u64)
+    mask_contract(mut mc, 5.0f32)
+    assert mc.get(34i32, 50i32) == 0u8
+    assert mc.get(35i32, 50i32) == 255u8
+    assert mc.get(64i32, 50i32) == 255u8
+    assert mc.get(65i32, 50i32) == 0u8
+
+    // Grayscale morphology preserves soft alpha ramps on fractional contract/expand (C061).
+    let mr = MaskSurface.new(30u64, 40u32, 20u32, 0u8)
+    for ry in 0i32..20i32 {
+        for rx in 0i32..40i32 {
+            let rv = if rx <= 10i32 { 0u8 }
+                else if rx >= 20i32 { 255u8 }
+                else { ((rx - 10i32) * 25i32).to_u8() }
+            if rv > 0u8 { mr.set(rx, ry, rv) }
+        }
+    }
+    let mrc = mr.clone_mask(31u64)
+    mask_contract(mut mrc, 1.2f32)
+    let c15 = mrc.get(15i32, 10i32)
+    let c17 = mrc.get(17i32, 10i32)
+    assert c15 > 60u8 && c15 < 120u8
+    assert c17 > c15 && c17 < 175u8
+    assert mrc.get(25i32, 10i32) == 255u8
+    let mre = mr.clone_mask(32u64)
+    mask_expand(mut mre, 1.2f32)
+    let e15 = mre.get(15i32, 10i32)
+    assert e15 > 130u8 && e15 < 190u8
+    assert mre.get(5i32, 10i32) == 0u8
+
+    // Feather (small FIR & large Kovesi 3-pass box).
+    let mf = m.clone_mask(4u64)
+    mask_feather(mut mf, 3.0f32)
+    assert mf.get(50i32, 50i32) == 255u8
+    assert mf.get(29i32, 50i32) > 40u8 && mf.get(29i32, 50i32) < 200u8
+    assert mf.get(10i32, 50i32) == 0u8
+    let mf_big = m.clone_mask(5u64)
+    mask_feather(mut mf_big, 12.0f32)
+    assert mf_big.get(50i32, 50i32) > 180u8
+    assert mf_big.get(25i32, 50i32) > 20u8 && mf_big.get(25i32, 50i32) < 180u8
+
+    // Smooth rounds the sharp corner (30, 30) while preserving the interior.
+    let ms = m.clone_mask(6u64)
+    mask_smooth(mut ms, 6.0f32)
+    assert ms.get(50i32, 50i32) == 255u8
+    assert ms.get(30i32, 30i32) < 128u8
+
+    // Border creates a hollow ring.
+    let mb = m.clone_mask(7u64)
+    mask_border(mut mb, 4.0f32, false)
+    assert mb.get(50i32, 50i32) == 0u8
+    assert mb.get(30i32, 50i32) == 255u8
+    assert mb.get(29i32, 50i32) == 255u8
+    assert mb.get(10i32, 50i32) == 0u8
+
+    // Grow vs Similar on two green islands.
+    let s = TileSurface.new(10u64, 80u32, 40u32)
+    s.fill_rect(IRect.new(0i32, 0i32, 80i32, 40i32), geom.Color.black())
+    s.fill_rect(IRect.new(5i32, 5i32, 20i32, 20i32), geom.Color.from_u8(20u8, 220u8, 40u8, 255u8))
+    s.fill_rect(IRect.new(50i32, 5i32, 20i32, 20i32), geom.Color.from_u8(24u8, 216u8, 42u8, 255u8))
+    let mg = MaskSurface.new(11u64, 80u32, 40u32, 0u8)
+    mg.set(10i32, 10i32, 255u8)
+    mask_grow(s, mut mg, 12.0f32)
+    assert mg.get(20i32, 20i32) == 255u8
+    assert mg.get(55i32, 10i32) == 0u8
+    mask_similar(s, mut mg, 12.0f32)
+    assert mg.get(55i32, 10i32) == 255u8
+    assert mg.get(35i32, 10i32) == 0u8
+
+    // Marching-squares contours.
+    let segs = mask_to_contours(m, IRect.new(0i32, 0i32, 100i32, 100i32), 10000u64)
+    assert segs.len() == 160u64 // 4 * (39 straight + 1 corner) = 160
+    let capped = mask_to_contours(m, IRect.new(0i32, 0i32, 100i32, 100i32), 12u64)
+    assert capped.len() == 12u64
+}
+
+test "select: refine_edge and decontaminate_colors" {
+    // Sharp white-on-black vertical edge at x = 40, initial mask slightly shifted to x = 42.
+    let s = TileSurface.new(1u64, 80u32, 60u32)
+    s.fill_rect(IRect.new(0i32, 0i32, 40i32, 60i32), geom.Color.from_u8(240u8, 240u8, 240u8, 255u8))
+    s.fill_rect(IRect.new(40i32, 0i32, 40i32, 60i32), geom.Color.from_u8(15u8, 15u8, 15u8, 255u8))
+    let src = MaskSurface.new(2u64, 80u32, 60u32, 0u8)
+    select_rect(mut src, geom.Rect.new(0.0f64, 0.0f64, 42.0f64, 60.0f64), .Replace, false)
+
+    let r1 = refine_edge(s, src, RefineEdgeParams {
+        radius: 5.0f32,
+        smart_radius: false,
+        smooth: 0.0f32,
+        feather: 0.0f32,
+        contrast: 50.0f32,
+        shift_edge: 0.0f32,
+        decontaminate: 0.0f32,
+    }, 3u64)
+    assert r1.get(35i32, 30i32) > 220u8
+    assert r1.get(41i32, 30i32) < 100u8 // snapped back off the dark background!
+    assert r1.get(50i32, 30i32) == 0u8
+
+    // Smart radius + smooth + shift + feather + contrast runs cleanly.
+    let r2 = refine_edge(s, src, RefineEdgeParams {
+        radius: 4.0f32,
+        smart_radius: true,
+        smooth: 10.0f32,
+        feather: 1.5f32,
+        contrast: 20.0f32,
+        shift_edge: -25.0f32,
+        decontaminate: 0.75f32,
+    }, 4u64)
+    assert r2.get(15i32, 30i32) == 255u8
+    assert r2.get(65i32, 30i32) == 0u8
+
+    // Decontaminate removes green-screen spill from a 50% blended edge pixel.
+    let ds = TileSurface.new(5u64, 32u32, 16u32)
+    ds.fill_rect(IRect.new(0i32, 0i32, 16i32, 16i32), geom.Color.from_u8(220u8, 20u8, 20u8, 255u8))
+    ds.fill_rect(IRect.new(16i32, 0i32, 16i32, 16i32), geom.Color.from_u8(0u8, 220u8, 0u8, 255u8))
+    let dm = MaskSurface.new(6u64, 32u32, 16u32, 0u8)
+    select_rect(mut dm, geom.Rect.new(0.0f64, 0.0f64, 16.0f64, 16.0f64), .Replace, false)
+    // Contaminated edge pixel: 0.5 * red + 0.5 * green = (110, 120, 10).
+    ds.set_px(16i32, 8i32, 110u8, 120u8, 10u8, 255u8)
+    dm.set(16i32, 8i32, 128u8)
+    let undo = TileUndo.begin(ds)
+    decontaminate_colors(mut ds, dm, 1.0f32, mut undo)
+    let (nr, ng, _, _) = ds.get_px(16i32, 8i32)
+    assert nr > 190u8 && ng < 40u8
+    // Masked-out (m == 0) pixels and alpha are never modified.
+    assert ds.get_px(20i32, 8i32) == (0u8, 220u8, 0u8, 255u8)
+    let (_, _, _, na) = ds.get_px(16i32, 8i32)
+    assert na == 255u8
+    // C131: refine_edge with radius 1.5, smart_radius true, shift_edge -3, contrast 14 must NOT
+    // expand a clean disc mask (even with mask.refine_edge's default smooth=1, feather=0.5),
+    // and shift_edge > 0 must expand it.
+    let cs = TileSurface.new(9u64, 80u32, 80u32)
+    let cm = MaskSurface.new(10u64, 80u32, 80u32, 0u8)
+    let sum_orig: u64 = 0u64
+    let cy_t: i32 = 0i32
+    while cy_t < 80i32 {
+        let cx_t: i32 = 0i32
+        while cx_t < 80i32 {
+            let ddx = cx_t.to_f32() - 39.5f32
+            let ddy = cy_t.to_f32() - 39.5f32
+            let dd = std.f32.sqrt(ddx * ddx + ddy * ddy)
+            let a = clamp01_f32(24.5f32 - dd)
+            let av = f32_to_u8(a)
+            let lv = f32_to_u8(0.1f32 + 0.8f32 * a)
+            cs.set_px(cx_t, cy_t, lv, lv, lv, 255u8)
+            if av > 0u8 { cm.set(cx_t, cy_t, av); sum_orig += av.to_u64() }
+            cx_t += 1i32
+        }
+        cy_t += 1i32
+    }
+    let rc_neg = refine_edge(cs, cm, RefineEdgeParams {
+        radius: 1.5f32, smart_radius: true, smooth: 1.0f32, feather: 0.5f32,
+        contrast: 14.0f32, shift_edge: -3.0f32, decontaminate: 0.0f32,
+    }, 11u64)
+    let rc_pos = refine_edge(cs, cm, RefineEdgeParams {
+        radius: 1.5f32, smart_radius: true, smooth: 0.0f32, feather: 0.0f32,
+        contrast: 14.0f32, shift_edge: 5.0f32, decontaminate: 0.0f32,
+    }, 12u64)
+    let sum_neg: u64 = 0u64
+    let sum_pos: u64 = 0u64
+    let sy_t: i32 = 0i32
+    while sy_t < 80i32 {
+        let sx_t: i32 = 0i32
+        while sx_t < 80i32 {
+            sum_neg += rc_neg.get(sx_t, sy_t).to_u64()
+            sum_pos += rc_pos.get(sx_t, sy_t).to_u64()
+            sx_t += 1i32
+        }
+        sy_t += 1i32
+    }
+    assert sum_neg < sum_orig
+    assert sum_pos > sum_orig
+    assert rc_neg.get(67i32, 40i32) == 0u8 // no 4 px halo outside r=24.5
+
+    // Also verify m == 0 and m == 255 (and m <= 2, m >= 248) stay bit-identical on ds (C149).
+    assert ds.get_px(15i32, 8i32) == (220u8, 20u8, 20u8, 255u8)
+    assert ds.get_px(17i32, 8i32) == (0u8, 220u8, 0u8, 255u8)
+
+    // Repeated decontamination stays idempotent and preserves a shadowed edge (darker than FG=180
+    // against brighter BG=230: neither crushed to black nor bleached into a flat pale FG band).
+    let ds2 = TileSurface.new(7u64, 32u32, 16u32)
+    ds2.fill_rect(IRect.new(0i32, 0i32, 16i32, 16i32), geom.Color.from_u8(180u8, 180u8, 180u8, 200u8))
+    ds2.fill_rect(IRect.new(16i32, 0i32, 16i32, 16i32), geom.Color.from_u8(230u8, 230u8, 230u8, 200u8))
+    ds2.set_px(16i32, 8i32, 115u8, 115u8, 115u8, 200u8)
+    ds2.set_px(17i32, 8i32, 77u8, 55u8, 33u8, 200u8)
+    ds2.set_px(15i32, 8i32, 181u8, 179u8, 177u8, 200u8)
+    let dm2 = MaskSurface.new(8u64, 32u32, 16u32, 0u8)
+    select_rect(mut dm2, geom.Rect.new(0.0f64, 0.0f64, 16.0f64, 16.0f64), .Replace, false)
+    dm2.set(16i32, 8i32, 100u8)
+    dm2.set(17i32, 8i32, 2u8)   // near-zero haze outside mask must stay bit-identical (C149)
+    dm2.set(15i32, 8i32, 248u8) // solid-FG interior must stay bit-identical
+    let rep: u32 = 0u32
+    while rep < 4u32 {
+        let u2 = TileUndo.begin(ds2)
+        decontaminate_colors(mut ds2, dm2, 1.0f32, mut u2)
+        rep += 1u32
+    }
+    assert ds2.get_px(16i32, 8i32) == (115u8, 115u8, 115u8, 200u8)
+    assert ds2.get_px(17i32, 8i32) == (77u8, 55u8, 33u8, 200u8)
+    assert ds2.get_px(15i32, 8i32) == (181u8, 179u8, 177u8, 200u8)
+    assert ds2.get_px(24i32, 8i32) == (230u8, 230u8, 230u8, 200u8)
+
+    // C196: dark hair on black backdrop avoids painting a bright brown shelf.
+    let ds_dark = TileSurface.new(13u64, 32u32, 16u32)
+    ds_dark.fill_rect(IRect.new(0i32, 0i32, 16i32, 16i32), geom.Color.from_u8(48u8, 34u8, 24u8, 255u8))
+    ds_dark.fill_rect(IRect.new(16i32, 0i32, 16i32, 16i32), geom.Color.from_u8(8u8, 8u8, 8u8, 255u8))
+    ds_dark.set_px(16i32, 8i32, 20u8, 15u8, 12u8, 255u8)
+    let dm_dark = MaskSurface.new(14u64, 32u32, 16u32, 0u8)
+    select_rect(mut dm_dark, geom.Rect.new(0.0f64, 0.0f64, 16.0f64, 16.0f64), .Replace, false)
+    dm_dark.set(16i32, 8i32, 40u8)
+    let ud = TileUndo.begin(ds_dark)
+    decontaminate_colors(mut ds_dark, dm_dark, 0.8f32, mut ud)
+    let (dkr, dkg, dkb, _) = ds_dark.get_px(16i32, 8i32)
+    assert dkr <= 24u8 && dkg <= 19u8 && dkb <= 16u8
+
+    // C179: B&W edge straddling a sharp interior FG shadow/highlight jump stays smooth (no Voronoi step).
+    let ds_bw = TileSurface.new(15u64, 32u32, 24u32)
+    ds_bw.fill_rect(IRect.new(0i32, 0i32, 16i32, 12i32), geom.Color.from_u8(40u8, 40u8, 40u8, 255u8))
+    ds_bw.fill_rect(IRect.new(0i32, 12i32, 16i32, 12i32), geom.Color.from_u8(160u8, 160u8, 160u8, 255u8))
+    ds_bw.fill_rect(IRect.new(16i32, 0i32, 16i32, 24i32), geom.Color.from_u8(240u8, 240u8, 240u8, 255u8))
+    let dm_bw = MaskSurface.new(16u64, 32u32, 24u32, 0u8)
+    select_rect(mut dm_bw, geom.Rect.new(0.0f64, 0.0f64, 16.0f64, 24.0f64), .Replace, false)
+    let by_t: i32 = 0i32
+    while by_t < 24i32 {
+        ds_bw.set_px(16i32, by_t, 180u8, 180u8, 180u8, 255u8)
+        dm_bw.set(16i32, by_t, 128u8)
+        by_t += 1i32
+    }
+    let ubw = TileUndo.begin(ds_bw)
+    decontaminate_colors(mut ds_bw, dm_bw, 0.7f32, mut ubw)
+    let (bw_a, _, _, _) = ds_bw.get_px(16i32, 11i32)
+    let (bw_b, _, _, _) = ds_bw.get_px(16i32, 12i32)
+    let bw_step = if bw_b >= bw_a { bw_b - bw_a } else { bw_a - bw_b }
+    assert bw_step <= 20u8
+
+    // C101: 3 repeated calls (0.7) stay bounded in [FG, I0] with shrinking step (no runaway).
+    let ds_rep = TileSurface.new(17u64, 32u32, 16u32)
+    ds_rep.fill_rect(IRect.new(0i32, 0i32, 16i32, 16i32), geom.Color.from_u8(100u8, 70u8, 50u8, 255u8))
+    ds_rep.fill_rect(IRect.new(16i32, 0i32, 16i32, 16i32), geom.Color.from_u8(240u8, 240u8, 240u8, 255u8))
+    ds_rep.set_px(16i32, 8i32, 170u8, 155u8, 145u8, 255u8)
+    let dm_rep = MaskSurface.new(18u64, 32u32, 16u32, 0u8)
+    select_rect(mut dm_rep, geom.Rect.new(0.0f64, 0.0f64, 16.0f64, 16.0f64), .Replace, false)
+    dm_rep.set(16i32, 8i32, 128u8)
+    let ur1 = TileUndo.begin(ds_rep); decontaminate_colors(mut ds_rep, dm_rep, 0.7f32, mut ur1)
+    let (p1r, _, _, _) = ds_rep.get_px(16i32, 8i32)
+    let ur2 = TileUndo.begin(ds_rep); decontaminate_colors(mut ds_rep, dm_rep, 0.7f32, mut ur2)
+    let (p2r, _, _, _) = ds_rep.get_px(16i32, 8i32)
+    let ur3 = TileUndo.begin(ds_rep); decontaminate_colors(mut ds_rep, dm_rep, 0.7f32, mut ur3)
+    let (p3r, p3g, p3b, _) = ds_rep.get_px(16i32, 8i32)
+    assert p1r < 170u8 && p2r <= p1r && p3r <= p2r
+    assert p3r >= 100u8 && p3g >= 70u8 && p3b >= 50u8
+    assert (p2r - p3r) <= (p1r - p2r) && (p1r - p2r) <= (170u8 - p1r)
+
+    // Undo restores original contaminated pixel.
+    let _ = undo.apply_swap(mut ds)
+    let (or_, og, _, _) = ds.get_px(16i32, 8i32)
+    assert or_ == 110u8 && og == 120u8
+}

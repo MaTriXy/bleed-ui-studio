@@ -1,0 +1,1382 @@
+/// Strictly RAM-only, ephemeral blob relay for active E2EE rooms and independent encrypted drops.
+///
+/// Zero `std.sys.Fs` usage and zero permanent storage: room blobs live only in memory, are
+/// scoped strictly by `(room_id, hash)`, require a room-pinned `room bearer capability` verified in
+/// constant time via `std.crypto.ct_eq`, expire under a sliding TTL with a hard 1-hour
+/// ceiling, and are wiped 60 seconds after the last WebSocket peer leaves a room.
+namespace server
+
+/// Default global ephemeral blob cache size in MiB (`0` disables the blob relay).
+pub const DEFAULT_BLOB_CACHE_MB: u64 = 256u64
+
+/// Default sliding TTL for ephemeral blobs in seconds (15 minutes).
+pub const DEFAULT_BLOB_TTL_SECS: u64 = 900u64
+
+/// Hard maximum TTL for any ephemeral blob in seconds (1 hour).
+pub const MAX_BLOB_TTL_SECS: u64 = 3_600u64
+
+priv const BR_MIB: u64 = 1_048_576u64
+priv const BR_DEFAULT_CACHE_BYTES: u64 = 268_435_456u64
+priv const BR_DEFAULT_ROOM_CAP_BYTES: u64 = 67_108_864u64
+/// Hard ceiling on total live blob bytes held by a single uploader IP (further capped at `global_cap / 2`).
+priv const BR_DEFAULT_IP_CAP_BYTES: u64 = 134_217_728u64
+priv const BR_DEFAULT_MAX_BLOB_BYTES: u64 = 33_554_432u64
+priv const BR_DEFAULT_MAX_BLOBS: u64 = 4_096u64
+priv const BR_DEFAULT_SLIDING_TTL_MS: u64 = 900_000u64
+priv const BR_MAX_ABS_TTL_MS: u64 = 3_600_000u64
+priv const BR_EMPTY_ROOM_GRACE_MS: u64 = 60_000u64
+priv const BR_MAX_ROOM_PUT_BYTES_PER_MIN: u64 = 134_217_728u64
+priv const BR_MAX_ROOM_PUTS_PER_MIN: u32 = 256u32
+priv const BR_RATE_WINDOW_MS: u64 = 60_000u64
+priv const BR_CLAIM_TTL_MS: u64 = 15_000u64
+priv const BR_MAX_CLAIMS: u64 = 4_096u64
+
+priv const BR_DROP_DEFAULT_TTL_SECS: u64 = 1_800u64
+priv const BR_DROP_MIN_BYTES: u64 = 28u64
+priv const BR_MAX_DROP_GLOBAL_BYTES: u64 = 134_217_728u64
+priv const BR_MAX_DROP_IP_BYTES: u64 = 67_108_864u64
+priv const BR_MAX_DROPS_GLOBAL: u64 = 256u64
+priv const BR_MAX_DROPS_PER_IP: u64 = 16u64
+priv const BR_MAX_DROP_PUTS_PER_IP_PER_MIN: u32 = 20u32
+
+/// Runtime limits for `BlobRelay`.
+@derive(Copy, Eq, Show)
+priv struct BrConfig {
+    pub global_cap_bytes: u64 = BR_DEFAULT_CACHE_BYTES
+    pub room_cap_bytes: u64 = BR_DEFAULT_ROOM_CAP_BYTES
+    pub max_blob_bytes: u64 = BR_DEFAULT_MAX_BLOB_BYTES
+    pub max_blobs: u64 = BR_DEFAULT_MAX_BLOBS
+    pub sliding_ttl_ms: u64 = BR_DEFAULT_SLIDING_TTL_MS
+    pub max_abs_ttl_ms: u64 = BR_MAX_ABS_TTL_MS
+    pub empty_grace_ms: u64 = BR_EMPTY_ROOM_GRACE_MS
+    pub max_room_put_bytes_per_min: u64 = BR_MAX_ROOM_PUT_BYTES_PER_MIN
+    pub max_room_puts_per_min: u32 = BR_MAX_ROOM_PUTS_PER_MIN
+}
+
+/// Per-room ephemeral metadata: active WS peer count, pinned SHA-256 of `room bearer capability`,
+/// live byte accounting, empty-room wipe deadline, and 1-minute PUT rate-limit window.
+@derive(Copy, Eq, Show)
+priv struct BrRoomMeta {
+    pub peer_count: u64 = 0u64
+    pub has_cap: bool = false
+    pub cap_hash: [u8; 32] = [0u8; 32]
+    pub bytes: u64 = 0u64
+    pub empty_wipe_ms: u64 = 0u64
+    pub rate_window_start_ms: u64 = 0u64
+    pub rate_bytes: u64 = 0u64
+    pub rate_puts: u32 = 0u32
+}
+
+/// One in-memory encrypted blob entry.
+priv struct BrEntry {
+    pub entry_id: u64
+    pub room_id: str
+    pub hash: str
+    pub uploader_ip: str = ""
+    pub data: Vec<u8>
+    pub ttl_ms: u64
+    pub expires_ms: u64
+    pub abs_expires_ms: u64
+    pub last_used_seq: u64
+    pub burn_after_read: bool
+}
+
+/// A request pins a generation, never the mutable (room, hash) name. A replacement
+/// at the same name cannot change an already-authorized range response.
+priv struct BrReader {
+    pub key: str
+    pub entry_id: u64
+    pub client_ip: str
+    pub offset: u64
+    pub end: u64
+    pub large: bool
+    pub charge: u64
+    pub deadline_ms: u64
+}
+
+/// Keep quota attribution with the pinned allocation until the last reader closes.
+priv struct BrRetired {
+    pub data: Vec<u8>
+    pub is_drop: bool
+    pub uploader_ip: str
+}
+
+/// Shared, discardable RAM-only blob relay guarded by `Shared<Mutex<BlobRelay>>`.
+priv struct BlobRelay {
+    pub cfg: BrConfig
+    pub total_bytes: u64 = 0u64
+    pub seq: u64 = 1u64
+    pub rooms: Map<str, BrRoomMeta> = Map.new()
+    pub ip_bytes: Map<str, u64> = Map.new()
+    pub entries: Map<str, BrEntry> = Map.new()
+    pub claims: Map<str, u64> = Map.new()
+    pub drop_rates: Map<str, MgRate> = Map.new()
+    pub readers: Map<u64, BrReader> = Map.new()
+    pub retired: Map<u64, BrRetired> = Map.new()
+}
+
+/// Outcome of pre-body `br_check_put` validation (never pins `cap_hash` or mutates rate limits).
+@derive(Copy, Eq, Show)
+priv enum BrPutCheck {
+    Ok
+    BadRequest
+    Unauthorized
+    RoomInactive
+    TooLarge
+    Disabled
+}
+
+/// Parsed single-range `Range: bytes=...` specification.
+@derive(Copy, Eq, Show)
+priv enum BrRange {
+    Full
+    Partial { start: u64, end_incl: u64 }
+    Unsatisfiable
+}
+
+/// Outcome of `br_put`.
+@derive(Copy, Eq, Show)
+priv enum BrPutResult {
+    Stored { dedup: bool, size: u64, expires_ms: u64 }
+    BadRequest
+    Unauthorized
+    RoomInactive
+    TooLarge
+    RateLimited
+    Disabled
+}
+
+/// Outcome of `br_head`.
+@derive(Copy, Eq, Show)
+priv enum BrHeadResult {
+    Found { size: u64, expires_ms: u64 }
+    NotFound { uploading: bool }
+    BadRequest
+    Unauthorized
+    Disabled
+}
+
+/// Stream metadata from `br_open_read`.
+@derive(Eq, Show)
+priv enum BrGetResult {
+    Full { expires_ms: u64 }
+    Partial { start: u64, end_incl: u64, total: u64, expires_ms: u64 }
+    RangeNotSatisfiable { total: u64 }
+    Busy { limit: Admission }
+    NotFound { uploading: bool }
+    BadRequest
+    Unauthorized
+    Disabled
+}
+
+/// Outcome of `br_delete`.
+@derive(Copy, Eq, Show)
+priv enum BrDeleteResult {
+    Deleted
+    NotFound
+    BadRequest
+    Unauthorized
+    Disabled
+}
+
+/// Outcome of `br_claim` (single-flight upload lock hint).
+@derive(Copy, Eq, Show)
+priv enum BrClaimResult {
+    Claimed { expires_ms: u64 }
+    AlreadyExists { size: u64, expires_ms: u64 }
+    AlreadyUploading { expires_ms: u64 }
+    BadRequest
+    Unauthorized
+    RoomInactive
+    Disabled
+}
+
+priv fn br_min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn br_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a <= b { 0u64 } else { a - b }
+}
+
+/// Builds a `BrConfig` from `ServeConfig` flags, clamping TTL to `1..=3600` seconds.
+priv fn br_config_from_serve(cache_mb: u64, ttl_secs: u64) -> BrConfig {
+    let global_cap = std.u64.saturating_mul(cache_mb, BR_MIB)
+    let clamped_secs = if ttl_secs == 0u64 {
+        1u64
+    } else if ttl_secs > MAX_BLOB_TTL_SECS {
+        MAX_BLOB_TTL_SECS
+    } else {
+        ttl_secs
+    }
+    let sliding_ms = br_min_u64(std.u64.saturating_mul(clamped_secs, 1_000u64), BR_MAX_ABS_TTL_MS)
+    BrConfig {
+        global_cap_bytes: global_cap,
+        sliding_ttl_ms: sliding_ms,
+    }
+}
+
+/// Creates a new empty RAM-only `BlobRelay`, enforcing the 1-hour hard TTL ceiling.
+priv fn br_new(cfg: BrConfig) -> BlobRelay {
+    let c = cfg
+    if c.max_abs_ttl_ms > BR_MAX_ABS_TTL_MS || c.max_abs_ttl_ms == 0u64 {
+        c.max_abs_ttl_ms = BR_MAX_ABS_TTL_MS
+    }
+    if c.sliding_ttl_ms == 0u64 {
+        c.sliding_ttl_ms = 1_000u64
+    }
+    if c.sliding_ttl_ms > c.max_abs_ttl_ms {
+        c.sliding_ttl_ms = c.max_abs_ttl_ms
+    }
+    BlobRelay { cfg: c }
+}
+
+priv fn br_is_enabled(br: BlobRelay) -> bool {
+    br.cfg.global_cap_bytes > 0u64 && br.cfg.max_blobs > 0u64
+}
+
+priv fn br_next_seq(mut br: BlobRelay) -> u64 {
+    let s = br.seq
+    br.seq = if s == std.u64.MAX { 1u64 } else { s + 1u64 }
+    s
+}
+
+/// Returns `true` when `b` is ASCII `[A-Za-z0-9_-]`.
+priv fn br_is_token_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+/// Validates `room_id`: 22 bytes of ASCII `[A-Za-z0-9_-]`.
+priv fn br_valid_room_id(room_id: str) -> bool {
+    let n = room_id.len()
+    if n != 22u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if !br_is_token_byte(room_id.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates `hash`: `16..=64` lowercase ASCII hex `[0-9a-f]`.
+priv fn br_valid_hash(hash: str) -> bool {
+    let n = hash.len()
+    if n < 16u64 || n > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = hash.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates `room bearer capability`: `32..=128` ASCII `[A-Za-z0-9_-]`.
+priv fn br_valid_cap(cap: str) -> bool {
+    let n = cap.len()
+    if n < 32u64 || n > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if !br_is_token_byte(cap.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds the injective composite map key `"{room_id}/{hash}"`.
+priv fn br_make_key(room_id: str, hash: str) -> str {
+    "$room_id/$hash"
+}
+
+/// Parses a non-empty string of strictly ASCII digits into `u64` without trapping.
+priv fn br_parse_digits_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i += 1u64
+    }
+    parse_u64_opt(s)
+}
+
+/// Parses a single HTTP `Range: bytes=start-end` header against `total_len`.
+/// Supports `0-9`, `5-`, and suffix `-4`. Rejects multi-ranges, non-`bytes` units,
+/// empty/malformed bounds, and out-of-bounds ranges as `.Unsatisfiable` (`416`).
+priv fn br_parse_range(header: str, total_len: u64) -> BrRange {
+    let t = header.trim()
+    if t.is_empty() { return .Full }
+    if t.len() < 6u64 { return .Unsatisfiable }
+    if std.text.ascii_lower(t.byte(0u64)) != 'b'
+        || std.text.ascii_lower(t.byte(1u64)) != 'y'
+        || std.text.ascii_lower(t.byte(2u64)) != 't'
+        || std.text.ascii_lower(t.byte(3u64)) != 'e'
+        || std.text.ascii_lower(t.byte(4u64)) != 's'
+        || t.byte(5u64) != '=' {
+        return .Unsatisfiable
+    }
+    let spec = t[6u64..t.len()].trim()
+    if spec.is_empty() || find_byte(spec, ',', 0u64) < spec.len() {
+        return .Unsatisfiable
+    }
+    let dash = find_byte(spec, '-', 0u64)
+    if dash >= spec.len() { return .Unsatisfiable }
+    if total_len == 0u64 { return .Unsatisfiable }
+
+    let left = spec[0u64..dash].trim()
+    let right = spec[dash + 1u64..spec.len()].trim()
+    if left.is_empty() && right.is_empty() {
+        return .Unsatisfiable
+    }
+    if left.is_empty() {
+        let .Some(suffix) = br_parse_digits_u64(right) else { return .Unsatisfiable }
+        if suffix == 0u64 { return .Unsatisfiable }
+        let start = if suffix >= total_len { 0u64 } else { total_len - suffix }
+        return .Partial { start, end_incl: total_len - 1u64 }
+    }
+    let .Some(start) = br_parse_digits_u64(left) else { return .Unsatisfiable }
+    if start >= total_len { return .Unsatisfiable }
+    if right.is_empty() {
+        return .Partial { start, end_incl: total_len - 1u64 }
+    }
+    let .Some(end_raw) = br_parse_digits_u64(right) else { return .Unsatisfiable }
+    if end_raw < start { return .Unsatisfiable }
+    let end_incl = if end_raw >= total_len { total_len - 1u64 } else { end_raw }
+    .Partial { start, end_incl }
+}
+
+/// Effective per-uploader-IP live byte cap: `min(128 MiB, global_cap_bytes / 2)`.
+priv fn br_ip_cap_bytes(cfg: BrConfig) -> u64 {
+    br_min_u64(BR_DEFAULT_IP_CAP_BYTES, cfg.global_cap_bytes / 2u64)
+}
+
+priv fn br_release_ip_bytes(mut br: BlobRelay, ip: str, sz: u64) {
+    let .Some(cur) = br.ip_bytes.lookup_str(ip) else { return }
+    if cur <= sz {
+        let _ = br.ip_bytes.remove(ip)
+    } else {
+        br.ip_bytes.insert(ip.clone(), cur - sz)
+    }
+}
+
+/// Unpublish immediately. Retain the one allocation for existing readers until the
+/// last close, including partial readers that started before a burn-after-read GET.
+priv fn br_remove_entry(mut br: BlobRelay, key: str) -> bool {
+    let .Some(entry) = br.entries.remove(key) else { return false }
+    let sz = entry.data.len()
+    if br_is_pinned(br, entry.entry_id) {
+        br.retired.insert(entry.entry_id, BrRetired {
+            data: move entry.data, is_drop: entry.room_id.is_empty(), uploader_ip: entry.uploader_ip.clone(),
+        })
+    } else {
+        br.total_bytes = br_sat_sub_u64(br.total_bytes, sz)
+        br_release_ip_bytes(mut br, entry.uploader_ip, sz)
+    }
+    if br.rooms.index_of_str_opt(entry.room_id) is .Some(ri) {
+        std.Map.with_value_mut(mut br.rooms, ri) { mut rm =>
+            rm.bytes = br_sat_sub_u64(rm.bytes, sz)
+        }
+    }
+    true
+}
+
+/// Removes all blob entries and upload claims belonging to `room_id`.
+priv fn br_wipe_room_blobs(mut br: BlobRelay, room_id: str) {
+    let victim_keys: Vec<str> = []
+    let keys = br.entries.keys_view()
+    let vals = br.entries.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if vals[i].room_id == room_id {
+            victim_keys.push(keys[i].clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < victim_keys.len() {
+        let _ = br_remove_entry(mut br, victim_keys[j])
+        j += 1u64
+    }
+
+    let prefix = "$room_id/"
+    let stale_claims: Vec<str> = []
+    let ckeys = br.claims.keys_view()
+    let c: u64 = 0u64
+    while c < ckeys.len() {
+        if ckeys[c].starts_with(prefix) {
+            stale_claims.push(ckeys[c].clone())
+        }
+        c += 1u64
+    }
+    let d: u64 = 0u64
+    while d < stale_claims.len() {
+        let _ = br.claims.remove(stale_claims[d])
+        d += 1u64
+    }
+}
+
+/// Evicts the least-recently-used entry, scoped to `room_filter` and/or `ip_filter` when non-empty.
+/// Returns `true` if an entry was evicted.
+priv fn br_evict_one_lru(mut br: BlobRelay, room_filter: str, ip_filter: str) -> bool {
+    let found = false
+    let best_seq: u64 = std.u64.MAX
+    let best_key = ""
+    let keys = br.entries.keys_view()
+    let vals = br.entries.values_view()
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let room_ok = room_filter.is_empty() || vals[i].room_id == room_filter
+        let ip_ok = ip_filter.is_empty() || vals[i].uploader_ip == ip_filter
+        if room_ok && ip_ok && !vals[i].room_id.is_empty() {
+            if !found || vals[i].last_used_seq < best_seq {
+                found = true
+                best_seq = vals[i].last_used_seq
+                best_key = keys[i].clone()
+            }
+        }
+        i += 1u64
+    }
+    if !found { return false }
+    let _ = br_remove_entry(mut br, best_key)
+    true
+}
+
+/// Removes expired blobs, expired upload claims, and rooms past their 60 s empty-room grace window.
+priv fn br_prune(mut br: BlobRelay, now_ms: u64) {
+    br_sweep_readers(mut br, now_ms)
+    // 1. Wipe rooms whose empty-room grace deadline has elapsed.
+    if !br.rooms.is_empty() {
+        let dead_rooms: Vec<str> = []
+        let rkeys = br.rooms.keys_view()
+        let rvals = br.rooms.values_view()
+        let i: u64 = 0u64
+        while i < rkeys.len() {
+            let rm = rvals[i]
+            if rm.peer_count == 0u64 && rm.empty_wipe_ms > 0u64 && now_ms >= rm.empty_wipe_ms {
+                dead_rooms.push(rkeys[i].clone())
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < dead_rooms.len() {
+            br_wipe_room_blobs(mut br, dead_rooms[j])
+            let _ = br.rooms.remove(dead_rooms[j])
+            j += 1u64
+        }
+    }
+
+    // 2. Remove expired blob entries (sliding TTL or hard 1-hour ceiling).
+    if !br.entries.is_empty() {
+        let expired: Vec<str> = []
+        let keys = br.entries.keys_view()
+        let vals = br.entries.values_view()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            if now_ms >= vals[i].expires_ms || now_ms >= vals[i].abs_expires_ms {
+                expired.push(keys[i].clone())
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < expired.len() {
+            let _ = br_remove_entry(mut br, expired[j])
+            j += 1u64
+        }
+    }
+
+    // 3. Remove expired single-flight upload claims.
+    if !br.claims.is_empty() {
+        let stale: Vec<str> = []
+        let ckeys = br.claims.keys_view()
+        let cvals = br.claims.values_view()
+        let i: u64 = 0u64
+        while i < ckeys.len() {
+            if now_ms >= cvals[i] {
+                stale.push(ckeys[i].clone())
+            }
+            i += 1u64
+        }
+        let j: u64 = 0u64
+        while j < stale.len() {
+            let _ = br.claims.remove(stale[j])
+            j += 1u64
+        }
+    }
+}
+
+/// Updates the active WebSocket peer count for `room_id`.
+/// When `count` drops to `0`, schedules wiping all of that room's blobs after `empty_grace_ms`
+/// (or removes the room metadata immediately when there are no live blobs).
+priv fn br_set_room_peers(mut br: BlobRelay, room_id: str, count: u64, now_ms: u64, cap: str = "") {
+    if !br_valid_room_id(room_id) { return }
+    if count > 0u64 {
+        if !cap.is_empty() && !crdt.verify_room_cap(room_id, cap) { return }
+        if br.rooms.get_view_str(room_id) is .Some(old) && old.peer_count == 0u64 && old.empty_wipe_ms <= now_ms {
+            br_prune(mut br, now_ms)
+        }
+        let digest = std.crypto.sha256(cap)
+        if br.rooms.index_of_str_opt(room_id) is .Some(ri) {
+            std.Map.with_value_mut(mut br.rooms, ri) { mut rm =>
+                if !cap.is_empty() { rm.has_cap = true; rm.cap_hash = digest }
+                rm.peer_count = count
+                rm.empty_wipe_ms = 0u64
+            }
+        } else {
+            br.rooms.insert(room_id.clone(), BrRoomMeta { peer_count: count, has_cap: !cap.is_empty(), cap_hash: digest })
+        }
+        return
+    }
+    let .Some(rm) = br.rooms.lookup_str(room_id) else { return }
+    if rm.bytes == 0u64 {
+        br_wipe_room_blobs(mut br, room_id)
+        let _ = br.rooms.remove(room_id)
+        return
+    }
+    let wipe_at = sat_add_u64(now_ms, br.cfg.empty_grace_ms)
+    let wipe_ms = if wipe_at == 0u64 { 1u64 } else { wipe_at }
+    if br.rooms.index_of_str_opt(room_id) is .Some(ri) {
+        std.Map.with_value_mut(mut br.rooms, ri) { mut m =>
+            m.peer_count = 0u64
+            m.empty_wipe_ms = wipe_ms
+        }
+    }
+}
+
+/// Returns `(blob_count, blob_bytes)` after pruning expired entries.
+priv fn br_stats(mut br: BlobRelay, now_ms: u64) -> (u64, u64) {
+    br_prune(mut br, now_ms)
+    (br.entries.len(), br.total_bytes)
+}
+
+/// Checks whether `key` currently has an unexpired single-flight upload claim.
+priv fn br_is_uploading(br: BlobRelay, key: str, now_ms: u64) -> bool {
+    if br.claims.lookup_str(key) is .Some(exp) {
+        exp > now_ms
+    } else {
+        false
+    }
+}
+
+/// Copies a byte slice into a new owned `Vec<u8>`.
+priv fn br_copy_slice(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(src.len())
+    if !src.is_empty() {
+        out.push_bytes(src)
+    }
+    out
+}
+
+/// Verifies `cap` against an existing room's pinned `cap_hash` in constant time.
+/// Returns `1` when authorized, `0` when the room has no pinned cap (treat as 404),
+/// and `-1` on mismatch (401).
+priv fn br_check_read_auth(br: BlobRelay, room_id: str, cap: str) -> i32 {
+    if !br_valid_cap(cap) || !crdt.verify_room_cap(room_id, cap) { return -1i32 }
+    let .Some(rm) = br.rooms.lookup_str(room_id) else { return 0i32 }
+    if !rm.has_cap { return 0i32 }
+    let digest = std.crypto.sha256(cap)
+    if std.crypto.ct_eq(rm.cap_hash, digest) { 1i32 } else { -1i32 }
+}
+
+/// Pre-body gate for `PUT /room/{room_id}/blob/{hash}`: checks relay status, ID/hash/cap syntax,
+/// active room membership, pinned `room bearer capability` (constant-time), and declared `Content-Length`
+/// WITHOUT pinning `cap_hash` or consuming rate-limit quota.
+priv fn br_check_put(
+    mut br: BlobRelay,
+    room_id: str,
+    hash: str,
+    cap: str,
+    content_length: u64,
+    chunked: bool,
+    now_ms: u64,
+) -> BrPutCheck {
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !br_valid_room_id(room_id) || !br_valid_hash(hash) { return .BadRequest }
+    let cap_t = cap.trim()
+    if !br_valid_cap(cap_t) || !crdt.verify_room_cap(room_id, cap_t) { return .Unauthorized }
+    let .Some(rm) = br.rooms.lookup_str(room_id) else { return .RoomInactive }
+    if rm.peer_count == 0u64 { return .RoomInactive }
+    if rm.has_cap {
+        let digest = std.crypto.sha256(cap_t)
+        if !std.crypto.ct_eq(rm.cap_hash, digest) {
+            return .Unauthorized
+        }
+    }
+    if !chunked {
+        if content_length == 0u64 { return .BadRequest }
+        if content_length > br.cfg.max_blob_bytes
+            || content_length > br.cfg.room_cap_bytes
+            || content_length > br.cfg.global_cap_bytes {
+            return .TooLarge
+        }
+    }
+    .Ok
+}
+
+/// Stores or deduplicates an ephemeral blob for an active room.
+priv fn br_put(
+    mut br: BlobRelay,
+    room_id: str,
+    hash: str,
+    cap: str,
+    data: [u8],
+    req_ttl_secs: Option<u64>,
+    burn_after_read: bool,
+    now_ms: u64,
+    uploader_ip: str = "",
+) -> BrPutResult {
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !br_valid_room_id(room_id) || !br_valid_hash(hash) { return .BadRequest }
+    let cap_t = cap.trim()
+    if !br_valid_cap(cap_t) || !crdt.verify_room_cap(room_id, cap_t) { return .Unauthorized }
+
+    let .Some(rm0) = br.rooms.lookup_str(room_id) else { return .RoomInactive }
+    if rm0.peer_count == 0u64 { return .RoomInactive }
+
+    let cap_digest = std.crypto.sha256(cap_t)
+    if rm0.has_cap && !std.crypto.ct_eq(rm0.cap_hash, cap_digest) {
+        return .Unauthorized
+    }
+
+    let size = data.len()
+    if size == 0u64 {
+        return .BadRequest
+    }
+    if size > br.cfg.max_blob_bytes || size > br.cfg.room_cap_bytes || size > br.cfg.global_cap_bytes {
+        return .TooLarge
+    }
+
+    // Pin the room's capability hash on the first valid PUT while active.
+    if !rm0.has_cap {
+        if br.rooms.index_of_str_opt(room_id) is .Some(ri) {
+            std.Map.with_value_mut(mut br.rooms, ri) { mut m =>
+                m.has_cap = true
+                m.cap_hash = cap_digest
+            }
+        }
+    }
+
+    let key = br_make_key(room_id, hash)
+
+    // Dedup hit: refresh sliding TTL (capped by hard abs_expires_ms) without copying bytes.
+    if br.entries.index_of_str_opt(key) is .Some(ei) {
+        let seq = br_next_seq(mut br)
+        let out_size: u64 = 0u64
+        let out_exp: u64 = 0u64
+        std.Map.with_value_mut(mut br.entries, ei) { mut e =>
+            let next_exp = br_min_u64(sat_add_u64(now_ms, e.ttl_ms), e.abs_expires_ms)
+            e.expires_ms = next_exp
+            e.last_used_seq = seq
+            out_size = e.data.len()
+            out_exp = next_exp
+        }
+        let _ = br.claims.remove(key)
+        return .Stored { dedup: true, size: out_size, expires_ms: out_exp }
+    }
+
+    // Enforce per-room 1-minute PUT rate limits (bytes and request count).
+    let rm = br.rooms.lookup_str(room_id) ?? rm0
+    let win_start = rm.rate_window_start_ms
+    let win_bytes = rm.rate_bytes
+    let win_puts = rm.rate_puts
+    if now_ms < win_start || now_ms - win_start >= BR_RATE_WINDOW_MS {
+        win_start = now_ms
+        win_bytes = 0u64
+        win_puts = 0u32
+    }
+    if win_puts >= br.cfg.max_room_puts_per_min
+        || sat_add_u64(win_bytes, size) > br.cfg.max_room_put_bytes_per_min {
+        return .RateLimited
+    }
+
+    // Reject a single upload exceeding the per-uploader-IP cap before evicting any live blobs.
+    let ip_cap = br_ip_cap_bytes(br.cfg)
+    if !uploader_ip.is_empty() && size > ip_cap {
+        return .RateLimited
+    }
+
+    // Evict oldest-LRU within this room first to satisfy the per-room cap.
+    loop {
+        let cur_room_bytes = match br.rooms.lookup_str(room_id) {
+            .Some(m) => m.bytes,
+            .None => 0u64,
+        }
+        if sat_add_u64(cur_room_bytes, size) <= br.cfg.room_cap_bytes { break }
+        if !br_evict_one_lru(mut br, room_id, "") { break }
+    }
+
+    // Enforce per-uploader-IP cap by evicting this IP's own oldest blobs (own room first, then other rooms).
+    if !uploader_ip.is_empty() {
+        loop {
+            let cur_ip_bytes = br.ip_bytes.lookup_str(uploader_ip) ?? 0u64
+            if sat_add_u64(cur_ip_bytes, size) <= ip_cap { break }
+            if br_evict_one_lru(mut br, room_id, uploader_ip) { continue }
+            if br_evict_one_lru(mut br, "", uploader_ip) { continue }
+            return .RateLimited
+        }
+    }
+
+    // Stay within global byte and entry-count caps: evict uploader's own room first,
+    // then uploader's own IP across other rooms, and only then global LRU.
+    while sat_add_u64(br.total_bytes, size) > br.cfg.global_cap_bytes
+        || br.entries.len() >= br.cfg.max_blobs {
+        if br_evict_one_lru(mut br, room_id, "") { continue }
+        if !uploader_ip.is_empty() && br_evict_one_lru(mut br, "", uploader_ip) { continue }
+        if !br_evict_one_lru(mut br, "", "") { return .RateLimited }
+    }
+
+    let ttl_ms = match req_ttl_secs {
+        .Some(secs) => {
+            let cs = if secs == 0u64 { 1u64 } else if secs > MAX_BLOB_TTL_SECS { MAX_BLOB_TTL_SECS } else { secs }
+            br_min_u64(std.u64.saturating_mul(cs, 1_000u64), br.cfg.max_abs_ttl_ms)
+        }
+        .None => br_min_u64(br.cfg.sliding_ttl_ms, br.cfg.max_abs_ttl_ms),
+    }
+    let abs_exp = sat_add_u64(now_ms, br.cfg.max_abs_ttl_ms)
+    let exp = br_min_u64(sat_add_u64(now_ms, ttl_ms), abs_exp)
+    let seq = br_next_seq(mut br)
+
+    let entry = BrEntry {
+        entry_id: seq,
+        room_id: room_id.clone(),
+        hash: hash.clone(),
+        uploader_ip: uploader_ip.clone(),
+        data: br_copy_slice(data),
+        ttl_ms,
+        expires_ms: exp,
+        abs_expires_ms: abs_exp,
+        last_used_seq: seq,
+        burn_after_read,
+    }
+    let _ = br.claims.remove(key)
+    br.entries.insert(move key, move entry)
+    br.total_bytes = sat_add_u64(br.total_bytes, size)
+    if !uploader_ip.is_empty() {
+        let prev_ip = br.ip_bytes.lookup_str(uploader_ip) ?? 0u64
+        br.ip_bytes.insert(uploader_ip.clone(), sat_add_u64(prev_ip, size))
+    }
+
+    if br.rooms.index_of_str_opt(room_id) is .Some(ri) {
+        let next_bytes = sat_add_u64(win_bytes, size)
+        let next_puts = win_puts + 1u32
+        std.Map.with_value_mut(mut br.rooms, ri) { mut m =>
+            m.bytes = sat_add_u64(m.bytes, size)
+            m.rate_window_start_ms = win_start
+            m.rate_bytes = next_bytes
+            m.rate_puts = next_puts
+        }
+    }
+
+    .Stored { dedup: false, size, expires_ms: exp }
+}
+
+/// Checks auth and metadata for `(room_id, hash)` without copying blob bytes.
+priv fn br_head(mut br: BlobRelay, room_id: str, hash: str, cap: str, now_ms: u64) -> BrHeadResult {
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !br_valid_room_id(room_id) || !br_valid_hash(hash) { return .BadRequest }
+    let cap_t = cap.trim()
+    let auth = br_check_read_auth(br, room_id, cap_t)
+    if auth < 0i32 { return .Unauthorized }
+    if auth == 0i32 { return .NotFound { uploading: false } }
+
+    let key = br_make_key(room_id, hash)
+    if br.entries.get_view_str(key) is .Some(e) {
+        return .Found { size: e.data.len(), expires_ms: e.expires_ms }
+    }
+    .NotFound { uploading: br_is_uploading(br, key, now_ms) }
+}
+
+priv fn br_is_pinned(br: BlobRelay, entry_id: u64) -> bool {
+    for rd in br.readers.values_view() {
+        if rd.entry_id == entry_id { return true }
+    }
+    false
+}
+
+priv fn br_close_read(mut br: BlobRelay, req_id: u64) {
+    let .Some(rd) = br.readers.remove(req_id) else { return }
+    if !br_is_pinned(br, rd.entry_id) {
+        if br.retired.remove(rd.entry_id) is .Some(ret) {
+            br.total_bytes = br_sat_sub_u64(br.total_bytes, ret.data.len())
+            br_release_ip_bytes(mut br, ret.uploader_ip, ret.data.len())
+        }
+    }
+}
+
+priv fn br_sweep_readers(mut br: BlobRelay, now_ms: u64) {
+    let expired: Vec<u64> = []
+    let ids = br.readers.keys_view()
+    let vals = br.readers.values_view()
+    for i in 0u64..ids.len() {
+        if now_ms >= sat_add_u64(vals[i].deadline_ms, 30_000u64) {
+            expired.push(ids[i])
+        }
+    }
+    for id in expired { br_close_read(mut br, id) }
+}
+
+/// Limit outstanding transfers separately from the bytes held by the cache.
+priv fn br_can_stream(br: BlobRelay, ip: str, large: bool, charge: u64) -> Admission {
+    let count: u64 = 0u64
+    let large_ip: u64 = 0u64
+    let large_all: u64 = 0u64
+    let bytes_ip = charge
+    let bytes_all = charge
+    for rd in br.readers.values_view() {
+        bytes_all += rd.charge
+        if rd.large { large_all += 1u64 }
+        if rd.client_ip == ip {
+            count += 1u64
+            bytes_ip += rd.charge
+            if rd.large { large_ip += 1u64 }
+        }
+    }
+    if count >= MAX_CONCURRENT_BLOB_STREAMS_PER_IP || bytes_ip > MAX_BLOB_EGRESS_BYTES_PER_IP
+        || (large && large_ip >= MAX_CONCURRENT_LARGE_BLOB_PER_IP) { return .PerIp }
+    if br.readers.len() >= MAX_CONCURRENT_BLOB_STREAMS || bytes_all > MAX_BLOB_EGRESS_BYTES
+        || (large && large_all >= MAX_CONCURRENT_LARGE_BLOB) { return .Global }
+    .Allowed
+}
+
+/// Drops use a disjoint key and an empty room ID (invalid for room blobs).
+/// Room departures and room upload eviction cannot consume a live drop.
+priv fn br_drop_check(mut br: BlobRelay, id: str, cap: str, size: u64, chunked: bool, ip: str, now_ms: u64) -> u16 {
+    if !br_valid_room_id(id) { return 400u16 }
+    if !br_valid_cap(cap) || !crdt.verify_room_cap(id, cap) { return 401u16 }
+    if !br_is_enabled(br) { return 503u16 }
+    if !chunked && size < BR_DROP_MIN_BYTES { return 400u16 }
+    if size > br_min_u64(BR_DEFAULT_MAX_BLOB_BYTES, br.cfg.max_blob_bytes) { return 413u16 }
+    br_prune(mut br, now_ms)
+    if br.entries.contains_str("drop:$id") { return 409u16 }
+    let count = 0u64
+    let bytes = size
+    let ip_count = 0u64
+    let ip_bytes = size
+    let entries = br.entries.values_view()
+    for i in 0u64..entries.len() {
+        if !entries[i].room_id.is_empty() { continue }
+        count += 1u64
+        bytes += entries[i].data.len()
+        if entries[i].uploader_ip == ip {
+            ip_count += 1u64
+            ip_bytes += entries[i].data.len()
+        }
+    }
+    let retired = br.retired.values_view()
+    for i in 0u64..retired.len() {
+        let r: view BrRetired = retired[i]
+        if !r.is_drop { continue }
+        count += 1u64
+        bytes += r.data.len()
+        if r.uploader_ip == ip {
+            ip_count += 1u64
+            ip_bytes += r.data.len()
+        }
+    }
+    if count >= BR_MAX_DROPS_GLOBAL || bytes > br_min_u64(BR_MAX_DROP_GLOBAL_BYTES, br.cfg.global_cap_bytes / 2u64)
+        || br.entries.len() >= br.cfg.max_blobs || br.total_bytes + size > br.cfg.global_cap_bytes { return 503u16 }
+    if ip_count >= BR_MAX_DROPS_PER_IP || ip_bytes > BR_MAX_DROP_IP_BYTES
+        || (br.ip_bytes.lookup_str(ip) ?? 0u64) + size > br_ip_cap_bytes(br.cfg)
+        || !mg_rate_allowed(br.drop_rates, ip, BR_MAX_DROP_PUTS_PER_IP_PER_MIN, now_ms) { return 429u16 }
+    0u16
+}
+
+priv fn br_drop_put(mut br: BlobRelay, id: str, cap: str, data: [u8], ttl_secs: u64, burn: bool, ip: str, now_ms: u64) -> (u16, u64) {
+    // Recheck at commit: another request may have taken the name or budget mid-upload.
+    let status = br_drop_check(mut br, id, cap, data.len(), false, ip, now_ms)
+    if status != 0u16 { return (status, 0u64) }
+    mg_rate_record(mut br.drop_rates, ip, now_ms)
+    let ttl_ms = clamp_u64(ttl_secs, 60u64, MAX_BLOB_TTL_SECS) * 1_000u64
+    let expires_ms = sat_add_u64(now_ms, ttl_ms)
+    let seq = br_next_seq(mut br)
+    br.entries.insert("drop:$id", BrEntry {
+        entry_id: seq, room_id: "", hash: "", uploader_ip: ip.clone(), data: br_copy_slice(data),
+        ttl_ms, expires_ms, abs_expires_ms: expires_ms, last_used_seq: seq, burn_after_read: burn,
+    })
+    br.total_bytes += data.len()
+    let held = br.ip_bytes.lookup_str(ip) ?? 0u64
+    br.ip_bytes.insert(ip.clone(), held + data.len())
+    (201u16, expires_ms)
+}
+
+priv fn br_drop_delete(mut br: BlobRelay, id: str, cap: str, now_ms: u64) -> u16 {
+    if !br_valid_room_id(id) { return 400u16 }
+    if !br_valid_cap(cap) || !crdt.verify_room_cap(id, cap) { return 401u16 }
+    if !br_is_enabled(br) { return 503u16 }
+    br_prune(mut br, now_ms)
+    if br_remove_entry(mut br, "drop:$id") { 200u16 } else { 404u16 }
+}
+
+/// Authorize, admit and pin in one critical section, before consuming any burn.
+priv fn br_open_read(
+    mut br: BlobRelay,
+    room_id: str,
+    hash: str,
+    cap: str,
+    range_header: str,
+    now_ms: u64,
+    req_id: u64,
+    client_ip: str,
+    is_drop: bool = false,
+) -> BrGetResult {
+    if !br_valid_room_id(room_id) || (!is_drop && !br_valid_hash(hash)) { return .BadRequest }
+    if is_drop && (!br_valid_cap(cap) || !crdt.verify_room_cap(room_id, cap)) { return .Unauthorized }
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !is_drop {
+        let auth = br_check_read_auth(br, room_id, cap.trim())
+        if auth < 0i32 { return .Unauthorized }
+        if auth == 0i32 { return .NotFound { uploading: false } }
+    }
+    let key = if is_drop { "drop:$room_id" } else { br_make_key(room_id, hash) }
+    let .Some(ei) = br.entries.index_of_str_opt(key) else {
+        return .NotFound { uploading: br_is_uploading(br, key, now_ms) }
+    }
+    let .Some(e) = br.entries.get_view_str(key) else { return .NotFound { uploading: false } }
+    let total = e.data.len()
+    let parsed = if is_drop { BrRange.Full } else { br_parse_range(range_header, total) }
+    let (start, end) = match parsed {
+        .Unsatisfiable => return .RangeNotSatisfiable { total },
+        .Full => (0u64, total),
+        .Partial { start, end_incl } => (start, end_incl + 1u64),
+    }
+    let burn = e.burn_after_read && start == 0u64 && end == total
+    let entry_id = e.entry_id
+    let expires_ms = br_min_u64(sat_add_u64(now_ms, e.ttl_ms), e.abs_expires_ms)
+    let large = end - start > STATIC_LARGE_BYTES
+    // Every selected response byte consumes egress capacity, including GETs on
+    // the same immutable object. Ranges reserve only their selected bytes.
+    let charge = end - start
+    let limit = br_can_stream(br, client_ip, large, charge)
+    if !(limit is .Allowed) { return .Busy { limit } }
+    let seq = br_next_seq(mut br)
+    std.Map.with_value_mut(mut br.entries, ei) { mut live =>
+        live.expires_ms = expires_ms
+        live.last_used_seq = seq
+    }
+    br.readers.insert(req_id, BrReader {
+        key: key.clone(), entry_id, offset: start, end, large, charge,
+        client_ip: client_ip.clone(), deadline_ms: sat_add_u64(now_ms, BLOB_STREAM_MAX_MS),
+    })
+    if burn { let _ = br_remove_entry(mut br, key) }
+    if parsed is .Full { .Full { expires_ms } }
+    else { .Partial { start, end_incl: end - 1u64, total, expires_ms } }
+}
+
+priv fn br_read_chunk(mut br: BlobRelay, req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let .Some(rd) = br.readers.remove(req_id) else { return .Abort }
+    let step = http.PullStep.Abort
+    if now_ms < rd.deadline_ms {
+        let end = br_min_u64(rd.end, rd.offset + STATIC_STREAM_CHUNK_BYTES)
+        if br.retired.get_view(rd.entry_id) is .Some(ret) {
+            out.push_bytes(ret.data.view_of()[rd.offset..end])
+        } else if br.entries.get_view_str(rd.key) is .Some(e) && e.entry_id == rd.entry_id {
+            out.push_bytes(e.data.view_of()[rd.offset..end])
+        }
+        if !out.is_empty() {
+            rd.offset = end
+            step = if end == rd.end { http.PullStep.Done } else { http.PullStep.More }
+        }
+    }
+    br.readers.insert(req_id, move rd)
+    if !(step is .More) { br_close_read(mut br, req_id) }
+    step
+}
+
+/// Immediately deletes `(room_id, hash)` if authorized and present.
+priv fn br_delete(mut br: BlobRelay, room_id: str, hash: str, cap: str, now_ms: u64) -> BrDeleteResult {
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !br_valid_room_id(room_id) || !br_valid_hash(hash) { return .BadRequest }
+    let cap_t = cap.trim()
+    let auth = br_check_read_auth(br, room_id, cap_t)
+    if auth < 0i32 { return .Unauthorized }
+    if auth == 0i32 { return .NotFound }
+
+    let key = br_make_key(room_id, hash)
+    let _ = br.claims.remove(key)
+    if br_remove_entry(mut br, key) {
+        .Deleted
+    } else {
+        .NotFound
+    }
+}
+
+/// Claims a 15-second single-flight upload hint for `(room_id, hash)` so multiple peers
+/// do not upload the same large asset concurrently.
+priv fn br_claim(mut br: BlobRelay, room_id: str, hash: str, cap: str, now_ms: u64) -> BrClaimResult {
+    if !br_is_enabled(br) { return .Disabled }
+    br_prune(mut br, now_ms)
+    if !br_valid_room_id(room_id) || !br_valid_hash(hash) { return .BadRequest }
+    let cap_t = cap.trim()
+    if !br_valid_cap(cap_t) || !crdt.verify_room_cap(room_id, cap_t) { return .Unauthorized }
+
+    let .Some(rm0) = br.rooms.lookup_str(room_id) else { return .RoomInactive }
+    if rm0.peer_count == 0u64 { return .RoomInactive }
+
+    let cap_digest = std.crypto.sha256(cap_t)
+    if rm0.has_cap && !std.crypto.ct_eq(rm0.cap_hash, cap_digest) {
+        return .Unauthorized
+    }
+    if !rm0.has_cap {
+        if br.rooms.index_of_str_opt(room_id) is .Some(ri) {
+            std.Map.with_value_mut(mut br.rooms, ri) { mut m =>
+                m.has_cap = true
+                m.cap_hash = cap_digest
+            }
+        }
+    }
+
+    let key = br_make_key(room_id, hash)
+    if br.entries.get_view_str(key) is .Some(e) {
+        return .AlreadyExists { size: e.data.len(), expires_ms: e.expires_ms }
+    }
+    if br.claims.lookup_str(key) is .Some(exp) && exp > now_ms {
+        return .AlreadyUploading { expires_ms: exp }
+    }
+    let exp = sat_add_u64(now_ms, BR_CLAIM_TTL_MS)
+    if br.claims.len() < BR_MAX_CLAIMS {
+        br.claims.insert(move key, exp)
+    }
+    .Claimed { expires_ms: exp }
+}
+
+test "blob_relay put, get, head, dedup, claim, and delete" {
+    let br = br_new(BrConfig {})
+    let cap = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let room = crdt.derive_room_id(cap)
+    let h = "deadbeefcafebabe0123456789abcdef"
+    let now = 1_000_000u64
+
+    // Inactive room cannot upload or claim.
+    assert br_put(mut br, room, h, cap, "hello", .None, false, now) is .RoomInactive
+    assert br_claim(mut br, room, h, cap, now) is .RoomInactive
+
+    br_set_room_peers(mut br, room, 1u64, now)
+
+    // Single-flight claim hint.
+    assert br_claim(mut br, room, h, cap, now) == .Claimed { expires_ms: now + BR_CLAIM_TTL_MS }
+    assert br_claim(mut br, room, h, cap, now + 100u64) == .AlreadyUploading { expires_ms: now + BR_CLAIM_TTL_MS }
+    assert br_head(mut br, room, h, cap, now + 100u64) == .NotFound { uploading: true }
+
+    // First PUT stores; second PUT deduplicates and refreshes sliding TTL.
+    let p1 = br_put(mut br, room, h, cap, "hello world", .None, false, now + 200u64)
+    assert p1 == .Stored { dedup: false, size: 11u64, expires_ms: now + 200u64 + BR_DEFAULT_SLIDING_TTL_MS }
+    let p2 = br_put(mut br, room, h, cap, "hello world", .None, false, now + 5_000u64)
+    assert p2 == .Stored { dedup: true, size: 11u64, expires_ms: now + 5_000u64 + BR_DEFAULT_SLIDING_TTL_MS }
+    assert br_stats(mut br, now + 5_000u64) == (1u64, 11u64)
+    assert br_claim(mut br, room, h, cap, now + 5_000u64)
+        == .AlreadyExists { size: 11u64, expires_ms: now + 5_000u64 + BR_DEFAULT_SLIDING_TTL_MS }
+
+    assert br_head(mut br, room, h, cap, now + 5_000u64)
+        == .Found { size: 11u64, expires_ms: now + 5_000u64 + BR_DEFAULT_SLIDING_TTL_MS }
+    let g = br_open_read(mut br, room, h, cap, "", now + 6_000u64, 1u64, "ip")
+    assert g == .Full { expires_ms: now + 6_000u64 + BR_DEFAULT_SLIDING_TTL_MS }
+
+    let output = std.bytes.Bytes.new()
+    assert br_read_chunk(mut br, 1u64, now + 6_000u64, mut output) is .Done
+    assert output.to_str()? == "hello world"
+    assert br_delete(mut br, room, h, cap, now + 6_000u64) is .Deleted
+    assert br_delete(mut br, room, h, cap, now + 6_000u64) is .NotFound
+    assert br_stats(mut br, now + 6_000u64) == (0u64, 0u64)
+}
+
+test "blob_relay enforces room bearer capability auth, validation, disabled mode, and cross-room isolation" {
+    let br = br_new(BrConfig {})
+    let cap_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let cap_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let room_a = crdt.derive_room_id(cap_a)
+    let room_b = crdt.derive_room_id(cap_b)
+    let h = "00112233445566778899aabbccddeeff"
+    let now = 10_000u64
+
+    br_set_room_peers(mut br, room_a, 2u64, now)
+    br_set_room_peers(mut br, room_b, 1u64, now)
+
+    // A known public room ID cannot be claimed with a different first credential.
+    assert br_put(mut br, room_a, h, cap_b, "bad", .None, false, now) is .Unauthorized
+    assert br_claim(mut br, room_a, h, cap_b, now) is .Unauthorized
+    // Validation errors.
+    assert br_put(mut br, "r1", h, cap_a, "x", .None, false, now) is .BadRequest
+    assert br_put(mut br, room_a, "ABCDEF0123456789", cap_a, "x", .None, false, now) is .BadRequest
+    assert br_put(mut br, room_a, "short", cap_a, "x", .None, false, now) is .BadRequest
+    assert br_put(mut br, room_a, h, "too_short", "x", .None, false, now) is .Unauthorized
+    // Empty (0-byte) PUT is rejected as BadRequest without storing or pinning room bearer capability.
+    assert br_put(mut br, room_a, h, cap_a, "", .None, false, now) is .BadRequest
+    assert br_stats(mut br, now) == (0u64, 0u64)
+    assert br_open_read(mut br, room_a, h, cap_a, "", now, 1u64, "ip") == .NotFound { uploading: false }
+
+    assert br_put(mut br, room_a, h, cap_a, "secret-a", .None, false, now) is .Stored { .. }
+    assert br_put(mut br, room_a, h, cap_a, "", .None, false, now) is .BadRequest
+    // Wrong cap is rejected on PUT/GET/HEAD/DELETE.
+    assert br_put(mut br, room_a, h, cap_b, "evil", .None, false, now) is .Unauthorized
+    assert br_open_read(mut br, room_a, h, cap_b, "", now, 1u64, "ip") is .Unauthorized
+    assert br_head(mut br, room_a, h, cap_b, now) is .Unauthorized
+    assert br_delete(mut br, room_a, h, cap_b, now) is .Unauthorized
+
+    // Room B cannot read Room A's blob even with the same cap and hash.
+    assert br_open_read(mut br, room_b, h, cap_a, "", now, 1u64, "ip") is .Unauthorized
+    assert br_put(mut br, room_b, h, cap_b, "secret-b", .None, false, now) is .Stored { .. }
+    assert br_open_read(mut br, room_a, h, cap_a, "", now, 1u64, "ip")
+        == .Full { expires_ms: now + BR_DEFAULT_SLIDING_TTL_MS }
+    let a = std.bytes.Bytes.new()
+    assert br_read_chunk(mut br, 1u64, now, mut a) is .Done
+    assert a.to_str()? == "secret-a"
+    assert br_open_read(mut br, room_b, h, cap_b, "", now, 1u64, "ip")
+        == .Full { expires_ms: now + BR_DEFAULT_SLIDING_TTL_MS }
+
+    // Disabled cache returns Disabled (503).
+    let off = br_new(br_config_from_serve(0u64, 900u64))
+    assert br_put(mut off, room_a, h, cap_a, "x", .None, false, now) is .Disabled
+    assert br_open_read(mut off, room_a, h, cap_a, "", now, 1u64, "ip") is .Disabled
+}
+
+test "blob_relay evicts LRU per-room and globally and enforces max_blob_bytes" {
+    let cfg = BrConfig {
+        global_cap_bytes: 16u64,
+        room_cap_bytes: 10u64,
+        max_blob_bytes: 10u64,
+        max_blobs: 3u64,
+    }
+    let br = br_new(cfg)
+    let cap = "cccccccccccccccccccccccccccccccc"
+    let room = crdt.derive_room_id(cap)
+    let cap2 = "22222222222222222222222222222222"
+    let cap3 = "33333333333333333333333333333333"
+    let h1 = "1111111111111111"
+    let h2 = "2222222222222222"
+    let h3 = "3333333333333333"
+    let h4 = "4444444444444444"
+    let now = 50_000u64
+
+    br_set_room_peers(mut br, room, 1u64, now)
+    br_set_room_peers(mut br, crdt.derive_room_id(cap2), 1u64, now)
+
+    assert br_put(mut br, room, h1, cap, "01234567890", .None, false, now) is .TooLarge
+
+    // Per-room LRU: h1 (5B) + h2 (5B) = 10B; touch h1 so h2 becomes oldest; insert h3 (5B) -> evicts h2.
+    assert br_put(mut br, room, h1, cap, "aaaaa", .None, false, now) is .Stored { .. }
+    assert br_put(mut br, room, h2, cap, "bbbbb", .None, false, now + 1u64) is .Stored { .. }
+    assert br_open_read(mut br, room, h1, cap, "", now + 2u64, 1u64, "ip") is .Full { .. }
+    br_close_read(mut br, 1u64)
+    assert br_put(mut br, room, h3, cap, "ccccc", .None, false, now + 3u64) is .Stored { .. }
+    assert br_head(mut br, room, h2, cap, now + 4u64) == .NotFound { uploading: false }
+    assert br_head(mut br, room, h1, cap, now + 4u64) is .Found { .. }
+    assert br_head(mut br, room, h3, cap, now + 4u64) is .Found { .. }
+
+    // Global LRU: room_1 holds 10B (h1 older than h3); room_2 inserts 8B -> evicts room_1/h1 (10+8 > 16).
+    assert br_put(mut br, crdt.derive_room_id(cap2), h4, cap2, "dddddddd", .None, false, now + 5u64) is .Stored { .. }
+    assert br_head(mut br, room, h1, cap, now + 6u64) == .NotFound { uploading: false }
+    assert br_head(mut br, room, h3, cap, now + 6u64) is .Found { .. }
+    assert br_head(mut br, crdt.derive_room_id(cap2), h4, cap2, now + 6u64) is .Found { .. }
+    assert br_stats(mut br, now + 6u64) == (2u64, 13u64)
+
+    // Pre-body check does not pin cap_hash and rejects bad/missing cap, inactive room, and oversize.
+    let br_iso = br_new(BrConfig { global_cap_bytes: 20u64, room_cap_bytes: 20u64, max_blob_bytes: 20u64, max_blobs: 16u64 })
+    let other_cap = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    assert br_check_put(mut br_iso, room, h1, "", 4u64, false, now) == .Unauthorized
+    assert br_check_put(mut br_iso, room, h1, cap, 4u64, false, now) == .RoomInactive
+    br_set_room_peers(mut br_iso, room, 1u64, now)
+    assert br_check_put(mut br_iso, room, h1, other_cap, 4u64, false, now) == .Unauthorized
+    assert br_check_put(mut br_iso, room, h1, cap, 21u64, false, now) == .TooLarge
+    assert br_check_put(mut br_iso, room, h1, cap, 0u64, false, now) == .BadRequest
+    // `other_cap` was NOT pinned by br_check_put, so `cap` still succeeds as the first real PUT.
+    assert br_put(mut br_iso, room, h1, cap, "vvvvvvvvvv", .None, false, now, "198.51.100.1") is .Stored { .. }
+    assert br_check_put(mut br_iso, room, h2, other_cap, 4u64, false, now) == .Unauthorized
+
+    // Per-IP cap is min(128 MiB, 20/2) = 10B: attacker across two rooms cannot evict victim's older 10B blob.
+    br_set_room_peers(mut br_iso, crdt.derive_room_id(cap2), 1u64, now)
+    br_set_room_peers(mut br_iso, crdt.derive_room_id(cap3), 1u64, now)
+    assert br_put(mut br_iso, crdt.derive_room_id(cap2), h1, cap2, "01234567890", .None, false, now + 1u64, "203.0.113.9") is .RateLimited
+    assert br_put(mut br_iso, crdt.derive_room_id(cap2), h1, cap2, "aaaaaa", .None, false, now + 2u64, "203.0.113.9") is .Stored { .. }
+    assert br_put(mut br_iso, crdt.derive_room_id(cap3), h2, cap3, "bbbbbb", .None, false, now + 3u64, "203.0.113.9") is .Stored { .. }
+    assert br_head(mut br_iso, room, h1, cap, now + 4u64) is .Found { .. }
+    assert br_head(mut br_iso, crdt.derive_room_id(cap2), h1, cap2, now + 4u64) == .NotFound { uploading: false }
+    assert br_head(mut br_iso, crdt.derive_room_id(cap3), h2, cap3, now + 4u64) is .Found { .. }
+    assert (br_iso.ip_bytes.lookup_str("203.0.113.9") ?? 0u64) == 6u64
+    // Own-room-first global eviction: victim has older 10B; room_a2 adds 6B (10+6+6>20) -> evicts room_a2/h2, not room_v/h1.
+    assert br_put(mut br_iso, crdt.derive_room_id(cap3), h3, cap3, "cccccc", .None, false, now + 5u64, "203.0.113.10") is .Stored { .. }
+    assert br_head(mut br_iso, room, h1, cap, now + 6u64) is .Found { .. }
+    assert br_head(mut br_iso, crdt.derive_room_id(cap3), h2, cap3, now + 6u64) == .NotFound { uploading: false }
+    assert !br_iso.ip_bytes.contains_str("203.0.113.9")
+}
+
+test "blob_relay enforces sliding TTL, hard 1-hour ceiling, and 60s empty-room wipe" {
+    let br = br_new(BrConfig {})
+    let cap = "dddddddddddddddddddddddddddddddd"
+    let room = crdt.derive_room_id(cap)
+    let h = "aaaaaaaaaaaaaaaa"
+    let t0 = 1_000_000u64
+
+    br_set_room_peers(mut br, room, 1u64, t0)
+    assert br_put(mut br, room, h, cap, "data", .None, false, t0) is .Stored { .. }
+
+    // Slide forward in 10-minute increments; cannot exceed t0 + 1 hour (3_600_000 ms).
+    let t1 = t0 + 600_000u64
+    let t2 = t0 + 1_200_000u64
+    let t3 = t0 + 1_800_000u64
+    let t4 = t0 + 2_400_000u64
+    let t5 = t0 + 3_000_000u64
+    assert br_open_read(mut br, room, h, cap, "", t1, 1u64, "ip") is .Full { .. }
+    assert br_open_read(mut br, room, h, cap, "", t2, 1u64, "ip") is .Full { .. }
+    assert br_open_read(mut br, room, h, cap, "", t3, 1u64, "ip") is .Full { .. }
+    assert br_open_read(mut br, room, h, cap, "", t4, 1u64, "ip") is .Full { .. }
+    assert br_open_read(mut br, room, h, cap, "", t5, 1u64, "ip")
+        == .Full { expires_ms: t0 + BR_MAX_ABS_TTL_MS }
+    assert br_open_read(mut br, room, h, cap, "", t0 + BR_MAX_ABS_TTL_MS, 1u64, "ip") == .NotFound { uploading: false }
+
+    // Custom X-Blob-Ttl expires when idle and clamps > 3600s.
+    let h2 = "bbbbbbbbbbbbbbbb"
+    let t6 = t0 + 4_000_000u64
+    assert br_put(mut br, room, h2, cap, "short", .Some(5u64), false, t6)
+        == .Stored { dedup: false, size: 5u64, expires_ms: t6 + 5_000u64 }
+    assert br_head(mut br, room, h2, cap, t6 + 5_000u64) == .NotFound { uploading: false }
+
+    // 60s empty-room wipe (cancelled if a peer rejoins before grace expires).
+    let h3 = "cccccccccccccccc"
+    assert br_put(mut br, room, h3, cap, "keep", .Some(9_999u64), false, t6)
+        == .Stored { dedup: false, size: 4u64, expires_ms: t6 + BR_MAX_ABS_TTL_MS }
+    br_set_room_peers(mut br, room, 0u64, t6 + 1_000u64)
+    assert br_put(mut br, room, h2, cap, "no", .None, false, t6 + 2_000u64) is .RoomInactive
+    assert br_head(mut br, room, h3, cap, t6 + 30_000u64) is .Found { .. }
+    br_set_room_peers(mut br, room, 1u64, t6 + 40_000u64)
+    assert br_head(mut br, room, h3, cap, t6 + 70_000u64) is .Found { .. }
+    br_set_room_peers(mut br, room, 0u64, t6 + 70_000u64)
+    br_prune(mut br, t6 + 70_000u64 + BR_EMPTY_ROOM_GRACE_MS)
+    assert br_stats(mut br, t6 + 70_000u64 + BR_EMPTY_ROOM_GRACE_MS) == (0u64, 0u64)
+    assert br.rooms.is_empty()
+}
+
+test "blob_relay parses Range headers, enforces rate limits, and supports burn_after_read" {
+    assert br_parse_range("", 10u64) is .Full
+    assert br_parse_range("bytes=0-9", 10u64) == .Partial { start: 0u64, end_incl: 9u64 }
+    assert br_parse_range("bytes=0-99", 10u64) == .Partial { start: 0u64, end_incl: 9u64 }
+    assert br_parse_range("bytes=5-", 10u64) == .Partial { start: 5u64, end_incl: 9u64 }
+    assert br_parse_range("bytes=-4", 10u64) == .Partial { start: 6u64, end_incl: 9u64 }
+    assert br_parse_range("bytes=-50", 10u64) == .Partial { start: 0u64, end_incl: 9u64 }
+    assert br_parse_range("bytes=-0", 10u64) is .Unsatisfiable
+    assert br_parse_range("bytes=10-12", 10u64) is .Unsatisfiable
+    assert br_parse_range("bytes=6-3", 10u64) is .Unsatisfiable
+    assert br_parse_range("bytes=0-1, 3-4", 10u64) is .Unsatisfiable
+    assert br_parse_range("items=0-1", 10u64) is .Unsatisfiable
+    assert br_parse_range("bytes=-", 10u64) is .Unsatisfiable
+    assert br_parse_range("bytes=0-0", 0u64) is .Unsatisfiable
+
+    // Rate limit (429) resets after 60 s window.
+    let br = br_new(BrConfig { max_room_puts_per_min: 2u32, max_room_put_bytes_per_min: 100u64 })
+    let cap = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let room = crdt.derive_room_id(cap)
+    let now = 200_000u64
+    br_set_room_peers(mut br, room, 1u64, now)
+    assert br_put(mut br, room, "1111111111111111", cap, "0123456789", .None, true, now) is .Stored { .. }
+    assert br_put(mut br, room, "2222222222222222", cap, "abcd", .None, false, now + 10u64) is .Stored { .. }
+    assert br_put(mut br, room, "3333333333333333", cap, "efgh", .None, false, now + 20u64) is .RateLimited
+    assert br_put(mut br, room, "3333333333333333", cap, "efgh", .None, false, now + BR_RATE_WINDOW_MS) is .Stored { .. }
+
+    // burn_after_read: partial fetch keeps blob; full fetch deletes immediately.
+    let p = br_open_read(mut br, room, "1111111111111111", cap, "bytes=2-5", now + 100u64, 1u64, "ip")
+    assert p == .Partial {
+        start: 2u64,
+        end_incl: 5u64,
+        total: 10u64,
+        expires_ms: now + 100u64 + BR_DEFAULT_SLIDING_TTL_MS,
+    }
+    assert br_open_read(mut br, room, "1111111111111111", cap, "bytes=99-", now + 100u64, 1u64, "ip")
+        == .RangeNotSatisfiable { total: 10u64 }
+    let f = br_open_read(mut br, room, "1111111111111111", cap, "", now + 200u64, 2u64, "ip")
+    assert f == .Full { expires_ms: now + 200u64 + BR_DEFAULT_SLIDING_TTL_MS }
+    assert br_open_read(mut br, room, "1111111111111111", cap, "", now + 201u64, 1u64, "ip") == .NotFound { uploading: false }
+    let part = std.bytes.Bytes.new()
+    let full = std.bytes.Bytes.new()
+    assert br_read_chunk(mut br, 1u64, now + 300u64, mut part) is .Done
+    assert part.to_str()? == "2345"
+    assert br_read_chunk(mut br, 2u64, now + 300u64, mut full) is .Done
+    assert full.to_str()? == "0123456789"
+}
+
+test "blob readers pin one generation until close, timeout, or orphan collection" {
+    let br = br_new(BrConfig { global_cap_bytes: 140_000u64 })
+    let cap = "0123456789abcdef0123456789abcdef"
+    let room = crdt.derive_room_id(cap)
+    let hash = "deadbeefcafebabe"
+    br_set_room_peers(mut br, room, 1u64, 1u64)
+    let data = Vec.with_capacity_u8(70_000u64)
+    for _ in 0u64..70_000u64 { data.push_byte('x') }
+    assert br_put(mut br, room, hash, cap, data.view_of(), .None, false, 1u64) is .Stored { .. }
+    for id in 1u64..9u64 {
+        assert br_open_read(mut br, room, hash, cap, "", 2u64, id, "ip") is .Full { .. }
+    }
+    assert br_open_read(mut br, room, hash, cap, "", 2u64, 9u64, "ip") == .Busy { limit: .PerIp }
+    let out = std.bytes.Bytes.new()
+    assert br_read_chunk(mut br, 1u64, 3u64, mut out) is .More
+    assert out.len() == STATIC_STREAM_CHUNK_BYTES
+    assert br_delete(mut br, room, hash, cap, 3u64) is .Deleted
+    assert br_head(mut br, room, hash, cap, 3u64) is .NotFound { .. }
+    assert br_put(mut br, room, hash, cap, "new", .None, false, 4u64) is .Stored { .. }
+    assert br_stats(mut br, 5u64) == (1u64, 70_003u64)
+    out.clear()
+    assert br_read_chunk(mut br, 1u64, 5u64, mut out) is .Done
+    assert out.len() == 70_000u64 - STATIC_STREAM_CHUNK_BYTES && out.view_of()[0] == 'x'
+    br_close_read(mut br, 2u64)
+    assert br_read_chunk(mut br, 3u64, 2u64 + BLOB_STREAM_MAX_MS, mut out) is .Abort
+    assert br_stats(mut br, 30_002u64 + BLOB_STREAM_MAX_MS) == (1u64, 3u64)
+    let deferred = br_new(BrConfig { global_cap_bytes: 10u64 })
+    br_set_room_peers(mut deferred, room, 1u64, 1u64, cap)
+    assert br_put(mut deferred, room, hash, cap, "original", .Some(1u64), false, 1u64) is .Stored { .. }
+    assert br_open_read(mut deferred, room, hash, cap, "", 2u64, 1u64, "ip") is .Full { .. }
+    assert br_head(mut deferred, room, hash, cap, 1_002u64) is .NotFound { .. }
+    out.clear()
+    assert br_read_chunk(mut deferred, 1u64, 1_002u64, mut out) is .Done
+    assert out.to_str()? == "original"
+    assert br_stats(mut deferred, 1_003u64) == (0u64, 0u64)
+}
+
+test "drops require a capability, burn at admission and keep one pinned generation" {
+    let br = br_new(BrConfig {})
+    let (id, cap, _) = crdt.make_drop_credentials("0123456789abcdef0123456789abcdef")
+    let payload = "0123456789abcdef0123456789ab"
+    assert br_drop_check(mut br, id, cap, 27u64, false, "ip", 1u64) == 400u16
+    assert br_drop_check(mut br, id, cap, BR_DEFAULT_MAX_BLOB_BYTES + 1u64, false, "ip", 1u64) == 413u16
+    assert br_drop_put(mut br, id, "$cap!", payload, 1u64, true, "ip", 1u64).0 == 401u16
+    assert br_drop_put(mut br, id, cap, payload, BR_DROP_DEFAULT_TTL_SECS, true, "ip", 1u64) == (201u16, 1_800_001u64)
+    assert br_drop_put(mut br, id, cap, payload, 1u64, true, "ip", 1u64).0 == 409u16
+    br_set_room_peers(mut br, id, 1u64, 2u64, cap)
+    assert br_put(mut br, id, "deadbeefdeadbeef", cap, "same id", .None, false, 2u64, "ip") is .Stored { .. }
+    br_set_room_peers(mut br, id, 0u64, 3u64)
+    assert br_open_read(mut br, id, "", "invalid", "", 70_000u64, 1u64, "ip", true) is .Unauthorized
+    assert br_open_read(mut br, id, "", cap, "", 70_000u64, 1u64, "ip", true) == .Full { expires_ms: 1_800_001u64 }
+    assert br.entries.is_empty() && br.retired.len() == 1u64 && br.total_bytes == 28u64
+    assert br_open_read(mut br, id, "", cap, "", 70_001u64, 2u64, "ip", true) is .NotFound { .. }
+    let out = std.bytes.Bytes.new()
+    assert br_read_chunk(mut br, 1u64, 70_002u64, mut out) is .Done && out.to_str()? == payload
+    assert br.total_bytes == 0u64 && br.readers.is_empty()
+    assert br_drop_put(mut br, id, cap, payload, 0u64, false, "ip", 80_000u64) == (201u16, 140_000u64)
+    assert br_open_read(mut br, id, "", cap, "", 90_000u64, 3u64, "ip", true) == .Full { expires_ms: 140_000u64 }
+    br_close_read(mut br, 3u64)
+    assert br_drop_delete(mut br, id, "invalid", 91_000u64) == 401u16
+    assert br_drop_delete(mut br, id, cap, 91_000u64) == 200u16
+    assert br_drop_delete(mut br, id, cap, 91_000u64) == 404u16
+    br.cfg.global_cap_bytes = 55u64
+    assert br_drop_check(mut br, id, cap, 28u64, false, "ip", 92_000u64) == 503u16
+    br.cfg.global_cap_bytes = 56u64
+    for _ in 0u64..19u64 {
+        assert br_drop_put(mut br, id, cap, payload, 60u64, false, "ip", 92_000u64).0 == 201u16
+        assert br_drop_delete(mut br, id, cap, 92_000u64) == 200u16
+    }
+    assert br_drop_check(mut br, id, cap, 28u64, false, "ip", 92_000u64) == 429u16
+    assert br_drop_check(mut br, id, cap, 28u64, false, "ip", 152_000u64) == 0u16
+    let tiny = br_new(BrConfig { global_cap_bytes: 56u64 })
+    assert br_drop_put(mut tiny, id, cap, payload, 60u64, true, "ip", 1u64).0 == 201u16
+    assert br_open_read(mut tiny, id, "", cap, "", 2u64, 7u64, "reader", true) is .Full { .. }
+    assert tiny.ip_bytes.lookup_str("ip") == .Some(28u64)
+    assert br_drop_check(mut tiny, id, cap, 28u64, false, "ip", 3u64) == 503u16
+    br_close_read(mut tiny, 7u64)
+    assert tiny.ip_bytes.is_empty() && tiny.retired.is_empty() && tiny.total_bytes == 0u64
+    assert br_drop_check(mut tiny, id, cap, 28u64, false, "ip", 4u64) == 0u16
+}

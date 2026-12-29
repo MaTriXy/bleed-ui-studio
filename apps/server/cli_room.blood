@@ -1,0 +1,1674 @@
+/// Headless E2EE `#room=` host for `bleed share --mode live` and `bleed mcp` (`project_share`).
+///
+/// Matches `apps/editor/host_io.blood` byte-for-byte:
+/// - `GET /ws/room/<room_id>` -> `crdt.format_room_auth(room_cap)` -> `{"type":"authed"}`
+/// - `BDER` binary frames: `pack_relay_payload(epoch, seq, inner)` sealed with AES-256-GCM
+///   under `pack_relay_aad(room_id, sender_peer, kind)` and `encode_msg_compact`/`decode_msg_compact`
+/// - Ephemeral blobs: `POST /room/<id>/blob/<hash>/claim`, `PUT`/`GET /room/<id>/blob/<hash>`
+///   with `iv12 || aes_gcm_seal(key, iv12, "bleed-blob-v1:<room_id>:<hash>", raw_bytes)`
+/// - Inbound edits sanitize unowned `pixel.surface_id`/`mask_surface_id`, preserve local `d.id`,
+///   reconcile parent cycles, and save atomically to disk via `std.os.DirFd`.
+namespace server
+
+priv const CL_AUTH_TIMEOUT_MS: u64 = 10_000u64
+priv const CL_POLL_SLICE_MS: u64 = 150u64
+priv const CL_SEND_TIMEOUT_MS: u64 = 15_000u64
+priv const CL_PING_INTERVAL_MS: u64 = 25_000u64
+priv const CL_CLOSE_TIMEOUT_MS: u64 = 1_000u64
+priv const CL_STOP_WAIT_MS: u64 = 3_000u64
+priv const CL_DEFLATE_LEVEL: u8 = 6u8
+priv const CL_MAX_REMOTE_PEERS: u64 = 64u64
+priv const CL_MAX_ASSET_HAVE_BATCH: u64 = 64u64
+priv const CL_WS_MAX_FRAME: u64 = 2_097_152u64
+priv const CL_WS_MAX_MSG: u64 = 4_194_304u64
+priv const CL_MAX_BLOB_FETCH_BYTES: u64 = 67_108_928u64
+
+/// Structurally linear pinned save destination (never reopened by pathname).
+/// Always consume with `cl_close_pinned_target`.
+priv enum ClPinnedTarget {
+    None
+    BleedFile { dir: std.os.DirFd, dev: u64, ino: u64, leaf: str }
+    ProjectDir { dir: std.os.DirFd, dev: u64, ino: u64 }
+}
+
+priv fn cl_close_pinned_target(move t: ClPinnedTarget) needs { std.os.Libc } {
+    match move t {
+        .None => (),
+        .BleedFile { dir, .. } => std.os.DirFd.close_quiet(move dir),
+        .ProjectDir { dir, .. } => std.os.DirFd.close_quiet(move dir),
+    }
+}
+
+priv fn cl_verify_pinned_dir(dir: std.os.DirFd, dev: u64, ino: u64) -> Result<(), str>
+    needs { std.os.Libc }
+{
+    let (cur_dev, cur_ino) = cli_dir_identity(dir)?
+    if cur_dev != dev || cur_ino != ino {
+        return .Err("pinned directory identity changed; aborting autosave")
+    }
+    .Ok(())
+}
+
+/// Validates an asset filename extension: strictly 1..=8 ASCII alphanumeric bytes, else `"bin"`.
+priv fn cl_safe_asset_ext(raw: str) -> str {
+    let n = raw.len()
+    if n == 0u64 || n > 8u64 { return "bin" }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !ok { return "bin" }
+    }
+    raw.clone()
+}
+
+/// Companion archive payloads preserved when the room task persists inbound edits to a `.bleed` file.
+priv struct ClRoomBundle {
+    pub store: photo.PhotoStore
+    pub fonts_v: Vec<codec.VirtualFile>
+    pub luts: Vec<codec.VirtualFile>
+    pub history: Vec<codec.VirtualFile>
+    pub thumbnail_png: Vec<u8>
+    pub rules_json: str
+}
+
+@derive(Eq, Show)
+priv struct ClRoomStatus {
+    pub active: bool = false
+    pub connected: bool = false
+    pub room_id: str = ""
+    pub url: str = ""
+    pub peer_count: u32 = 0u32
+    pub last_error: str = ""
+}
+
+priv struct ClRoomConfig {
+    pub relay_base: str
+    pub ws_url: str
+    pub share_url: str
+    pub room_id: str
+    pub room_cap: str
+    pub key: [u8; 32]
+    pub peer_id: u64
+    pub epoch: u64
+    pub allow_http: bool
+    pub local_doc_id: str
+    pub peer_name: str
+}
+
+priv struct ClRoomShared {
+    pub active: bool = false
+    pub stop: bool = false
+    pub exited: bool = true
+    pub fatal_error: str = ""
+    pub connected: bool = false
+    pub room_id: str = ""
+    pub url: str = ""
+    pub peer_count: u32 = 0u32
+    pub session_gen: u64 = 0u64
+    pub doc: Option<doc.Doc> = .None
+    pub assets: Vec<codec.BleedAssetBlob> = []
+    pub granted_assets: Set<str> = Set.new()
+    pub bundle: Option<ClRoomBundle> = .None
+    pub leaf_dev: u64 = 0u64
+    pub leaf_ino: u64 = 0u64
+    pub outbound_seq: u64 = 0u64
+    pub inbound_seq: u64 = 0u64
+    pub inbound_acked: u64 = 0u64
+}
+
+priv enum ClRoomCmd {
+    Start { cfg: ClRoomConfig, gen: u64, target: ClPinnedTarget }
+    Shutdown
+}
+
+priv fn cl_drop_room_cmd(move cmd: ClRoomCmd) needs { std.os.Libc } {
+    match move cmd {
+        .Start { target, .. } => cl_close_pinned_target(move target),
+        .Shutdown => (),
+    }
+}
+
+priv struct ClSessionState {
+    pub log: crdt.CrdtLog
+    pub delta: crdt.DocDeltaTracker
+    pub replay: crdt.RelayReplayGuard
+    pub stats: crdt.BwStats
+    pub seen_peers: Set<u64>
+    pub verified_hashes: Set<str>
+    pub tx_seq_sync: u64 = 0u64
+    pub tx_seq_sig: u64 = 0u64
+    pub last_out_seq: u64 = 0u64
+    pub meta_sig: str = ""
+    pub peer_count: u32 = 0u32
+    pub local_peer_id: u64 = 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Crypto, framing, and sanitization helpers
+// ---------------------------------------------------------------------------
+
+priv fn cl_rand_nonzero_u64() -> Result<u64, str> needs { std.sys.Random } {
+    for _ in 0u64..8u64 {
+        let .Ok(bs) = (try std.sys.Random.bytes(8u64)) else {
+            return .Err("failed to read random bytes")
+        }
+        let v = std.bytes.load_u64_le(bs.view_of(), 0u64)
+        if v != 0u64 { return .Ok(v) }
+    }
+    .Ok(1u64)
+}
+
+priv fn cl_bytes_to_key32(bs: [u8]) -> Result<[u8; 32], str> {
+    if bs.len() < 32u64 { return .Err("expected 32-byte key") }
+    let key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        key[i] = bs[i]
+    }
+    .Ok(key)
+}
+
+priv fn cl_make_room_config(
+    relay: str,
+    allow_insecure_http: bool,
+    local_doc_id: str,
+    peer_name: str,
+) -> Result<ClRoomConfig, str> needs { std.sys.Random } {
+    let base = cli_strip_trailing_slashes(relay)
+    let allow_http = check_cli_bearer_url(base, allow_insecure_http)?
+    let .Ok(rand_key) = (try std.sys.Random.bytes(32u64)) else {
+        return .Err("failed to generate room key")
+    }
+    let key = cl_bytes_to_key32(rand_key.view_of())?
+    let (room_id, key_b64) = crdt.make_room_credentials([], key[0u64..32u64])
+    let room_cap = crdt.derive_room_cap(key[0u64..32u64])
+    let ws_url = crdt.build_room_ws_url("", room_id, base)
+    if ws_url.is_empty() {
+        return .Err("invalid relay URL '$relay'")
+    }
+    let frag = crdt.format_room_hash(room_id, key_b64, "")
+    let share_url = "$base/app$frag"
+    let peer_id = cl_rand_nonzero_u64()?
+    let epoch = cl_rand_nonzero_u64()?
+    let name = if peer_name.trim().is_empty() { "Bleed CLI" } else { peer_name.trim().clone() }
+    .Ok(ClRoomConfig {
+        relay_base: move base,
+        ws_url: move ws_url,
+        share_url: move share_url,
+        room_id: move room_id,
+        room_cap: move room_cap,
+        key,
+        peer_id,
+        epoch,
+        allow_http,
+        local_doc_id: local_doc_id.clone(),
+        peer_name: move name,
+    })
+}
+
+priv fn cl_is_canon_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn cl_blob_aad(room_id: str, hash: str) -> Vec<u8> {
+    std.bytes.of_str("bleed-blob-v1:$room_id:$hash")
+}
+
+priv fn cl_seal_blob(key: [u8; 32], room_id: str, hash: str, raw: [u8]) -> Result<Vec<u8>, str>
+    needs { std.sys.Random }
+{
+    let .Ok(iv) = (try std.sys.Random.bytes(12u64)) else {
+        return .Err("failed to generate blob IV")
+    }
+    let aad = cl_blob_aad(room_id, hash)
+    let out = std.bytes.Bytes.with_capacity(28u64 + raw.len())
+    out.push_bytes(iv.view_of())
+    if (try std.crypto.aes_gcm_seal(key[0u64..32u64], iv.view_of(), aad.view_of(), raw, mut out)) is .Err(_) {
+        return .Err("blob encryption failed")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn cl_open_blob(key: [u8; 32], room_id: str, hash: str, payload: [u8]) -> Result<Vec<u8>, str> {
+    if !cl_is_canon_hex64(hash) || payload.len() < 28u64 {
+        return .Err("invalid blob hash or payload length")
+    }
+    let aad = cl_blob_aad(room_id, hash)
+    let out = std.bytes.Bytes.with_capacity(payload.len() - 28u64)
+    if (try std.crypto.aes_gcm_open(
+        key[0u64..32u64],
+        payload[0u64..12u64],
+        aad.view_of(),
+        payload[12u64..payload.len()],
+        mut out,
+    )) is .Err(_) {
+        return .Err("blob authentication failed")
+    }
+    let plain = std.bytes.Bytes.into_vec(move out)
+    if crdt.sha256_hex(plain.view_of()) != hash {
+        return .Err("blob SHA-256 mismatch")
+    }
+    .Ok(move plain)
+}
+
+priv fn cl_seal_frame_with_iv(
+    key: [u8; 32],
+    room_id: str,
+    sender: u64,
+    kind: u8,
+    epoch: u64,
+    seq: u64,
+    iv12: [u8],
+    plain: [u8],
+) -> Result<Vec<u8>, str> {
+    let wrapped = crdt.pack_relay_payload(epoch, seq, plain)
+    let aad = crdt.pack_relay_aad(room_id, sender, kind)
+    let ct = std.bytes.Bytes.with_capacity(wrapped.len() + 16u64)
+    if (try std.crypto.aes_gcm_seal(key[0u64..32u64], iv12, aad.view_of(), wrapped.view_of(), mut ct)) is .Err(_) {
+        return .Err("room frame encryption failed")
+    }
+    .Ok(crdt.pack_relay_frame(sender, kind, iv12, ct.view_of()))
+}
+
+priv fn cl_open_frame(
+    key: [u8; 32],
+    room_id: str,
+    self_peer: u64,
+    frame: [u8],
+    mut replay: crdt.RelayReplayGuard,
+) -> Result<(u64, u8, Vec<u8>), str> {
+    let (sender, kind, iv, cipher) = crdt.unpack_relay_frame(frame)?
+    if sender == 0u64 || sender == self_peer {
+        return .Err("rejected self or zero sender")
+    }
+    if kind != crdt.RELAY_KIND_SYNC && kind != crdt.RELAY_KIND_CURSOR && kind != crdt.RELAY_KIND_SIGNAL {
+        return .Err("unsupported relay frame kind")
+    }
+    if cipher.len() < 16u64 {
+        return .Err("truncated relay ciphertext")
+    }
+    let aad = crdt.pack_relay_aad(room_id, sender, kind)
+    let plain = std.bytes.Bytes.with_capacity(cipher.len() - 16u64)
+    if (try std.crypto.aes_gcm_open(key[0u64..32u64], iv.view_of(), aad.view_of(), cipher.view_of(), mut plain)) is .Err(_) {
+        return .Err("room frame authentication failed")
+    }
+    let (ep, sq, inner) = crdt.unpack_relay_payload(plain.view_of())?
+    if !replay.accept(sender, kind, ep, sq) {
+        return .Err("replayed or out-of-window room frame")
+    }
+    .Ok((sender, kind, move inner))
+}
+
+priv fn cl_refresh_verified_hashes(assets: [codec.BleedAssetBlob], mut verified: Set<str>) {
+    let next: Set<str> = Set.new()
+    for i in 0u64..assets.len() {
+        let h = assets[i].hash.clone()
+        if !cl_is_canon_hex64(h) { continue }
+        if verified.contains(h) || crdt.sha256_hex(assets[i].bytes.view_of()) == h {
+            let _ = next.insert(move h)
+        }
+    }
+    verified = move next
+}
+
+/// Initial room asset grant: strictly canonical lowercase 64-hex hashes present (non-empty)
+/// in `assets` AND referenced by a live node/style in `d`.
+priv fn cl_initial_granted_assets(d: doc.Doc, assets: [codec.BleedAssetBlob]) -> Set<str> {
+    let live_hashes = d.asset_hashes_for_nodes(d.share_live_ids(), true)
+    let out: Set<str> = Set.new()
+    for i in 0u64..assets.len() {
+        let h = assets[i].hash
+        if !assets[i].bytes.is_empty() && cl_is_canon_hex64(h) && live_hashes.contains(h) {
+            let _ = out.insert(h.clone())
+        }
+    }
+    out
+}
+
+/// Inserts locally created/imported canonical 64-hex hashes, then intersects with `d`'s live
+/// asset references so deleted nodes revoke grants and remote peers can never widen them.
+priv fn cl_update_granted_assets(mut granted: Set<str>, d: doc.Doc, newly_granted: [str]) {
+    for i in 0u64..newly_granted.len() {
+        if cl_is_canon_hex64(newly_granted[i]) {
+            let _ = granted.insert(newly_granted[i].clone())
+        }
+    }
+    let live_hashes = d.asset_hashes_for_nodes(d.share_live_ids(), true)
+    let kept: Set<str> = Set.new()
+    let items = granted.items()
+    for i in 0u64..items.len() {
+        if live_hashes.contains(items[i]) {
+            let _ = kept.insert(items[i].clone())
+        }
+    }
+    granted = move kept
+}
+
+/// Mirrors `hi_encode_doc_granted`: strips empty-URL assets not backed by a verified AND granted local SHA-256 blob.
+priv fn cl_encode_doc_granted(d: doc.Doc, verified: Set<str>, granted: Set<str>, keep_tombstones: bool) -> str {
+    let drop_assets: Vec<str> = []
+    let ks = d.assets.keys_view()
+    let vs = d.assets.values_view()
+    for i in 0u64..ks.len() {
+        if vs[i].url.trim().is_empty() {
+            let k_ok = cl_is_canon_hex64(ks[i]) && verified.contains(ks[i]) && granted.contains(ks[i])
+            let h_ok = vs[i].hash.is_empty() || vs[i].hash == ks[i]
+            if !k_ok || !h_ok {
+                drop_assets.push(ks[i].clone())
+            }
+        }
+    }
+    if !drop_assets.is_empty() {
+        let copy = d.clone()
+        for i in 0u64..drop_assets.len() {
+            let _ = copy.assets.remove(drop_assets[i])
+        }
+        doc.encode_doc_share(copy, keep_tombstones)
+    } else {
+        doc.encode_doc_share(d, keep_tombstones)
+    }
+}
+
+priv fn cl_doc_meta_sig(d: doc.Doc) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str(d.name)
+    b.push_byte('|')
+    b.push_str(if d.color_space is .DisplayP3 { "p3" } else { "srgb" })
+    b.push_byte('|')
+    b.push_u64(d.collections.len())
+    b.push_byte(':')
+    b.push_u64(d.variables.len())
+    b.push_byte(':')
+    b.push_u64(d.styles.len())
+    b.push_byte(':')
+    b.push_u64(d.comments.len())
+    b.push_byte(':')
+    b.push_u64(d.assets.len())
+    b.push_byte(':')
+    b.push_u64(d.active_modes.len())
+    for i in 0u64..d.variables.len() {
+        b.push_str(doc.encode_variable(d.variables[i]))
+    }
+    for i in 0u64..d.styles.len() {
+        b.push_str(doc.encode_style(d.styles[i]))
+    }
+    for i in 0u64..d.comments.len() {
+        b.push_str(doc.encode_comment(d.comments[i]))
+    }
+    let ks = d.assets.keys_view()
+    for i in 0u64..ks.len() {
+        b.push_byte(';')
+        b.push_str(ks[i])
+    }
+    crdt.sha256_hex(b.view_of())
+}
+
+priv fn cl_collect_live_pixel_ids(d: doc.Doc, bundle: Option<ClRoomBundle>) -> (Set<u64>, Set<u64>) {
+    let owned_s: Set<u64> = Set.new()
+    let owned_m: Set<u64> = Set.new()
+    let .Some(b) = bundle else { return (move owned_s, move owned_m) }
+    if b.store.surfaces.is_empty() && b.store.masks.is_empty() {
+        return (move owned_s, move owned_m)
+    }
+    let live = d.share_live_ids()
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.deleted || !live.contains(n.id) { continue }
+        if n.pixel is .Some(pr) {
+            if pr.surface_id != 0u64 && (b.store.surface_idx(pr.surface_id) is .Some(_)) {
+                let _ = owned_s.insert(pr.surface_id)
+            }
+            if pr.mask_surface_id != 0u64 && (b.store.mask_idx(pr.mask_surface_id) is .Some(_)) {
+                let _ = owned_m.insert(pr.mask_surface_id)
+            }
+        }
+    }
+    (move owned_s, move owned_m)
+}
+
+priv fn cl_restrict_pixel_surfaces(mut d: doc.Doc, owned_s: Set<u64>, owned_m: Set<u64>) {
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].pixel is .Some(pr) {
+            let bad_s = pr.surface_id != 0u64 && !owned_s.contains(pr.surface_id)
+            let bad_m = pr.mask_surface_id != 0u64 && !owned_m.contains(pr.mask_surface_id)
+            if bad_s || bad_m {
+                let npr = pr.clone()
+                if bad_s { npr.surface_id = 0u64 }
+                if bad_m { npr.mask_surface_id = 0u64 }
+                d.nodes[i].pixel = .Some(move npr)
+            }
+        }
+    }
+}
+
+/// Mirrors `hi_sv_strictly_newer` so stale or divergent snapshots cannot roll back a hosted doc.
+priv fn cl_sv_strictly_newer(incoming: crdt.StateVec, local: crdt.StateVec, self_peer: u64, self_seq: u64) -> bool {
+    let lk = local.entries.keys_view()
+    for i in 0u64..lk.len() {
+        let p = lk[i]
+        if incoming.get(p) < local.get(p) { return false }
+    }
+    let ik = incoming.entries.keys_view()
+    for i in 0u64..ik.len() {
+        let p = ik[i]
+        let s = incoming.get(p)
+        if s > doc.MAX_SAFE_SEQ { return false }
+        if p == self_peer && s > self_seq { continue }
+        if s > local.get(p) { return true }
+    }
+    false
+}
+
+priv fn cl_make_hello(cfg: ClRoomConfig, doc_id: str, mut ss: ClSessionState) -> Vec<u8> {
+    let msg = crdt.WireMsg.Hello {
+        peer: cfg.peer_id,
+        doc_id: doc_id.clone(),
+        name: cfg.peer_name.clone(),
+        color: crdt.peer_color_abgr(cfg.peer_id),
+        is_agent: true,
+        sv: ss.log.seen.clone(),
+    }
+    crdt.encode_msg_compact(msg, CL_DEFLATE_LEVEL, mut ss.stats)
+}
+
+priv fn cl_make_snapshot(d: doc.Doc, granted: Set<str>, mut ss: ClSessionState) -> Vec<u8> {
+    let json = cl_encode_doc_granted(d, ss.verified_hashes, granted, true)
+    let msg = crdt.WireMsg.Snapshot {
+        doc_id: d.id.clone(),
+        sv: ss.log.seen.clone(),
+        data: std.bytes.of_str(json),
+    }
+    crdt.encode_msg_compact(msg, CL_DEFLATE_LEVEL, mut ss.stats)
+}
+
+priv fn cl_send_encrypted(
+    mut ws: http.WsConn,
+    cfg: ClRoomConfig,
+    mut ss: ClSessionState,
+    kind: u8,
+    plain: [u8],
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let seq = if kind == crdt.RELAY_KIND_SIGNAL {
+        if ss.tx_seq_sig < doc.MAX_SAFE_SEQ { ss.tx_seq_sig += 1u64 }
+        ss.tx_seq_sig
+    } else {
+        if ss.tx_seq_sync < doc.MAX_SAFE_SEQ { ss.tx_seq_sync += 1u64 }
+        ss.tx_seq_sync
+    }
+    let .Ok(iv) = (try std.sys.Random.bytes(12u64)) else {
+        return .Err("failed to generate frame IV")
+    }
+    let frame = cl_seal_frame_with_iv(cfg.key, cfg.room_id, cfg.peer_id, kind, cfg.epoch, seq, iv.view_of(), plain)?
+    if frame.len() > MAX_ROOM_FRAME_BYTES {
+        std.sys.Stdio.eprintln("bleed room: warning: encrypted frame (${frame.len()} bytes) exceeds 1 MiB relay limit; skipped")
+        return .Ok(())
+    }
+    let dl = http.read_deadline(std.sys.Clock.now(), CL_SEND_TIMEOUT_MS)
+    match try ws.send_binary(frame.view_of(), dl) {
+        .Ok(()) => .Ok(()),
+        .Err(e) => .Err("ws send failed: $e"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistence & ephemeral blob relay HTTP helpers
+// ---------------------------------------------------------------------------
+
+/// Saves strictly through the already-pinned `DirFd` (never reopening any pathname),
+/// aborting if `fstat(2)` fails or `(st_dev, st_ino)` no longer matches.
+priv fn cl_target_leaf_id(target: ClPinnedTarget) -> (u64, u64) needs { std.os.Libc } {
+    match target {
+        .BleedFile { dir, leaf, .. } => match cli_file_identity_at(dir, leaf) {
+            .Ok(.Some((d, i))) => (d, i),
+            _ => (0u64, 0u64),
+        },
+        _ => (0u64, 0u64),
+    }
+}
+
+priv fn cl_sync_leaf_identity(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>, dev: u64, ino: u64) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.active && !st.stop {
+            st.leaf_dev = dev
+            st.leaf_ino = ino
+        }
+    }
+}
+
+priv fn cl_save_locked(mut st: ClRoomShared, target: ClPinnedTarget, now_ms: u64) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    let .Some(d) = st.doc else { return .Ok(()) }
+    match target {
+        .None => .Ok(()),
+        .BleedFile { dir, dev, ino, leaf } => {
+            cl_verify_pinned_dir(dir, dev, ino)?
+            if st.leaf_dev != 0u64 || st.leaf_ino != 0u64 {
+                let cur = cli_file_identity_at(dir, leaf)?
+                if cur != .Some((st.leaf_dev, st.leaf_ino)) {
+                    return .Err("archive '$leaf' was moved or replaced; aborting autosave")
+                }
+            }
+            match st.bundle {
+                .Some(b) => {
+                    let _ = cli_bleed_save(
+                        dir, leaf, d, b.store, st.assets,
+                        b.fonts_v, b.luts, b.history, b.thumbnail_png, b.rules_json, now_ms,
+                    )?
+                }
+                .None => {
+                    let empty_store = photo.PhotoStore.new()
+                    let _ = cli_bleed_save(
+                        dir, leaf, d, empty_store, st.assets,
+                        [], [], [], [], "", now_ms,
+                    )?
+                }
+            }
+            if cli_file_identity_at(dir, leaf) is .Ok(.Some((nd, ni))) {
+                st.leaf_dev = nd
+                st.leaf_ino = ni
+            }
+            .Ok(())
+        }
+        .ProjectDir { dir, dev, ino } => {
+            cl_verify_pinned_dir(dir, dev, ino)?
+            let _ = save_project_dir(dir, d)?
+            if !st.assets.is_empty() {
+                let adir = cli_open_child(dir, "assets", true)?
+                defer std.os.DirFd.close_quiet(move adir)
+                for i in 0u64..st.assets.len() {
+                    let a = st.assets[i]
+                    if !cl_is_canon_hex64(a.hash) || a.bytes.is_empty() { continue }
+                    let ext = cl_safe_asset_ext(a.ext)
+                    let fname = "${a.hash}.$ext"
+                    if codec.sanitize_rel_path(fname) is .None { continue }
+                    if cli_check_at(adir, fname, false) == .Ok(false) {
+                        cli_write_atomic_at(adir, fname, a.bytes.view_of())?
+                    }
+                }
+            }
+            .Ok(())
+        }
+    }
+}
+
+priv fn cl_ext_for_mime(mime: str) -> str {
+    let lo = std.text.ascii_lower_str(mime.trim())
+    match lo {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "image/gif" => "gif",
+        _ => "bin",
+    }
+}
+
+priv fn cl_upload_blob_if_needed(cfg: ClRoomConfig, hash: str, raw: [u8]) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio }
+{
+    if !cl_is_canon_hex64(hash) || raw.is_empty() { return false }
+    if crdt.sha256_hex(raw) != hash { return false }
+    let url = crdt.build_blob_url("", cfg.room_id, hash, cfg.relay_base)
+    if url.is_empty() { return false }
+    let claim_url = "$url/claim"
+    let fcfg = http.ClientFetchConfig { allow_http: cfg.allow_http, allow_private_ips: true }
+    provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        let (c_status, c_body) = match cli_post_bearer_empty(claim_url, cfg.room_cap) {
+            .Ok(pair) => move pair,
+            .Err(_) => return false,
+        }
+        if c_status != 200u16 { return false }
+        let opts = std.json.ParseOptions { max_depth: 16u64 }
+        let .Ok(jd) = (try std.json.Doc.parse_with(c_body, opts)) else { return false }
+        let st_str = jdoc_str(jd.root(), "status") ?? ""
+        if st_str == "exists" { return true }
+        if st_str != "claimed" { return false }
+        let .Ok(sealed) = cl_seal_blob(cfg.key, cfg.room_id, hash, raw) else { return false }
+        match cli_put_bearer_bytes(url, cfg.room_cap, "application/octet-stream", [], move sealed) {
+            .Ok((ps, _)) => ps >= 200u16 && ps < 300u16,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bleed room: blob upload failed: $e")
+                false
+            }
+        }
+    }
+}
+
+priv fn cl_fetch_and_store_blob(
+    cfg: ClRoomConfig,
+    target: ClPinnedTarget,
+    hash: str,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    my_gen: u64,
+    mut ss: ClSessionState,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+    if !cl_is_canon_hex64(hash) { return }
+    let (want, meta_ext, meta_mime) = std.sync.Shared.with_mutex(shared) { st =>
+        if st.session_gen != my_gen || st.stop { return (false, "", "") }
+        for i in 0u64..st.assets.len() {
+            if st.assets[i].hash == hash && !st.assets[i].bytes.is_empty() {
+                return (false, "", "")
+            }
+        }
+        if st.doc is .Some(d) {
+            if d.assets.lookup_str(hash) is .Some(m) && m.url.trim().is_empty() {
+                let live_hashes = d.asset_hashes_for_nodes(d.share_live_ids(), true)
+                if live_hashes.contains(hash) {
+                    let ext = cl_safe_asset_ext(if !m.ext.is_empty() { m.ext.clone() } else { cl_ext_for_mime(m.mime) })
+                    let mime = if !m.mime.is_empty() { m.mime.clone() } else { "application/octet-stream" }
+                    return (true, ext, mime)
+                }
+            }
+        }
+        (false, "", "")
+    }
+    if !want { return }
+    let url = crdt.build_blob_url("", cfg.room_id, hash, cfg.relay_base)
+    if url.is_empty() { return }
+    let fcfg = http.ClientFetchConfig { allow_http: cfg.allow_http, allow_private_ips: true }
+    let got = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        cli_get_bearer(url, cfg.room_cap, "application/octet-stream", CL_MAX_BLOB_FETCH_BYTES)
+    }
+    let .Ok((status, payload)) = got else { return }
+    if status != 200u16 { return }
+    // cl_open_blob runs AES-256-GCM open AND verifies sha256_hex(plain) == hash.
+    let .Ok(plain) = cl_open_blob(cfg.key, cfg.room_id, hash, payload.view_of()) else { return }
+    let _ = ss.verified_hashes.insert(hash.clone())
+    let now_ms = wall_now_ms()
+    let save_err = std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.session_gen != my_gen || st.stop { return "" }
+        // Only grant because the peer just supplied authenticated, SHA-256-verified bytes.
+        let _ = st.granted_assets.insert(hash.clone())
+        let exists = false
+        for i in 0u64..st.assets.len() {
+            if st.assets[i].hash == hash {
+                exists = true
+                break
+            }
+        }
+        if !exists {
+            st.assets.push(codec.BleedAssetBlob {
+                hash: hash.clone(),
+                ext: meta_ext.clone(),
+                mime: meta_mime.clone(),
+                bytes: move plain,
+            })
+            st.inbound_seq += 1u64
+            if cl_save_locked(mut st, target, now_ms) is .Err(e) { return e }
+        }
+        ""
+    }
+    if !save_err.is_empty() {
+        std.sys.Stdio.eprintln("bleed room: save error after asset fetch: $save_err")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inbound/outbound sync & WebSocket session loop
+// ---------------------------------------------------------------------------
+
+priv fn cl_should_stop(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>, my_gen: u64) -> bool {
+    std.sync.Shared.with_mutex(shared) { st => st.stop || st.session_gen != my_gen }
+}
+
+priv fn cl_sleep_interruptible(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>, my_gen: u64, total_ms: u64)
+    needs { std.sys.Clock }
+{
+    let rem = total_ms
+    while rem > 0u64 {
+        if cl_should_stop(shared, my_gen) { return }
+        let step = if rem > 100u64 { 100u64 } else { rem }
+        std.time.sleep(std.time.millis(step.to_i64()))
+        rem -= step
+    }
+}
+
+priv fn cl_flush_outbound(
+    mut ws: http.WsConn,
+    cfg: ClRoomConfig,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    my_gen: u64,
+    mut ss: ClSessionState,
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let pulled: Option<(doc.Doc, Vec<codec.BleedAssetBlob>, Set<str>, u64)> = std.sync.Shared.with_mutex(shared) { st =>
+        if st.session_gen != my_gen || st.stop || st.outbound_seq == ss.last_out_seq {
+            Option<(doc.Doc, Vec<codec.BleedAssetBlob>, Set<str>, u64)>.None
+        } else if st.doc is .Some(d) {
+            Option<(doc.Doc, Vec<codec.BleedAssetBlob>, Set<str>, u64)>.Some((d.clone(), st.assets.clone(), st.granted_assets.clone(), st.outbound_seq))
+        } else {
+            Option<(doc.Doc, Vec<codec.BleedAssetBlob>, Set<str>, u64)>.None
+        }
+    }
+    let .Some((cur_doc, cur_assets, cur_granted, new_seq)) = pulled else { return .Ok(()) }
+    ss.last_out_seq = new_seq
+
+    let prev_verified = ss.verified_hashes.clone()
+    cl_refresh_verified_hashes(cur_assets.view_of(), mut ss.verified_hashes)
+    let new_hashes: Vec<str> = []
+    let vh = ss.verified_hashes.items()
+    for i in 0u64..vh.len() {
+        if !prev_verified.contains(vh[i]) && cur_granted.contains(vh[i]) {
+            new_hashes.push(vh[i].clone())
+        }
+    }
+
+    let now_ms = wall_now_ms()
+    let new_meta = cl_doc_meta_sig(cur_doc)
+    let meta_changed = new_meta != ss.meta_sig
+    ss.meta_sig = move new_meta
+
+    let (ops, needs_snap) = ss.delta.diff_doc(mut ss.log, cur_doc, now_ms)
+    let sent_ops = false
+    if !needs_snap && !meta_changed && !ops.is_empty() {
+        let wire = crdt.encode_msg_compact(.Ops { ops: move ops }, CL_DEFLATE_LEVEL, mut ss.stats)
+        if wire.len() + 64u64 <= MAX_ROOM_FRAME_BYTES {
+            cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, wire.view_of())?
+            sent_ops = true
+        }
+    }
+    if !sent_ops {
+        // Ensure strictly newer state vector so synced browsers accept the snapshot.
+        if ss.log.local_seq < doc.MAX_SAFE_SEQ {
+            ss.log.local_seq += 1u64
+        }
+        ss.log.seen.observe(cfg.peer_id, ss.log.local_seq)
+        ss.delta.seed(cur_doc)
+        let snap = cl_make_snapshot(cur_doc, cur_granted, mut ss)
+        cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, snap.view_of())?
+    }
+    if !new_hashes.is_empty() {
+        let have = crdt.encode_msg_compact(.AssetHave { hashes: move new_hashes }, CL_DEFLATE_LEVEL, mut ss.stats)
+        cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, have.view_of())?
+    }
+    .Ok(())
+}
+
+priv fn cl_handle_sync_msg(
+    mut ws: http.WsConn,
+    cfg: ClRoomConfig,
+    target: ClPinnedTarget,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    my_gen: u64,
+    mut ss: ClSessionState,
+    sender: u64,
+    inner: [u8],
+) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio }
+{
+    if inner.len() == crdt.BDC1_FRAME_LEN && (crdt.decode_cursor_tiny(inner) is .Some(_)) {
+        return .Ok(())
+    }
+    let .Ok(msg) = crdt.decode_msg_compact(inner, mut ss.stats) else { return .Ok(()) }
+    match move msg {
+        .Hello { peer, .. } => {
+            if peer == cfg.peer_id || peer != sender { return .Ok(()) }
+            let is_new = !ss.seen_peers.contains(peer)
+            if is_new {
+                if ss.seen_peers.len() >= CL_MAX_REMOTE_PEERS { return .Ok(()) }
+                let _ = ss.seen_peers.insert(peer)
+            }
+            let snap_pair: Option<(doc.Doc, Set<str>)> = std.sync.Shared.with_mutex(shared) { st =>
+                if st.session_gen == my_gen && st.doc is .Some(d) {
+                    Option<(doc.Doc, Set<str>)>.Some((d.clone(), st.granted_assets.clone()))
+                } else {
+                    Option<(doc.Doc, Set<str>)>.None
+                }
+            }
+            let .Some((d, granted)) = snap_pair else { return .Ok(()) }
+            if is_new {
+                let hello = cl_make_hello(cfg, d.id, mut ss)
+                cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, hello.view_of())?
+            }
+            let snap = cl_make_snapshot(d, granted, mut ss)
+            cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, snap.view_of())?
+        }
+        .SnapshotReq { .. } => {
+            let snap_pair: Option<(doc.Doc, Set<str>)> = std.sync.Shared.with_mutex(shared) { st =>
+                if st.session_gen == my_gen && st.doc is .Some(d) {
+                    Option<(doc.Doc, Set<str>)>.Some((d.clone(), st.granted_assets.clone()))
+                } else {
+                    Option<(doc.Doc, Set<str>)>.None
+                }
+            }
+            if snap_pair is .Some((d, granted)) {
+                let snap = cl_make_snapshot(d, granted, mut ss)
+                cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, snap.view_of())?
+            }
+        }
+        .Ops { ops } => {
+            let now_ms = wall_now_ms()
+            let (updated, save_err) = std.sync.Shared.with_mutex(shared) { mut st =>
+                if st.session_gen != my_gen || st.stop { return (Option<doc.Doc>.None, "") }
+                let .Some(d0) = st.doc else { return (Option<doc.Doc>.None, "") }
+                let d = d0.clone()
+                let (owned_s, owned_m) = cl_collect_live_pixel_ids(d, st.bundle)
+                let any = false
+                let tree_dirty = false
+                for i in 0u64..ops.len() {
+                    let op = ops[i].clone()
+                    if op.seq == 0u64 || op.seq > doc.MAX_SAFE_SEQ || op.entity.seq > doc.MAX_SAFE_SEQ {
+                        continue
+                    }
+                    if op.peer == cfg.peer_id { continue }
+                    let prop = op.prop
+                    if ss.log.apply_remote(op.clone(), now_ms) {
+                        if crdt.apply_remote_op_full(mut d, op) {
+                            any = true
+                            if prop == crdt.PK_PARENT || prop == crdt.PK_NODE_FULL || prop == crdt.PK_ALIVE {
+                                tree_dirty = true
+                            }
+                        }
+                    }
+                }
+                if !any { return (Option<doc.Doc>.None, "") }
+                if tree_dirty {
+                    let fb_page = geom.NodeId.none()
+                    for pi in 0u64..d.pages.len() {
+                        let cand = d.pages[pi]
+                        if d.contains(cand) { fb_page = cand; break }
+                    }
+                    let _ = ss.log.reconcile_parent_cycles(mut d, fb_page)
+                    d.rebuild_tree()
+                }
+                cl_restrict_pixel_surfaces(mut d, owned_s, owned_m)
+                for pi in 0u64..d.pages.len() {
+                    layout.layout_page(mut d, d.pages[pi])
+                }
+                d.recompute_all_transforms()
+                if !cfg.local_doc_id.is_empty() {
+                    d.id = cfg.local_doc_id.clone()
+                }
+                d.updated_ms = now_ms
+                // Never widen granted_assets from remote ops; revoke grants for deleted nodes.
+                cl_update_granted_assets(mut st.granted_assets, d, [])
+                st.assets = cm_filter_live_assets(st.assets.view_of(), st.granted_assets)
+                let out_d = d.clone()
+                st.doc = .Some(move d)
+                st.inbound_seq += 1u64
+                let err = match cl_save_locked(mut st, target, now_ms) {
+                    .Ok(()) => "",
+                    .Err(e) => e,
+                }
+                (.Some(move out_d), err)
+            }
+            if updated is .Some(ud) {
+                ss.delta.seed(ud)
+                ss.meta_sig = cl_doc_meta_sig(ud)
+            }
+            if !save_err.is_empty() {
+                std.sys.Stdio.eprintln("bleed room: save error: $save_err")
+            }
+        }
+        .Snapshot { doc_id: _, sv, data } => {
+            if !cl_sv_strictly_newer(sv, ss.log.seen, cfg.peer_id, ss.log.local_seq) {
+                return .Ok(())
+            }
+            let text = std.text.from_utf8_lossy(data.view_of())
+            let .Ok(nd0) = doc.decode_doc(text) else { return .Ok(()) }
+            let now_ms = wall_now_ms()
+            let (updated, missing, save_err) = std.sync.Shared.with_mutex(shared) { mut st =>
+                let empty_m: Vec<str> = []
+                if st.session_gen != my_gen || st.stop { return (Option<doc.Doc>.None, move empty_m, "") }
+                let (owned_s, owned_m) = match st.doc {
+                    .Some(cur) => cl_collect_live_pixel_ids(cur, st.bundle),
+                    .None => (Set.new<u64>(), Set.new<u64>()),
+                }
+                let nd = move nd0
+                let keep_peer = ss.local_peer_id
+                let max_seq = if nd.next_seq == 0u64 { 1u64 } else if nd.next_seq > doc.MAX_SAFE_SEQ { doc.MAX_SAFE_SEQ } else { nd.next_seq }
+                for i in 0u64..nd.nodes.len() {
+                    if nd.nodes[i].id.peer == keep_peer && nd.nodes[i].id.seq >= max_seq {
+                        max_seq = if nd.nodes[i].id.seq < doc.MAX_SAFE_SEQ { nd.nodes[i].id.seq + 1u64 } else { doc.MAX_SAFE_SEQ }
+                    }
+                }
+                nd.peer_id = keep_peer
+                nd.next_seq = max_seq
+                if !cfg.local_doc_id.is_empty() {
+                    nd.id = cfg.local_doc_id.clone()
+                }
+                cl_restrict_pixel_surfaces(mut nd, owned_s, owned_m)
+                nd.rebuild_tree()
+                for pi in 0u64..nd.pages.len() {
+                    layout.layout_page(mut nd, nd.pages[pi])
+                }
+                nd.recompute_all_transforms()
+                nd.updated_ms = now_ms
+
+                let want_list: Vec<str> = []
+                let ks = nd.assets.keys_view()
+                let vs = nd.assets.values_view()
+                for i in 0u64..ks.len() {
+                    if want_list.len() >= CL_MAX_ASSET_HAVE_BATCH { break }
+                    if vs[i].url.trim().is_empty() && cl_is_canon_hex64(ks[i]) {
+                        let have = false
+                        for j in 0u64..st.assets.len() {
+                            if st.assets[j].hash == ks[i] { have = true; break }
+                        }
+                        if !have { want_list.push(ks[i].clone()) }
+                    }
+                }
+                // Never widen granted_assets from a remote snapshot; revoke grants for deleted nodes.
+                cl_update_granted_assets(mut st.granted_assets, nd, [])
+                st.assets = cm_filter_live_assets(st.assets.view_of(), st.granted_assets)
+                let out_d = nd.clone()
+                st.doc = .Some(move nd)
+                st.inbound_seq += 1u64
+                let err = match cl_save_locked(mut st, target, now_ms) {
+                    .Ok(()) => "",
+                    .Err(e) => e,
+                }
+                (.Some(move out_d), move want_list, err)
+            }
+            if updated is .Some(ud) {
+                ss.log.adopt_snapshot(sv)
+                ss.delta.seed(ud)
+                ss.meta_sig = cl_doc_meta_sig(ud)
+            }
+            if !save_err.is_empty() {
+                std.sys.Stdio.eprintln("bleed room: save error: $save_err")
+            }
+            for i in 0u64..missing.len() {
+                if cl_should_stop(shared, my_gen) { break }
+                cl_fetch_and_store_blob(cfg, target, missing[i], shared, my_gen, mut ss)
+            }
+        }
+        .AssetWant { hash } => {
+            if !cl_is_canon_hex64(hash) { return .Ok(()) }
+            let raw_opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(shared) { st =>
+                if st.session_gen != my_gen || st.stop { return Option<Vec<u8>>.None }
+                if !st.granted_assets.contains(hash) { return Option<Vec<u8>>.None }
+                for i in 0u64..st.assets.len() {
+                    if st.assets[i].hash == hash && !st.assets[i].bytes.is_empty() {
+                        return Option<Vec<u8>>.Some(st.assets[i].bytes.clone())
+                    }
+                }
+                Option<Vec<u8>>.None
+            }
+            if raw_opt is .Some(raw) {
+                if cl_upload_blob_if_needed(cfg, hash, raw.view_of()) {
+                    let have = crdt.encode_msg_compact(.AssetHave { hashes: [hash] }, CL_DEFLATE_LEVEL, mut ss.stats)
+                    cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, have.view_of())?
+                }
+            }
+        }
+        .AssetHave { hashes } => {
+            let n = if hashes.len() > CL_MAX_ASSET_HAVE_BATCH { CL_MAX_ASSET_HAVE_BATCH } else { hashes.len() }
+            for i in 0u64..n {
+                if cl_should_stop(shared, my_gen) { break }
+                cl_fetch_and_store_blob(cfg, target, hashes[i], shared, my_gen, mut ss)
+            }
+        }
+        .Ping { ts } => {
+            let pong = crdt.encode_msg_compact(.Pong { ts }, CL_DEFLATE_LEVEL, mut ss.stats)
+            cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, pong.view_of())?
+        }
+        _ => (),
+    }
+    .Ok(())
+}
+
+priv fn cl_is_fatal_close(closed: http.WsClosed) -> Option<u16> {
+    if closed is .Clean(.Status { code, .. }) {
+        if code == 1008u16 || code == 4002u16 {
+            return .Some(code)
+        }
+    }
+    .None
+}
+
+/// Runs one connected WS lifetime. Returns `(should_exit_permanently, fatal_error_msg)`.
+priv fn cl_run_one_conn(
+    move ws: http.WsConn,
+    cfg: ClRoomConfig,
+    target: ClPinnedTarget,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    my_gen: u64,
+    mut ss: ClSessionState,
+) -> (bool, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio }
+{
+    let auth_msg = crdt.format_room_auth(cfg.room_cap)
+    let auth_dl = http.read_deadline(std.sys.Clock.now(), CL_AUTH_TIMEOUT_MS)
+    if (try ws.send_text(auth_msg, auth_dl)) is .Err(_) {
+        http.WsConn.abort(move ws)
+        return (false, "")
+    }
+
+    let jopts = std.json.ParseOptions { max_depth: 16u64 }
+    let authed = false
+    while !authed {
+        if cl_should_stop(shared, my_gen) {
+            http.WsConn.close(move ws, http.WsClose.normal(), CL_CLOSE_TIMEOUT_MS)
+            return (true, "")
+        }
+        if std.sys.Clock.now() >= auth_dl {
+            http.WsConn.abort(move ws)
+            return (false, "")
+        }
+        let slice_dl = http.read_deadline(std.sys.Clock.now(), CL_POLL_SLICE_MS)
+        match try ws.next_event(slice_dl) {
+            .Err(.Transport(.Timeout {})) => (),
+            .Err(_) | .Ok(.None) => {
+                http.WsConn.abort(move ws)
+                return (false, "")
+            }
+            .Ok(.Some(.Closed(closed))) => {
+                let fatal = cl_is_fatal_close(closed)
+                http.WsConn.abort(move ws)
+                if fatal is .Some(code) {
+                    return (true, "room closed by relay (code $code)")
+                }
+                return (false, "")
+            }
+            .Ok(.Some(.Message(.Text(txt)))) => {
+                if (try std.json.Doc.parse_with(txt, jopts)) is .Ok(jd) {
+                    let r = jd.root()
+                    let ty = jdoc_str(r, "type") ?? ""
+                    if ty == "authed" {
+                        authed = true
+                    } else if ty == "peers" {
+                        let cnt = (jdoc_u64(r, "count") ?? 0u64).to_u32()
+                        ss.peer_count = cnt
+                        std.sync.Shared.with_mutex(shared) { mut st =>
+                            if st.session_gen == my_gen { st.peer_count = cnt }
+                        }
+                        authed = true
+                    } else if ty == "error" {
+                        let em = jdoc_str(r, "message") ?? "room authentication rejected"
+                        http.WsConn.abort(move ws)
+                        return (true, em)
+                    }
+                }
+            }
+            .Ok(.Some(_)) => (),
+        }
+    }
+
+    ss.seen_peers.clear()
+    let init_doc_id = std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.session_gen == my_gen {
+            st.connected = true
+            match st.doc {
+                .Some(d) => d.id.clone(),
+                .None => cfg.local_doc_id.clone(),
+            }
+        } else {
+            ""
+        }
+    }
+    let hello = cl_make_hello(cfg, init_doc_id, mut ss)
+    if cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, hello.view_of()) is .Err(_) {
+        http.WsConn.abort(move ws)
+        return (false, "")
+    }
+
+    let last_ping_ms = wall_now_ms()
+    loop {
+        if cl_should_stop(shared, my_gen) {
+            // Send the exact `bye` signal frame `apps/editor/host_io.blood` sends on leave.
+            let bye = crdt.encode_rtc_signal("bye", cfg.peer_id, 0u64, "leave")
+            let _ = cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SIGNAL, bye.view_of())
+            http.WsConn.close(move ws, http.WsClose.normal(), CL_CLOSE_TIMEOUT_MS)
+            return (true, "")
+        }
+
+        if cl_flush_outbound(mut ws, cfg, shared, my_gen, mut ss) is .Err(_) {
+            http.WsConn.abort(move ws)
+            return (false, "")
+        }
+
+        let now_ms = wall_now_ms()
+        if now_ms >= sat_add_u64(last_ping_ms, CL_PING_INTERVAL_MS) {
+            last_ping_ms = now_ms
+            let pdl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            if (try ws.send_ping([], pdl)) is .Err(_) {
+                http.WsConn.abort(move ws)
+                return (false, "")
+            }
+        }
+
+        let slice_dl = http.read_deadline(std.sys.Clock.now(), CL_POLL_SLICE_MS)
+        match try ws.next_event(slice_dl) {
+            .Err(.Transport(.Timeout {})) => (),
+            .Err(_) | .Ok(.None) => {
+                http.WsConn.abort(move ws)
+                return (false, "")
+            }
+            .Ok(.Some(.Closed(closed))) => {
+                let fatal = cl_is_fatal_close(closed)
+                http.WsConn.abort(move ws)
+                if fatal is .Some(code) {
+                    return (true, "room closed by relay (code $code)")
+                }
+                return (false, "")
+            }
+            .Ok(.Some(.Message(.Text(txt)))) => {
+                if (try std.json.Doc.parse_with(txt, jopts)) is .Ok(jd) {
+                    let r = jd.root()
+                    let ty = jdoc_str(r, "type") ?? ""
+                    if ty == "peers" {
+                        let cnt = (jdoc_u64(r, "count") ?? 0u64).to_u32()
+                        let prev = ss.peer_count
+                        ss.peer_count = cnt
+                        let did = std.sync.Shared.with_mutex(shared) { mut st =>
+                            if st.session_gen == my_gen { st.peer_count = cnt }
+                            match st.doc {
+                                .Some(d) => d.id.clone(),
+                                .None => cfg.local_doc_id.clone(),
+                            }
+                        }
+                        if cnt <= 1u32 {
+                            ss.seen_peers.clear()
+                        } else if cnt > prev {
+                            let h = cl_make_hello(cfg, did, mut ss)
+                            if cl_send_encrypted(mut ws, cfg, mut ss, crdt.RELAY_KIND_SYNC, h.view_of()) is .Err(_) {
+                                http.WsConn.abort(move ws)
+                                return (false, "")
+                            }
+                        }
+                    } else if ty == "error" {
+                        let em = jdoc_str(r, "message") ?? "room relay error"
+                        http.WsConn.abort(move ws)
+                        return (true, em)
+                    }
+                }
+            }
+            .Ok(.Some(.Message(.Binary(bin)))) => {
+                if cl_open_frame(cfg.key, cfg.room_id, cfg.peer_id, bin.view_of(), mut ss.replay) is .Ok((sender, kind, inner)) {
+                    if kind == crdt.RELAY_KIND_SIGNAL {
+                        if crdt.decode_rtc_signal(inner.view_of()) is .Ok((sk, from_p, _, _)) {
+                            if sk == "bye" && from_p == sender {
+                                let _ = ss.seen_peers.remove(sender)
+                            }
+                        }
+                    } else if kind == crdt.RELAY_KIND_SYNC {
+                        if cl_handle_sync_msg(mut ws, cfg, target, shared, my_gen, mut ss, sender, inner.view_of()) is .Err(_) {
+                            http.WsConn.abort(move ws)
+                            return (false, "")
+                        }
+                    }
+                }
+            }
+            .Ok(.Some(_)) => (),
+        }
+    }
+}
+
+priv fn cl_run_room_session(
+    cfg: ClRoomConfig,
+    my_gen: u64,
+    move target: ClPinnedTarget,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+    defer cl_close_pinned_target(move target)
+    let ss = ClSessionState {
+        log: crdt.CrdtLog.new(cfg.peer_id),
+        delta: crdt.DocDeltaTracker.new(),
+        replay: crdt.RelayReplayGuard.new(),
+        stats: crdt.BwStats.new(),
+        seen_peers: Set.new(),
+        verified_hashes: Set.new(),
+    }
+    let (init_doc, init_assets, init_seq) = std.sync.Shared.with_mutex(shared) { st =>
+        (st.doc.clone(), st.assets.clone(), st.outbound_seq)
+    }
+    ss.last_out_seq = init_seq
+    cl_refresh_verified_hashes(init_assets.view_of(), mut ss.verified_hashes)
+    if init_doc is .Some(d) {
+        ss.local_peer_id = if d.peer_id == 0u64 { 1u64 } else { d.peer_id }
+        ss.delta.seed(d)
+        ss.meta_sig = cl_doc_meta_sig(d)
+    }
+
+    let dial_cfg = http.WsDialConfig {
+        allow_insecure: cfg.allow_http,
+        allow_private_ips: true,
+        connect_timeout_ms: 10_000u64,
+        client: http.WsClientConfig {
+            max_frame_bytes: CL_WS_MAX_FRAME,
+            max_message_bytes: CL_WS_MAX_MSG,
+            max_header_bytes: 16_384u64,
+            auto_pong: true,
+        },
+    }
+
+    let attempt: u32 = 0u32
+    let fatal_msg = ""
+    while !cl_should_stop(shared, my_gen) {
+        let conn_res = provide { http.DnsLookup } {
+            try http.WsConn.connect(cfg.ws_url, [], .None, dial_cfg)
+        }
+        match move conn_res {
+            .Ok(ws) => {
+                let (done, err) = cl_run_one_conn(move ws, cfg, target, shared, my_gen, mut ss)
+                let was_connected = std.sync.Shared.with_mutex(shared) { mut st =>
+                    let prev = st.connected
+                    if st.session_gen == my_gen {
+                        st.connected = false
+                        st.peer_count = 0u32
+                    }
+                    prev
+                }
+                if was_connected { attempt = 0u32 }
+                if done {
+                    fatal_msg = move err
+                    break
+                }
+            }
+            .Err(e) => {
+                if attempt == 0u32 {
+                    std.sys.Stdio.eprintln("bleed room: connect failed ($e); retrying")
+                }
+            }
+        }
+        if cl_should_stop(shared, my_gen) { break }
+        let delay = crdt.reconnect_delay_ms(attempt).to_u64()
+        if attempt < 100u32 { attempt += 1u32 }
+        cl_sleep_interruptible(shared, my_gen, delay)
+    }
+
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.session_gen == my_gen {
+            st.connected = false
+            st.active = false
+            st.exited = true
+            st.peer_count = 0u32
+            if !fatal_msg.is_empty() {
+                st.fatal_error = fatal_msg.clone()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Controller API for `cli_mcp.blood` and `bleed share --mode live`
+// ---------------------------------------------------------------------------
+
+priv fn cl_room_worker(
+    cmd_ch: std.sync.Channel<ClRoomCmd>,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+    loop {
+        let cmd = match try cmd_ch.recv() {
+            .Ok(c) => move c,
+            .Err(_) => return,
+        }
+        match move cmd {
+            .Shutdown => return,
+            .Start { cfg, gen, target } => cl_run_room_session(cfg, gen, move target, shared),
+        }
+    }
+}
+
+priv fn cl_stop_room(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>) needs { std.sys.Clock } {
+    let was_running = std.sync.Shared.with_mutex(shared) { mut st =>
+        st.stop = true
+        st.active && !st.exited
+    }
+    if was_running {
+        let dl = http.read_deadline(std.sys.Clock.now(), CL_STOP_WAIT_MS)
+        while std.sys.Clock.now() < dl {
+            let done = std.sync.Shared.with_mutex(shared) { st => !st.active || st.exited }
+            if done { break }
+            std.time.sleep(std.time.millis(25i64))
+        }
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        st.active = false
+        st.connected = false
+        st.room_id = ""
+        st.url = ""
+        st.peer_count = 0u32
+        st.doc = .None
+        st.assets = []
+        st.granted_assets = Set.new()
+        st.bundle = .None
+        st.leaf_dev = 0u64
+        st.leaf_ino = 0u64
+    }
+}
+
+priv fn cl_start_room(
+    cmd_ch: std.sync.Channel<ClRoomCmd>,
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    move cfg: ClRoomConfig,
+    move target: ClPinnedTarget,
+    d: doc.Doc,
+    assets: Vec<codec.BleedAssetBlob>,
+    move bundle: Option<ClRoomBundle>,
+) -> Result<(), str> needs { std.sys.Clock, std.os.Libc } {
+    cl_stop_room(shared)
+    let room_id = cfg.room_id.clone()
+    let share_url = cfg.share_url.clone()
+    let init_granted = cl_initial_granted_assets(d, assets.view_of())
+    let init_assets = cm_filter_live_assets(assets.view_of(), init_granted)
+    let (ldev, lino) = cl_target_leaf_id(target)
+    let gen = std.sync.Shared.with_mutex(shared) { mut st =>
+        st.session_gen += 1u64
+        st.active = true
+        st.stop = false
+        st.exited = false
+        st.fatal_error = ""
+        st.connected = false
+        st.room_id = room_id
+        st.url = share_url
+        st.peer_count = 0u32
+        st.doc = .Some(d.clone())
+        st.assets = move init_assets
+        st.granted_assets = move init_granted
+        st.bundle = move bundle
+        st.leaf_dev = ldev
+        st.leaf_ino = lino
+        st.outbound_seq = 0u64
+        st.inbound_seq = 0u64
+        st.inbound_acked = 0u64
+        st.session_gen
+    }
+    let sr = cmd_ch.send(.Start { cfg: move cfg, gen, target: move target })
+    if move sr is .Err(se) {
+        match move se {
+            .Full { item } | .Closed { item } => cl_drop_room_cmd(move item),
+        }
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            if st.session_gen == gen {
+                st.active = false
+                st.exited = true
+                st.granted_assets = Set.new()
+            }
+        }
+        return .Err("live room worker is closed")
+    }
+    .Ok(())
+}
+
+priv fn cl_push_doc(
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    d: doc.Doc,
+    assets: Vec<codec.BleedAssetBlob>,
+    newly_granted: [str],
+    move bundle: Option<ClRoomBundle>,
+) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if !st.active || st.stop { return }
+        cl_update_granted_assets(mut st.granted_assets, d, newly_granted)
+        st.doc = .Some(d.clone())
+        st.assets = cm_filter_live_assets(assets.view_of(), st.granted_assets)
+        st.bundle = move bundle
+        st.outbound_seq += 1u64
+    }
+}
+
+priv fn cl_drain_inbound(
+    shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) -> Option<(doc.Doc, Vec<codec.BleedAssetBlob>)> {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        if st.inbound_seq <= st.inbound_acked {
+            Option<(doc.Doc, Vec<codec.BleedAssetBlob>)>.None
+        } else {
+            st.inbound_acked = st.inbound_seq
+            match st.doc {
+                .Some(d) => Option<(doc.Doc, Vec<codec.BleedAssetBlob>)>.Some((d.clone(), st.assets.clone())),
+                .None => Option<(doc.Doc, Vec<codec.BleedAssetBlob>)>.None,
+            }
+        }
+    }
+}
+
+priv fn cl_room_status(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>) -> ClRoomStatus {
+    std.sync.Shared.with_mutex(shared) { st =>
+        ClRoomStatus {
+            active: st.active,
+            connected: st.connected,
+            room_id: st.room_id.clone(),
+            url: st.url.clone(),
+            peer_count: st.peer_count,
+            last_error: st.fatal_error.clone(),
+        }
+    }
+}
+
+/// Hosts an E2EE `#room=` in the foreground until `SIGINT`/`SIGTERM` (or fatal relay close).
+priv fn cl_run_live_foreground(
+    move cfg: ClRoomConfig,
+    move target: ClPinnedTarget,
+    d: doc.Doc,
+    assets: Vec<codec.BleedAssetBlob>,
+    move bundle: Option<ClRoomBundle>,
+    open_browser: bool,
+) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let sigs = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            cl_close_pinned_target(move target)
+            std.sys.Stdio.eprintln("error: failed to install signal handlers: $e")
+            return 1u8
+        }
+    }
+    let share_url = cfg.share_url.clone()
+    let room_id = cfg.room_id.clone()
+    let init_granted = cl_initial_granted_assets(d, assets.view_of())
+    let init_assets = cm_filter_live_assets(assets.view_of(), init_granted)
+    let (ldev, lino) = cl_target_leaf_id(target)
+    let shared = std.sync.Shared.new_mutex<ClRoomShared>(ClRoomShared {
+        active: true,
+        stop: false,
+        exited: false,
+        room_id,
+        url: share_url.clone(),
+        session_gen: 1u64,
+        doc: .Some(d.clone()),
+        assets: move init_assets,
+        granted_assets: move init_granted,
+        bundle: move bundle,
+        leaf_dev: ldev,
+        leaf_ino: lino,
+    })
+    let cmd_ch = std.sync.Channel.new<ClRoomCmd>(2u64)
+    let sr = cmd_ch.try_send(.Start { cfg: move cfg, gen: 1u64, target: move target })
+    if move sr is .Err(se) {
+        match move se {
+            .Full { item } | .Closed { item } => cl_drop_room_cmd(move item),
+        }
+        let _ = try std.sys.Signals.close(move sigs)
+        std.sync.Channel.close_drain(move cmd_ch) { move c => cl_drop_room_cmd(move c) }
+        std.sync.Shared.release_mutex(move shared)
+        return 1u8
+    }
+
+    let _ = write_stdout_line(share_url)
+    std.sys.Stdio.eprintln("hosting live E2EE room (Ctrl-C to stop)...")
+    if open_browser {
+        if cm_open_url_in_browser(share_url) is .Err(e) {
+            std.sys.Stdio.eprintln("warning: could not open browser: $e")
+        }
+    }
+
+    let fatal = scope {
+        let t_room = fork {
+            cl_room_worker(cmd_ch, shared)
+        }
+        loop {
+            let exited = std.sync.Shared.with_mutex(shared) { st => st.exited }
+            if exited { break }
+            match try std.sys.Signals.wait(sigs, .Some(200_000_000u64)) {
+                .Ok(.Some(_)) => break,
+                _ => (),
+            }
+        }
+        std.sync.Shared.with_mutex(shared) { mut st => st.stop = true }
+        cmd_ch.close()
+        std.tasks.Task.join_ok<()>(move t_room)
+        std.sync.Shared.with_mutex(shared) { st => st.fatal_error.clone() }
+    }
+
+    let _ = try std.sys.Signals.close(move sigs)
+    std.sync.Channel.close_drain(move cmd_ch) { move c => cl_drop_room_cmd(move c) }
+    std.sync.Shared.release_mutex(move shared)
+    if !fatal.is_empty() {
+        std.sys.Stdio.eprintln("error: $fatal")
+        1u8
+    } else {
+        0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "cli_room BDER frame and blob AES-GCM round-trip, replay, and self-sender rejection" {
+    provide { std.sys.Random.Live } {
+        let rk = std.sys.Random.bytes(32u64)?
+        let .Ok(key) = cl_bytes_to_key32(rk.view_of()) else { assert false; return }
+        let (room_id, _) = crdt.make_room_credentials([], key[0u64..32u64])
+        let iv = std.sys.Random.bytes(12u64)?
+        let stats = crdt.BwStats.new()
+        let wire = crdt.encode_msg_compact(.Ping { ts: 42u64 }, 6u8, mut stats)
+        let .Ok(frame) = cl_seal_frame_with_iv(key, room_id, 100u64, crdt.RELAY_KIND_SYNC, 7u64, 1u64, iv.view_of(), wire.view_of()) else {
+            assert false; return
+        }
+
+        let guard = crdt.RelayReplayGuard.new()
+        // Reject self-sender.
+        assert cl_open_frame(key, room_id, 100u64, frame.view_of(), mut guard) is .Err(_)
+        // Reject wrong room AAD.
+        assert cl_open_frame(key, "other-room", 200u64, frame.view_of(), mut guard) is .Err(_)
+        // Accept valid peer frame once, reject replay.
+        let .Ok((sender, kind, inner)) = cl_open_frame(key, room_id, 200u64, frame.view_of(), mut guard) else {
+            assert false; return
+        }
+        assert sender == 100u64 && kind == crdt.RELAY_KIND_SYNC
+        assert crdt.decode_msg_compact(inner.view_of(), mut stats) == .Ok(.Ping { ts: 42u64 })
+        assert cl_open_frame(key, room_id, 200u64, frame.view_of(), mut guard) is .Err(_)
+
+        // Blob seal/open + SHA-256 verification.
+        let raw = std.bytes.of_str("hello bleed blob")
+        let hash = crdt.sha256_hex(raw.view_of())
+        let .Ok(sealed) = cl_seal_blob(key, room_id, hash, raw.view_of()) else { assert false; return }
+        assert cl_open_blob(key, room_id, hash, sealed.view_of()) == .Ok(raw)
+        assert cl_open_blob(key, "wrong-room", hash, sealed.view_of()) is .Err(_)
+
+        // StateVec strictly-newer guard.
+        let local = crdt.StateVec.new()
+        local.observe(1u64, 2u64)
+        let same = local.clone()
+        assert !cl_sv_strictly_newer(same, local, 1u64, 2u64)
+        let newer = local.clone()
+        newer.observe(2u64, 1u64)
+        assert cl_sv_strictly_newer(newer, local, 1u64, 2u64)
+        let forged_self = local.clone()
+        forged_self.observe(1u64, 99u64)
+        assert !cl_sv_strictly_newer(forged_self, local, 1u64, 2u64)
+    }
+}
+
+test "cli_room granted_assets blocks deleted/ungranted media and pinned autosave resists dir swap" {
+    // Finding #1: initial grant, revoke on delete, never widen from peer reference.
+    let h_live = crdt.sha256_hex(b"live-img")
+    let h_dead = crdt.sha256_hex(b"dead-img")
+    let h_new = crdt.sha256_hex(b"new-img")
+    let d = doc.Doc.new("d1", "RoomDoc", 1u64)
+    let n1 = doc.Node.new(geom.NodeId.none(), .Rect, "Live")
+    n1.fills.push(doc.Paint.image(h_live, 4u32, 4u32, .Fill))
+    let id1 = d.add_node(d.pages[0u64], move n1)
+    let n2 = doc.Node.new(geom.NodeId.none(), .Rect, "Dead")
+    n2.fills.push(doc.Paint.image(h_dead, 4u32, 4u32, .Fill))
+    let id2 = d.add_node(d.pages[0u64], move n2)
+    if d.idx_of(id2) is .Some(i2) { d.nodes[i2].deleted = true }
+    d.assets.insert(h_live.clone(), doc.AssetMeta { hash: h_live.clone(), name: "live.png" })
+    d.assets.insert(h_dead.clone(), doc.AssetMeta { hash: h_dead.clone(), name: "dead.png" })
+
+    let blobs: Vec<codec.BleedAssetBlob> = [
+        codec.BleedAssetBlob { hash: h_live.clone(), ext: "png", mime: "image/png", bytes: std.bytes.of_str("live-img") },
+        codec.BleedAssetBlob { hash: h_dead.clone(), ext: "png", mime: "image/png", bytes: std.bytes.of_str("dead-img") },
+    ]
+    let granted = cl_initial_granted_assets(d, blobs.view_of())
+    assert granted.contains(h_live) && !granted.contains(h_dead)
+
+    // Simulate a peer re-introducing a live node pointing at ungranted h_dead, then a local edit with no newly_granted.
+    let n_spoof = doc.Node.new(geom.NodeId.none(), .Rect, "Spoof")
+    n_spoof.fills.push(doc.Paint.image(h_dead, 4u32, 4u32, .Fill))
+    let _ = d.add_node(d.pages[0u64], move n_spoof)
+    cl_update_granted_assets(mut granted, d, [])
+    assert !granted.contains(h_dead)
+
+    // Verify cl_encode_doc_granted strips ungranted empty-URL asset metadata even when SHA-256 verified.
+    let verified: Set<str> = Set.new()
+    let _ = verified.insert(h_live.clone())
+    let _ = verified.insert(h_dead.clone())
+    let enc = cl_encode_doc_granted(d, verified, granted, true)
+    assert enc.contains("live.png") && !enc.contains("dead.png")
+
+    // Deleting the live node revokes h_live; locally imported live h_new is granted.
+    if d.idx_of(id1) is .Some(i1) { d.nodes[i1].deleted = true }
+    let n3 = doc.Node.new(geom.NodeId.none(), .Rect, "New")
+    n3.fills.push(doc.Paint.image(h_new, 4u32, 4u32, .Fill))
+    let _ = d.add_node(d.pages[0u64], move n3)
+    cl_update_granted_assets(mut granted, d, [h_new.clone()])
+    assert !granted.contains(h_live) && granted.contains(h_new) && !granted.contains(h_dead)
+
+    // Extension sanitizer.
+    assert cl_safe_asset_ext("png") == "png"
+    assert cl_safe_asset_ext("WEBP2") == "WEBP2"
+    assert cl_safe_asset_ext("") == "bin"
+    assert cl_safe_asset_ext("toolongext") == "bin"
+    assert cl_safe_asset_ext("png/..") == "bin"
+    assert cl_safe_asset_ext("a.b") == "bin"
+
+    // Finding #4: pinned DirFd autosave stays on original inode after rename + replacement.
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let rand = std.sys.Random.bytes(8u64)?
+        let name = "bleed-cl-pin-${std.enc.hex_str(rand.view_of())}"
+        base.mkdir_at_bytes(name, 448u32)?
+        defer base.remove_tree_at_bytes(name)?
+        let box_fd = base.open_dir_at_nofollow(name)?
+        defer std.os.DirFd.close_quiet(move box_fd)
+        box_fd.mkdir_at_bytes("orig", 448u32)?
+        let orig = box_fd.open_dir_at_nofollow("orig")?
+        let .Ok((dup, dev, ino)) = cli_dup_dir_pinned(orig) else {
+            std.os.DirFd.close_quiet(move orig)
+            assert false; return
+        }
+        std.os.DirFd.close_quiet(move orig)
+        let target = ClPinnedTarget.BleedFile { dir: move dup, dev, ino, leaf: "doc.bleed" }
+        defer cl_close_pinned_target(move target)
+        // Rename orig -> moved, put a replacement directory at orig.
+        box_fd.rename_at_bytes("orig", box_fd, "moved")?
+        box_fd.mkdir_at_bytes("orig", 448u32)?
+
+        let st = ClRoomShared { doc: .Some(doc.Doc.new("p1", "Pinned", 1u64)) }
+        assert cl_save_locked(mut st, target, 100u64) is .Ok(())
+
+        let moved = box_fd.open_dir_at_nofollow("moved")?
+        defer std.os.DirFd.close_quiet(move moved)
+        let repl = box_fd.open_dir_at_nofollow("orig")?
+        defer std.os.DirFd.close_quiet(move repl)
+        assert cli_check_at(moved, "doc.bleed", false) == .Ok(true)
+        assert cli_check_at(repl, "doc.bleed", false) == .Ok(false)
+        // Replacing the archive leaf inside the pinned directory aborts autosave.
+        moved.rename_at_bytes("doc.bleed", moved, "doc-orig.bleed")?
+        assert cli_write_new_excl_at(moved, "doc.bleed", "DECOY") == .Ok(.Created)
+        assert cl_save_locked(mut st, target, 102u64) is .Err(_)
+        let .Ok(decoy_bs) = cli_read_file_at(moved, "doc.bleed", 64u64) else { assert false; return }
+        assert std.bytes.eq(decoy_bs.view_of(), "DECOY")
+        // Wrong inode aborts save.
+        let .Ok((rdup, rdev, rino)) = cli_dup_dir_pinned(repl) else { assert false; return }
+        let bad = ClPinnedTarget.ProjectDir { dir: move rdup, dev: rdev, ino: rino ^ 1u64 }
+        defer cl_close_pinned_target(move bad)
+        assert cl_save_locked(mut st, bad, 101u64) is .Err(_)
+    }
+}

@@ -1,0 +1,463 @@
+/// Fast flat binary BVH spatial index over a page's visible scene-graph nodes.
+/// Builds in O(N log N) using in-place centroid-midpoint partitioning with a
+/// 3-way median quickselect fallback for skewed/degenerate inputs (safe for 100k+ nodes).
+namespace scene
+
+priv const BVH_LEAF_SIZE: u64 = 8u64
+priv const BVH_MAX_DEPTH: u32 = 48u32
+priv const BVH_MAX_ITEMS: u64 = 0x3fff_ffffu64
+
+/// One indexed visible node in a `Bvh`.
+@derive(Copy, Eq, Show)
+pub struct BvhItem {
+    pub node_idx: u64
+    pub paint_order: u32
+    pub bounds: geom.Rect
+}
+
+/// Flat binary BVH node (internal when `count == 0`, leaf when `count > 0`).
+@derive(Copy, Eq, Show)
+pub struct BvhNode {
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+    pub left_or_first: u32
+    pub right: u32
+    pub count: u32
+}
+
+@derive(Copy)
+priv struct BvhTask {
+    node_ix: u32
+    start: u64
+    end: u64
+    depth: u32
+}
+
+@derive(Copy)
+priv struct BvhWalk {
+    id: geom.NodeId
+    has_clip: bool
+    clip: geom.Rect
+    depth: u32
+}
+
+/// Reusable flat binary BVH for a single document page.
+pub struct Bvh {
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub doc_rev: u64 = 0u64
+    pub nodes: Vec<BvhNode> = []
+    pub items: Vec<BvhItem> = []
+}
+
+pub fn Bvh.new() -> Bvh { Bvh {} }
+
+pub fn Bvh.clear(mut b: Bvh) {
+    b.page_id = geom.NodeId.none()
+    b.doc_rev = 0u64
+    b.nodes.clear()
+    b.items.clear()
+}
+
+pub fn Bvh.is_empty(b: Bvh) -> bool { b.items.len() == 0u64 }
+pub fn Bvh.len(b: Bvh) -> u64 { b.items.len() }
+
+/// Returns `true` when the BVH no longer matches `(page_id, doc_rev)`.
+@inline
+pub fn Bvh.needs_rebuild(b: Bvh, page_id: geom.NodeId, doc_rev: u64) -> bool {
+    b.page_id != page_id || b.doc_rev != doc_rev
+}
+
+@inline
+priv fn bvh_centroid(it: BvhItem, axis_x: bool) -> f64 {
+    if axis_x { it.bounds.x + it.bounds.w * 0.5 } else { it.bounds.y + it.bounds.h * 0.5 }
+}
+
+/// In-place Hoare partition of `items[start..end]` by `centroid < mid_val`.
+priv fn bvh_partition_mid(mut items: Vec<BvhItem>, start: u64, end: u64, axis_x: bool, mid_val: f64) -> u64 {
+    let i = start
+    let j = end
+    while i < j {
+        if bvh_centroid(items[i], axis_x) < mid_val {
+            i += 1u64
+        } else {
+            j -= 1u64
+            if i < j { items.swap(i, j) }
+        }
+    }
+    i
+}
+
+/// 3-way Dutch-flag quickselect placing the `k`-th smallest centroid at `items[k]`.
+/// Handles duplicate coordinates in O(N) without quadratic blowup.
+priv fn bvh_select_nth(mut items: Vec<BvhItem>, start: u64, end: u64, k: u64, axis_x: bool) {
+    let lo = start
+    let hi = end
+    while hi > lo + 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        let a = bvh_centroid(items[lo], axis_x)
+        let b = bvh_centroid(items[mid], axis_x)
+        let c = bvh_centroid(items[hi - 1u64], axis_x)
+        let pivot = if (a <= b && b <= c) || (c <= b && b <= a) {
+            b
+        } else if (b <= a && a <= c) || (c <= a && a <= b) {
+            a
+        } else {
+            c
+        }
+        let lt = lo
+        let i = lo
+        let gt = hi
+        while i < gt {
+            let v = bvh_centroid(items[i], axis_x)
+            if v < pivot {
+                if lt != i { items.swap(lt, i) }
+                lt += 1u64
+                i += 1u64
+            } else if v > pivot {
+                gt -= 1u64
+                if i != gt { items.swap(i, gt) }
+            } else {
+                i += 1u64
+            }
+        }
+        if k < lt {
+            hi = lt
+        } else if k >= gt {
+            lo = gt
+        } else {
+            return
+        }
+    }
+}
+
+/// Builds the BVH from a pre-collected list of `BvhItem`s.
+pub fn Bvh.build_items(mut b: Bvh, page_id: geom.NodeId, doc_rev: u64, move items: Vec<BvhItem>) {
+    b.page_id = page_id
+    b.doc_rev = doc_rev
+    b.nodes.clear()
+    b.items = move items
+    if b.items.len() > BVH_MAX_ITEMS {
+        b.items.truncate(BVH_MAX_ITEMS)
+    }
+    let n = b.items.len()
+    if n == 0u64 { return }
+
+    let est_nodes = (n / 4u64) + 8u64
+    b.nodes.reserve(est_nodes)
+    b.nodes.push(BvhNode {
+        min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0,
+        left_or_first: 0u32, right: 0u32, count: 0u32,
+    })
+
+    let stack: Vec<BvhTask> = Vec.with_capacity(64u64)
+    stack.push(BvhTask { node_ix: 0u32, start: 0u64, end: n, depth: 0u32 })
+
+    while stack.len() > 0u64 {
+        let top_i = stack.len() - 1u64
+        let task = stack[top_i]
+        stack.truncate(top_i)
+
+        let first = b.items[task.start].bounds
+        let min_x = first.x
+        let min_y = first.y
+        let max_x = first.x + first.w
+        let max_y = first.y + first.h
+        let cmin_x = first.x + first.w * 0.5
+        let cmax_x = cmin_x
+        let cmin_y = first.y + first.h * 0.5
+        let cmax_y = cmin_y
+
+        for i in (task.start + 1u64)..task.end {
+            let r = b.items[i].bounds
+            let rx = r.x + r.w
+            let ry = r.y + r.h
+            if r.x < min_x { min_x = r.x }
+            if r.y < min_y { min_y = r.y }
+            if rx > max_x { max_x = rx }
+            if ry > max_y { max_y = ry }
+            let cx = r.x + r.w * 0.5
+            let cy = r.y + r.h * 0.5
+            if cx < cmin_x { cmin_x = cx }
+            if cx > cmax_x { cmax_x = cx }
+            if cy < cmin_y { cmin_y = cy }
+            if cy > cmax_y { cmax_y = cy }
+        }
+
+        let count = task.end - task.start
+        let ni = task.node_ix.to_u64()
+        if count <= BVH_LEAF_SIZE || task.depth >= BVH_MAX_DEPTH {
+            b.nodes[ni] = BvhNode {
+                min_x, min_y, max_x, max_y,
+                left_or_first: task.start.to_u32(),
+                right: 0u32,
+                count: count.to_u32(),
+            }
+            continue
+        }
+
+        let ext_x = cmax_x - cmin_x
+        let ext_y = cmax_y - cmin_y
+        let axis_x = ext_x >= ext_y
+        let ext = if axis_x { ext_x } else { ext_y }
+
+        let split = task.start + count / 2u64
+        if ext > 1.0e-9 {
+            let mid_val = if axis_x { (cmin_x + cmax_x) * 0.5 } else { (cmin_y + cmax_y) * 0.5 }
+            let s = bvh_partition_mid(mut b.items, task.start, task.end, axis_x, mid_val)
+            let left_n = s - task.start
+            let right_n = task.end - s
+            let min_side = count / 8u64
+            if left_n > 0u64 && right_n > 0u64 && left_n >= min_side && right_n >= min_side {
+                split = s
+            } else {
+                let med = task.start + count / 2u64
+                bvh_select_nth(mut b.items, task.start, task.end, med, axis_x)
+                split = med
+            }
+        }
+
+        let left_ix = b.nodes.len().to_u32()
+        b.nodes.push(BvhNode {
+            min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0,
+            left_or_first: 0u32, right: 0u32, count: 0u32,
+        })
+        let right_ix = b.nodes.len().to_u32()
+        b.nodes.push(BvhNode {
+            min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0,
+            left_or_first: 0u32, right: 0u32, count: 0u32,
+        })
+        b.nodes[ni] = BvhNode {
+            min_x, min_y, max_x, max_y,
+            left_or_first: left_ix,
+            right: right_ix,
+            count: 0u32,
+        }
+        let ndepth = task.depth + 1u32
+        stack.push(BvhTask { node_ix: right_ix, start: split, end: task.end, depth: ndepth })
+        stack.push(BvhTask { node_ix: left_ix, start: task.start, end: split, depth: ndepth })
+    }
+}
+
+/// Rebuilds the BVH over all live, visible nodes under `page_id` in back-to-front paint order.
+pub fn Bvh.build(mut b: Bvh, d: doc.Doc, page_id: geom.NodeId) {
+    let items: Vec<BvhItem> = std.mem.take(mut b.items)
+    items.clear()
+    let .Some(pi) = d.idx_of(page_id) else {
+        b.build_items(page_id, d.rev, move items)
+        return
+    }
+    if d.nodes[pi].deleted {
+        b.build_items(page_id, d.rev, move items)
+        return
+    }
+
+    let walk: Vec<BvhWalk> = Vec.with_capacity(64u64)
+    let p_len = d.nodes[pi].children.len()
+    let p_rev = d.nodes[pi].layout.first_on_top
+    // Push in reverse so stack pops in back-to-front paint order.
+    if p_rev {
+        for k in 0u64..p_len {
+            walk.push(BvhWalk { id: d.nodes[pi].children[k], has_clip: false, clip: geom.Rect.empty(), depth: 0u32 })
+        }
+    } else {
+        let k = p_len
+        while k > 0u64 {
+            k -= 1u64
+            walk.push(BvhWalk { id: d.nodes[pi].children[k], has_clip: false, clip: geom.Rect.empty(), depth: 0u32 })
+        }
+    }
+
+    let order: u32 = 0u32
+    while walk.len() > 0u64 && items.len() < BVH_MAX_ITEMS {
+        let top_i = walk.len() - 1u64
+        let w = walk[top_i]
+        walk.truncate(top_i)
+
+        let .Some(ni) = d.idx_of(w.id) else { continue }
+        if d.nodes[ni].deleted || !d.nodes[ni].visible { continue }
+
+        let wb = d.nodes[ni].world_bounds
+        let eff = if w.has_clip { wb.intersect(w.clip) } else { wb }
+        if eff.is_valid() {
+            items.push(BvhItem { node_idx: ni, paint_order: order, bounds: eff })
+            if order < std.u32.MAX { order += 1u32 }
+        }
+
+        let clen = d.nodes[ni].children.len()
+        if clen == 0u64 || w.depth >= 256u32 { continue }
+        let child_has_clip = w.has_clip || d.nodes[ni].clip_content
+        let child_clip = if d.nodes[ni].clip_content {
+            if !eff.is_valid() { continue }
+            eff
+        } else {
+            w.clip
+        }
+        let nd = w.depth + 1u32
+        if d.nodes[ni].layout.first_on_top {
+            for k in 0u64..clen {
+                walk.push(BvhWalk { id: d.nodes[ni].children[k], has_clip: child_has_clip, clip: child_clip, depth: nd })
+            }
+        } else {
+            let k = clen
+            while k > 0u64 {
+                k -= 1u64
+                walk.push(BvhWalk { id: d.nodes[ni].children[k], has_clip: child_has_clip, clip: child_clip, depth: nd })
+            }
+        }
+    }
+
+    b.build_items(page_id, d.rev, move items)
+}
+
+/// Convenience constructor building a `Bvh` for `page_id`.
+pub fn Bvh.from_page(d: doc.Doc, page_id: geom.NodeId) -> Bvh {
+    let b = Bvh.new()
+    b.build(d, page_id)
+    b
+}
+
+/// Clears `out` and writes every `node_idx` whose indexed bounds intersect `r`.
+pub fn Bvh.query_rect(b: Bvh, r: geom.Rect, mut out: Vec<u64>) {
+    out.clear()
+    if b.nodes.len() == 0u64 || !r.is_valid() { return }
+    let rx0 = r.x
+    let ry0 = r.y
+    let rx1 = r.x + r.w
+    let ry1 = r.y + r.h
+    let stack: Vec<u32> = Vec.with_capacity(64u64)
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let top_i = stack.len() - 1u64
+        let ni = stack[top_i].to_u64()
+        stack.truncate(top_i)
+        if ni >= b.nodes.len() { continue }
+        let nd = b.nodes[ni]
+        if nd.max_x < rx0 || nd.min_x > rx1 || nd.max_y < ry0 || nd.min_y > ry1 {
+            continue
+        }
+        if nd.count > 0u32 {
+            let s = nd.left_or_first.to_u64()
+            let e = s + nd.count.to_u64()
+            for i in s..e {
+                let it = b.items[i]
+                if it.bounds.x <= rx1 && it.bounds.x + it.bounds.w >= rx0
+                    && it.bounds.y <= ry1 && it.bounds.y + it.bounds.h >= ry0
+                {
+                    out.push(it.node_idx)
+                }
+            }
+        } else {
+            stack.push(nd.right)
+            stack.push(nd.left_or_first)
+        }
+    }
+}
+
+/// Clears `out` and writes every `node_idx` whose indexed bounds contain `p`,
+/// ordered top-to-bottom (descending `paint_order`).
+pub fn Bvh.query_point(b: Bvh, p: geom.Pt, mut out: Vec<u64>) {
+    out.clear()
+    if b.nodes.len() == 0u64 || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return }
+    let hits: Vec<(u32, u64)> = []
+    let stack: Vec<u32> = Vec.with_capacity(64u64)
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let top_i = stack.len() - 1u64
+        let ni = stack[top_i].to_u64()
+        stack.truncate(top_i)
+        if ni >= b.nodes.len() { continue }
+        let nd = b.nodes[ni]
+        if p.x < nd.min_x || p.x > nd.max_x || p.y < nd.min_y || p.y > nd.max_y {
+            continue
+        }
+        if nd.count > 0u32 {
+            let s = nd.left_or_first.to_u64()
+            let e = s + nd.count.to_u64()
+            for i in s..e {
+                let it = b.items[i]
+                if p.x >= it.bounds.x && p.x <= it.bounds.x + it.bounds.w
+                    && p.y >= it.bounds.y && p.y <= it.bounds.y + it.bounds.h
+                {
+                    hits.push((it.paint_order, it.node_idx))
+                }
+            }
+        } else {
+            stack.push(nd.right)
+            stack.push(nd.left_or_first)
+        }
+    }
+    // Sort descending by paint_order (top-most first).
+    let hn = hits.len()
+    if hn > 1u64 {
+        hits.sort_unstable_by { a, c =>
+            if a.0 > c.0 { .Less } else if a.0 < c.0 { .Greater } else { .Equal }
+        }
+    }
+    for i in 0u64..hn {
+        out.push(hits[i].1)
+    }
+}
+
+test "bvh build, rect query, point query order, clip & duplicates" {
+    let d = doc.Doc.new("b1", "BVH", 1u64)
+    let page = d.pages[0u64]
+    // 10x10 grid of 20x20 rects spaced by 50
+    for gy in 0u64..10u64 {
+        for gx in 0u64..10u64 {
+            let r = doc.Node.new(geom.NodeId.none(), .Rect, "R")
+            r.x = (gx * 50u64).to_f64()
+            r.y = (gy * 50u64).to_f64()
+            r.w = 20.0; r.h = 20.0
+            let _ = d.add_node(page, move r)
+        }
+    }
+    // Hidden rect must be skipped
+    let hid = doc.Node.new(geom.NodeId.none(), .Rect, "Hidden")
+    hid.x = 0.0; hid.y = 0.0; hid.w = 20.0; hid.h = 20.0; hid.visible = false
+    let _ = d.add_node(page, move hid)
+
+    // Overlapping top rect at (0, 0)
+    let top = doc.Node.new(geom.NodeId.none(), .Rect, "Top")
+    top.x = 0.0; top.y = 0.0; top.w = 20.0; top.h = 20.0
+    let top_id = d.add_node(page, move top)
+    let .Some(top_ix) = d.idx_of(top_id) else { assert false; return }
+
+    // Clipped frame with out-of-bounds child
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    fr.x = 1000.0; fr.y = 0.0; fr.w = 100.0; fr.h = 100.0; fr.clip_content = true
+    let fid = d.add_node(page, move fr)
+    let out_c = doc.Node.new(geom.NodeId.none(), .Rect, "Outside")
+    out_c.x = 300.0; out_c.y = 0.0; out_c.w = 40.0; out_c.h = 40.0
+    let _ = d.add_node(fid, move out_c)
+
+    let b = Bvh.new()
+    assert b.needs_rebuild(page, d.rev)
+    b.build(d, page)
+    assert !b.needs_rebuild(page, d.rev)
+    assert b.len() == 102u64
+
+    let q: Vec<u64> = []
+    b.query_rect(geom.Rect.new(45.0, 45.0, 80.0, 80.0), mut q)
+    // Hits gx in {1,2} x gy in {1,2} = 4 rects
+    assert q.len() == 4u64
+
+    b.query_point(geom.Pt.new(10.0, 10.0), mut q)
+    assert q.len() == 2u64
+    assert q[0u64] == top_ix
+
+    // Outside clipped child is not indexed
+    b.query_point(geom.Pt.new(1310.0, 10.0), mut q)
+    assert q.len() == 0u64
+
+    // 40 identical-centroid items still build & query cleanly
+    let dups: Vec<BvhItem> = []
+    for i in 0u64..40u64 {
+        dups.push(BvhItem { node_idx: i, paint_order: i.to_u32(), bounds: geom.Rect.new(5.0, 5.0, 10.0, 10.0) })
+    }
+    b.build_items(page, 999u64, move dups)
+    b.query_point(geom.Pt.new(8.0, 8.0), mut q)
+    assert q.len() == 40u64
+    assert q[0u64] == 39u64
+}

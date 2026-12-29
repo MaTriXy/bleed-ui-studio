@@ -1,0 +1,1061 @@
+/// Canvas hit-testing: point picking (with frame titles, groups, scopes, deep select,
+/// rotation, clip_content, ellipse/arc SDF, vector/boolean paths, line/arrow strokes),
+/// "Select layer" stack, marquee, selection handles, drop containers, and rotated cursors.
+namespace scene
+
+priv const HT_TITLE_H_PX: f64 = 18.0
+priv const HT_STROKE_SLOP_PX: f64 = 5.0
+priv const HT_HANDLE_HALF_PX: f64 = 8.0
+priv const HT_ROTATE_OUT_PX: f64 = 20.0
+priv const HT_EDGE_MIN_SIDE_PX: f64 = 48.0
+priv const HT_RADIUS_INSET_PX: f64 = 14.0
+priv const HT_MAX_DEPTH: u32 = 128u32
+
+/// Interactive canvas handle under the pointer.
+/// Corner/Rotate/Radius indices: `0=TL, 1=TR, 2=BR, 3=BL`.
+/// Edge/AutoPad indices: `0=Top, 1=Right, 2=Bottom, 3=Left`.
+@derive(Copy, Eq, Show)
+pub enum HandleHit {
+    None
+    Corner(u32)
+    Edge(u32)
+    Rotate(u32)
+    Radius(u32)
+    ProtoPort(geom.NodeId)
+    AutoGap(geom.NodeId, u32)
+    AutoPad(geom.NodeId, u32)
+    GradHandle(u32)
+    CropHandle(u32)
+    TransformCorner(u32)
+    VectorAnchor(u32)
+    VectorIn(u32)
+    VectorOut(u32)
+    RulerGuide(u32)
+    CommentPin(geom.NodeId)
+}
+
+@inline
+priv fn ht_safe_zoom(zoom: f64) -> f64 {
+    geom.clamp_f64(geom.finite_or(zoom, 1.0), 0.001, 1024.0)
+}
+
+@inline
+priv fn ht_id_in(ids: [geom.NodeId], id: geom.NodeId) -> bool {
+    for i in 0u64..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+/// Shared with `overlay.blood`: whether a single selected node shows corner-radius dots.
+@inline
+priv fn ht_supports_radius(kind: doc.NodeKind) -> bool {
+    match kind {
+        .Rect | .Frame | .Section | .Component | .ComponentSet | .Instance => true,
+        _ => false,
+    }
+}
+
+/// Shared with `overlay.blood`: local-space position of corner-radius dot `corner` (`0..3`).
+/// Sits `14 px` inset from the corner (and tracks larger corner radii, clamped inside the box).
+priv fn ht_radius_dot_local(w: f64, h: f64, radii: geom.Radii, sx: f64, sy: f64, zoom: f64, corner: u32) -> geom.Pt {
+    let rc = radii.clamped(w, h)
+    let r = match corner {
+        0u32 => rc.tl,
+        1u32 => rc.tr,
+        2u32 => rc.br,
+        _ => rc.bl,
+    }
+    let sw = w * sx * zoom
+    let sh = h * sy * zoom
+    let max_in_px = geom.max_f64(HT_RADIUS_INSET_PX, geom.min_f64(sw, sh) * 0.5 - 4.0)
+    let s_avg = geom.max_f64(0.5 * (sx + sy), 1.0e-6)
+    let in_px = geom.clamp_f64(geom.max_f64(HT_RADIUS_INSET_PX, r * s_avg * zoom), HT_RADIUS_INSET_PX, max_in_px)
+    let ix = in_px / geom.max_f64(sx * zoom, 1.0e-6)
+    let iy = in_px / geom.max_f64(sy * zoom, 1.0e-6)
+    match corner {
+        0u32 => geom.Pt.new(ix, iy),
+        1u32 => geom.Pt.new(w - ix, iy),
+        2u32 => geom.Pt.new(w - ix, h - iy),
+        _ => geom.Pt.new(ix, h - iy),
+    }
+}
+
+/// Signed distance from local point `p` to rounded rect `[0, 0, w, h]` (negative inside).
+priv fn ht_rrect_sdf(p: geom.Pt, w: f64, h: f64, radii: geom.Radii) -> f64 {
+    let hw = geom.max_f64(0.0, w) * 0.5
+    let hh = geom.max_f64(0.0, h) * 0.5
+    let qx = p.x - hw
+    let qy = p.y - hh
+    let rc = radii.clamped(w, h)
+    let r = if qx >= 0.0 {
+        if qy >= 0.0 { rc.br } else { rc.tr }
+    } else {
+        if qy >= 0.0 { rc.bl } else { rc.tl }
+    }
+    let bx = std.f64.abs(qx) - (hw - r)
+    let by = std.f64.abs(qy) - (hh - r)
+    let ox = geom.max_f64(bx, 0.0)
+    let oy = geom.max_f64(by, 0.0)
+    std.f64.sqrt(ox * ox + oy * oy) + geom.min_f64(geom.max_f64(bx, by), 0.0) - r
+}
+
+/// Gradient-scaled signed distance from center-relative `(qx, qy)` to ellipse `(rx, ry)`.
+priv fn ht_ellipse_sdf(qx: f64, qy: f64, rx: f64, ry: f64) -> f64 {
+    if rx <= 1.0e-9 || ry <= 1.0e-9 {
+        return std.f64.hypot(qx, qy)
+    }
+    let px = qx / rx
+    let py = qy / ry
+    let k0 = std.f64.sqrt(px * px + py * py)
+    if k0 <= 1.0e-12 {
+        return -geom.min_f64(rx, ry)
+    }
+    let gx = px / rx
+    let gy = py / ry
+    let k1 = std.f64.sqrt(gx * gx + gy * gy)
+    if k1 <= 1.0e-12 { return -geom.min_f64(rx, ry) }
+    k0 * (k0 - 1.0) / k1
+}
+
+/// Signed distance to an ellipse (including arc/pie/donut `ShapeGeom`).
+priv fn ht_ellipse_shape_sdf(p: geom.Pt, w: f64, h: f64, sg: doc.ShapeGeom) -> f64 {
+    let rx = geom.max_f64(0.0, w) * 0.5
+    let ry = geom.max_f64(0.0, h) * 0.5
+    let qx = p.x - rx
+    let qy = p.y - ry
+    let d = ht_ellipse_sdf(qx, qy, rx, ry)
+    let inner = geom.clamp_f64(geom.finite_or(sg.arc_inner, 0.0), 0.0, 0.999)
+    if inner > 0.001 {
+        let di = ht_ellipse_sdf(qx, qy, rx * inner, ry * inner)
+        if -di > d { d = -di }
+    }
+    let start = geom.finite_or(sg.arc_start, 0.0) * geom.DEG_TO_RAD
+    let sweep = geom.finite_or(sg.arc_sweep, 360.0) * geom.DEG_TO_RAD
+    if sweep < 0.0 {
+        start = start + sweep
+        sweep = -sweep
+    }
+    if sweep <= 1.0e-4 { return 1.0e6 }
+    if sweep < geom.TAU - 1.0e-4 && rx > 1.0e-6 && ry > 1.0e-6 {
+        let end_a = start + sweep
+        let (s0, c0) = std.f64.sin_cos(start)
+        let (s1, c1) = std.f64.sin_cos(end_a)
+        let d0 = geom.Pt.new(c0 * rx, s0 * ry).norm()
+        let d1 = geom.Pt.new(c1 * rx, s1 * ry).norm()
+        let q = geom.Pt.new(qx, qy)
+        // Outward normals of the two sector cut rays (matching bd-shaders.js).
+        let h0 = q.x * d0.y - q.y * d0.x
+        let h1 = -q.x * d1.y + q.y * d1.x
+        let ds = if sweep <= geom.PI {
+            if q.dot(d0) < 0.0 && q.dot(d1) < 0.0 { q.len() } else { geom.max_f64(h0, h1) }
+        } else {
+            if h0 <= 0.0 || h1 <= 0.0 { geom.min_f64(h0, h1) } else {
+                let p0 = geom.Pt.new(c0 * rx, s0 * ry)
+                let p1 = geom.Pt.new(c1 * rx, s1 * ry)
+                geom.min_f64(q.dist_to_segment(geom.Pt.zero(), p0), q.dist_to_segment(geom.Pt.zero(), p1))
+            }
+        }
+        if ds > d { d = ds }
+    }
+    d
+}
+
+/// Returns `(has_fill, has_stroke, out_ext, in_ext, max_w)` for `n`.
+priv fn ht_paint_info(n: doc.Node) -> (bool, bool, f64, f64, f64) {
+    let has_fill = false
+    for i in 0u64..n.fills.len() {
+        let f = n.fills[i]
+        if f.visible && f.opacity > 0.001f32 {
+            if !(f.kind is .Solid) || f.var_id.is_some() || f.color.a > 0.001f32 {
+                has_fill = true
+                break
+            }
+        }
+    }
+    let has_stroke = false
+    let out_ext = 0.0
+    let in_ext = 0.0
+    let max_w = 0.0
+    for i in 0u64..n.strokes.len() {
+        let st = n.strokes[i]
+        if !st.paint.visible || st.paint.opacity <= 0.001f32 { continue }
+        if st.paint.kind is .Solid && st.paint.var_id.is_none() && st.paint.color.a <= 0.001f32 {
+            continue
+        }
+        let w = if st.per_side {
+            geom.max_f64(
+                geom.max_f64(st.sides.top, st.sides.right),
+                geom.max_f64(st.sides.bottom, st.sides.left),
+            )
+        } else {
+            st.weight
+        }
+        if w <= 0.0 { continue }
+        has_stroke = true
+        if w > max_w { max_w = w }
+        let (oe, ie) = match st.align {
+            .Inside => (0.0f64, w),
+            .Center => (w * 0.5, w * 0.5),
+            .Outside => (w, 0.0f64),
+        }
+        if oe > out_ext { out_ext = oe }
+        if ie > in_ext { in_ext = ie }
+    }
+    (has_fill, has_stroke, out_ext, in_ext, max_w)
+}
+
+/// Shared with `encode.blood`: extracts a node's local-space `VectorData` (evaluating nested Booleans).
+priv fn ht_node_local_path(d: doc.Doc, ni: u64, tol: f64, depth: u32) -> doc.VectorData {
+    let n = d.nodes[ni]
+    match n.kind {
+        .Vector => match n.vector {
+            .Some(vd) => vd.clone(),
+            .None => doc.VectorData {},
+        },
+        .Boolean => {
+            if depth < 8u32 && n.children.len() > 0u64 {
+                let paths: Vec<doc.VectorData> = []
+                for k in 0u64..n.children.len() {
+                    if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+                        let cp = ht_node_local_path(d, ci, tol, depth + 1u32)
+                        if cp.verbs.len() > 0u64 {
+                            paths.push(vector.transform_path(cp, d.nodes[ci].local_transform()))
+                        }
+                    }
+                }
+                if paths.len() > 0u64 {
+                    let op = match n.vector { .Some(v) => v.bool_op, .None => doc.BoolOp.Union }
+                    return vector.boolean_many(paths.view_of(), op, tol)
+                }
+            }
+            match n.vector {
+                .Some(vd) => vd.clone(),
+                .None => doc.VectorData {},
+            }
+        },
+        .Rect | .Ellipse | .Polygon | .Star | .Line | .Arrow | .Frame | .Section | .Component | .ComponentSet | .Instance => {
+            vector.shape_to_path(n.kind, n.w, n.h, n.radii, n.shape)
+        },
+        _ => doc.VectorData {},
+    }
+}
+
+/// Tests whether `world_pt` hits node `ni`'s own geometry (ignoring children).
+priv fn ht_node_self(d: doc.Doc, ni: u64, world_pt: geom.Pt, z: f64, is_top_frame: bool) -> bool {
+    let n = d.nodes[ni]
+    if n.kind is .Group || n.kind is .Page { return false }
+    let (has_fill, has_stroke, out_ext, in_ext, max_sw) = ht_paint_info(n)
+    let sx = geom.max_f64(n.world_xf.scale_x(), 1.0e-6)
+    let sy = geom.max_f64(n.world_xf.scale_y(), 1.0e-6)
+    let s_max = geom.max_f64(sx, sy)
+    let s_avg = 0.5 * (sx + sy)
+    let world_slop = HT_STROKE_SLOP_PX / z
+    let extra = (out_ext + max_sw * 0.5) * s_max + world_slop
+    let arrow_pad = if n.kind is .Arrow { geom.max_f64(12.0, max_sw * 3.0) * s_max } else { 0.0 }
+    if n.world_bounds.is_valid() && !n.world_bounds.expand(extra + arrow_pad).contains(world_pt) {
+        return false
+    }
+    let .Some(inv) = n.world_xf.invert() else { return false }
+    let lp = inv.apply(world_pt)
+    let local_slop = world_slop / s_avg
+
+    match n.kind {
+        .Frame | .Section | .Component | .ComponentSet | .Instance => {
+            let sd = ht_rrect_sdf(lp, n.w, n.h, n.radii)
+            if has_fill || is_top_frame || n.children.len() == 0u64 {
+                sd <= out_ext
+            } else if has_stroke {
+                sd <= out_ext + local_slop && sd >= -(in_ext + local_slop)
+            } else {
+                sd <= 0.0
+            }
+        },
+        .Rect => {
+            let sd = ht_rrect_sdf(lp, n.w, n.h, n.radii)
+            if has_fill {
+                sd <= out_ext
+            } else if has_stroke {
+                sd <= out_ext + local_slop && sd >= -(in_ext + local_slop)
+            } else if n.fills.len() == 0u64 && n.strokes.len() == 0u64 {
+                sd <= 0.0
+            } else {
+                false
+            }
+        },
+        .Pixel | .Shader | .Code | .Slice | .Adjustment => {
+            ht_rrect_sdf(lp, n.w, n.h, n.radii) <= out_ext
+        },
+        .Text => {
+            let tw = if n.w > 0.0 { n.w } else {
+                match n.text { .Some(td) => geom.max_f64(td.measured_w, 8.0), .None => 8.0 }
+            }
+            let th = if n.h > 0.0 { n.h } else {
+                match n.text { .Some(td) => geom.max_f64(td.measured_h, 12.0), .None => 12.0 }
+            }
+            lp.x >= 0.0 && lp.x <= tw && lp.y >= 0.0 && lp.y <= th
+        },
+        .Ellipse => {
+            let sd = ht_ellipse_shape_sdf(lp, n.w, n.h, n.shape)
+            if has_fill {
+                sd <= out_ext
+            } else if has_stroke {
+                sd <= out_ext + local_slop && sd >= -(in_ext + local_slop)
+            } else if n.fills.len() == 0u64 && n.strokes.len() == 0u64 {
+                sd <= 0.0
+            } else {
+                false
+            }
+        },
+        .Line | .Arrow => {
+            let half_w = geom.max_f64(max_sw * 0.5, 0.5) + local_slop
+            let dist = lp.dist_to_segment(geom.Pt.zero(), geom.Pt.new(n.w, n.h))
+            if dist <= half_w { return true }
+            if n.kind is .Arrow {
+                let tip = geom.Pt.new(n.w, n.h)
+                let len = tip.len()
+                if len > 1.0e-6 {
+                    let dir = tip.scale(1.0 / len)
+                    let perp = dir.perp()
+                    let head = geom.min_f64(geom.max_f64(10.0, max_sw * 3.0), len * 0.45)
+                    let (sa, ca) = std.f64.sin_cos(38.0 * geom.DEG_TO_RAD)
+                    let back = tip.sub(dir.scale(head * ca))
+                    let w1 = back.add(perp.scale(head * sa))
+                    let w2 = back.sub(perp.scale(head * sa))
+                    if lp.dist_to_segment(tip, w1) <= half_w || lp.dist_to_segment(tip, w2) <= half_w {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        .Polygon | .Star | .Vector | .Boolean => {
+            let flat_tol = geom.clamp_f64(0.5 / (z * s_avg), 0.1, 4.0)
+            let vd = ht_node_local_path(d, ni, flat_tol, 0u32)
+            if vd.verbs.len() == 0u64 { return false }
+            let unstyled = n.fills.len() == 0u64 && n.strokes.len() == 0u64
+            let want_fill = has_fill || (unstyled && (!(n.kind is .Vector) || vd.closed))
+            if want_fill && vector.point_in_path(vd, lp, flat_tol) {
+                return true
+            }
+            if has_stroke || (unstyled && n.kind is .Vector) {
+                let reach = geom.max_f64(geom.max_f64(out_ext, in_ext), geom.max_f64(max_sw * 0.5, 0.5)) + local_slop
+                if vector.dist_to_path(vd, lp, flat_tol) <= reach {
+                    return true
+                }
+            }
+            false
+        },
+        .Group | .Page => false,
+    }
+}
+
+/// Checks whether `world_pt` is inside a clipping container's local rounded rect.
+priv fn ht_inside_clip(n: doc.Node, world_pt: geom.Pt) -> bool {
+    if !n.world_bounds.contains(world_pt) { return false }
+    let .Some(inv) = n.world_xf.invert() else { return false }
+    let lp = inv.apply(world_pt)
+    ht_rrect_sdf(lp, n.w, n.h, n.radii) <= 0.0
+}
+
+/// Checks whether `world_pt` hits the `18/zoom` title bar above a top-level frame/section/component.
+@inline
+priv fn ht_in_title_bar(n: doc.Node, world_pt: geom.Pt, z: f64) -> bool {
+    if !n.kind.is_frame_like() { return false }
+    let wb = n.world_bounds
+    if !wb.is_valid() { return false }
+    let th = HT_TITLE_H_PX / z
+    let tw = geom.max_f64(wb.w, 24.0 / z)
+    world_pt.x >= wb.x && world_pt.x <= wb.x + tw
+        && world_pt.y >= wb.y - th && world_pt.y < wb.y
+}
+
+/// Returns child index in front-to-back iteration order (`step` in `0..len`).
+@inline
+priv fn ht_front_idx(len: u64, step: u64, first_on_top: bool) -> u64 {
+    if first_on_top { step } else { len - 1u64 - step }
+}
+
+priv fn ht_pick_node(
+    d: doc.Doc,
+    id: geom.NodeId,
+    world_pt: geom.Pt,
+    z: f64,
+    deep: bool,
+    scope: geom.NodeId,
+    parent_is_canvas: bool,
+    depth: u32,
+) -> geom.NodeId {
+    if depth > HT_MAX_DEPTH { return geom.NodeId.none() }
+    let .Some(ni) = d.idx_of(id) else { return geom.NodeId.none() }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || n.locked { return geom.NodeId.none() }
+
+    // Top-level frame/section/component title bar selects the frame itself.
+    if parent_is_canvas && ht_in_title_bar(n, world_pt, z) {
+        return id
+    }
+
+    let is_frame = n.kind.is_frame_like()
+    let is_group = n.kind is .Group
+    let is_bool = n.kind is .Boolean
+
+    if is_group || is_frame || is_bool {
+        let can_enter_children = if n.clip_content && is_frame {
+            ht_inside_clip(n, world_pt)
+        } else {
+            true
+        }
+        let entered = deep || (scope.is_some() && d.is_ancestor(id, scope))
+        // Top-level Frame/Section/Component/ComponentSet (and frames directly in a Section)
+        // pass single clicks directly through to their direct children (direct-child pass-through).
+        let is_artboard = parent_is_canvas && match n.kind {
+            .Frame | .Section | .Component | .ComponentSet => true,
+            _ => false,
+        }
+        let pass_through = entered || is_artboard
+        let child_canvas = n.kind is .Section
+
+        if can_enter_children && n.children.len() > 0u64 && (!is_bool || entered) {
+            let clen = n.children.len()
+            let fot = n.layout.first_on_top
+            for s in 0u64..clen {
+                let cid = n.children[ht_front_idx(clen, s, fot)]
+                let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, child_canvas, depth + 1u32)
+                if hit.is_some() {
+                    return if pass_through { hit } else { id }
+                }
+            }
+        }
+
+        if is_group {
+            return geom.NodeId.none()
+        }
+        if ht_node_self(d, ni, world_pt, z, is_artboard) {
+            return id
+        }
+        return geom.NodeId.none()
+    }
+
+    if ht_node_self(d, ni, world_pt, z, false) { id } else { geom.NodeId.none() }
+}
+
+/// Resolves the effective entered scope from explicit `scope_parent` or shared `current_sel` parent.
+priv fn ht_effective_scope(d: doc.Doc, page_id: geom.NodeId, scope_parent: geom.NodeId, current_sel: [geom.NodeId]) -> geom.NodeId {
+    if scope_parent.is_some() && scope_parent != page_id && d.contains(scope_parent) {
+        return scope_parent
+    }
+    if current_sel.len() > 0u64 {
+        let .Some(fi) = d.idx_of(current_sel[0u64]) else { return geom.NodeId.none() }
+        let p = d.nodes[fi].parent
+        if p.is_some() && p != page_id && d.contains(p) {
+            let same = true
+            for i in 1u64..current_sel.len() {
+                if d.idx_of(current_sel[i]) is .Some(ci) {
+                    if d.nodes[ci].parent != p { same = false; break }
+                }
+            }
+            if same { return p }
+        }
+    }
+    geom.NodeId.none()
+}
+
+/// Hit-tests `page_id` at `world_pt` using Bleed's selection semantics.
+/// Returns `geom.NodeId.none()` if nothing was hit.
+pub fn hit_test(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_pt: geom.Pt,
+    zoom: f64,
+    deep: bool,
+    scope_parent: geom.NodeId,
+    current_sel: [geom.NodeId],
+) -> geom.NodeId {
+    if !std.f64.is_finite(world_pt.x) || !std.f64.is_finite(world_pt.y) {
+        return geom.NodeId.none()
+    }
+    let .Some(pi) = d.idx_of(page_id) else { return geom.NodeId.none() }
+    if d.nodes[pi].deleted { return geom.NodeId.none() }
+    let z = ht_safe_zoom(zoom)
+    let scope = ht_effective_scope(d, page_id, scope_parent, current_sel)
+    let clen = d.nodes[pi].children.len()
+    let fot = d.nodes[pi].layout.first_on_top
+    for s in 0u64..clen {
+        let cid = d.nodes[pi].children[ht_front_idx(clen, s, fot)]
+        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32)
+        if hit.is_some() { return hit }
+    }
+    geom.NodeId.none()
+}
+
+priv fn ht_collect_all(
+    d: doc.Doc,
+    id: geom.NodeId,
+    world_pt: geom.Pt,
+    z: f64,
+    parent_is_canvas: bool,
+    depth: u32,
+    mut out: Vec<geom.NodeId>,
+) {
+    if depth > HT_MAX_DEPTH { return }
+    let .Some(ni) = d.idx_of(id) else { return }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible { return }
+
+    let is_frame = n.kind.is_frame_like()
+    let is_group = n.kind is .Group
+    let before = out.len()
+
+    if (is_frame || is_group || n.kind is .Boolean) && n.children.len() > 0u64 {
+        let allow = if is_frame && n.clip_content { ht_inside_clip(n, world_pt) } else { true }
+        if allow {
+            let clen = n.children.len()
+            let fot = n.layout.first_on_top
+            let child_canvas = n.kind is .Section
+            for s in 0u64..clen {
+                let cid = n.children[ht_front_idx(clen, s, fot)]
+                ht_collect_all(d, cid, world_pt, z, child_canvas, depth + 1u32, mut out)
+            }
+        }
+    }
+
+    if is_group {
+        if out.len() > before { out.push(id) }
+    } else if ht_node_self(d, ni, world_pt, z, parent_is_canvas && is_frame)
+        || (parent_is_canvas && ht_in_title_bar(n, world_pt, z))
+    {
+        out.push(id)
+    }
+}
+
+/// Returns all visible layers under `world_pt`, ordered top-to-bottom (for "Select layer" menu).
+pub fn hit_test_all(d: doc.Doc, page_id: geom.NodeId, world_pt: geom.Pt, zoom: f64) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    if !std.f64.is_finite(world_pt.x) || !std.f64.is_finite(world_pt.y) { return out }
+    let .Some(pi) = d.idx_of(page_id) else { return out }
+    if d.nodes[pi].deleted { return out }
+    let z = ht_safe_zoom(zoom)
+    let clen = d.nodes[pi].children.len()
+    let fot = d.nodes[pi].layout.first_on_top
+    for s in 0u64..clen {
+        let cid = d.nodes[pi].children[ht_front_idx(clen, s, fot)]
+        ht_collect_all(d, cid, world_pt, z, true, 0u32, mut out)
+    }
+    out
+}
+
+/// Exact SAT overlap test between node `n`'s oriented bounding box and world AABB `box_r`.
+priv fn ht_obb_intersects_aabb(n: doc.Node, box_r: geom.Rect) -> bool {
+    if !n.world_bounds.intersects(box_r) { return false }
+    if n.world_xf.is_axis_aligned() { return true }
+    let .Some(inv) = n.world_xf.invert() else { return true }
+    let local_box = inv.transform_rect(box_r)
+    local_box.intersects(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, n.w), geom.max_f64(0.0, n.h)))
+}
+
+priv fn ht_marquee_deep(
+    d: doc.Doc,
+    id: geom.NodeId,
+    box_r: geom.Rect,
+    depth: u32,
+    mut out: Vec<geom.NodeId>,
+) {
+    if depth > HT_MAX_DEPTH { return }
+    let .Some(ni) = d.idx_of(id) else { return }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || n.locked { return }
+    if n.kind.is_frame_like() && n.clip_content && !ht_obb_intersects_aabb(n, box_r) {
+        return
+    }
+    if (n.kind.is_frame_like() || n.kind is .Group) && n.children.len() > 0u64 {
+        let sub_box = if n.clip_content { box_r.intersect(n.world_bounds) } else { box_r }
+        if !sub_box.is_valid() { return }
+        for k in 0u64..n.children.len() {
+            ht_marquee_deep(d, n.children[k], sub_box, depth + 1u32, mut out)
+        }
+        return
+    }
+    if ht_obb_intersects_aabb(n, box_r) {
+        out.push(id)
+    }
+}
+
+/// Returns all visible, unlocked nodes selected by a marquee rectangle `box_world`.
+pub fn hit_test_marquee(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    box_world: geom.Rect,
+    scope_parent: geom.NodeId,
+    deep: bool,
+) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    let br = box_world.normalize()
+    if !br.is_valid() || br.is_empty() { return out }
+    let root = if scope_parent.is_some() && d.contains(scope_parent) { scope_parent } else { page_id }
+    let .Some(ri) = d.idx_of(root) else { return out }
+    if d.nodes[ri].deleted { return out }
+
+    let clen = d.nodes[ri].children.len()
+    if deep {
+        for k in 0u64..clen {
+            ht_marquee_deep(d, d.nodes[ri].children[k], br, 0u32, mut out)
+        }
+        return out
+    }
+
+    let is_page = root == page_id
+    for k in 0u64..clen {
+        let cid = d.nodes[ri].children[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        let cn = d.nodes[ci]
+        if cn.deleted || !cn.visible || cn.locked { continue }
+        let is_artboard = is_page && match cn.kind {
+            .Frame | .Section | .Component | .ComponentSet => true,
+            _ => false,
+        }
+        // Dragging a marquee strictly inside a top-level frame selects its direct children.
+        if is_artboard && cn.children.len() > 0u64 && cn.world_bounds.contains_rect(br) {
+            for j in 0u64..cn.children.len() {
+                let gcid = cn.children[j]
+                let .Some(gci) = d.idx_of(gcid) else { continue }
+                let gn = d.nodes[gci]
+                if gn.deleted || !gn.visible || gn.locked { continue }
+                if ht_obb_intersects_aabb(gn, br) {
+                    out.push(gcid)
+                }
+            }
+        } else if ht_obb_intersects_aabb(cn, br) {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+@inline
+priv fn ht_remap_corner(c: u32, flip_x: bool, flip_y: bool) -> u32 {
+    let r = if flip_x {
+        match c { 0u32 => 1u32, 1u32 => 0u32, 2u32 => 3u32, _ => 2u32 }
+    } else { c }
+    if flip_y {
+        match r { 0u32 => 3u32, 1u32 => 2u32, 2u32 => 1u32, _ => 0u32 }
+    } else { r }
+}
+
+/// Hit-tests selection resize, rotation, corner-radius, and prototype-port handles.
+/// - `16x16 px` hit zone on `8x8 px` corner handles
+/// - `16 px` rotation zone outside each corner
+/// - edge handles when the corresponding side is `> 48 px`
+/// - corner-radius dots `14 px` inset on a single selected rect/frame when both sides `> 48 px`
+pub fn hit_test_selection_handles(
+    d: doc.Doc,
+    sel: [geom.NodeId],
+    world_pt: geom.Pt,
+    zoom: f64,
+    show_proto: bool,
+    show_radius: bool,
+) -> HandleHit {
+    if sel.len() == 0u64 || !std.f64.is_finite(world_pt.x) || !std.f64.is_finite(world_pt.y) {
+        return .None
+    }
+    let z = ht_safe_zoom(zoom)
+
+    let live_count: u64 = 0u64
+    let first_ix: u64 = 0u64
+    let first_id = geom.NodeId.none()
+    for i in 0u64..sel.len() {
+        if d.idx_of(sel[i]) is .Some(ni) && !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) {
+            if live_count == 0u64 {
+                first_ix = ni
+                first_id = sel[i]
+            }
+            live_count += 1u64
+        }
+    }
+    if live_count == 0u64 { return .None }
+
+    let single = live_count == 1u64
+    if single && d.nodes[first_ix].locked { return .None }
+
+    // Line / Arrow single-selection: only start (0) and end (2) endpoint handles,
+    // remapped to visual (unflipped) corner indices when flipped.
+    if single && (d.nodes[first_ix].kind is .Line || d.nodes[first_ix].kind is .Arrow) {
+        let n = d.nodes[first_ix]
+        let p0 = n.world_xf.apply(geom.Pt.zero())
+        let p1 = n.world_xf.apply(geom.Pt.new(n.w, n.h))
+        if world_pt.dist(p0) * z <= HT_HANDLE_HALF_PX {
+            return .Corner(ht_remap_corner(0u32, n.flip_x, n.flip_y))
+        }
+        if world_pt.dist(p1) * z <= HT_HANDLE_HALF_PX {
+            return .Corner(ht_remap_corner(2u32, n.flip_x, n.flip_y))
+        }
+        return .None
+    }
+
+    let (xf, w, h) = if single {
+        let n = d.nodes[first_ix]
+        (n.world_xf, geom.max_f64(0.0, n.w), geom.max_f64(0.0, n.h))
+    } else {
+        let bb = d.bounds_of(sel)
+        if !bb.is_valid() { return .None }
+        (geom.Affine.translate(bb.x, bb.y), bb.w, bb.h)
+    }
+
+    let sx = geom.max_f64(xf.scale_x(), 1.0e-6)
+    let sy = geom.max_f64(xf.scale_y(), 1.0e-6)
+    let .Some(inv) = xf.invert() else { return .None }
+    let lp = inv.apply(world_pt)
+    // Pointer coordinates in screen-pixel-scaled local box space [0..sw, 0..sh].
+    let sw = w * sx * z
+    let sh = h * sy * z
+    let px = lp.x * sx * z
+    let py = lp.y * sy * z
+    // Unflip for visual corner/edge/rotate handle indices (Affine.from_box flips before rotating).
+    // Radius dots stay in `lp` so per-corner radii match the flipped local corner.
+    let fx = single && d.nodes[first_ix].flip_x
+    let fy = single && d.nodes[first_ix].flip_y
+    let vx = if fx { sw - px } else { px }
+    let vy = if fy { sh - py } else { py }
+
+    // 1. Prototype port (right-edge midpoint)
+    if show_proto && single {
+        let dx = px - sw
+        let dy = py - sh * 0.5
+        if dx * dx + dy * dy <= 100.0 {
+            return .ProtoPort(first_id)
+        }
+    }
+
+    // 2. Corner handles (16x16 px centered on each visual corner)
+    let hh = HT_HANDLE_HALF_PX
+    if std.f64.abs(vx) <= hh && std.f64.abs(vy) <= hh { return .Corner(0u32) }
+    if std.f64.abs(vx - sw) <= hh && std.f64.abs(vy) <= hh { return .Corner(1u32) }
+    if std.f64.abs(vx - sw) <= hh && std.f64.abs(vy - sh) <= hh { return .Corner(2u32) }
+    if std.f64.abs(vx) <= hh && std.f64.abs(vy - sh) <= hh { return .Corner(3u32) }
+
+    // 3. Corner-radius dots (14 px inset on single selected rect/frame when both sides > 48 px)
+    if show_radius && single && sw > HT_EDGE_MIN_SIDE_PX && sh > HT_EDGE_MIN_SIDE_PX {
+        let n = d.nodes[first_ix]
+        if ht_supports_radius(n.kind) {
+            for ci in 0u32..4u32 {
+                let dp = ht_radius_dot_local(w, h, n.radii, sx, sy, z, ci)
+                let dx = (lp.x - dp.x) * sx * z
+                let dy = (lp.y - dp.y) * sy * z
+                if dx * dx + dy * dy <= 49.0 {
+                    return .Radius(ci)
+                }
+            }
+        }
+    }
+
+    // 4. Edge handles when side > 48 px (16x16 at midpoint + 10 px strip along the visual edge)
+    if sw > HT_EDGE_MIN_SIDE_PX {
+        let mid_x = sw * 0.5
+        if (std.f64.abs(vx - mid_x) <= hh && std.f64.abs(vy) <= hh)
+            || (vx > hh && vx < sw - hh && std.f64.abs(vy) <= 5.0)
+        {
+            return .Edge(0u32)
+        }
+        if (std.f64.abs(vx - mid_x) <= hh && std.f64.abs(vy - sh) <= hh)
+            || (vx > hh && vx < sw - hh && std.f64.abs(vy - sh) <= 5.0)
+        {
+            return .Edge(2u32)
+        }
+    }
+    if sh > HT_EDGE_MIN_SIDE_PX {
+        let mid_y = sh * 0.5
+        if (std.f64.abs(vy - mid_y) <= hh && std.f64.abs(vx - sw) <= hh)
+            || (vy > hh && vy < sh - hh && std.f64.abs(vx - sw) <= 5.0)
+        {
+            return .Edge(1u32)
+        }
+        if (std.f64.abs(vy - mid_y) <= hh && std.f64.abs(vx) <= hh)
+            || (vy > hh && vy < sh - hh && std.f64.abs(vx) <= 5.0)
+        {
+            return .Edge(3u32)
+        }
+    }
+
+    // 5. Rotation zones: 16 px outside each 8x8 visual corner handle (from 4 px to 20 px outside corner)
+    let ro = HT_ROTATE_OUT_PX
+    if vx >= -ro && vx <= 2.0 && vy >= -ro && vy <= 2.0 && (vx < -4.0 || vy < -4.0) {
+        return .Rotate(0u32)
+    }
+    if vx >= sw - 2.0 && vx <= sw + ro && vy >= -ro && vy <= 2.0 && (vx > sw + 4.0 || vy < -4.0) {
+        return .Rotate(1u32)
+    }
+    if vx >= sw - 2.0 && vx <= sw + ro && vy >= sh - 2.0 && vy <= sh + ro && (vx > sw + 4.0 || vy > sh + 4.0) {
+        return .Rotate(2u32)
+    }
+    if vx >= -ro && vx <= 2.0 && vy >= sh - 2.0 && vy <= sh + ro && (vx < -4.0 || vy > sh + 4.0) {
+        return .Rotate(3u32)
+    }
+
+    .None
+}
+
+priv fn ht_drop_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    world_pt: geom.Pt,
+    exclude: [geom.NodeId],
+    depth: u32,
+) -> geom.NodeId {
+    if depth > HT_MAX_DEPTH || ht_id_in(exclude, id) { return geom.NodeId.none() }
+    let .Some(ni) = d.idx_of(id) else { return geom.NodeId.none() }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || n.locked { return geom.NodeId.none() }
+
+    let is_drop = match n.kind {
+        .Frame | .Section | .Component | .ComponentSet => true,
+        _ => false,
+    }
+    if !is_drop && !(n.kind is .Group) { return geom.NodeId.none() }
+
+    let inside = if is_drop { ht_inside_clip(n, world_pt) } else { false }
+    if is_drop && n.clip_content && !inside { return geom.NodeId.none() }
+
+    let clen = n.children.len()
+    let fot = n.layout.first_on_top
+    for s in 0u64..clen {
+        let cid = n.children[ht_front_idx(clen, s, fot)]
+        let deeper = ht_drop_rec(d, cid, world_pt, exclude, depth + 1u32)
+        if deeper.is_some() { return deeper }
+    }
+    if is_drop && inside { id } else { geom.NodeId.none() }
+}
+
+/// Returns the deepest visible, unlocked Frame/Section/Component/ComponentSet under `world_pt`,
+/// skipping any node in `exclude` and its descendants. Returns `NodeId.none()` over empty canvas.
+pub fn hit_test_drop_container(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_pt: geom.Pt,
+    exclude: [geom.NodeId],
+) -> geom.NodeId {
+    if !std.f64.is_finite(world_pt.x) || !std.f64.is_finite(world_pt.y) {
+        return geom.NodeId.none()
+    }
+    let .Some(pi) = d.idx_of(page_id) else { return geom.NodeId.none() }
+    if d.nodes[pi].deleted { return geom.NodeId.none() }
+    let clen = d.nodes[pi].children.len()
+    let fot = d.nodes[pi].layout.first_on_top
+    for s in 0u64..clen {
+        let cid = d.nodes[pi].children[ht_front_idx(clen, s, fot)]
+        let hit = ht_drop_rec(d, cid, world_pt, exclude, 0u32)
+        if hit.is_some() { return hit }
+    }
+    geom.NodeId.none()
+}
+
+@inline
+priv fn ht_resize_cursor(angle_deg: f64) -> u32 {
+    let a = std.f64.rem_euclid(geom.finite_or(angle_deg, 0.0), 180.0)
+    if a < 22.5 || a >= 157.5 {
+        CUR_EW
+    } else if a < 67.5 {
+        CUR_NWSE
+    } else if a < 112.5 {
+        CUR_NS
+    } else {
+        CUR_NESW
+    }
+}
+
+/// Returns the `CUR_*` cursor ID for `h`, rotating resize cursors to match `rot_deg`.
+pub fn cursor_for_handle(h: HandleHit, rot_deg: f64) -> u32 {
+    let r = geom.finite_or(rot_deg, 0.0)
+    match h {
+        .None => CUR_DEFAULT,
+        .Corner(i) | .TransformCorner(i) => {
+            if i == 0u32 || i == 2u32 { ht_resize_cursor(45.0 + r) } else { ht_resize_cursor(135.0 + r) }
+        },
+        .Edge(i) => {
+            if i == 0u32 || i == 2u32 { ht_resize_cursor(90.0 + r) } else { ht_resize_cursor(r) }
+        },
+        .CropHandle(i) => {
+            if i < 4u32 {
+                if i == 0u32 || i == 2u32 { ht_resize_cursor(45.0 + r) } else { ht_resize_cursor(135.0 + r) }
+            } else {
+                let ei = i - 4u32
+                if ei == 0u32 || ei == 2u32 { ht_resize_cursor(90.0 + r) } else { ht_resize_cursor(r) }
+            }
+        },
+        .Rotate(_) => CUR_ROTATE,
+        .Radius(_) | .GradHandle(_) | .VectorAnchor(_) | .VectorIn(_) | .VectorOut(_) | .CommentPin(_) => CUR_POINTER,
+        .ProtoPort(_) => CUR_CROSSHAIR,
+        .AutoGap(_, _) => CUR_EW,
+        .AutoPad(_, side) => if side == 0u32 || side == 2u32 { CUR_NS } else { CUR_EW },
+        .RulerGuide(_) => CUR_MOVE,
+    }
+}
+
+test "hit_test rotated, frame title, group, deep select, ellipse, line, handles, cursors" {
+    let d = doc.Doc.new("h1", "Hit", 1u64)
+    let page = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let empty: Vec<geom.NodeId> = []
+
+    // Top-level frame (100, 100, 300, 200)
+    let fr = doc.Node.new(none, .Frame, "Card")
+    fr.x = 100.0; fr.y = 100.0; fr.w = 300.0; fr.h = 200.0
+    fr.clip_content = true
+    fr.fills.push(doc.Paint.solid(geom.Color.white()))
+    let fid = d.add_node(page, move fr)
+
+    // Group inside frame containing a rect
+    let gr = doc.Node.new(none, .Group, "Grp")
+    gr.x = 20.0; gr.y = 20.0; gr.w = 80.0; gr.h = 80.0
+    let gid = d.add_node(fid, move gr)
+    let rc = doc.Node.new(none, .Rect, "Inner")
+    rc.x = 0.0; rc.y = 0.0; rc.w = 80.0; rc.h = 80.0
+    rc.fills.push(doc.Paint.solid(geom.Color.black()))
+    let rid = d.add_node(gid, move rc)
+
+    // Clipped child extending past frame right edge
+    let ov = doc.Node.new(none, .Rect, "Clipped")
+    ov.x = 280.0; ov.y = 20.0; ov.w = 100.0; ov.h = 40.0
+    ov.fills.push(doc.Paint.solid(geom.Color.black()))
+    let ovid = d.add_node(fid, move ov)
+
+    // Frame title bar (18/zoom above y=100)
+    assert hit_test(d, page, geom.Pt.new(130.0, 92.0), 1.0, false, none, empty.view_of()) == fid
+    assert hit_test(d, page, geom.Pt.new(130.0, 75.0), 1.0, false, none, empty.view_of()) == none
+    // At zoom 2, title bar is 9 world px tall (91..100)
+    assert hit_test(d, page, geom.Pt.new(130.0, 88.0), 2.0, false, none, empty.view_of()) == none
+    assert hit_test(d, page, geom.Pt.new(130.0, 95.0), 2.0, false, none, empty.view_of()) == fid
+
+    // Inside group -> selects group; with deep or scope_parent -> selects inner rect
+    assert hit_test(d, page, geom.Pt.new(150.0, 150.0), 1.0, false, none, empty.view_of()) == gid
+    assert hit_test(d, page, geom.Pt.new(150.0, 150.0), 1.0, true, none, empty.view_of()) == rid
+    assert hit_test(d, page, geom.Pt.new(150.0, 150.0), 1.0, false, gid, empty.view_of()) == rid
+
+    // Empty area of frame -> selects frame
+    assert hit_test(d, page, geom.Pt.new(250.0, 250.0), 1.0, false, none, empty.view_of()) == fid
+
+    // Clipped child: inside frame hits, outside frame misses
+    assert hit_test(d, page, geom.Pt.new(390.0, 140.0), 1.0, false, none, empty.view_of()) == ovid
+    assert hit_test(d, page, geom.Pt.new(420.0, 140.0), 1.0, false, none, empty.view_of()) == none
+
+    // hit_test_all order: inner -> group -> frame
+    let all = hit_test_all(d, page, geom.Pt.new(150.0, 150.0), 1.0)
+    assert all.len() == 3u64 && all[0u64] == rid && all[1u64] == gid && all[2u64] == fid
+
+    // Rotated 45-deg rect at (600, 100, 100, 100), center (650, 150)
+    let rot = doc.Node.new(none, .Rect, "Rot")
+    rot.x = 600.0; rot.y = 100.0; rot.w = 100.0; rot.h = 100.0; rot.rotation = 45.0
+    rot.fills.push(doc.Paint.solid(geom.Color.white()))
+    let rot_id = d.add_node(page, move rot)
+    assert hit_test(d, page, geom.Pt.new(650.0, 150.0), 1.0, false, none, empty.view_of()) == rot_id
+    // Corner of AABB (600, 100) is outside the 45-deg diamond (|dx|+|dy| = 100 > 50*sqrt(2)=70.7)
+    assert hit_test(d, page, geom.Pt.new(600.0, 100.0), 1.0, false, none, empty.view_of()) == none
+
+    // Ellipse SDF: corner misses, center hits
+    let el = doc.Node.new(none, .Ellipse, "Ell")
+    el.x = 600.0; el.y = 300.0; el.w = 100.0; el.h = 100.0
+    el.fills.push(doc.Paint.solid(geom.Color.white()))
+    let el_id = d.add_node(page, move el)
+    assert hit_test(d, page, geom.Pt.new(650.0, 350.0), 1.0, false, none, empty.view_of()) == el_id
+    assert hit_test(d, page, geom.Pt.new(603.0, 303.0), 1.0, false, none, empty.view_of()) == none
+
+    // Line stroke hit
+    let ln = doc.Node.new(none, .Line, "Ln")
+    ln.x = 100.0; ln.y = 400.0; ln.w = 100.0; ln.h = 0.0
+    ln.strokes.push(doc.Stroke.solid(geom.Color.white(), 2.0, .Center))
+    let ln_id = d.add_node(page, move ln)
+    assert hit_test(d, page, geom.Pt.new(150.0, 403.0), 1.0, false, none, empty.view_of()) == ln_id
+    assert hit_test(d, page, geom.Pt.new(150.0, 420.0), 1.0, false, none, empty.view_of()) == none
+
+    // Selection handles on frame (100, 100, 300, 200)
+    assert hit_test_selection_handles(d, [fid], geom.Pt.new(102.0, 98.0), 1.0, false, true) == .Corner(0u32)
+    assert hit_test_selection_handles(d, [fid], geom.Pt.new(86.0, 86.0), 1.0, false, true) == .Rotate(0u32)
+    assert hit_test_selection_handles(d, [fid], geom.Pt.new(250.0, 100.0), 1.0, false, true) == .Edge(0u32)
+    assert hit_test_selection_handles(d, [fid], geom.Pt.new(114.0, 114.0), 1.0, false, true) == .Radius(0u32)
+    assert hit_test_selection_handles(d, [fid], geom.Pt.new(400.0, 200.0), 1.0, true, true) == .ProtoPort(fid)
+
+    // Drop container
+    assert hit_test_drop_container(d, page, geom.Pt.new(250.0, 250.0), empty.view_of()) == fid
+    assert hit_test_drop_container(d, page, geom.Pt.new(250.0, 250.0), [fid]) == none
+
+    // Small rect (30x30 <= 48 px): corners hit, edge & radius do not
+    let sm = doc.Node.new(none, .Rect, "Small")
+    sm.x = 100.0; sm.y = 500.0; sm.w = 30.0; sm.h = 30.0
+    sm.fills.push(doc.Paint.solid(geom.Color.white()))
+    let sm_id = d.add_node(page, move sm)
+    assert hit_test_selection_handles(d, [sm_id], geom.Pt.new(100.0, 500.0), 1.0, false, true) == .Corner(0u32)
+    assert hit_test_selection_handles(d, [sm_id], geom.Pt.new(115.0, 500.0), 1.0, false, true) == .None
+    assert hit_test_selection_handles(d, [sm_id], geom.Pt.new(114.0, 514.0), 1.0, false, true) == .None
+
+    // Locked node is skipped
+    let lk = doc.Node.new(none, .Rect, "Locked")
+    lk.x = 200.0; lk.y = 500.0; lk.w = 50.0; lk.h = 50.0; lk.locked = true
+    lk.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = d.add_node(page, move lk)
+    assert hit_test(d, page, geom.Pt.new(225.0, 525.0), 1.0, false, none, empty.view_of()) == none
+
+    // Polygon (triangle) hits center, misses top-left corner
+    let tri = doc.Node.new(none, .Polygon, "Tri")
+    tri.x = 300.0; tri.y = 500.0; tri.w = 100.0; tri.h = 100.0; tri.shape.point_count = 3u32
+    tri.fills.push(doc.Paint.solid(geom.Color.white()))
+    let tri_id = d.add_node(page, move tri)
+    assert hit_test(d, page, geom.Pt.new(350.0, 555.0), 1.0, false, none, empty.view_of()) == tri_id
+    assert hit_test(d, page, geom.Pt.new(305.0, 505.0), 1.0, false, none, empty.view_of()) == none
+
+    // Marquee inside top-level frame picks direct child (group), deep picks inner rect
+    let mq = hit_test_marquee(d, page, geom.Rect.new(110.0, 110.0, 100.0, 100.0), none, false)
+    assert mq.len() == 1u64 && mq[0u64] == gid
+    let mqd = hit_test_marquee(d, page, geom.Rect.new(110.0, 110.0, 100.0, 100.0), none, true)
+    assert mqd.len() == 1u64 && mqd[0u64] == rid
+
+    // Rotated cursors
+    assert cursor_for_handle(.Corner(0u32), 0.0) == CUR_NWSE
+    assert cursor_for_handle(.Corner(0u32), 45.0) == CUR_NS
+    assert cursor_for_handle(.Corner(0u32), 90.0) == CUR_NESW
+    assert cursor_for_handle(.Edge(1u32), 90.0) == CUR_NS
+    assert cursor_for_handle(.Rotate(2u32), 30.0) == CUR_ROTATE
+}
+
+test "hit_test_selection_handles returns visual corners/edges on flipped shapes" {
+    let d = doc.Doc.new("h2", "Flip", 1u64)
+    let page = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let r = doc.Node.new(none, .Rect, "R")
+    r.x = 100.0; r.y = 100.0; r.w = 200.0; r.h = 100.0
+    r.fills.push(doc.Paint.solid(geom.Color.white()))
+    let rid = d.add_node(page, move r)
+
+    for mode in 0u32..4u32 {
+        let fx = (mode & 1u32) != 0u32
+        let fy = (mode & 2u32) != 0u32
+        if d.idx_of(rid) is .Some(ni) {
+            d.nodes[ni].flip_x = fx
+            d.nodes[ni].flip_y = fy
+        }
+        d.recompute_subtree_transforms(rid)
+        let tl = hit_test_selection_handles(d, [rid], geom.Pt.new(100.0, 100.0), 1.0, false, true)
+        let tr = hit_test_selection_handles(d, [rid], geom.Pt.new(300.0, 100.0), 1.0, false, true)
+        let br = hit_test_selection_handles(d, [rid], geom.Pt.new(300.0, 200.0), 1.0, false, true)
+        let bl = hit_test_selection_handles(d, [rid], geom.Pt.new(100.0, 200.0), 1.0, false, true)
+        assert tl == .Corner(0u32) && cursor_for_handle(tl, 0.0) == CUR_NWSE
+        assert tr == .Corner(1u32) && cursor_for_handle(tr, 0.0) == CUR_NESW
+        assert br == .Corner(2u32) && cursor_for_handle(br, 0.0) == CUR_NWSE
+        assert bl == .Corner(3u32) && cursor_for_handle(bl, 0.0) == CUR_NESW
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(200.0, 100.0), 1.0, false, true) == .Edge(0u32)
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(300.0, 150.0), 1.0, false, true) == .Edge(1u32)
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(200.0, 200.0), 1.0, false, true) == .Edge(2u32)
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(100.0, 150.0), 1.0, false, true) == .Edge(3u32)
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(314.0, 214.0), 1.0, false, true) == .Rotate(2u32)
+        // Radius dot keeps local corner identity (local TL moves with flip).
+        let rx = if fx { 286.0 } else { 114.0 }
+        let ry = if fy { 186.0 } else { 114.0 }
+        assert hit_test_selection_handles(d, [rid], geom.Pt.new(rx, ry), 1.0, false, true) == .Radius(0u32)
+    }
+
+    // Flipped horizontal line remaps visual right endpoint to a right-side corner.
+    let ln = doc.Node.new(none, .Line, "L")
+    ln.x = 100.0; ln.y = 300.0; ln.w = 200.0; ln.h = 0.0; ln.flip_x = true
+    let lid = d.add_node(page, move ln)
+    d.recompute_subtree_transforms(lid)
+    assert hit_test_selection_handles(d, [lid], geom.Pt.new(300.0, 300.0), 1.0, false, false) == .Corner(1u32)
+    assert hit_test_selection_handles(d, [lid], geom.Pt.new(100.0, 300.0), 1.0, false, false) == .Corner(3u32)
+}

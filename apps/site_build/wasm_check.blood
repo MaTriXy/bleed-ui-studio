@@ -1,0 +1,654 @@
+/// Pure-Blood WebAssembly v1 binary parser and import allowlist verifier.
+/// Checks the 8-byte magic/version header, parses section 2 (imports) and
+/// section 7 (exports) with strict unsigned LEB128 and UTF-8 validation,
+/// and enforces the `env.*` function-only `BdHost` v2 allowlist.
+namespace site_build
+
+/// External descriptor kind for a WebAssembly import or export entry.
+@derive(Copy, Eq, Show)
+pub enum WasmExternKind {
+    Function,
+    Table,
+    Memory,
+    Global,
+}
+
+/// Returns the lowercase WebAssembly kind label (`function`, `table`, `memory`, `global`).
+pub fn WasmExternKind.label(k: WasmExternKind) -> str {
+    match k {
+        .Function => "function",
+        .Table => "table",
+        .Memory => "memory",
+        .Global => "global",
+    }
+}
+
+/// One entry from a WebAssembly module's import section (section 2).
+@derive(Eq, Show)
+pub struct WasmImport {
+    pub module: str
+    pub name: str
+    pub kind: WasmExternKind
+}
+
+/// One entry from a WebAssembly module's export section (section 7).
+@derive(Eq, Show)
+pub struct WasmExport {
+    pub name: str
+    pub kind: WasmExternKind
+    pub index: u32
+}
+
+/// Binary parse error with the byte offset where validation failed.
+@derive(Eq, Show)
+pub struct WasmError {
+    pub at: u64
+    pub message: str
+}
+
+/// Parsed import/export summary and allowlist check result for a WASM module.
+pub struct WasmReport {
+    pub path: str
+    pub raw_bytes: u64
+    pub imports: Vec<WasmImport>
+    pub exports: Vec<WasmExport>
+    pub unexpected: Vec<WasmImport>
+}
+
+/// Returns true when every import is an allowed `env.*` function.
+pub fn WasmReport.is_ok(r: WasmReport) -> bool {
+    r.unexpected.is_empty()
+}
+
+/// Formats a human-readable summary of module size, imports, exports, and status.
+pub fn WasmReport.format(r: WasmReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("wasm check: ")
+    out.push_str(r.path)
+    out.push_str("\n  size:    raw ")
+    out.push_str(format_bytes(r.raw_bytes))
+    out.push_str("\n  imports: (")
+    out.push_u64(r.imports.len())
+    out.push_str(") ")
+    if r.imports.is_empty() {
+        out.push_str("(none)")
+    } else {
+        for i in 0u64..r.imports.len() {
+            if i > 0u64 { out.push_str(", ") }
+            let imp = r.imports[i]
+            out.push_str(imp.module)
+            out.push_byte('.')
+            out.push_str(imp.name)
+            if !(imp.kind is .Function) {
+                out.push_str(" [")
+                out.push_str(imp.kind.label())
+                out.push_byte(']')
+            }
+        }
+    }
+    out.push_str("\n  exports: (")
+    out.push_u64(r.exports.len())
+    out.push_str(") ")
+    if r.exports.is_empty() {
+        out.push_str("(none)")
+    } else {
+        for i in 0u64..r.exports.len() {
+            if i > 0u64 { out.push_str(", ") }
+            let exp = r.exports[i]
+            out.push_str(exp.name)
+            if !(exp.kind is .Function) {
+                out.push_str(" [")
+                out.push_str(exp.kind.label())
+                out.push_byte(']')
+            }
+        }
+    }
+    if r.is_ok() {
+        out.push_str("\n  status:  OK (all imports in BdHost v2 env.* allowlist)")
+    }
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Formats the failure diagnostic listing unexpected imports and the active allowlist.
+pub fn WasmReport.format_error(r: WasmReport, allowed_env: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("ERROR: unexpected WASM import(s) in ")
+    out.push_str(r.path)
+    out.push_str(": ")
+    for i in 0u64..r.unexpected.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let imp = r.unexpected[i]
+        out.push_str(imp.module)
+        out.push_byte('.')
+        out.push_str(imp.name)
+        out.push_str(" (")
+        out.push_str(imp.kind.label())
+        out.push_byte(')')
+    }
+    out.push_str("\n  allowed: ")
+    if allowed_env.is_empty() {
+        out.push_str("(none)")
+    } else {
+        for i in 0u64..allowed_env.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str("env.")
+            out.push_str(allowed_env[i])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns the strict default `env.*` function allowlist for `BdHost` v2 (7 imports).
+pub fn default_allowed_env_imports() -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(7u64)
+    out.push("bd_rhi_submit")
+    out.push("bd_rhi_upload_buf")
+    out.push("bd_rhi_upload_tex")
+    out.push("bd_c2d_present")
+    out.push("bd_measure_run")
+    out.push("bd_now_ms")
+    out.push("bd_rand_u64")
+    out
+}
+
+/// Parses a comma-separated list of allowed `env.*` function names, trimming whitespace
+/// and ignoring empty entries. An empty string yields an empty allowlist.
+pub fn parse_allow_list(csv: str) -> Vec<str> {
+    let parts = std.text.split(csv, ",")
+    let out: Vec<str> = Vec.new()
+    for i in 0u64..parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() {
+            out.push(item)
+        }
+    }
+    out
+}
+
+/// Returns true when `bytes` begins with the 4-byte WebAssembly magic (`\0asm`).
+pub fn has_wasm_magic(bytes: [u8]) -> bool {
+    bytes.len() >= 4u64
+        && bytes[0] == 0x00u8
+        && bytes[1] == 0x61u8
+        && bytes[2] == 0x73u8
+        && bytes[3] == 0x6du8
+}
+
+priv fn wasm_err(at: u64, message: str) -> WasmError {
+    WasmError { at, message: message.clone() }
+}
+
+priv fn read_u8(bytes: [u8], mut pos: u64, limit: u64) -> u8 fails { WasmError } {
+    if pos >= limit {
+        fail wasm_err(pos, "unexpected end of WASM data")
+    }
+    let b = bytes[pos]
+    pos += 1u64
+    b
+}
+
+/// Reads an unsigned 32-bit LEB128 integer within `bytes[pos..limit]`.
+/// Rejects truncated encodings and encodings wider than 32 bits (5 bytes max).
+priv fn read_uleb32(bytes: [u8], mut pos: u64, limit: u64) -> u32 fails { WasmError } {
+    let start = pos
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    for step in 0u32..5u32 {
+        if pos >= limit {
+            fail wasm_err(start, "truncated u32 LEB128")
+        }
+        let b = bytes[pos]
+        pos += 1u64
+        if step == 4u32 && (b & 0xf0u8) != 0u8 {
+            fail wasm_err(start, "u32 LEB128 overflow")
+        }
+        let low = (b & 0x7fu8).to_u32()
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+    }
+    fail wasm_err(start, "u32 LEB128 overflow")
+}
+
+priv fn read_name(bytes: [u8], mut pos: u64, limit: u64) -> str fails { WasmError } {
+    let len = read_uleb32(bytes, mut pos, limit)?.to_u64()
+    if len > limit - pos {
+        fail wasm_err(pos, "truncated UTF-8 name")
+    }
+    let start = pos
+    let end = pos + len
+    pos = end
+    try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => fail wasm_err(start, "invalid UTF-8 in WASM name"),
+    }
+}
+
+priv fn skip_limits(bytes: [u8], mut pos: u64, limit: u64) -> () fails { WasmError } {
+    let at = pos
+    let flags = read_u8(bytes, mut pos, limit)?
+    if flags == 0x00u8 {
+        let _min = read_uleb32(bytes, mut pos, limit)?
+        ()
+    } else if flags == 0x01u8 || flags == 0x03u8 {
+        let min = read_uleb32(bytes, mut pos, limit)?
+        let max = read_uleb32(bytes, mut pos, limit)?
+        if min > max {
+            fail wasm_err(at, "limits min exceeds max")
+        }
+        ()
+    } else {
+        fail wasm_err(at, "invalid limits flag $flags")
+    }
+}
+
+priv fn is_valid_reftype(b: u8) -> bool {
+    b == 0x70u8 || b == 0x6fu8
+}
+
+priv fn is_valid_valtype(b: u8) -> bool {
+    b == 0x7fu8 || b == 0x7eu8 || b == 0x7du8 || b == 0x7cu8
+        || b == 0x7bu8 || b == 0x70u8 || b == 0x6fu8
+}
+
+priv fn parse_imports(bytes: [u8], start: u64, sec_end: u64) -> Vec<WasmImport> fails { WasmError } {
+    let cur = start
+    let count = read_uleb32(bytes, mut cur, sec_end)?.to_u64()
+    let out: Vec<WasmImport> = Vec.new()
+    for _i in 0u64..count {
+        let module = read_name(bytes, mut cur, sec_end)?
+        let name = read_name(bytes, mut cur, sec_end)?
+        let kind_at = cur
+        let kind_byte = read_u8(bytes, mut cur, sec_end)?
+        let kind = if kind_byte == 0x00u8 {
+            let _type_idx = read_uleb32(bytes, mut cur, sec_end)?
+            WasmExternKind.Function
+        } else if kind_byte == 0x01u8 {
+            let rt_at = cur
+            let rt = read_u8(bytes, mut cur, sec_end)?
+            if !is_valid_reftype(rt) {
+                fail wasm_err(rt_at, "invalid table reftype $rt")
+            }
+            skip_limits(bytes, mut cur, sec_end)?
+            WasmExternKind.Table
+        } else if kind_byte == 0x02u8 {
+            skip_limits(bytes, mut cur, sec_end)?
+            WasmExternKind.Memory
+        } else if kind_byte == 0x03u8 {
+            let vt_at = cur
+            let vt = read_u8(bytes, mut cur, sec_end)?
+            if !is_valid_valtype(vt) {
+                fail wasm_err(vt_at, "invalid global valtype $vt")
+            }
+            let mut_at = cur
+            let mut_byte = read_u8(bytes, mut cur, sec_end)?
+            if mut_byte != 0x00u8 && mut_byte != 0x01u8 {
+                fail wasm_err(mut_at, "invalid global mutability $mut_byte")
+            }
+            WasmExternKind.Global
+        } else {
+            fail wasm_err(kind_at, "unknown import kind $kind_byte")
+        }
+        out.push(WasmImport { module, name, kind })
+    }
+    if cur != sec_end {
+        fail wasm_err(cur, "trailing bytes in import section")
+    }
+    out
+}
+
+priv fn parse_exports(bytes: [u8], start: u64, sec_end: u64) -> Vec<WasmExport> fails { WasmError } {
+    let cur = start
+    let count = read_uleb32(bytes, mut cur, sec_end)?.to_u64()
+    let out: Vec<WasmExport> = Vec.new()
+    for _i in 0u64..count {
+        let name = read_name(bytes, mut cur, sec_end)?
+        let kind_at = cur
+        let kind_byte = read_u8(bytes, mut cur, sec_end)?
+        let kind = if kind_byte == 0x00u8 {
+            WasmExternKind.Function
+        } else if kind_byte == 0x01u8 {
+            WasmExternKind.Table
+        } else if kind_byte == 0x02u8 {
+            WasmExternKind.Memory
+        } else if kind_byte == 0x03u8 {
+            WasmExternKind.Global
+        } else {
+            fail wasm_err(kind_at, "unknown export kind $kind_byte")
+        }
+        let index = read_uleb32(bytes, mut cur, sec_end)?
+        out.push(WasmExport { name, kind, index })
+    }
+    if cur != sec_end {
+        fail wasm_err(cur, "trailing bytes in export section")
+    }
+    out
+}
+
+priv fn is_name_allowed(allowed_env: [str], name: str) -> bool {
+    for i in 0u64..allowed_env.len() {
+        if allowed_env[i] == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a WebAssembly v1 binary in `bytes` and checks all imports against
+/// `allowed_env` (only `env.<name>` function imports are permitted).
+pub fn check_wasm_bytes(path: str, bytes: [u8], allowed_env: [str]) -> WasmReport fails { WasmError } {
+    if bytes.len() < 8u64 || !has_wasm_magic(bytes) {
+        fail wasm_err(0u64, "not a WebAssembly module (bad magic)")
+    }
+    if bytes[4] != 0x01u8 || bytes[5] != 0x00u8 || bytes[6] != 0x00u8 || bytes[7] != 0x00u8 {
+        fail wasm_err(4u64, "unsupported WebAssembly version (expected 1)")
+    }
+
+    let imports: Vec<WasmImport> = Vec.new()
+    let exports: Vec<WasmExport> = Vec.new()
+    let seen_sections: u32 = 0u32
+    let pos: u64 = 8u64
+    let total = bytes.len()
+
+    while pos < total {
+        let sec_at = pos
+        let sec_id = read_u8(bytes, mut pos, total)?
+        if sec_id > 12u8 {
+            fail wasm_err(sec_at, "unknown WASM section id $sec_id")
+        }
+        if sec_id != 0u8 {
+            let bit = 1u32 << sec_id.to_u32()
+            if (seen_sections & bit) != 0u32 {
+                fail wasm_err(sec_at, "duplicate WASM section id $sec_id")
+            }
+            seen_sections = seen_sections | bit
+        }
+        let sec_size = read_uleb32(bytes, mut pos, total)?.to_u64()
+        if sec_size > total - pos {
+            fail wasm_err(sec_at, "truncated WASM section $sec_id")
+        }
+        let sec_end = pos + sec_size
+        if sec_id == 2u8 {
+            imports = parse_imports(bytes, pos, sec_end)?
+        } else if sec_id == 7u8 {
+            exports = parse_exports(bytes, pos, sec_end)?
+        }
+        pos = sec_end
+    }
+
+    std.Vec.sort_by(mut imports) { a, b =>
+        let mc = std.text.cmp(a.module, b.module)
+        if mc is .Equal { std.text.cmp(a.name, b.name) } else { mc }
+    }
+    std.Vec.sort_by(mut exports) { a, b => std.text.cmp(a.name, b.name) }
+
+    let unexpected: Vec<WasmImport> = Vec.new()
+    for i in 0u64..imports.len() {
+        let imp = imports[i]
+        let ok = imp.module == "env"
+            && (imp.kind is .Function)
+            && is_name_allowed(allowed_env, imp.name)
+        if !ok {
+            unexpected.push(WasmImport {
+                module: imp.module.clone(),
+                name: imp.name.clone(),
+                kind: imp.kind,
+            })
+        }
+    }
+
+    WasmReport {
+        path: path.clone(),
+        raw_bytes: total,
+        imports,
+        exports,
+        unexpected,
+    }
+}
+
+/// Reads `path` from `std.sys.Fs` and validates it with `check_wasm_bytes`.
+pub fn check_wasm_file(path: str, allowed_env: [str]) -> WasmReport needs { std.sys.Fs } fails { std.sys.IoError, WasmError } {
+    let data = std.sys.Fs.read(path)?
+    check_wasm_bytes(path, data, allowed_env)?
+}
+
+priv fn push_uleb32(mut out: std.bytes.Bytes, v: u32) {
+    let n = v
+    loop {
+        let b = (n & 0x7fu32).to_u8()
+        n = n >> 7u32
+        if n == 0u32 {
+            out.push_byte(b)
+            break
+        }
+        out.push_byte(b | 0x80u8)
+    }
+}
+
+priv fn push_wasm_name(mut out: std.bytes.Bytes, s: str) {
+    push_uleb32(mut out, s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn push_wasm_header(mut out: std.bytes.Bytes) {
+    out.push_byte(0x00u8)
+    out.push_byte(0x61u8)
+    out.push_byte(0x73u8)
+    out.push_byte(0x6du8)
+    out.push_byte(0x01u8)
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+    out.push_byte(0x00u8)
+}
+
+priv fn push_wasm_section(mut out: std.bytes.Bytes, id: u8, payload: [u8]) {
+    out.push_byte(id)
+    push_uleb32(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+test "check_wasm_bytes accepts all 7 default BdHost v2 env imports and lists exports" {
+    let allowed = default_allowed_env_imports()
+    assert allowed.len() == 7u64
+
+    let imp = std.bytes.Bytes.new()
+    push_uleb32(mut imp, 7u32)
+    for i in 0u64..allowed.len() {
+        push_wasm_name(mut imp, "env")
+        push_wasm_name(mut imp, allowed[i])
+        imp.push_byte(0x00u8)
+        push_uleb32(mut imp, i.to_u32())
+    }
+
+    let exp = std.bytes.Bytes.new()
+    push_uleb32(mut exp, 4u32)
+    push_wasm_name(mut exp, "memory")
+    exp.push_byte(0x02u8)
+    push_uleb32(mut exp, 0u32)
+    push_wasm_name(mut exp, "bw_mount")
+    exp.push_byte(0x00u8)
+    push_uleb32(mut exp, 130u32)
+    push_wasm_name(mut exp, "__stack_pointer")
+    exp.push_byte(0x03u8)
+    push_uleb32(mut exp, 1u32)
+    push_wasm_name(mut exp, "__indirect_function_table")
+    exp.push_byte(0x01u8)
+    push_uleb32(mut exp, 0u32)
+
+    let custom = std.bytes.Bytes.new()
+    push_wasm_name(mut custom, "name")
+    custom.push_byte(0x00u8)
+
+    let mod_bytes = std.bytes.Bytes.new()
+    push_wasm_header(mut mod_bytes)
+    push_wasm_section(mut mod_bytes, 0u8, custom.view_of())
+    push_wasm_section(mut mod_bytes, 2u8, imp.view_of())
+    push_wasm_section(mut mod_bytes, 7u8, exp.view_of())
+    push_wasm_section(mut mod_bytes, 0u8, custom.view_of())
+
+    let rep = check_wasm_bytes("target/editor.wasm", mod_bytes.view_of(), allowed)?
+    assert rep.is_ok()
+    assert rep.imports.len() == 7u64
+    assert rep.imports[0].name == "bd_c2d_present"
+    assert rep.imports[6].name == "bd_rhi_upload_tex"
+    assert rep.exports.len() == 4u64
+    assert rep.exports[0].name == "__indirect_function_table"
+    assert rep.exports[0].kind is .Table
+    assert rep.exports[1].name == "__stack_pointer"
+    assert rep.exports[1].kind is .Global
+    assert rep.exports[2].name == "bw_mount"
+    assert rep.exports[2].kind is .Function
+    assert rep.exports[2].index == 130u32
+    assert rep.exports[3].name == "memory"
+    assert rep.exports[3].kind is .Memory
+
+    let text = rep.format()
+    assert text.contains("imports: (7)")
+    assert text.contains("exports: (4)")
+    assert text.contains("memory [memory]")
+    assert text.contains("status:  OK")
+}
+
+test "check_wasm_bytes rejects forbidden import module, name, memory, table, and global" {
+    let imp = std.bytes.Bytes.new()
+    push_uleb32(mut imp, 6u32)
+    // Allowed function.
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "bd_now_ms")
+    imp.push_byte(0x00u8)
+    push_uleb32(mut imp, 0u32)
+    // Forbidden module (even with allowed function name).
+    push_wasm_name(mut imp, "wasi_snapshot_preview1")
+    push_wasm_name(mut imp, "bd_now_ms")
+    imp.push_byte(0x00u8)
+    push_uleb32(mut imp, 0u32)
+    // Forbidden legacy v1 function name.
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "bd_gpu_plane")
+    imp.push_byte(0x00u8)
+    push_uleb32(mut imp, 0u32)
+    // Forbidden memory import (with min..max limits).
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "memory")
+    imp.push_byte(0x02u8)
+    imp.push_byte(0x01u8)
+    push_uleb32(mut imp, 16u32)
+    push_uleb32(mut imp, 256u32)
+    // Forbidden table import.
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "tbl")
+    imp.push_byte(0x01u8)
+    imp.push_byte(0x70u8)
+    imp.push_byte(0x00u8)
+    push_uleb32(mut imp, 1u32)
+    // Forbidden global import (even with allowed name).
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "bd_rand_u64")
+    imp.push_byte(0x03u8)
+    imp.push_byte(0x7fu8)
+    imp.push_byte(0x01u8)
+
+    let mod_bytes = std.bytes.Bytes.new()
+    push_wasm_header(mut mod_bytes)
+    push_wasm_section(mut mod_bytes, 2u8, imp.view_of())
+
+    let allowed = default_allowed_env_imports()
+    let rep = check_wasm_bytes("bad.wasm", mod_bytes.view_of(), allowed)?
+    assert !rep.is_ok()
+    assert rep.imports.len() == 6u64
+    assert rep.unexpected.len() == 5u64
+    let err_text = rep.format_error(allowed)
+    assert err_text.contains("wasi_snapshot_preview1.bd_now_ms (function)")
+    assert err_text.contains("env.bd_gpu_plane (function)")
+    assert err_text.contains("env.memory (memory)")
+    assert err_text.contains("env.tbl (table)")
+    assert err_text.contains("env.bd_rand_u64 (global)")
+    assert !err_text.contains("env.bd_now_ms (function)")
+}
+
+test "check_wasm_bytes rejects bad header, truncated LEB128, overflow LEB128, and truncated section" {
+    let allowed = default_allowed_env_imports()
+
+    let bad_magic: Vec<u8> = [0x57u8, 0x41u8, 0x53u8, 0x4du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    assert !has_wasm_magic(bad_magic)
+    assert (try check_wasm_bytes("x", bad_magic, allowed)) is .Err(_)
+
+    let bad_ver: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+    assert has_wasm_magic(bad_ver)
+    assert (try check_wasm_bytes("x", bad_ver, allowed)) is .Err(_)
+
+    // Truncated LEB128 section size.
+    let trunc_sec_leb = std.bytes.Bytes.new()
+    push_wasm_header(mut trunc_sec_leb)
+    trunc_sec_leb.push_byte(0x02u8)
+    trunc_sec_leb.push_byte(0x80u8)
+    let r1 = try check_wasm_bytes("x", trunc_sec_leb.view_of(), allowed)
+    assert r1 is .Err(e) && e.message.contains("truncated u32 LEB128")
+
+    // Truncated LEB128 import count inside a 1-byte import section.
+    let trunc_cnt = std.bytes.Bytes.new()
+    push_wasm_header(mut trunc_cnt)
+    let one: Vec<u8> = [0x81u8]
+    push_wasm_section(mut trunc_cnt, 2u8, one)
+    let r2 = try check_wasm_bytes("x", trunc_cnt.view_of(), allowed)
+    assert r2 is .Err(e2) && e2.message.contains("truncated u32 LEB128")
+
+    // Overflowing 5-byte u32 LEB128 (high bits set on 5th byte).
+    let ovf = std.bytes.Bytes.new()
+    push_wasm_header(mut ovf)
+    ovf.push_byte(0x00u8)
+    ovf.push_byte(0x80u8)
+    ovf.push_byte(0x80u8)
+    ovf.push_byte(0x80u8)
+    ovf.push_byte(0x80u8)
+    ovf.push_byte(0x10u8)
+    let r3 = try check_wasm_bytes("x", ovf.view_of(), allowed)
+    assert r3 is .Err(e3) && e3.message.contains("overflow")
+
+    // Section declares 10 bytes, only 2 present.
+    let trunc_body = std.bytes.Bytes.new()
+    push_wasm_header(mut trunc_body)
+    trunc_body.push_byte(0x07u8)
+    trunc_body.push_byte(0x0au8)
+    trunc_body.push_byte(0x00u8)
+    trunc_body.push_byte(0x00u8)
+    assert (try check_wasm_bytes("x", trunc_body.view_of(), allowed)) is .Err(_)
+
+    // Duplicate import section.
+    let dup = std.bytes.Bytes.new()
+    push_wasm_header(mut dup)
+    let empty_sec: Vec<u8> = [0x00u8]
+    push_wasm_section(mut dup, 2u8, empty_sec)
+    push_wasm_section(mut dup, 2u8, empty_sec)
+    assert (try check_wasm_bytes("x", dup.view_of(), allowed)) is .Err(_)
+}
+
+test "parse_allow_list and check_wasm_file honor custom allowlist override" {
+    let custom = parse_allow_list(" foo , , bar ")
+    assert custom.len() == 2u64
+    assert custom[0] == "foo"
+    assert custom[1] == "bar"
+    assert parse_allow_list("").is_empty()
+
+    let imp = std.bytes.Bytes.new()
+    push_uleb32(mut imp, 1u32)
+    push_wasm_name(mut imp, "env")
+    push_wasm_name(mut imp, "foo")
+    imp.push_byte(0x00u8)
+    push_uleb32(mut imp, 0u32)
+    let mod_bytes = std.bytes.Bytes.new()
+    push_wasm_header(mut mod_bytes)
+    push_wasm_section(mut mod_bytes, 2u8, imp.view_of())
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("m.wasm", std.bytes.Bytes.into_vec(move mod_bytes))?
+        let ok_rep = check_wasm_file("m.wasm", custom)?
+        assert ok_rep.is_ok()
+        let bad_rep = check_wasm_file("m.wasm", default_allowed_env_imports())?
+        assert !bad_rep.is_ok()
+    }
+}

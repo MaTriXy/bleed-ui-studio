@@ -1,0 +1,1724 @@
+/// Deterministic, git-diffable local project directory and `.bd.zip` archive codec,
+/// plus shared internal parsing/formatting helpers for `namespace codec`.
+namespace codec
+
+/// An in-memory file belonging to an exported or imported Bleed project directory or archive.
+@derive(Eq, Show)
+pub struct VirtualFile {
+    pub path: str
+    pub text: str = ""
+    pub bytes: Vec<u8> = []
+    pub is_bin: bool = false
+}
+
+/// Converts an arbitrary name into a lowercase ASCII `[a-z0-9-]` slug (max 40 bytes).
+/// Collapses runs of non-alphanumeric characters into `-` and falls back to `"untitled"`.
+pub fn slugify(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(if name.len() < 40u64 { name.len() } else { 40u64 })
+    let prev_dash = true
+    let n = name.len()
+    let i: u64 = 0u64
+    while i < n && out.len() < 40u64 {
+        let b = name.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b)
+            prev_dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_dash = false
+        } else if b >= '0' && b <= '9' {
+            out.push_byte(b)
+            prev_dash = false
+        } else if !prev_dash && out.len() > 0u64 {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        i += 1u64
+    }
+    while out.len() > 0u64 && out.byte(out.len() - 1u64) == '-' {
+        out.truncate(out.len() - 1u64)
+    }
+    if out.is_empty() {
+        return "untitled"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// Shared internal helpers (prefixed `cc_` to avoid collisions with fig/psd)
+// ============================================================================
+
+priv const CC_HEX_LO: str = "0123456789abcdef"
+
+priv fn cc_validate_json_object(src: str) -> Result<(), str> {
+    let chk = std.json.Cursor.new(src)
+    let k = chk.kind() catch { e => return .Err(e.format()) }
+    if !(k is .Object) {
+        return .Err("expected JSON object")
+    }
+    chk.skip_value() catch { e => return .Err(e.format()) }
+    if !chk.at_end() {
+        return .Err("trailing data after JSON object")
+    }
+    .Ok(())
+}
+
+priv fn cc_validate_json_value(src: str) -> Result<std.json.Kind, str> {
+    let chk = std.json.Cursor.new(src)
+    let k = chk.kind() catch { e => return .Err(e.format()) }
+    chk.skip_value() catch { e => return .Err(e.format()) }
+    if !chk.at_end() {
+        return .Err("trailing data after JSON value")
+    }
+    .Ok(k)
+}
+
+priv fn cc_j_str(c: std.json.Cursor, fallback: str) -> str {
+    c.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn cc_j_bool(c: std.json.Cursor, fallback: bool) -> bool {
+    c.as_bool() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cc_j_u64(c: std.json.Cursor, fallback: u64) -> u64 {
+    c.as_u64() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cc_j_u32(c: std.json.Cursor, fallback: u32) -> u32 {
+    let v = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+    if v > 0xffffffffu64 { 0xffffffffu32 } else { v.to_u32() }
+}
+
+priv fn cc_j_f64(c: std.json.Cursor, fallback: f64) -> f64 {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return fallback }
+    geom.finite_or(v, fallback)
+}
+
+priv fn cc_j_id(c: std.json.Cursor) -> geom.NodeId {
+    let s = cc_j_str(c, "")
+    if s.is_empty() { return geom.NodeId.none() }
+    geom.NodeId.parse(s) ?? geom.NodeId.none()
+}
+
+priv fn cc_push_indent(mut out: std.bytes.Bytes, depth: u32, spaces: u32) {
+    let d = if depth > 64u32 { 64u32 } else { depth }
+    let s = if spaces > 8u32 { 8u32 } else { spaces }
+    let total = d.to_u64() * s.to_u64()
+    for _ in 0u64..total {
+        out.push_byte(' ')
+    }
+}
+
+priv fn cc_bump_next_seq(mut d: doc.Doc, id: geom.NodeId) {
+    if id.peer == d.peer_id && id.seq >= d.next_seq {
+        if id.seq < std.u64.MAX {
+            d.next_seq = id.seq + 1u64
+        } else {
+            d.next_seq = std.u64.MAX
+        }
+    }
+}
+
+priv fn cc_id_less(a: geom.NodeId, b: geom.NodeId) -> bool {
+    if a.peer != b.peer { a.peer < b.peer } else { a.seq < b.seq }
+}
+
+priv fn cc_node_order_less(d: doc.Doc, ia: u64, ib: u64) -> bool {
+    let ka = d.nodes[ia].order_key
+    let kb = d.nodes[ib].order_key
+    if ka != kb { return ka < kb }
+    cc_id_less(d.nodes[ia].id, d.nodes[ib].id)
+}
+
+/// Deterministic Shell sort of node indices by `(order_key, id.peer, id.seq)`.
+priv fn cc_sort_node_indices(d: doc.Doc, mut idxs: Vec<u64>) {
+    let n = idxs.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = idxs[i]
+            let j = i
+            while j >= gap && cc_node_order_less(d, tmp, idxs[j - gap]) {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Returns live child `NodeId`s of `id` in deterministic `(order_key, id.peer, id.seq)` order.
+priv fn cc_sorted_children(d: doc.Doc, id: geom.NodeId) -> Vec<geom.NodeId> {
+    let .Some(pi) = d.idx_of(id) else { return [] }
+    let raw = d.nodes[pi].children
+    let idxs: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        if d.idx_of(raw[i]) is .Some(ci) && !d.nodes[ci].deleted {
+            idxs.push(ci)
+        }
+    }
+    cc_sort_node_indices(d, mut idxs)
+    let out: Vec<geom.NodeId> = Vec.with_capacity(idxs.len())
+    for i in 0u64..idxs.len() {
+        out.push(d.nodes[idxs[i]].id)
+    }
+    out
+}
+
+/// Computes a node's world transform directly from ancestor local transforms (cycle-bounded).
+priv fn cc_node_world_xf(d: doc.Doc, id: geom.NodeId) -> geom.Affine {
+    let chain: Vec<geom.Affine> = []
+    let cur = id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 256u32 {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].kind is .Page { break }
+        chain.push(d.nodes[i].local_transform())
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    let xf = geom.Affine.identity()
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        xf = xf.mul(chain[k])
+    }
+    xf
+}
+
+/// Escapes a string for embedding inside a double-quoted CSS string literal, including
+/// inside an HTML `<style>` block (`<` -> `\3c `, `>` -> `\3e `, control chars -> `\xx `).
+priv fn cc_escape_css_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\'' {
+            out.push_str("\\'")
+        } else if b == '<' {
+            out.push_str("\\3c ")
+        } else if b == '>' {
+            out.push_str("\\3e ")
+        } else if b <= 0x1fu8 || b == 0x7fu8 {
+            out.push_byte('\\')
+            out.push_byte(std.enc.hex_digit_lower(((b >> 4u8) & 0x0fu8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((b & 0x0fu8).to_u64()))
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cc_strip_url_for_check(u: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(u.len())
+    for i in 0u64..u.len() {
+        let b = u.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { continue }
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strict allowlist for navigable links (`<a href>`, `OpenUrl`):
+/// strips ASCII control chars/whitespace (`<= 0x20`, `0x7f`), rejects HTML-entity
+/// obfuscation (`&#`, or `&` before first `/`, `?`, `#`) and backslashes in the
+/// scheme/leading segment, and permits ONLY `https:`, `http:`, `mailto:`, `tel:`,
+/// `#...`, `?....`, and single-slash/relative paths (not `//`, not `/\`, no `:` before `/`).
+pub fn is_safe_link_url(u: str) -> bool {
+    let t = cc_strip_url_for_check(u)
+    if t.is_empty() || t.contains("&#") { return false }
+    let b0 = t.byte(0u64)
+    if b0 == '#' || b0 == '?' { return true }
+    if b0 == '/' {
+        return t.len() == 1u64 || (t.byte(1u64) != '/' && t.byte(1u64) != '\\')
+    }
+    let n = t.len()
+    let cut = n
+    for i in 0u64..n {
+        let b = t.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            cut = i
+            break
+        }
+        if b == '&' || b == '\\' { return false }
+    }
+    for i in 0u64..cut {
+        if t.byte(i) == ':' {
+            let sc: view str = t[0u64..i]
+            return sc == "https" || sc == "http" || sc == "mailto" || sc == "tel"
+        }
+    }
+    true
+}
+
+/// Allowlist for embedded media/image URLs (`<img src>`, SVG `<image>`, asset hrefs):
+/// accepts `is_safe_link_url` plus raster `data:image/{png,jpeg,jpg,webp,gif};base64,`.
+priv fn cc_is_safe_url(u: str) -> bool {
+    if is_safe_link_url(u) { return true }
+    let t = cc_strip_url_for_check(u)
+    if t.contains("&#") { return false }
+    t.starts_with("data:image/png;base64,")
+        || t.starts_with("data:image/jpeg;base64,")
+        || t.starts_with("data:image/jpg;base64,")
+        || t.starts_with("data:image/webp;base64,")
+        || t.starts_with("data:image/gif;base64,")
+}
+
+priv fn cc_asset_href(d: doc.Doc, hash: str) -> str {
+    if hash.is_empty() { return "" }
+    if d.assets.get_view(hash) is .Some(meta) {
+        if !meta.url.is_empty() && cc_is_safe_url(meta.url) {
+            return meta.url.clone()
+        }
+        let ext = if meta.ext.is_empty() { "png" } else { meta.ext.clone() }
+        return "assets/${meta.hash}.$ext"
+    }
+    if hash.starts_with("http://") || hash.starts_with("https://") || hash.starts_with("data:image/")
+        || hash.starts_with("blob:") || hash.starts_with("/") || hash.starts_with("./")
+        || hash.starts_with("assets/") {
+        if cc_is_safe_url(hash) { return hash.clone() }
+        return ""
+    }
+    "assets/$hash.png"
+}
+
+/// UTF-8-safe substring slice clamping both ends to valid scalar boundaries.
+priv fn cc_safe_slice(s: str, a_in: u64, b_in: u64) -> str {
+    let n = s.len()
+    let a0 = if a_in > n { n } else { a_in }
+    let b0 = if b_in > n { n } else { b_in }
+    let a = std.text.floor_char_boundary(s, a0)
+    let b = std.text.floor_char_boundary(s, b0)
+    if b <= a { return "" }
+    s[a..b].clone()
+}
+
+priv fn cc_strip_bom(s: str) -> str {
+    if s.len() >= 3u64 && s.byte(0u64) == 0xefu8 && s.byte(1u64) == 0xbbu8 && s.byte(2u64) == 0xbfu8 {
+        return s[3u64..s.len()].clone()
+    }
+    s.clone()
+}
+
+priv fn cc_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0cu8
+}
+
+priv fn cc_fmt_f(v: f64, dec: u32) -> str {
+    let x = geom.finite_or(v, 0.0)
+    let s = geom.fmt_num(x, dec)
+    if s == "-0" { "0" } else { s }
+}
+
+/// Formats a finite float as a valid Blood float literal (always contains `.`).
+priv fn cc_fmt_float_lit(v: f64, dec: u32) -> str {
+    let s = cc_fmt_f(v, dec)
+    if s.contains(".") || s.contains("e") || s.contains("E") {
+        s
+    } else {
+        "$s.0"
+    }
+}
+
+priv fn cc_push_hex_lo(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte(CC_HEX_LO.byte(((v >> 4u8) & 15u8).to_u64()))
+    out.push_byte(CC_HEX_LO.byte((v & 15u8).to_u64()))
+}
+
+priv fn cc_color_hex_lower(c: geom.Color) -> str {
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte('#')
+    cc_push_hex_lo(mut out, c.r8())
+    cc_push_hex_lo(mut out, c.g8())
+    cc_push_hex_lo(mut out, c.b8())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cc_color_css_lower(c: geom.Color) -> str {
+    if c.a8() == 255u8 { return cc_color_hex_lower(c) }
+    let a = cc_fmt_f(geom.clamp_f64(c.a.to_f64(), 0.0, 1.0), 3u32)
+    "rgba(${c.r8()}, ${c.g8()}, ${c.b8()}, $a)"
+}
+
+priv fn cc_parse_f64_opt(s: str) -> Option<f64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    let v = std.num.parse_f64(t) catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+/// Parses a CSS/SVG length (`px`, `pt`, `pc`, `mm`, `cm`, `in`, `rem`, `em`, `%`, `vw`, `vh`, or bare number).
+priv fn cc_parse_css_len(s: str, ref_val: f64, font_size: f64) -> Option<f64> {
+    let t = std.text.ascii_lower_str(s.trim())
+    let n = t.len()
+    if n == 0u64 { return .None }
+    if t.ends_with("%") {
+        let v = cc_parse_f64_opt(t[0u64..n - 1u64].clone())?
+        return .Some(v * 0.01 * ref_val)
+    }
+    if n > 3u64 && t.ends_with("rem") {
+        let v = cc_parse_f64_opt(t[0u64..n - 3u64].clone())?
+        return .Some(v * 16.0)
+    }
+    if n > 2u64 {
+        let suf = t[n - 2u64..n].clone()
+        let num_part = t[0u64..n - 2u64].clone()
+        if suf == "px" { return cc_parse_f64_opt(num_part) }
+        if suf == "pt" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * (96.0 / 72.0)) }
+        if suf == "pc" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * 16.0) }
+        if suf == "in" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * 96.0) }
+        if suf == "cm" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * (96.0 / 2.54)) }
+        if suf == "mm" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * (96.0 / 25.4)) }
+        if suf == "em" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * (if font_size > 0.0 { font_size } else { 16.0 })) }
+        if suf == "vw" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * 14.4) }
+        if suf == "vh" { let v = cc_parse_f64_opt(num_part)?; return .Some(v * 9.0) }
+    }
+    cc_parse_f64_opt(t)
+}
+
+/// Parses a list of comma/whitespace-separated numbers (also handles compact SVG `10-20` or `.5.5`).
+priv fn cc_parse_num_list(s: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (cc_is_ws(s.byte(i)) || s.byte(i) == ',') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        let b0 = s.byte(i)
+        if b0 == '+' || b0 == '-' { i += 1u64 }
+        let saw_digit = false
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            saw_digit = true
+            i += 1u64
+        }
+        if i < n && s.byte(i) == '.' {
+            i += 1u64
+            while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                saw_digit = true
+                i += 1u64
+            }
+        }
+        if saw_digit && i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+            let save = i
+            i += 1u64
+            if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1u64 }
+            let exp_d = false
+            while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+                exp_d = true
+                i += 1u64
+            }
+            if !exp_d { i = save }
+        }
+        if saw_digit {
+            let tok = s[start..i].clone()
+            if cc_parse_f64_opt(tok) is .Some(v) {
+                out.push(v)
+            }
+            // Skip trailing CSS unit inside transform/dash lists (e.g. px, deg)
+            while i < n && std.text.is_ascii_alpha(s.byte(i)) {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Parses an SVG/CSS 2D transform attribute (`translate`, `scale`, `rotate`, `skewX`, `skewY`, `matrix`).
+priv fn cc_parse_transform(s: str) -> geom.Affine {
+    let acc = geom.Affine.identity()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (cc_is_ws(s.byte(i)) || s.byte(i) == ',') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let ns = i
+        while i < n && std.text.is_ascii_alpha(s.byte(i)) {
+            i += 1u64
+        }
+        if i == ns {
+            i += 1u64
+            continue
+        }
+        let fn_name = std.text.ascii_lower_str(s[ns..i].clone())
+        while i < n && cc_is_ws(s.byte(i)) { i += 1u64 }
+        if i >= n || s.byte(i) != '(' { break }
+        i += 1u64
+        let args_start = i
+        while i < n && s.byte(i) != ')' { i += 1u64 }
+        if i >= n { break }
+        let args_str = s[args_start..i].clone()
+        i += 1u64
+        let nums = cc_parse_num_list(args_str)
+        let m = geom.Affine.identity()
+        if fn_name == "translate" && nums.len() >= 1u64 {
+            let tx = nums[0u64]
+            let ty = if nums.len() >= 2u64 { nums[1u64] } else { 0.0 }
+            m = geom.Affine.translate(tx, ty)
+        } else if fn_name == "translatex" && nums.len() >= 1u64 {
+            m = geom.Affine.translate(nums[0u64], 0.0)
+        } else if fn_name == "translatey" && nums.len() >= 1u64 {
+            m = geom.Affine.translate(0.0, nums[0u64])
+        } else if fn_name == "scale" && nums.len() >= 1u64 {
+            let sx = nums[0u64]
+            let sy = if nums.len() >= 2u64 { nums[1u64] } else { sx }
+            m = geom.Affine.scale(sx, sy)
+        } else if fn_name == "scalex" && nums.len() >= 1u64 {
+            m = geom.Affine.scale(nums[0u64], 1.0)
+        } else if fn_name == "scaley" && nums.len() >= 1u64 {
+            m = geom.Affine.scale(1.0, nums[0u64])
+        } else if fn_name == "rotate" && nums.len() >= 1u64 {
+            let rad = if args_str.contains("rad") {
+                nums[0u64]
+            } else if args_str.contains("turn") {
+                nums[0u64] * geom.TAU
+            } else {
+                nums[0u64] * geom.DEG_TO_RAD
+            }
+            if nums.len() >= 3u64 {
+                m = geom.Affine.rotate_around(rad, nums[1u64], nums[2u64])
+            } else {
+                m = geom.Affine.rotate(rad)
+            }
+        } else if fn_name == "skewx" && nums.len() >= 1u64 {
+            let t = std.f64.tan(nums[0u64] * geom.DEG_TO_RAD)
+            if std.f64.is_finite(t) {
+                m = geom.Affine { a: 1.0, b: 0.0, c: t, d: 1.0, tx: 0.0, ty: 0.0 }
+            }
+        } else if fn_name == "skewy" && nums.len() >= 1u64 {
+            let t = std.f64.tan(nums[0u64] * geom.DEG_TO_RAD)
+            if std.f64.is_finite(t) {
+                m = geom.Affine { a: 1.0, b: t, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+            }
+        } else if fn_name == "matrix" && nums.len() >= 6u64 {
+            m = geom.Affine {
+                a: nums[0u64], b: nums[1u64], c: nums[2u64],
+                d: nums[3u64], tx: nums[4u64], ty: nums[5u64],
+            }
+        }
+        let next = acc.mul(m)
+        if std.f64.is_finite(next.a) && std.f64.is_finite(next.b)
+            && std.f64.is_finite(next.c) && std.f64.is_finite(next.d)
+            && std.f64.is_finite(next.tx) && std.f64.is_finite(next.ty) {
+            acc = next
+        }
+    }
+    acc
+}
+
+/// Strips CSS slash-star comments while preserving quoted strings.
+priv fn cc_strip_css_comments(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0u64
+    let quote: u8 = 0u8
+    while i < n {
+        let b = s.byte(i)
+        if quote != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < n {
+                i += 1u64
+                out.push_byte(s.byte(i))
+            } else if b == quote {
+                quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && s.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(s.byte(i) == '*' && s.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            out.push_byte(' ')
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cc_split_color_args(inner: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = inner.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (cc_is_ws(inner.byte(i)) || inner.byte(i) == ',' || inner.byte(i) == '/') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && !cc_is_ws(inner.byte(i)) && inner.byte(i) != ',' && inner.byte(i) != '/' {
+            i += 1u64
+        }
+        if i > start {
+            out.push(inner[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn cc_parse_alpha_tok(tok: str) -> Option<f64> {
+    let t = tok.trim()
+    if t.ends_with("%") && t.len() > 1u64 {
+        let v = cc_parse_f64_opt(t[0u64..t.len() - 1u64].clone())?
+        return .Some(geom.clamp_f64(v * 0.01, 0.0, 1.0))
+    }
+    let v = cc_parse_f64_opt(t)?
+    .Some(geom.clamp_f64(v, 0.0, 1.0))
+}
+
+priv fn cc_parse_rgb_ch(tok: str) -> Option<f64> {
+    let t = tok.trim()
+    if t.ends_with("%") && t.len() > 1u64 {
+        let v = cc_parse_f64_opt(t[0u64..t.len() - 1u64].clone())?
+        return .Some(geom.clamp_f64(v * 0.01, 0.0, 1.0))
+    }
+    let v = cc_parse_f64_opt(t)?
+    .Some(geom.clamp_f64(v / 255.0, 0.0, 1.0))
+}
+
+priv fn cc_parse_hue_deg(tok: str) -> Option<f64> {
+    let t = tok.trim()
+    let n = t.len()
+    let deg = if n > 4u64 && t.ends_with("turn") {
+        cc_parse_f64_opt(t[0u64..n - 4u64].clone())? * 360.0
+    } else if n > 4u64 && t.ends_with("grad") {
+        cc_parse_f64_opt(t[0u64..n - 4u64].clone())? * 0.9
+    } else if n > 3u64 && t.ends_with("rad") {
+        cc_parse_f64_opt(t[0u64..n - 3u64].clone())? * geom.RAD_TO_DEG
+    } else if n > 3u64 && t.ends_with("deg") {
+        cc_parse_f64_opt(t[0u64..n - 3u64].clone())?
+    } else {
+        cc_parse_f64_opt(t)?
+    }
+    .Some(std.f64.rem_euclid(deg, 360.0))
+}
+
+priv fn cc_named_css_color(name: str) -> Option<u32> {
+    let v: u32 = match name {
+        "aliceblue" => 0xf0f8ffu32, "antiquewhite" => 0xfaebd7u32, "aqua" => 0x00ffffu32,
+        "aquamarine" => 0x7fffd4u32, "azure" => 0xf0ffffu32, "beige" => 0xf5f5dcu32,
+        "bisque" => 0xffe4c4u32, "black" => 0x000000u32, "blanchedalmond" => 0xffebcdu32,
+        "blue" => 0x0000ffu32, "blueviolet" => 0x8a2be2u32, "brown" => 0xa52a2au32,
+        "burlywood" => 0xdeb887u32, "cadetblue" => 0x5f9ea0u32, "chartreuse" => 0x7fff00u32,
+        "chocolate" => 0xd2691eu32, "coral" => 0xff7f50u32, "cornflowerblue" => 0x6495edu32,
+        "cornsilk" => 0xfff8dcu32, "crimson" => 0xdc143cu32, "cyan" => 0x00ffffu32,
+        "darkblue" => 0x00008bu32, "darkcyan" => 0x008b8bu32, "darkgoldenrod" => 0xb8860bu32,
+        "darkgray" | "darkgrey" => 0xa9a9a9u32, "darkgreen" => 0x006400u32,
+        "darkkhaki" => 0xbdb76bu32, "darkmagenta" => 0x8b008bu32, "darkolivegreen" => 0x556b2fu32,
+        "darkorange" => 0xff8c00u32, "darkorchid" => 0x9932ccu32, "darkred" => 0x8b0000u32,
+        "darksalmon" => 0xe9967au32, "darkseagreen" => 0x8fbc8fu32, "darkslateblue" => 0x483d8bu32,
+        "darkslategray" | "darkslategrey" => 0x2f4f4fu32, "darkturquoise" => 0x00ced1u32,
+        "darkviolet" => 0x9400d3u32, "deeppink" => 0xff1493u32, "deepskyblue" => 0x00bfffu32,
+        "dimgray" | "dimgrey" => 0x696969u32, "dodgerblue" => 0x1e90ffu32,
+        "firebrick" => 0xb22222u32, "floralwhite" => 0xfffaf0u32, "forestgreen" => 0x228b22u32,
+        "fuchsia" => 0xff00ffu32, "gainsboro" => 0xdcdcdcu32, "ghostwhite" => 0xf8f8ffu32,
+        "gold" => 0xffd700u32, "goldenrod" => 0xdaa520u32, "gray" | "grey" => 0x808080u32,
+        "green" => 0x008000u32, "greenyellow" => 0xadff2fu32, "honeydew" => 0xf0fff0u32,
+        "hotpink" => 0xff69b4u32, "indianred" => 0xcd5c5cu32, "indigo" => 0x4b0082u32,
+        "ivory" => 0xfffff0u32, "khaki" => 0xf0e68cu32, "lavender" => 0xe6e6fau32,
+        "lavenderblush" => 0xfff0f5u32, "lawngreen" => 0x7cfc00u32, "lemonchiffon" => 0xfffacdu32,
+        "lightblue" => 0xadd8e6u32, "lightcoral" => 0xf08080u32, "lightcyan" => 0xe0ffffu32,
+        "lightgoldenrodyellow" => 0xfafad2u32, "lightgray" | "lightgrey" => 0xd3d3d3u32,
+        "lightgreen" => 0x90ee90u32, "lightpink" => 0xffb6c1u32, "lightsalmon" => 0xffa07au32,
+        "lightseagreen" => 0x20b2aau32, "lightskyblue" => 0x87cefau32,
+        "lightslategray" | "lightslategrey" => 0x778899u32, "lightsteelblue" => 0xb0c4deu32,
+        "lightyellow" => 0xffffe0u32, "lime" => 0x00ff00u32, "limegreen" => 0x32cd32u32,
+        "linen" => 0xfaf0e6u32, "magenta" => 0xff00ffu32, "maroon" => 0x800000u32,
+        "mediumaquamarine" => 0x66cdaau32, "mediumblue" => 0x0000cdu32,
+        "mediumorchid" => 0xba55d3u32, "mediumpurple" => 0x9370dbu32,
+        "mediumseagreen" => 0x3cb371u32, "mediumslateblue" => 0x7b68eeu32,
+        "mediumspringgreen" => 0x00fa9au32, "mediumturquoise" => 0x48d1ccu32,
+        "mediumvioletred" => 0xc71585u32, "midnightblue" => 0x191970u32,
+        "mintcream" => 0xf5fffau32, "mistyrose" => 0xffe4e1u32, "moccasin" => 0xffe4b5u32,
+        "navajowhite" => 0xffdeadu32, "navy" => 0x000080u32, "oldlace" => 0xfdf5e6u32,
+        "olive" => 0x808000u32, "olivedrab" => 0x6b8e23u32, "orange" => 0xffa500u32,
+        "orangered" => 0xff4500u32, "orchid" => 0xda70d6u32, "palegoldenrod" => 0xeee8aau32,
+        "palegreen" => 0x98fb98u32, "paleturquoise" => 0xafeeeeu32,
+        "palevioletred" => 0xdb7093u32, "papayawhip" => 0xffefd5u32, "peachpuff" => 0xffdab9u32,
+        "peru" => 0xcd853fu32, "pink" => 0xffc0cbu32, "plum" => 0xdda0ddu32,
+        "powderblue" => 0xb0e0e6u32, "purple" => 0x800080u32, "rebeccapurple" => 0x663399u32,
+        "red" => 0xff0000u32, "rosybrown" => 0xbc8f8fu32, "royalblue" => 0x4169e1u32,
+        "saddlebrown" => 0x8b4513u32, "salmon" => 0xfa8072u32, "sandybrown" => 0xf4a460u32,
+        "seagreen" => 0x2e8b57u32, "seashell" => 0xfff5eeu32, "sienna" => 0xa0522du32,
+        "silver" => 0xc0c0c0u32, "skyblue" => 0x87ceebu32, "slateblue" => 0x6a5acdu32,
+        "slategray" | "slategrey" => 0x708090u32, "snow" => 0xfffafau32,
+        "springgreen" => 0x00ff7fu32, "steelblue" => 0x4682b4u32, "tan" => 0xd2b48cu32,
+        "teal" => 0x008080u32, "thistle" => 0xd8bfd8u32, "tomato" => 0xff6347u32,
+        "turquoise" => 0x40e0d0u32, "violet" => 0xee82eeu32, "wheat" => 0xf5deb3u32,
+        "white" => 0xffffffu32, "whitesmoke" => 0xf5f5f5u32, "yellow" => 0xffff00u32,
+        "yellowgreen" => 0x9acd32u32,
+        _ => return .None,
+    }
+    .Some(v)
+}
+
+/// Parses CSS/SVG color syntax: `#hex`, `rgb()`/`rgba()`, `hsl()`/`hsla()`, `oklch()`,
+/// `transparent`, `currentColor`, and all 148 standard CSS named colors.
+priv fn cc_parse_css_color(s: str, current: geom.Color) -> Option<geom.Color> {
+    let t = std.text.ascii_lower_str(s.trim())
+    if t.is_empty() || t == "none" { return .None }
+    if t == "transparent" { return .Some(geom.Color.clear()) }
+    if t == "currentcolor" { return .Some(current) }
+    if t.starts_with("#") {
+        let len = t.len()
+        if len == 4u64 || len == 5u64 || len == 7u64 || len == 9u64 {
+            return geom.Color.parse_hex(t)
+        }
+        return .None
+    }
+    if (t.starts_with("rgb(") || t.starts_with("rgba(")) && t.ends_with(")") {
+        let open = if t.starts_with("rgba(") { 5u64 } else { 4u64 }
+        let args = cc_split_color_args(t[open..t.len() - 1u64].clone())
+        if args.len() < 3u64 { return .None }
+        let r = cc_parse_rgb_ch(args[0u64])?
+        let g = cc_parse_rgb_ch(args[1u64])?
+        let b = cc_parse_rgb_ch(args[2u64])?
+        let a = if args.len() >= 4u64 { cc_parse_alpha_tok(args[3u64])? } else { 1.0 }
+        return .Some(geom.Color.new(r.to_f32(), g.to_f32(), b.to_f32(), a.to_f32()))
+    }
+    if (t.starts_with("hsl(") || t.starts_with("hsla(")) && t.ends_with(")") {
+        let open = if t.starts_with("hsla(") { 5u64 } else { 4u64 }
+        let args = cc_split_color_args(t[open..t.len() - 1u64].clone())
+        if args.len() < 3u64 { return .None }
+        let h = cc_parse_hue_deg(args[0u64])?
+        let sat = cc_parse_alpha_tok(args[1u64])?
+        let lig = cc_parse_alpha_tok(args[2u64])?
+        let a = if args.len() >= 4u64 { cc_parse_alpha_tok(args[3u64])? } else { 1.0 }
+        return .Some(geom.Color.from_hsl(geom.Hsl { h, s: sat, l: lig, a }))
+    }
+    if t.starts_with("oklch(") && t.ends_with(")") {
+        let args = cc_split_color_args(t[6u64..t.len() - 1u64].clone())
+        if args.len() < 3u64 { return .None }
+        let l = cc_parse_alpha_tok(args[0u64])?
+        let c_tok = args[1u64]
+        let ch = if c_tok.ends_with("%") && c_tok.len() > 1u64 {
+            cc_parse_f64_opt(c_tok[0u64..c_tok.len() - 1u64].clone())? * 0.004
+        } else {
+            cc_parse_f64_opt(c_tok)?
+        }
+        let h = cc_parse_hue_deg(args[2u64])?
+        let a = if args.len() >= 4u64 { cc_parse_alpha_tok(args[3u64])? } else { 1.0 }
+        return .Some(geom.Color.from_oklch(geom.Oklch { l, c: geom.max_f64(0.0, ch), h, alpha: a }))
+    }
+    if cc_named_css_color(t) is .Some(rgb) {
+        return .Some(geom.Color.rgb_u32(rgb))
+    }
+    .None
+}
+
+// ============================================================================
+// Project directory export / import
+// ============================================================================
+
+priv fn prj_page_filename(ordinal_1based: u64, name: str) -> str {
+    let slug = if name.trim().is_empty() { "page" } else { slugify(name) }
+    let s = if slug == "untitled" && !name.trim().is_empty() { "page" } else { slug }
+    let out = std.bytes.Bytes.with_capacity(24u64 + s.len())
+    out.push_str("pages/")
+    if ordinal_1based < 10u64 { out.push_byte('0') }
+    out.push_u64(ordinal_1based)
+    out.push_byte('-')
+    out.push_str(s)
+    out.push_str(".jsonl")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn prj_collect_dfs(
+    d: doc.Doc,
+    children_map: Map<geom.NodeId, Vec<u64>>,
+    root_idx: u64,
+    mut visited: Set<geom.NodeId>,
+    mut out: std.bytes.Bytes,
+    _depth: u32,
+) {
+    let stack: Vec<u64> = [root_idx]
+    while !stack.is_empty() {
+        let .Ok(node_idx) = try stack.pop() else { break }
+        let id = d.nodes[node_idx].id
+        if visited.contains(id) { continue }
+        let _ = visited.insert(id)
+        out.push_str(doc.encode_node(d.nodes[node_idx]))
+        out.push_byte('\n')
+        if children_map.get_view(id) is .Some(kids) {
+            let k = kids.len()
+            while k > 0u64 {
+                k -= 1u64
+                stack.push(kids[k])
+            }
+        }
+    }
+}
+
+priv fn prj_sort_ids_by_node_id(ids: [geom.NodeId], mut idxs: Vec<u64>) {
+    let n = idxs.len()
+    if n < 2u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = idxs[i]
+            let j = i
+            while j >= gap && cc_id_less(ids[tmp], ids[idxs[j - gap]]) {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Exports `d` as a deterministic, human-readable, git-diffable list of project files:
+/// `project.bd.json`, `pages/<01>-<slug>.jsonl`, `tokens.json`, `styles.json`, and `comments.jsonl`.
+pub fn export_project_files(d: doc.Doc) -> Vec<VirtualFile> {
+    // Build deterministic parent -> sorted live child index map directly from `d.nodes`
+    // so export is accurate even if callers did not call `rebuild_tree()` beforehand.
+    let live = d.share_live_ids()
+    let page_idxs: Vec<u64> = []
+    let children_map: Map<geom.NodeId, Vec<u64>> = Map.new()
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !live.contains(d.nodes[i].id) { continue }
+        if d.nodes[i].kind is .Page {
+            page_idxs.push(i)
+        } else {
+            let p = d.nodes[i].parent
+            if p.is_some() && p != d.nodes[i].id {
+                children_map.push_entry(p, i)
+            }
+        }
+    }
+    cc_sort_node_indices(d, mut page_idxs)
+    let parent_keys = children_map.keys_view()
+    let sorted_children: Map<geom.NodeId, Vec<u64>> = Map.with_capacity(parent_keys.len())
+    for i in 0u64..parent_keys.len() {
+        let pk = parent_keys[i]
+        if children_map.lookup(pk) is .Some(list) {
+            let copy: Vec<u64> = list
+            cc_sort_node_indices(d, mut copy)
+            sorted_children.insert(pk, move copy)
+        }
+    }
+
+    let page_paths: Vec<str> = Vec.with_capacity(page_idxs.len())
+    let page_files: Vec<VirtualFile> = Vec.with_capacity(page_idxs.len())
+    let visited: Set<geom.NodeId> = Set.new()
+    for i in 0u64..page_idxs.len() {
+        let pi = page_idxs[i]
+        let path = prj_page_filename(i + 1u64, d.nodes[pi].name)
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        prj_collect_dfs(d, sorted_children, pi, mut visited, mut buf, 0u32)
+        page_paths.push(path.clone())
+        page_files.push(VirtualFile {
+            path: move path,
+            text: std.bytes.Bytes.into_str_lossy(move buf),
+            bytes: [],
+            is_bin: false,
+        })
+    }
+
+    // Preserve any live detached/orphan nodes (e.g. unparented templates) without losing data.
+    let orphan_idxs: Vec<u64> = []
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && live.contains(d.nodes[i].id) && !visited.contains(d.nodes[i].id) {
+            orphan_idxs.push(i)
+        }
+    }
+    if !orphan_idxs.is_empty() {
+        cc_sort_node_indices(d, mut orphan_idxs)
+        let ob = std.bytes.Bytes.with_capacity(128u64 * orphan_idxs.len())
+        for i in 0u64..orphan_idxs.len() {
+            ob.push_str(doc.encode_node(d.nodes[orphan_idxs[i]]))
+            ob.push_byte('\n')
+        }
+        page_files.push(VirtualFile {
+            path: "pages/00-unassigned.jsonl",
+            text: std.bytes.Bytes.into_str_lossy(move ob),
+            bytes: [],
+            is_bin: false,
+        })
+    }
+
+    // 1. project.bd.json
+    let mf = std.bytes.Bytes.with_capacity(512u64)
+    mf.push_str("{\n")
+    mf.push_str("  \"format\": \"blood-design\",\n")
+    mf.push_str("  \"format_version\": ")
+    mf.push_u64(doc.DOC_FORMAT_VERSION.to_u64())
+    mf.push_str(",\n  \"id\": ")
+    doc.push_json_str(mut mf, d.id)
+    mf.push_str(",\n  \"name\": ")
+    doc.push_json_str(mut mf, d.name)
+    mf.push_str(",\n  \"folder_name\": ")
+    doc.push_json_str(mut mf, d.folder_name)
+    mf.push_str(",\n  \"peer_id\": ")
+    mf.push_u64(d.peer_id)
+    mf.push_str(",\n  \"next_seq\": ")
+    mf.push_u64(d.next_seq)
+    mf.push_str(",\n  \"next_local_id\": ")
+    mf.push_u64(d.next_local_id.to_u64())
+    mf.push_str(",\n  \"color_space\": ")
+    doc.push_json_str(mut mf, if d.color_space is .DisplayP3 { "display-p3" } else { "srgb" })
+
+    mf.push_str(",\n  \"pages\": [")
+    if !page_idxs.is_empty() {
+        mf.push_byte('\n')
+        for i in 0u64..page_idxs.len() {
+            let pi = page_idxs[i]
+            mf.push_str("    {\"id\":")
+            doc.push_json_str(mut mf, d.nodes[pi].id.to_key())
+            mf.push_str(",\"name\":")
+            doc.push_json_str(mut mf, d.nodes[pi].name)
+            mf.push_str(",\"order_key\":")
+            doc.push_json_str(mut mf, d.nodes[pi].order_key)
+            mf.push_str(",\"file\":")
+            doc.push_json_str(mut mf, page_paths[i])
+            mf.push_byte('}')
+            if i + 1u64 < page_idxs.len() { mf.push_byte(',') }
+            mf.push_byte('\n')
+        }
+        mf.push_str("  ")
+    }
+    mf.push_byte(']')
+
+    // active_modes sorted by collection_id for determinism
+    let am_ids: Vec<geom.NodeId> = Vec.with_capacity(d.active_modes.len())
+    let am_idxs: Vec<u64> = Vec.with_capacity(d.active_modes.len())
+    for i in 0u64..d.active_modes.len() {
+        am_ids.push(d.active_modes[i].collection_id)
+        am_idxs.push(i)
+    }
+    prj_sort_ids_by_node_id(am_ids.view_of(), mut am_idxs)
+    mf.push_str(",\n  \"active_modes\": [")
+    if !am_idxs.is_empty() {
+        mf.push_byte('\n')
+        for i in 0u64..am_idxs.len() {
+            let m = d.active_modes[am_idxs[i]]
+            mf.push_str("    {\"collection_id\":")
+            doc.push_json_str(mut mf, m.collection_id.to_key())
+            mf.push_str(",\"mode_id\":")
+            doc.push_json_str(mut mf, m.mode_id)
+            mf.push_byte('}')
+            if i + 1u64 < am_idxs.len() { mf.push_byte(',') }
+            mf.push_byte('\n')
+        }
+        mf.push_str("  ")
+    }
+    mf.push_byte(']')
+
+    // assets map sorted by hash key
+    let asset_keys: Vec<str> = Vec.with_capacity(d.assets.len())
+    let refs = d.asset_hashes_for_nodes(live)
+    let akv = d.assets.keys_view()
+    for i in 0u64..akv.len() {
+        if refs.contains(akv[i]) { asset_keys.push(akv[i].clone()) }
+    }
+    asset_keys.sort()
+    mf.push_str(",\n  \"assets\": {")
+    if !asset_keys.is_empty() {
+        mf.push_byte('\n')
+        let emitted: u64 = 0u64
+        for i in 0u64..asset_keys.len() {
+            if d.assets.get_view(asset_keys[i]) is .Some(meta) {
+                if emitted > 0u64 { mf.push_str(",\n") }
+                mf.push_str("    ")
+                doc.push_json_str(mut mf, asset_keys[i])
+                mf.push_str(": ")
+                mf.push_str(doc.encode_asset(meta))
+                emitted += 1u64
+            }
+        }
+        if emitted > 0u64 { mf.push_byte('\n') }
+        mf.push_str("  ")
+    }
+    mf.push_byte('}')
+
+    // snapshots
+    mf.push_str(",\n  \"snapshots\": [")
+    if !d.snapshots.is_empty() {
+        mf.push_byte('\n')
+        for i in 0u64..d.snapshots.len() {
+            mf.push_str("    ")
+            mf.push_str(doc.encode_snapshot(d.snapshots[i]))
+            if i + 1u64 < d.snapshots.len() { mf.push_byte(',') }
+            mf.push_byte('\n')
+        }
+        mf.push_str("  ")
+    }
+    mf.push_byte(']')
+
+    mf.push_str(",\n  \"created_ms\": ")
+    mf.push_u64(d.created_ms)
+    mf.push_str(",\n  \"updated_ms\": ")
+    mf.push_u64(d.updated_ms)
+    mf.push_str("\n}\n")
+
+    // 2. tokens.json (DTCG 2025.10)
+    let tokens_json = export_dtcg(d)
+
+    // 3. styles.json (sorted by NodeId, omitting deleted)
+    let st_ids: Vec<geom.NodeId> = Vec.with_capacity(d.styles.len())
+    let st_idxs: Vec<u64> = []
+    for i in 0u64..d.styles.len() {
+        st_ids.push(d.styles[i].id)
+        if !d.styles[i].deleted { st_idxs.push(i) }
+    }
+    prj_sort_ids_by_node_id(st_ids.view_of(), mut st_idxs)
+    let sb = std.bytes.Bytes.with_capacity(64u64 + st_idxs.len() * 128u64)
+    sb.push_str("{\n  \"version\": 1,\n  \"styles\": [")
+    if !st_idxs.is_empty() {
+        sb.push_byte('\n')
+        for i in 0u64..st_idxs.len() {
+            sb.push_str("    ")
+            sb.push_str(doc.encode_style(d.styles[st_idxs[i]]))
+            if i + 1u64 < st_idxs.len() { sb.push_byte(',') }
+            sb.push_byte('\n')
+        }
+        sb.push_str("  ")
+    }
+    sb.push_str("]\n}\n")
+
+    // 4. comments.jsonl (sorted by NodeId, omitting deleted)
+    let cm_ids: Vec<geom.NodeId> = Vec.with_capacity(d.comments.len())
+    let cm_idxs: Vec<u64> = []
+    for i in 0u64..d.comments.len() {
+        cm_ids.push(d.comments[i].id)
+        let c = d.comments[i]
+        if !c.deleted && live.contains(c.page_id) && (c.node_id.is_none() || live.contains(c.node_id)) { cm_idxs.push(i) }
+    }
+    prj_sort_ids_by_node_id(cm_ids.view_of(), mut cm_idxs)
+    let cb = std.bytes.Bytes.with_capacity(cm_idxs.len() * 128u64)
+    for i in 0u64..cm_idxs.len() {
+        cb.push_str(doc.encode_comment(d.comments[cm_idxs[i]]))
+        cb.push_byte('\n')
+    }
+
+    let files: Vec<VirtualFile> = Vec.with_capacity(4u64 + page_files.len())
+    files.push(VirtualFile {
+        path: "project.bd.json",
+        text: std.bytes.Bytes.into_str_lossy(move mf),
+        bytes: [],
+        is_bin: false,
+    })
+    for i in 0u64..page_files.len() {
+        files.push(page_files[i].clone())
+    }
+    files.push(VirtualFile { path: "tokens.json", text: move tokens_json, bytes: [], is_bin: false })
+    files.push(VirtualFile {
+        path: "styles.json",
+        text: std.bytes.Bytes.into_str_lossy(move sb),
+        bytes: [],
+        is_bin: false,
+    })
+    files.push(VirtualFile {
+        path: "comments.jsonl",
+        text: std.bytes.Bytes.into_str_lossy(move cb),
+        bytes: [],
+        is_bin: false,
+    })
+    files
+}
+
+priv fn prj_is_safe_rel_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.contains("\\") { return false }
+    for i in 0u64..p.len() {
+        if p.byte(i) == 0u8 { return false }
+    }
+    let parts = std.text.split(p, "/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." { return false }
+    }
+    true
+}
+
+priv fn prj_norm_path(raw: str) -> str {
+    let p = raw.trim()
+    let n = p.len()
+    let i: u64 = 0u64
+    while i + 1u64 < n && p.byte(i) == '.' && p.byte(i + 1u64) == '/' {
+        i += 2u64
+    }
+    while i < n && p.byte(i) == '/' {
+        i += 1u64
+    }
+    if i == 0u64 { p } else { p[i..n].clone() }
+}
+
+priv fn prj_file_text(f: VirtualFile) -> Result<str, str> {
+    if f.is_bin {
+        let s = std.text.from_utf8_slice(f.bytes.view_of()) catch {
+            std.Malformed { .. } => return .Err("invalid UTF-8 in ${f.path}")
+        }
+        return .Ok(cc_strip_bom(s))
+    }
+    .Ok(cc_strip_bom(f.text))
+}
+
+priv fn prj_detect_prefix(paths: [str]) -> str {
+    for i in 0u64..paths.len() {
+        if paths[i] == "project.bleed.json" || paths[i] == "project.bd.json" { return "" }
+    }
+    for i in 0u64..paths.len() {
+        let p = paths[i]
+        if p.ends_with("/project.bleed.json") {
+            let cut = p.len() - 18u64
+            let pref = p[0u64..cut].clone()
+            let slashes = std.text.count(pref, "/")
+            if slashes == 1u64 { return pref }
+        } else if p.ends_with("/project.bd.json") {
+            let cut = p.len() - 15u64
+            let pref = p[0u64..cut].clone()
+            // Only strip a single wrapper directory segment.
+            let slashes = std.text.count(pref, "/")
+            if slashes == 1u64 { return pref }
+        }
+    }
+    ""
+}
+
+priv fn prj_load_jsonl_nodes(
+    src: str,
+    path: str,
+    mut d: doc.Doc,
+    mut seen: Map<geom.NodeId, u64>,
+) -> Result<(), str> {
+    let lines = std.text.lines(src)
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() { continue }
+        let node = match doc.decode_node(line) {
+            .Ok(n) => n,
+            .Err(e) => return .Err("$path:${i + 1u64}: $e"),
+        }
+        if node.id.is_none() { continue }
+        if seen.contains(node.id) { return .Err("duplicate node id") }
+        seen.insert(node.id, d.nodes.len())
+        d.nodes.push(move node)
+    }
+    .Ok(())
+}
+
+/// Reconstructs a `doc.Doc` from project directory files and calls `rebuild_tree()`.
+/// Missing optional files (`tokens.json`, `styles.json`, `comments.jsonl`, and empty `pages/`)
+/// are handled gracefully.
+pub fn import_project_files(files: [VirtualFile]) -> Result<doc.Doc, str> {
+    let norm_paths: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        norm_paths.push(prj_norm_path(files[i].path))
+    }
+    let prefix = prj_detect_prefix(norm_paths.view_of())
+    let by_path: Map<str, u64> = Map.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        let p = norm_paths[i].clone()
+        if !prefix.is_empty() && p.starts_with(prefix) {
+            p = p[prefix.len()..p.len()].clone()
+        }
+        if !prj_is_safe_rel_path(p) || p.ends_with("/") { continue }
+        by_path.insert(move p, i)
+    }
+
+    let mf_opt: Option<u64> = match by_path.lookup("project.bleed.json") {
+        .Some(i) => .Some(i),
+        .None => by_path.lookup("project.bd.json"),
+    }
+    let .Some(mf_idx) = mf_opt else {
+        return .Err("missing project.bleed.json or project.bd.json")
+    }
+    let mf_src = prj_file_text(files[mf_idx])?
+    let mf_trim = mf_src.trim()
+    cc_validate_json_object(mf_trim)?
+
+    let d = doc.Doc.empty("", "Untitled", 1u64)
+    let listed_pages: Vec<str> = []
+    let it = std.json.Cursor.new(mf_trim)
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("format_version") || f.key_eq("version") {
+            let ver = cc_j_u32(f.value, 1u32)
+            if ver > doc.DOC_FORMAT_VERSION {
+                return .Err("unsupported project format_version $ver")
+            }
+        } else if f.key_eq("id") || f.key_eq("doc_id") {
+            let v = cc_j_str(f.value, "")
+            if !v.is_empty() || d.id.is_empty() { d.id = v }
+        } else if f.key_eq("name") || f.key_eq("title") {
+            d.name = cc_j_str(f.value, "Untitled")
+        } else if f.key_eq("folder_name") {
+            d.folder_name = cc_j_str(f.value, "Drafts")
+        } else if f.key_eq("peer_id") {
+            let p = cc_j_u64(f.value, 1u64)
+            d.peer_id = if p == 0u64 { 1u64 } else { p }
+        } else if f.key_eq("next_seq") {
+            let s = cc_j_u64(f.value, 1u64)
+            d.next_seq = if s == 0u64 { 1u64 } else { s }
+        } else if f.key_eq("next_local_id") {
+            let s = cc_j_u32(f.value, 1u32)
+            d.next_local_id = if s == 0u32 { 1u32 } else { s }
+        } else if f.key_eq("color_space") {
+            let cs = std.text.ascii_lower_str(cc_j_str(f.value, "srgb"))
+            d.color_space = if cs == "display-p3" || cs == "display_p3" || cs == "p3" {
+                .DisplayP3
+            } else {
+                .Srgb
+            }
+        } else if f.key_eq("created_ms") {
+            d.created_ms = cc_j_u64(f.value, 0u64)
+        } else if f.key_eq("updated_ms") {
+            d.updated_ms = cc_j_u64(f.value, 0u64)
+        } else if f.key_eq("pages") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let ek = el.kind() catch { std.json.Bad { .. } => .Null }
+                if ek is .Str {
+                    let fp = prj_norm_path(cc_j_str(el, ""))
+                    if !fp.is_empty() { listed_pages.push(fp) }
+                } else if ek is .Object {
+                    let fp = el.str_or("file", "") catch { std.json.Bad { .. } => "" }
+                    let nfp = prj_norm_path(fp)
+                    if !nfp.is_empty() { listed_pages.push(nfp) }
+                }
+            }
+        } else if f.key_eq("active_modes") {
+            let mk = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if mk is .Array {
+                let ai = f.value
+                loop {
+                    let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    let mo = doc.ModeOverride { collection_id: geom.NodeId.none(), mode_id: "" }
+                    let oi = el
+                    loop {
+                        let mf = oi.next_field() catch { std.json.Bad { .. } => break }
+                        let .Some(ff) = mf else { break }
+                        if ff.key_eq("collection_id") { mo.collection_id = cc_j_id(ff.value) }
+                        else if ff.key_eq("mode_id") { mo.mode_id = cc_j_str(ff.value, "") }
+                    }
+                    if mo.collection_id.is_some() && !mo.mode_id.is_empty() {
+                        d.active_modes.push(move mo)
+                    }
+                }
+            } else if mk is .Object {
+                let oi = f.value
+                loop {
+                    let mf = oi.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = mf else { break }
+                    let k = ff.key_str() catch { std.json.Bad { .. } => continue }
+                    let cid = geom.NodeId.parse(k) ?? geom.NodeId.none()
+                    let mid = cc_j_str(ff.value, "")
+                    if cid.is_some() && !mid.is_empty() {
+                        d.active_modes.push(doc.ModeOverride { collection_id: cid, mode_id: mid })
+                    }
+                }
+            }
+        } else if f.key_eq("assets") {
+            let ak = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if ak is .Object {
+                let oi = f.value
+                loop {
+                    let af = oi.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = af else { break }
+                    let key = ff.key_str() catch { std.json.Bad { .. } => continue }
+                    let meta = doc.decode_asset(ff.value)
+                    if meta.hash.is_empty() { meta.hash = key.clone() }
+                    d.assets.insert(move key, move meta)
+                }
+            } else if ak is .Array {
+                let ai = f.value
+                loop {
+                    let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    let meta = doc.decode_asset(el)
+                    let key = meta.hash.clone()
+                    if !key.is_empty() {
+                        d.assets.insert(move key, move meta)
+                    }
+                }
+            }
+        } else if f.key_eq("snapshots") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.snapshots.push(doc.decode_snapshot(el))
+            }
+        }
+    }
+
+    // Load page JSONL files (manifest order first, then any extra pages/*.jsonl sorted).
+    let loaded_pages: Set<str> = Set.new()
+    let seen_nodes: Map<geom.NodeId, u64> = Map.new()
+    for i in 0u64..listed_pages.len() {
+        let lp = listed_pages[i]
+        if loaded_pages.contains(lp) { continue }
+        if by_path.lookup(lp) is .Some(fi) {
+            let _ = loaded_pages.insert(lp.clone())
+            let src = prj_file_text(files[fi])?
+            prj_load_jsonl_nodes(src, lp, mut d, mut seen_nodes)?
+        }
+    }
+    let extra_pages: Vec<str> = []
+    let all_keys = by_path.keys_view()
+    for i in 0u64..all_keys.len() {
+        let k = all_keys[i]
+        if (k.starts_with("pages/") && k.ends_with(".jsonl")) || k == "components.jsonl" {
+            if !loaded_pages.contains(k) {
+                extra_pages.push(k.clone())
+            }
+        }
+    }
+    extra_pages.sort()
+    for i in 0u64..extra_pages.len() {
+        let ep = extra_pages[i]
+        if by_path.lookup(ep) is .Some(fi) {
+            let src = prj_file_text(files[fi])?
+            prj_load_jsonl_nodes(src, ep, mut d, mut seen_nodes)?
+        }
+    }
+
+    // Optional tokens.json (DTCG 2025.10)
+    if by_path.lookup("tokens.json") is .Some(ti) {
+        let tsrc = prj_file_text(files[ti])?
+        if !tsrc.trim().is_empty() {
+            let _ = import_dtcg(mut d, tsrc)?
+        }
+    }
+
+    // Optional styles.json
+    if by_path.lookup("styles.json") is .Some(si) {
+        let ssrc = prj_file_text(files[si])?
+        let st = ssrc.trim()
+        if !st.is_empty() {
+            let sk = cc_validate_json_value(st)?
+            if sk is .Object {
+                let sc = std.json.Cursor.new(st)
+                if (sc.opt_field("styles") catch { std.json.Bad { .. } => .None }) is .Some(arr) {
+                    let ai = arr
+                    loop {
+                        let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                        let .Some(el) = ne else { break }
+                        d.styles.push(doc.decode_style(el))
+                    }
+                }
+            } else if sk is .Array {
+                let ai = std.json.Cursor.new(st)
+                loop {
+                    let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    d.styles.push(doc.decode_style(el))
+                }
+            } else {
+                return .Err("styles.json must be a JSON object or array")
+            }
+        }
+    }
+
+    // Optional comments.jsonl
+    if by_path.lookup("comments.jsonl") is .Some(ci) {
+        let csrc = prj_file_text(files[ci])?
+        let lines = std.text.lines(csrc)
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            match cc_validate_json_object(line) {
+                .Ok(()) => {},
+                .Err(e) => return .Err("comments.jsonl:${i + 1u64}: $e"),
+            }
+            let cur = std.json.Cursor.new(line)
+            d.comments.push(doc.decode_comment(cur))
+        }
+    }
+
+    // Advance next_seq past all non-node entity IDs as well (rebuild_tree covers nodes).
+    for i in 0u64..d.collections.len() { cc_bump_next_seq(mut d, d.collections[i].id) }
+    for i in 0u64..d.variables.len() { cc_bump_next_seq(mut d, d.variables[i].id) }
+    for i in 0u64..d.styles.len() { cc_bump_next_seq(mut d, d.styles[i].id) }
+    for i in 0u64..d.comments.len() {
+        cc_bump_next_seq(mut d, d.comments[i].id)
+        for r in 0u64..d.comments[i].replies.len() {
+            cc_bump_next_seq(mut d, d.comments[i].replies[r].id)
+        }
+    }
+
+    d.rebuild_tree()
+    .Ok(move d)
+}
+
+// ============================================================================
+// `.bd.zip` archive export / import (via official `pkg/zip`)
+// ============================================================================
+
+priv fn prj_zip_method(path: str, is_bin: bool) -> zip.Method {
+    if !is_bin { return .Deflated }
+    let lo = std.text.ascii_lower_str(path)
+    if lo.ends_with(".png") || lo.ends_with(".jpg") || lo.ends_with(".jpeg")
+        || lo.ends_with(".webp") || lo.ends_with(".gif") || lo.ends_with(".woff2")
+        || lo.ends_with(".bdt") || lo.ends_with(".pdf") || lo.ends_with(".zip")
+        || lo.ends_with(".zst") {
+        .Stored
+    } else {
+        .Deflated
+    }
+}
+
+/// Packages `d` and any `extra_files` (`assets/*`, `tiles/*`, `fonts/*`, etc.) into a
+/// deterministic `.bd.zip` archive using `pkg/zip`.
+pub fn export_project_zip(d: doc.Doc, extra_files: [VirtualFile]) -> Result<Vec<u8>, str> {
+    let base = export_project_files(d)
+    let all: Vec<VirtualFile> = Vec.with_capacity(base.len() + extra_files.len())
+    let by_path: Map<str, u64> = Map.with_capacity(base.len() + extra_files.len())
+    for i in 0u64..base.len() {
+        let p = base[i].path.clone()
+        by_path.insert(p, all.len())
+        all.push(base[i].clone())
+    }
+    for i in 0u64..extra_files.len() {
+        let p = prj_norm_path(extra_files[i].path)
+        if !prj_is_safe_rel_path(p) || p.ends_with("/") {
+            return .Err("invalid archive entry path: ${extra_files[i].path}")
+        }
+        let vf = VirtualFile {
+            path: p.clone(),
+            text: extra_files[i].text.clone(),
+            bytes: extra_files[i].bytes.clone(),
+            is_bin: extra_files[i].is_bin,
+        }
+        if by_path.lookup(p) is .Some(existing) {
+            all[existing] = move vf
+        } else {
+            by_path.insert(p, all.len())
+            all.push(move vf)
+        }
+    }
+
+    let keys: Vec<str> = Vec.with_capacity(by_path.len())
+    let kv = by_path.keys_view()
+    for i in 0u64..kv.len() {
+        keys.push(kv[i].clone())
+    }
+    keys.sort()
+
+    let archive = zip.Archive.new()
+    for i in 0u64..keys.len() {
+        let .Some(idx) = by_path.lookup(keys[i]) else { continue }
+        let f = all[idx]
+        let method = prj_zip_method(f.path, f.is_bin)
+        if f.is_bin {
+            archive.put(f.path, f.bytes.view_of(), method) catch {
+                e => return .Err("zip write failed for ${f.path}: $e")
+            }
+        } else {
+            let raw = std.bytes.of_str(f.text)
+            archive.put(f.path, raw.view_of(), method) catch {
+                e => return .Err("zip write failed for ${f.path}: $e")
+            }
+        }
+    }
+    .Ok(archive.to_bytes())
+}
+
+/// Reads a `.bd.zip` archive, returning the reconstructed `doc.Doc` and extracted
+/// `assets/*`, `tiles/*`, and `fonts/*` entries as binary `VirtualFile`s.
+pub fn import_project_zip(data: [u8]) -> Result<(doc.Doc, Vec<VirtualFile>), str> {
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(data, opts) catch {
+        e => return .Err("invalid zip archive: $e")
+    }
+    let entries = archive.entries()
+    let raw_paths: Vec<str> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let p = entries[i].path.clone()
+        if p.starts_with("/") || p.contains("\\") || !prj_is_safe_rel_path(prj_norm_path(p)) {
+            if !p.ends_with("/") {
+                return .Err("unsafe zip entry path: $p")
+            }
+        }
+        raw_paths.push(prj_norm_path(p))
+    }
+    let prefix = prj_detect_prefix(raw_paths.view_of())
+
+    let proj_files: Vec<VirtualFile> = []
+    let extras: Vec<VirtualFile> = []
+    for i in 0u64..entries.len() {
+        let p = raw_paths[i].clone()
+        if !prefix.is_empty() && p.starts_with(prefix) {
+            p = p[prefix.len()..p.len()].clone()
+        }
+        if p.is_empty() || p.ends_with("/") { continue }
+        if !prj_is_safe_rel_path(p) {
+            return .Err("unsafe zip entry path: $p")
+        }
+        let is_extra = p.starts_with("assets/") || p.starts_with("tiles/") || p.starts_with("fonts/")
+        let is_proj = p == "project.bd.json"
+            || p == "tokens.json"
+            || p == "styles.json"
+            || p == "comments.jsonl"
+            || p == "components.jsonl"
+            || (p.starts_with("pages/") && p.ends_with(".jsonl"))
+        if !is_extra && !is_proj { continue }
+        let payload = archive.bytes_at(i, opts) catch {
+            e => return .Err("zip read failed for $p: $e")
+        }
+        if is_extra {
+            extras.push(VirtualFile {
+                path: move p,
+                text: "",
+                bytes: move payload,
+                is_bin: true,
+            })
+        } else {
+            let text = std.text.from_utf8_slice(payload.view_of()) catch {
+                std.Malformed { .. } => return .Err("invalid UTF-8 in $p")
+            }
+            proj_files.push(VirtualFile {
+                path: move p,
+                text: cc_strip_bom(text),
+                bytes: [],
+                is_bin: false,
+            })
+        }
+    }
+
+    let d = import_project_files(proj_files.view_of())?
+    .Ok((move d, move extras))
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "project export omits deleted descendants and import rejects duplicate IDs across pages" {
+    let d = doc.Doc.new("clean", "Project", 1u64)
+    let page = d.pages[0u64]
+    let parent = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Frame, "secret"))
+    let child = d.add_node(parent, doc.Node.new(geom.NodeId.none(), .Rect, "secret child"))
+    if d.idx_of(parent) is .Some(i) { d.nodes[i].deleted = true }
+    if d.idx_of(child) is .Some(i) { d.nodes[i].fills = [doc.Paint.image("secret", 1u32, 1u32, .Fill)] }
+    d.put_asset(doc.AssetMeta { hash: "secret", name: "secret.png" })
+    d.comments.push(doc.Comment { id: geom.NodeId.new(3u64, 1u64), page_id: page, node_id: child, text: "secret" })
+    let files = export_project_files(d)
+    for i in 0u64..files.len() { assert !files[i].text.contains("secret") }
+    files.push(VirtualFile { path: "pages/02-copy.jsonl", text: doc.encode_node(d.nodes[0u64]) })
+    let .Err(dup) = import_project_files(files.view_of()) else { assert false; return }
+    assert dup == "duplicate node id"
+}
+
+test "slugify normalizes ASCII names and caps length" {
+    assert slugify("Hero Section / v2!") == "hero-section-v2"
+    assert slugify("   ---   ") == "untitled"
+    assert slugify("") == "untitled"
+    assert slugify("Page 1") == "page-1"
+    let long = slugify("abcdefghijklmnopqrstuvwxyz0123456789-extra-tail-dropped")
+    assert long.len() <= 40u64
+    assert !long.ends_with("-")
+
+    // M7: strict link URL allowlist & entity/control-char bypass rejection.
+    assert is_safe_link_url("https://bleed.build/docs?a=1&b=2")
+    assert is_safe_link_url("http://127.0.0.1:48995/app")
+    assert is_safe_link_url("mailto:hi@bleed.build")
+    assert is_safe_link_url("tel:+15551234567")
+    assert is_safe_link_url("#section-1")
+    assert is_safe_link_url("/docs/intro")
+    assert is_safe_link_url("./assets/a.html")
+    assert is_safe_link_url("page/sub:1")
+    assert !is_safe_link_url("javascript:alert(1)")
+    assert !is_safe_link_url("  java\tscript:alert(1)")
+    assert !is_safe_link_url("java\nscript\r:alert(1)")
+    assert !is_safe_link_url("&#106;avascript:alert(1)")
+    assert !is_safe_link_url("java&#x09;script:alert(1)")
+    assert !is_safe_link_url("javascript&colon;alert(1)")
+    assert !is_safe_link_url("vbscript:msgbox(1)")
+    assert !is_safe_link_url("data:text/html,<script>alert(1)</script>")
+    assert !is_safe_link_url("data:image/png;base64,AA==")
+    assert !is_safe_link_url("//evil.example/x")
+    assert !is_safe_link_url("/\\evil.example/x")
+    assert !is_safe_link_url("file:///etc/passwd")
+    assert !cc_is_safe_url("data:image/svg+xml;base64,AA==")
+    assert cc_is_safe_url("data:image/png;base64,AA==")
+
+    // Low 3: single-pass ./ and / stripping.
+    assert prj_norm_path("  ./././//pages/p1.json ") == "pages/p1.json"
+    assert prj_norm_path("././") == ""
+    assert prj_norm_path("project.bleed.json") == "project.bleed.json"
+}
+
+test "project files and bd.zip deterministic round-trip" {
+    let d = doc.Doc.new("bd_test_1", "Acme Design", 7u64)
+    d.color_space = .DisplayP3
+    d.created_ms = 1700000000000u64
+    d.updated_ms = 1700000005000u64
+    let p1 = d.pages[0u64]
+    if d.idx_of(p1) is .Some(pi) { d.nodes[pi].name = "Cover Page" }
+    let p2 = d.add_page("Home & Pricing")
+
+    let frame = doc.Node.new(geom.NodeId.none(), .Frame, "Hero")
+    frame.x = 40.0; frame.y = 80.0; frame.w = 800.0; frame.h = 400.0
+    frame.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x18181bu32)))
+    let fid = d.add_node(p1, move frame)
+
+    let rect = doc.Node.new(geom.NodeId.none(), .Rect, "Badge")
+    rect.x = 16.0; rect.y = 16.0; rect.w = 64.0; rect.h = 24.0
+    rect.radii = geom.Radii.all(8.0)
+    rect.fills.push(doc.Paint.image("abc123", 100u32, 50u32, .Fill))
+    let rid = d.add_node(fid, move rect)
+
+    let card = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    let _ = d.add_node(p2, move card)
+
+    let col_id = d.alloc_id()
+    d.collections.push(doc.VarCollection {
+        id: col_id,
+        name: "Theme",
+        modes: [
+            doc.VarMode { id: "m1", name: "Light" },
+            doc.VarMode { id: "m2", name: "Dark" },
+        ],
+        default_mode: "m1",
+    })
+    let var_id = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: var_id,
+        collection_id: col_id,
+        name: "bg",
+        kind: .Color,
+        description: "Surface background",
+        values: [
+            doc.VarValue { mode_id: "m1", raw: "#ffffff" },
+            doc.VarValue { mode_id: "m2", raw: "#111114" },
+        ],
+    })
+    d.active_modes.push(doc.ModeOverride { collection_id: col_id, mode_id: "m2" })
+
+    let st_id = d.alloc_id()
+    d.styles.push(doc.SharedStyle {
+        id: st_id,
+        name: "Brand/Red",
+        kind: .Paint,
+        paints: [doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32))],
+    })
+    let cm_id = d.alloc_id()
+    d.comments.push(doc.Comment {
+        id: cm_id,
+        page_id: p1,
+        node_id: rid,
+        x: 20.0,
+        y: 20.0,
+        author: "Ryan",
+        text: "Center this badge",
+        created_ms: 1700000001000u64,
+    })
+    d.put_asset(doc.AssetMeta {
+        hash: "abc123",
+        name: "hero.png",
+        mime: "image/png",
+        ext: "png",
+        width: 100u32,
+        height: 50u32,
+        bytes_len: 4u64,
+    })
+    d.snapshots.push(doc.SnapshotMeta {
+        id: "snap1",
+        name: "Initial",
+        author: "Ryan",
+        created_ms: 1700000002000u64,
+        node_count: 5u64,
+    })
+
+    let files1 = export_project_files(d)
+    let files2 = export_project_files(d)
+    assert files1 == files2
+    let saw_p1 = false
+    let saw_p2 = false
+    let saw_tokens = false
+    for i in 0u64..files1.len() {
+        if files1[i].path == "pages/01-cover-page.jsonl" { saw_p1 = true }
+        if files1[i].path == "pages/02-home-pricing.jsonl" { saw_p2 = true }
+        if files1[i].path == "tokens.json" { saw_tokens = true }
+    }
+    assert saw_p1 && saw_p2 && saw_tokens
+
+    // Missing optional files still import cleanly.
+    let minimal: Vec<VirtualFile> = [files1[0u64].clone(), files1[1u64].clone()]
+    let d_min = match import_project_files(minimal.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert d_min.id == "bd_test_1"
+    assert d_min.pages.len() == 1u64
+    assert d_min.contains(rid)
+
+    // Full .bd.zip round-trip including assets/*, tiles/*, fonts/*.
+    let extras_in: Vec<VirtualFile> = [
+        VirtualFile { path: "assets/abc123.png", text: "", bytes: [0x89u8, 0x50u8, 0x4eu8, 0x47u8], is_bin: true },
+        VirtualFile { path: "tiles/t0.bdt", text: "", bytes: [0x42u8, 0x44u8, 0x54u8, 0x31u8], is_bin: true },
+        VirtualFile { path: "fonts/Inter.woff2", text: "", bytes: [0x77u8, 0x4fu8, 0x46u8, 0x32u8], is_bin: true },
+    ]
+    let z1 = match export_project_zip(d, extras_in.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    let z2 = match export_project_zip(d, extras_in.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => { assert false; return },
+    }
+    assert z1 == z2
+
+    let (d2, extras_out) = match import_project_zip(z1.view_of()) {
+        .Ok(pair) => pair,
+        .Err(_) => { assert false; return },
+    }
+    assert d2.id == "bd_test_1"
+    assert d2.name == "Acme Design"
+    assert d2.color_space is .DisplayP3
+    assert d2.created_ms == 1700000000000u64
+    assert d2.updated_ms == 1700000005000u64
+    assert d2.pages.len() == 2u64
+    assert d2.contains(fid) && d2.contains(rid)
+    assert d2.collections.len() == 1u64
+    assert d2.collections[0u64].id == col_id
+    assert d2.variables.len() == 1u64
+    assert d2.variables[0u64].id == var_id
+    assert d2.active_modes.len() == 1u64
+    assert d2.active_modes[0u64].mode_id == "m2"
+    assert d2.styles.len() == 1u64
+    assert d2.comments.len() == 1u64
+    assert d2.assets.contains("abc123")
+    assert d2.snapshots.len() == 1u64
+    assert extras_out.len() == 3u64
+    // Re-exporting produces identical project files.
+    let files3 = export_project_files(d2)
+    assert files3 == files1
+}

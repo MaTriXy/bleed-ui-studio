@@ -1,0 +1,1948 @@
+/// 3-tier rule enforcement, justified override protocol, 7-step deterministic
+/// anti-gaming validator, quantized FNV-1a node fingerprinting, `RulesConfig`
+/// JSON serialization + SHA-256 tamper lock, and `OverrideStore` lifecycle
+/// (design-rules-engine.md section 2).
+namespace lint
+
+priv const OV_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const OV_FNV_PRIME: u64 = 0x100000001b3u64
+priv const OV_MAX_DEPTH: u32 = 256u32
+priv const OV_MIN_REASON_CHARS: u64 = 15u64
+priv const OV_MAX_REASON_CHARS: u64 = 280u64
+priv const OV_MIN_DISTINCT_WORDS: u64 = 4u64
+priv const OV_MAX_JACCARD: f64 = 0.75
+priv const OV_DEFAULT_MAX_PER_FRAME: u32 = 3u32
+priv const OV_EXPRESSIVE_MAX_PER_FRAME: u32 = 6u32
+
+// ============================================================================
+// Enums & value types
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum RuleTier {
+    Off
+    Advisory
+    Justifiable
+    Hard
+}
+
+pub fn RuleTier.tag(t: RuleTier) -> str {
+    match t {
+        .Off => "off",
+        .Advisory => "advisory",
+        .Justifiable => "justifiable",
+        .Hard => "hard",
+    }
+}
+
+pub fn RuleTier.label(t: RuleTier) -> str {
+    match t {
+        .Off => "Off",
+        .Advisory => "Advisory",
+        .Justifiable => "Justifiable",
+        .Hard => "Hard",
+    }
+}
+
+/// Parses a tier tag, defaulting to `.Justifiable` for unrecognized values.
+pub fn RuleTier.from_tag(s: str) -> RuleTier {
+    let low = ov_ascii_lower(s.trim())
+    match low {
+        "off" | "disabled" | "none" | "allow" => .Off,
+        "advisory" | "warn" | "warning" | "info" => .Advisory,
+        "justifiable" | "expect" | "override" => .Justifiable,
+        "hard" | "forbid" | "error" | "strict" | "block" => .Hard,
+        _ => .Justifiable,
+    }
+}
+
+pub fn RuleTier.rank(t: RuleTier) -> u32 {
+    match t {
+        .Off => 0u32,
+        .Advisory => 1u32,
+        .Justifiable => 2u32,
+        .Hard => 3u32,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverrideCategory {
+    UserRequested
+    BrandMatch
+    DomainConvention
+    OpticalAdjustment
+    ArtisticIntent
+    DataViz
+    ContentSample
+}
+
+pub fn OverrideCategory.tag(c: OverrideCategory) -> str {
+    match c {
+        .UserRequested => "user-requested",
+        .BrandMatch => "brand-match",
+        .DomainConvention => "domain-convention",
+        .OpticalAdjustment => "optical-adjustment",
+        .ArtisticIntent => "artistic-intent",
+        .DataViz => "data-viz",
+        .ContentSample => "content-sample",
+    }
+}
+
+pub fn OverrideCategory.label(c: OverrideCategory) -> str {
+    match c {
+        .UserRequested => "User requested",
+        .BrandMatch => "Brand match",
+        .DomainConvention => "Domain convention",
+        .OpticalAdjustment => "Optical adjustment",
+        .ArtisticIntent => "Artistic intent",
+        .DataViz => "Data viz",
+        .ContentSample => "Content sample",
+    }
+}
+
+/// Strictly parses an override category tag (kebab, snake, or compact lowercase),
+/// returning `.None` for unknown or empty values.
+pub fn OverrideCategory.parse_strict(tag: str) -> Option<OverrideCategory> {
+    let low = ov_ascii_lower(tag.trim())
+    match low {
+        "user-requested" | "user_requested" | "userrequested" | "user" => .Some(.UserRequested),
+        "brand-match" | "brand_match" | "brandmatch" | "brand" => .Some(.BrandMatch),
+        "domain-convention" | "domain_convention" | "domainconvention" | "domain" => .Some(.DomainConvention),
+        "optical-adjustment" | "optical_adjustment" | "opticaladjustment" | "optical" => .Some(.OpticalAdjustment),
+        "artistic-intent" | "artistic_intent" | "artisticintent" | "artistic" => .Some(.ArtisticIntent),
+        "data-viz" | "data_viz" | "dataviz" | "chart" => .Some(.DataViz),
+        "content-sample" | "content_sample" | "contentsample" | "content" => .Some(.ContentSample),
+        _ => .None,
+    }
+}
+
+/// Parses an override category tag, falling back to `.DomainConvention` for
+/// legacy callers. Prefer `OverrideCategory.parse_strict` to reject unknown tags.
+pub fn OverrideCategory.from_tag(s: str) -> OverrideCategory {
+    match OverrideCategory.parse_strict(s) {
+        .Some(c) => c,
+        .None => .DomainConvention,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverrideStatus {
+    Accepted
+    ApprovedByHuman
+    RejectedByHuman
+    Unused
+    Stale
+    Denied
+}
+
+pub fn OverrideStatus.tag(s: OverrideStatus) -> str {
+    match s {
+        .Accepted => "accepted",
+        .ApprovedByHuman => "approved",
+        .RejectedByHuman => "rejected",
+        .Unused => "unused",
+        .Stale => "stale",
+        .Denied => "denied",
+    }
+}
+
+pub fn OverrideStatus.label(s: OverrideStatus) -> str {
+    match s {
+        .Accepted => "Accepted",
+        .ApprovedByHuman => "Approved",
+        .RejectedByHuman => "Rejected",
+        .Unused => "Unused",
+        .Stale => "Stale",
+        .Denied => "Denied",
+    }
+}
+
+@derive(Eq, Show)
+pub struct OverrideReq {
+    pub rule: str
+    pub node_id: geom.NodeId
+    pub category: OverrideCategory
+    pub reason: str
+    pub evidence: str = ""
+}
+
+@derive(Eq, Show)
+pub struct OverrideRecord {
+    pub id: u32
+    pub turn_id: u64
+    pub sid: str
+    pub agent_name: str
+    pub rule: str
+    pub node_id: geom.NodeId
+    pub node_name: str
+    pub category: OverrideCategory
+    pub reason: str
+    pub evidence: str
+    pub fingerprint: u64
+    pub status: OverrideStatus
+    pub deny_code: str = ""
+    pub deny_msg: str = ""
+    pub ts_ms: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverrideBudget {
+    pub max_per_turn: u32 = 5u32
+    pub max_per_frame: u32 = 3u32
+    pub max_per_session: u32 = 15u32
+    pub max_touched_ratio: f64 = 0.25
+}
+
+// ============================================================================
+// Legacy rule-ID canonicalization
+// ============================================================================
+
+/// Maps legacy `lint.blood` / `agent_rules.blood` / merged rule IDs to their
+/// canonical section 4 rule ID. Unknown IDs are returned trimmed and lowercased
+/// with underscores normalized to hyphens.
+pub fn canonical_rule_id(id: str) -> str {
+    let t = id.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) }
+        else if b == '_' { out.push_byte('-') }
+        else { out.push_byte(b) }
+    }
+    let norm = std.bytes.Bytes.into_str_lossy(move out)
+    match norm {
+        "contrast" => "text-contrast-hybrid",
+        "text-over-busy-image" | "text-contrast-media" | "bitmap-text-contrast" => "text-over-dynamic-bg",
+        "input-border-contrast" => "non-text-contrast",
+        "touch-target" => "target-size-platform",
+        "fixed-text-clip-risk" | "type-spacing-resilience" => "text-spacing-resilience",
+        "image-alt-quality" => "image-alt",
+        "platform-min-font" | "tiny-text" => "type-min-size",
+        "font-family-budget" | "font-soup" => "type-variety-budget",
+        "type-scale" => "type-scale-fit",
+        "missing-tabular-nums" | "table-numeric-align-tnum" => "type-tabular-nums",
+        "type-optical-baseline-trim" => "type-cap-height-trim",
+        "type-faux-synthesis" => "font-faux-style",
+        "overlap" => "text-clip-or-collision",
+        "bitmap-whitespace-ratio" => "whitespace-ratio",
+        "bitmap-edge-clutter" => "bitmap-edge-density",
+        "concentric-radii" => "concentric-radius",
+        "radius-soup" => "radius-distinct-cap",
+        "bitmap-squint-focal-contrast" => "focal-dominance",
+        "nested-surface-depth" | "nested-cards" | "card-soup" => "box-in-box-depth",
+        "glow-shadow" => "shadow-neon-glow",
+        "heavy-shadow" => "shadow-opacity-spread",
+        "ai-gradient" => "ai-purple-gradient",
+        "eyebrow-spam" => "eyebrow-pill-spam",
+        "color-overload" => "hue-cluster-sprawl",
+        "alignment-jitter" => "alignment-near-miss",
+        "raster-effective-ppi" => "image-upscale-blur",
+        "font-default-monoculture" | "font-drift" => "default-font-drift",
+        "slop-copy" => "ai-hype-copy",
+        "high-slop-risk" => "slop-cluster",
+        "bitmap-histogram-clipping" => "photo-histogram-clip",
+        "unreviewed-visual-turn" => "unreviewed-turn",
+        _ => norm,
+    }
+}
+
+priv fn ov_base_flag_enabled(base: DesignRules, raw: str, canon: str) -> bool {
+    if !base.is_enabled(raw) || !base.is_enabled(canon) { return false }
+    match canon {
+        "ai-purple-gradient" => base.ban_ai_gradients,
+        "shadow-neon-glow" => base.ban_glow_shadows,
+        "emoji-in-ui" => base.ban_emoji,
+        "ai-hype-copy" => base.ban_slop_copy,
+        "concentric-radius" => base.check_concentric_radius,
+        "alignment-near-miss" => base.check_alignment_jitter,
+        "asymmetric-padding" => base.check_asymmetric_padding,
+        "freeform-layout" => base.require_auto_layout,
+        "off-token" | "near-token" => base.require_tokens,
+        "default-name" => base.require_named_layers,
+        "unreviewed-turn" => base.require_screenshot_before_done,
+        "default-font-drift" => base.match_doc_style || !base.allowed_fonts.is_empty(),
+        _ => true,
+    }
+}
+
+// ============================================================================
+// RulesConfig (human-owned policy + JSON + SHA-256 tamper lock)
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct RulesConfig {
+    pub base: DesignRules = DesignRules {}
+    pub budget: OverrideBudget = OverrideBudget {}
+    pub tier_overrides: Vec<(str, RuleTier)> = []
+    pub genre_overrides: Vec<(geom.NodeId, FrameGenre)> = []
+    pub always_allowed: Vec<(str, str)> = []
+    pub max_repair_rounds: u32 = 3u32
+}
+
+/// Resolves the effective tier for `rule` (explicit human `tier_overrides` and
+/// `always_allowed` win over `base` flags and preset promotions).
+pub fn RulesConfig.effective_tier(cfg: RulesConfig, rule: str, default_tier: RuleTier) -> RuleTier {
+    if cfg.base.mode is .Off || cfg.base.preset is .Off { return .Off }
+    let raw_low = ov_ascii_lower(rule.trim())
+    let canon = canonical_rule_id(rule)
+
+    for i in 0u64..cfg.tier_overrides.len() {
+        let k = canonical_rule_id(cfg.tier_overrides[i].0)
+        if k == canon || ov_ascii_lower(cfg.tier_overrides[i].0.trim()) == raw_low {
+            return cfg.tier_overrides[i].1
+        }
+    }
+    for i in 0u64..cfg.always_allowed.len() {
+        let k = canonical_rule_id(cfg.always_allowed[i].0)
+        if k == canon || ov_ascii_lower(cfg.always_allowed[i].0.trim()) == raw_low {
+            return .Off
+        }
+    }
+    if !ov_base_flag_enabled(cfg.base, raw_low, canon) { return .Off }
+
+    if cfg.base.preset is .StrictSystem {
+        match canon {
+            "text-contrast-hybrid" | "non-text-contrast" | "font-faux-style" |
+            "off-token" | "type-tabular-nums" => return .Hard,
+            _ => {},
+        }
+    }
+    default_tier
+}
+
+/// Effective per-frame override cap for `genre`. Keeps `app-ui`, `mobile`,
+/// `dashboard`, `icon`, and `component-sheet` at `budget.max_per_frame`
+/// (default 3), and raises the unmodified default (3) to 6 for expressive
+/// editorial/poster, photo, landing/marketing, and social-og frames.
+/// Explicit custom `max_per_frame` values are preserved as-is.
+pub fn RulesConfig.frame_override_cap(cfg: RulesConfig, genre: FrameGenre) -> u32 {
+    if cfg.budget.max_per_frame == OV_DEFAULT_MAX_PER_FRAME &&
+        (genre is .Editorial | .Photo | .Landing | .SocialOg) {
+        OV_EXPRESSIVE_MAX_PER_FRAME
+    } else {
+        cfg.budget.max_per_frame
+    }
+}
+
+/// Resolves the effective per-frame override cap for a top-level `frame_id`,
+/// honoring any human `genre_overrides` entry before auto-classifying.
+pub fn RulesConfig.frame_override_cap_for(cfg: RulesConfig, d: doc.Doc, frame_id: geom.NodeId) -> u32 {
+    if frame_id.is_none() || cfg.budget.max_per_frame != OV_DEFAULT_MAX_PER_FRAME {
+        return cfg.budget.max_per_frame
+    }
+    let ov_tag = ""
+    for i in 0u64..cfg.genre_overrides.len() {
+        if cfg.genre_overrides[i].0 == frame_id {
+            ov_tag = cfg.genre_overrides[i].1.tag()
+            break
+        }
+    }
+    cfg.frame_override_cap(classify_frame(d, frame_id, ov_tag).genre)
+}
+
+/// Resolves the effective tier used to validate an override request against a
+/// specific node. When a dual-band rule (such as R003 `text-over-dynamic-bg`)
+/// emitted an active finding at `.Justifiable` (or `.Advisory`), that emitted
+/// tier is used instead of the static catalog tier; explicit human
+/// `tier_overrides` and `StrictSystem` promotions still apply. When the active
+/// finding is `.Hard` or absent, a statically `.Hard` rule stays `.Hard`.
+pub fn resolve_override_tier(
+    cfg: RulesConfig,
+    rule: str,
+    static_default: RuleTier,
+    active_finding_tier: Option<RuleTier>,
+) -> RuleTier {
+    let base_tier = match active_finding_tier {
+        .Some(t) => t,
+        .None => static_default,
+    }
+    cfg.effective_tier(rule, base_tier)
+}
+
+/// Human-only: sets an explicit tier override for `rule` (canonicalized).
+/// Setting a non-`Off` tier clears any conflicting `always_allowed` entry.
+pub fn RulesConfig.set_tier(mut cfg: RulesConfig, rule: str, tier: RuleTier) {
+    let canon = canonical_rule_id(rule)
+    if canon.is_empty() { return }
+    if !(tier is .Off) {
+        let kept: Vec<(str, str)> = []
+        for i in 0u64..cfg.always_allowed.len() {
+            if canonical_rule_id(cfg.always_allowed[i].0) != canon {
+                kept.push((cfg.always_allowed[i].0.clone(), cfg.always_allowed[i].1.clone()))
+            }
+        }
+        cfg.always_allowed = move kept
+    }
+    for i in 0u64..cfg.tier_overrides.len() {
+        if canonical_rule_id(cfg.tier_overrides[i].0) == canon {
+            cfg.tier_overrides[i] = (canon, tier)
+            return
+        }
+    }
+    cfg.tier_overrides.push((canon, tier))
+}
+
+/// Human-only: promotes `rule` to always-allowed with a recorded `reason`,
+/// removing any conflicting `tier_overrides` entry.
+pub fn RulesConfig.allow_rule_always(mut cfg: RulesConfig, rule: str, reason: str) {
+    let canon = canonical_rule_id(rule)
+    if canon.is_empty() { return }
+    let kept: Vec<(str, RuleTier)> = []
+    for i in 0u64..cfg.tier_overrides.len() {
+        if canonical_rule_id(cfg.tier_overrides[i].0) != canon {
+            kept.push((cfg.tier_overrides[i].0.clone(), cfg.tier_overrides[i].1))
+        }
+    }
+    cfg.tier_overrides = move kept
+    for i in 0u64..cfg.always_allowed.len() {
+        if canonical_rule_id(cfg.always_allowed[i].0) == canon {
+            cfg.always_allowed[i] = (canon, reason.clone())
+            return
+        }
+    }
+    cfg.always_allowed.push((canon, reason.clone()))
+}
+
+pub fn RulesConfig.encode_json(cfg: RulesConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte('{')
+    let first = true
+
+    // always_allowed
+    ov_j_key(mut out, mut first, "always_allowed")
+    out.push_byte('[')
+    for i in 0u64..cfg.always_allowed.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        let af = true
+        ov_j_kv_str(mut out, mut af, "reason", cfg.always_allowed[i].1)
+        ov_j_kv_str(mut out, mut af, "rule", cfg.always_allowed[i].0)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+
+    // base (DesignRules)
+    ov_j_key(mut out, mut first, "base")
+    out.push_str(cfg.base.encode_json())
+
+    // budget
+    ov_j_key(mut out, mut first, "budget")
+    out.push_byte('{')
+    let bf = true
+    ov_j_kv_u32(mut out, mut bf, "max_per_frame", cfg.budget.max_per_frame)
+    ov_j_kv_u32(mut out, mut bf, "max_per_session", cfg.budget.max_per_session)
+    ov_j_kv_u32(mut out, mut bf, "max_per_turn", cfg.budget.max_per_turn)
+    ov_j_kv_f64(mut out, mut bf, "max_touched_ratio", geom.finite_or(cfg.budget.max_touched_ratio, 0.25))
+    out.push_byte('}')
+
+    // genre_overrides
+    ov_j_key(mut out, mut first, "genre_overrides")
+    out.push_byte('{')
+    let gf = true
+    for i in 0u64..cfg.genre_overrides.len() {
+        let key = cfg.genre_overrides[i].0.to_key()
+        if !key.is_empty() {
+            ov_j_kv_str(mut out, mut gf, key, cfg.genre_overrides[i].1.tag())
+        }
+    }
+    out.push_byte('}')
+
+    // max_repair_rounds
+    ov_j_kv_u32(mut out, mut first, "max_repair_rounds", cfg.max_repair_rounds)
+
+    // tier_overrides
+    ov_j_key(mut out, mut first, "tier_overrides")
+    out.push_byte('{')
+    let tf = true
+    for i in 0u64..cfg.tier_overrides.len() {
+        ov_j_kv_str(mut out, mut tf, cfg.tier_overrides[i].0, cfg.tier_overrides[i].1.tag())
+    }
+    out.push_byte('}')
+
+    ov_j_kv_u32(mut out, mut first, "v", 1u32)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn RulesConfig.decode_json(src: str) -> Result<RulesConfig, str> {
+    let t = src.trim()
+    ov_j_validate_object(t)?
+
+    let cfg = RulesConfig {}
+    let has_base = false
+
+    // Seed preset from `extends` if present and no `base` block overrides it.
+    let scan = std.json.Cursor.new(t)
+    loop {
+        let nf = scan.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("extends") {
+            let ext = ov_ascii_lower(ov_j_str(f.value, ""))
+            if ext == "bleed:strict" || ext == "strict" || ext == "strict-system" {
+                cfg.base = DesignRules.for_preset(.StrictSystem)
+            } else if ext == "bleed:editorial" || ext == "editorial" {
+                cfg.base = DesignRules.for_preset(.Editorial)
+            } else if ext == "off" {
+                cfg.base = DesignRules.for_preset(.Off)
+            } else {
+                cfg.base = DesignRules.for_preset(.Default)
+            }
+        }
+    }
+
+    let it = std.json.Cursor.new(t)
+    loop {
+        let nf = it.next_field() catch { e => return .Err(e.format()) }
+        let .Some(f) = nf else { break }
+        if f.key_eq("base") {
+            let raw = f.value.raw() catch { e => return .Err(e.format()) }
+            let raw_s = std.text.from_utf8_lossy(raw)
+            cfg.base = DesignRules.decode_json(raw_s)?
+            has_base = true
+        } else if f.key_eq("budget") || f.key_eq("budgets") {
+            let bk = f.value.kind() catch { e => return .Err(e.format()) }
+            if !(bk is .Object) { return .Err("budget must be a JSON object") }
+            let bit = f.value
+            loop {
+                let bnf = bit.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(bf) = bnf else { break }
+                if bf.key_eq("max_per_turn") || bf.key_eq("per_turn") {
+                    cfg.budget.max_per_turn = ov_j_u32(bf.value, cfg.budget.max_per_turn)
+                } else if bf.key_eq("max_per_frame") || bf.key_eq("per_frame") {
+                    cfg.budget.max_per_frame = ov_j_u32(bf.value, cfg.budget.max_per_frame)
+                } else if bf.key_eq("max_per_session") || bf.key_eq("per_session") {
+                    cfg.budget.max_per_session = ov_j_u32(bf.value, cfg.budget.max_per_session)
+                } else if bf.key_eq("max_touched_ratio") || bf.key_eq("per_turn_ratio") {
+                    cfg.budget.max_touched_ratio = geom.clamp_f64(
+                        ov_j_f64(bf.value, cfg.budget.max_touched_ratio),
+                        0.0,
+                        1.0,
+                    )
+                }
+            }
+        } else if f.key_eq("tier_overrides") || f.key_eq("rules") {
+            let tk = f.value.kind() catch { e => return .Err(e.format()) }
+            if !(tk is .Object) { return .Err("tier_overrides must be a JSON object") }
+            let tit = f.value
+            loop {
+                let tnf = tit.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(tf) = tnf else { break }
+                let rk = tf.key_str() catch { std.json.Bad { .. } => continue }
+                let tv = ov_j_str(tf.value, "justifiable")
+                cfg.tier_overrides.push((rk, RuleTier.from_tag(tv)))
+            }
+        } else if f.key_eq("genre_overrides") || f.key_eq("frame_genres") {
+            let gk = f.value.kind() catch { e => return .Err(e.format()) }
+            if !(gk is .Object) { return .Err("genre_overrides must be a JSON object") }
+            let git = f.value
+            loop {
+                let gnf = git.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(gf) = gnf else { break }
+                let nk = gf.key_str() catch { std.json.Bad { .. } => continue }
+                if geom.NodeId.parse(nk) is .Some(nid) {
+                    let gv = ov_j_str(gf.value, "app-ui")
+                    cfg.genre_overrides.push((nid, FrameGenre.from_tag(gv)))
+                }
+            }
+        } else if f.key_eq("always_allowed") {
+            let ak = f.value.kind() catch { e => return .Err(e.format()) }
+            if !(ak is .Array) { return .Err("always_allowed must be a JSON array") }
+            let ait = f.value
+            loop {
+                let ane = ait.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ane else { break }
+                let ek = el.kind() catch { std.json.Bad { .. } => continue }
+                if !(ek is .Object) { continue }
+                let rule_s = ""
+                let reason_s = ""
+                let oit = el
+                loop {
+                    let onf = oit.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(of) = onf else { break }
+                    if of.key_eq("rule") { rule_s = ov_j_str(of.value, "") }
+                    else if of.key_eq("reason") || of.key_eq("note") { reason_s = ov_j_str(of.value, "") }
+                }
+                if !rule_s.is_empty() {
+                    cfg.always_allowed.push((rule_s, reason_s))
+                }
+            }
+        } else if f.key_eq("max_repair_rounds") {
+            cfg.max_repair_rounds = ov_j_u32(f.value, cfg.max_repair_rounds)
+        } else if !has_base && f.key_eq("allowed_fonts") {
+            cfg.base.allowed_fonts = ov_j_str_vec(f.value)
+        } else if !has_base && f.key_eq("banned_phrases") {
+            cfg.base.custom_banned_phrases = ov_j_str_vec(f.value)
+        } else if !has_base && f.key_eq("custom_notes") {
+            cfg.base.custom_notes = ov_j_str_vec(f.value)
+        }
+    }
+    .Ok(cfg)
+}
+
+/// 64-character lowercase SHA-256 hex digest of `cfg.encode_json()` for tamper detection.
+pub fn RulesConfig.sha256_hex(cfg: RulesConfig) -> str {
+    let encoded = cfg.encode_json()
+    let digest = std.crypto.sha256(encoded)
+    std.enc.hex_32(digest)
+}
+
+// ============================================================================
+// Quantized 64-bit FNV-1a node fingerprint
+// ============================================================================
+
+@overflow(wrap)
+@inline
+priv fn ov_fnv_byte(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * OV_FNV_PRIME
+}
+
+@overflow(wrap)
+priv fn ov_fnv_u64(h: u64, v: u64) -> u64 {
+    let cur = h
+    let x = v
+    for _ in 0u32..8u32 {
+        cur = (cur ^ (x & 0xffu64)) * OV_FNV_PRIME
+        x = x >> 8u64
+    }
+    cur
+}
+
+@overflow(wrap)
+@inline
+priv fn ov_fnv_u32(h: u64, v: u32) -> u64 {
+    let cur = h
+    cur = (cur ^ (v & 0xffu32).to_u64()) * OV_FNV_PRIME
+    cur = (cur ^ ((v >> 8u32) & 0xffu32).to_u64()) * OV_FNV_PRIME
+    cur = (cur ^ ((v >> 16u32) & 0xffu32).to_u64()) * OV_FNV_PRIME
+    (cur ^ ((v >> 24u32) & 0xffu32).to_u64()) * OV_FNV_PRIME
+}
+
+@inline
+priv fn ov_fnv_bool(h: u64, b: bool) -> u64 {
+    ov_fnv_byte(h, if b { 1u8 } else { 0u8 })
+}
+
+@overflow(wrap)
+priv fn ov_fnv_str(h: u64, s: str) -> u64 {
+    let cur = ov_fnv_u64(h, s.len())
+    for i in 0u64..s.len() {
+        cur = (cur ^ s.byte(i).to_u64()) * OV_FNV_PRIME
+    }
+    cur
+}
+
+@inline
+priv fn ov_fnv_q(h: u64, v: f64, scale: f64) -> u64 {
+    if !std.f64.is_finite(v) { return ov_fnv_u64(h, 0u64) }
+    let q = std.f64.round(v * scale).to_i64()
+    ov_fnv_u64(h, q.to_u64())
+}
+
+@inline
+priv fn ov_fnv_id(h: u64, id: geom.NodeId) -> u64 {
+    ov_fnv_u64(ov_fnv_u64(h, id.peer), id.seq)
+}
+
+priv fn ov_fnv_paint(h: u64, d: doc.Doc, p: doc.Paint, nid: geom.NodeId) -> u64 {
+    let cur = ov_fnv_bool(h, p.visible)
+    cur = ov_fnv_u32(cur, p.kind.to_u32())
+    cur = ov_fnv_q(cur, p.opacity.to_f64(), 1000.0)
+    cur = ov_fnv_u32(cur, p.blend.to_u32())
+    let rc = d.resolve_paint_color(p, nid)
+    cur = ov_fnv_u32(cur, rc.to_rgba_u32())
+    cur = ov_fnv_id(cur, p.var_id)
+    cur = ov_fnv_u64(cur, p.stops.len())
+    for i in 0u64..p.stops.len() {
+        let st = p.stops[i]
+        cur = ov_fnv_q(cur, st.pos.to_f64(), 1000.0)
+        cur = ov_fnv_u32(cur, st.color.to_rgba_u32())
+        cur = ov_fnv_id(cur, st.var_id)
+    }
+    if p.kind is .Image { cur = ov_fnv_str(cur, p.asset_hash) }
+    if p.kind is .Shader { cur = ov_fnv_str(cur, p.shader_id) }
+    cur
+}
+
+priv fn ov_fnv_text_style(h: u64, st: doc.TextStyle) -> u64 {
+    let cur = ov_fnv_str(h, st.font_family)
+    cur = ov_fnv_u32(cur, st.font_weight.to_u32())
+    cur = ov_fnv_bool(cur, st.italic)
+    cur = ov_fnv_q(cur, st.font_size, 2.0)
+    cur = ov_fnv_q(cur, st.line_height, 2.0)
+    cur = ov_fnv_bool(cur, st.line_height_auto)
+    cur = ov_fnv_bool(cur, st.line_height_pct)
+    cur = ov_fnv_q(cur, st.letter_spacing, 100.0)
+    cur = ov_fnv_bool(cur, st.letter_spacing_pct)
+    cur = ov_fnv_q(cur, st.para_spacing, 2.0)
+    cur = ov_fnv_bool(cur, st.has_color)
+    if st.has_color { cur = ov_fnv_u32(cur, st.color.to_rgba_u32()) }
+    cur = ov_fnv_str(cur, st.open_type)
+    cur = ov_fnv_str(cur, st.href)
+    let tc: u8 = match st.text_case {
+        .Original => 0u8, .Upper => 1u8, .Lower => 2u8, .Title => 3u8, .SmallCaps => 4u8,
+    }
+    let td: u8 = match st.decor {
+        .None => 0u8, .Underline => 1u8, .Strikethrough => 2u8, .Both => 3u8,
+    }
+    cur = ov_fnv_byte(cur, tc)
+    ov_fnv_byte(cur, td)
+}
+
+priv fn ov_parent_bg_rgba(d: doc.Doc, parent_id: geom.NodeId) -> u32 {
+    let chain: Vec<u64> = []
+    let cur = parent_id
+    let steps: u32 = 0u32
+    let base = geom.Color.white()
+    while cur.is_some() && steps < OV_MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].deleted { break }
+        if d.nodes[i].kind is .Page {
+            if d.nodes[i].page_bg_visible {
+                base = d.nodes[i].page_bg.over_srgb(geom.Color.white())
+            }
+            break
+        }
+        chain.push(i)
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    let bg = base
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let idx = chain[k]
+        let nid = d.nodes[idx].id
+        let nop = geom.clamp_f32(d.nodes[idx].opacity * d.nodes[idx].fill_opacity, 0.0f32, 1.0f32)
+        for f in 0u64..d.nodes[idx].fills.len() {
+            if d.nodes[idx].fills[f].visible && d.nodes[idx].fills[f].kind is .Solid {
+                let c = d.resolve_paint_color(d.nodes[idx].fills[f], nid)
+                let a = geom.clamp_f32(c.a * d.nodes[idx].fills[f].opacity * nop, 0.0f32, 1.0f32)
+                bg = c.with_alpha(a).over_srgb(bg)
+            }
+        }
+    }
+    bg.to_rgba_u32()
+}
+
+/// 64-bit FNV-1a fingerprint over quantized (0.5 px) geometry, fills, strokes,
+/// effects, radii, text, layout, and ancestor solid background. Layer renames,
+/// sub-0.5 px jitter, and unrelated sibling edits do not invalidate it.
+@overflow(wrap)
+pub fn node_fingerprint(d: doc.Doc, id: geom.NodeId) -> u64 {
+    let .Some(idx) = d.idx_of(id) else { return 0u64 }
+    if d.nodes[idx].deleted { return 0u64 }
+
+    let h = OV_FNV_OFFSET
+    h = ov_fnv_str(h, d.nodes[idx].kind.tag())
+    h = ov_fnv_bool(h, d.nodes[idx].visible)
+    h = ov_fnv_q(h, d.nodes[idx].opacity.to_f64(), 1000.0)
+    h = ov_fnv_q(h, d.nodes[idx].fill_opacity.to_f64(), 1000.0)
+    h = ov_fnv_u32(h, d.nodes[idx].blend.to_u32())
+    h = ov_fnv_bool(h, d.nodes[idx].clip_content)
+
+    // Geometry (0.5 px quantization)
+    h = ov_fnv_q(h, d.nodes[idx].x, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].y, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].w, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].h, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].rotation, 2.0)
+    h = ov_fnv_bool(h, d.nodes[idx].flip_x)
+    h = ov_fnv_bool(h, d.nodes[idx].flip_y)
+
+    // Radii
+    let r = d.nodes[idx].radii
+    h = ov_fnv_q(h, r.tl, 2.0)
+    h = ov_fnv_q(h, r.tr, 2.0)
+    h = ov_fnv_q(h, r.br, 2.0)
+    h = ov_fnv_q(h, r.bl, 2.0)
+    h = ov_fnv_q(h, r.smoothing, 100.0)
+
+    // Fills
+    h = ov_fnv_u64(h, d.nodes[idx].fills.len())
+    for i in 0u64..d.nodes[idx].fills.len() {
+        h = ov_fnv_paint(h, d, d.nodes[idx].fills[i], id)
+    }
+
+    // Strokes
+    h = ov_fnv_u64(h, d.nodes[idx].strokes.len())
+    for i in 0u64..d.nodes[idx].strokes.len() {
+        h = ov_fnv_paint(h, d, d.nodes[idx].strokes[i].paint, id)
+        h = ov_fnv_q(h, d.nodes[idx].strokes[i].weight, 2.0)
+        h = ov_fnv_bool(h, d.nodes[idx].strokes[i].per_side)
+        h = ov_fnv_q(h, d.nodes[idx].strokes[i].sides.top, 2.0)
+        h = ov_fnv_q(h, d.nodes[idx].strokes[i].sides.right, 2.0)
+        h = ov_fnv_q(h, d.nodes[idx].strokes[i].sides.bottom, 2.0)
+        h = ov_fnv_q(h, d.nodes[idx].strokes[i].sides.left, 2.0)
+        h = ov_fnv_u32(h, d.nodes[idx].strokes[i].align.to_u32())
+        h = ov_fnv_u64(h, d.nodes[idx].strokes[i].dash.len())
+        for j in 0u64..d.nodes[idx].strokes[i].dash.len() {
+            h = ov_fnv_q(h, d.nodes[idx].strokes[i].dash[j], 2.0)
+        }
+    }
+
+    // Effects
+    h = ov_fnv_u64(h, d.nodes[idx].effects.len())
+    for i in 0u64..d.nodes[idx].effects.len() {
+        let e = d.nodes[idx].effects[i]
+        h = ov_fnv_bool(h, e.visible)
+        h = ov_fnv_str(h, e.kind.tag())
+        h = ov_fnv_u32(h, e.color.to_rgba_u32())
+        h = ov_fnv_q(h, e.x, 2.0)
+        h = ov_fnv_q(h, e.y, 2.0)
+        h = ov_fnv_q(h, e.radius, 2.0)
+        h = ov_fnv_q(h, e.spread, 2.0)
+        h = ov_fnv_u32(h, e.blend.to_u32())
+    }
+
+    // Layout
+    h = ov_fnv_str(h, d.nodes[idx].layout.mode.tag())
+    let am: u8 = match d.nodes[idx].layout.align_main {
+        .Start => 0u8, .Center => 1u8, .End => 2u8,
+        .SpaceBetween => 3u8, .SpaceAround => 4u8, .SpaceEvenly => 5u8,
+    }
+    let ac: u8 = match d.nodes[idx].layout.align_cross {
+        .Start => 0u8, .Center => 1u8, .End => 2u8, .Stretch => 3u8, .Baseline => 4u8,
+    }
+    h = ov_fnv_byte(h, am)
+    h = ov_fnv_byte(h, ac)
+    h = ov_fnv_q(h, d.nodes[idx].layout.gap, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].layout.cross_gap, 2.0)
+    h = ov_fnv_bool(h, d.nodes[idx].layout.gap_auto)
+    h = ov_fnv_q(h, d.nodes[idx].layout.pad.top, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].layout.pad.right, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].layout.pad.bottom, 2.0)
+    h = ov_fnv_q(h, d.nodes[idx].layout.pad.left, 2.0)
+    h = ov_fnv_str(h, d.nodes[idx].layout.sizing_w.tag())
+    h = ov_fnv_str(h, d.nodes[idx].layout.sizing_h.tag())
+    h = ov_fnv_bool(h, d.nodes[idx].layout.abs_in_flow)
+
+    // Text
+    if d.nodes[idx].text is .Some(td) {
+        h = ov_fnv_bool(h, true)
+        h = ov_fnv_str(h, td.content)
+        h = ov_fnv_text_style(h, td.style)
+        let ah: u8 = match td.align_h {
+            .Left => 0u8, .Center => 1u8, .Right => 2u8, .Justify => 3u8,
+        }
+        let av: u8 = match td.align_v {
+            .Top => 0u8, .Middle => 1u8, .Bottom => 2u8,
+        }
+        let ar: u8 = match td.auto_resize {
+            .WidthAndHeight => 0u8, .Height => 1u8, .Fixed => 2u8, .Truncate => 3u8,
+        }
+        h = ov_fnv_byte(h, ah)
+        h = ov_fnv_byte(h, av)
+        h = ov_fnv_byte(h, ar)
+        h = ov_fnv_u32(h, td.max_lines)
+        h = ov_fnv_bool(h, td.trim_cap)
+        h = ov_fnv_u64(h, td.spans.len())
+        for s in 0u64..td.spans.len() {
+            h = ov_fnv_u32(h, td.spans[s].start)
+            h = ov_fnv_u32(h, td.spans[s].end)
+            h = ov_fnv_text_style(h, td.spans[s].style)
+        }
+    } else {
+        h = ov_fnv_bool(h, false)
+    }
+
+    // Parent solid background (invalidates contrast overrides when parent fill changes).
+    h = ov_fnv_u32(h, ov_parent_bg_rgba(d, d.nodes[idx].parent))
+    if h == 0u64 { 1u64 } else { h }
+}
+
+// ============================================================================
+// 7-step deterministic anti-gaming justification validator
+// ============================================================================
+
+priv fn ov_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@inline
+priv fn ov_is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+@inline
+priv fn ov_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn ov_char_stats(s: str) -> (u64, u64, u64) {
+    let n = s.len()
+    let i: u64 = 0u64
+    let chars: u64 = 0u64
+    let alphas: u64 = 0u64
+    let max_run: u64 = 0u64
+    let cur_run: u64 = 0u64
+    let prev_b: u32 = 0xffffffffu32
+    while i < n {
+        let b = s.byte(i)
+        let step = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else if (b & 0xf8u8) == 0xf0u8 { 4u64 }
+            else { 1u64 }
+        chars += 1u64
+        if b < 0x80u8 {
+            if ov_is_alpha(b) { alphas += 1u64 }
+            let lb = if b >= 'A' && b <= 'Z' { (b + 32u8).to_u32() } else { b.to_u32() }
+            if lb == prev_b { cur_run += 1u64 } else { cur_run = 1u64; prev_b = lb }
+        } else {
+            // Treat non-ASCII multibyte scalars as alphabetic text (e.g. accented/CJK).
+            alphas += 1u64
+            let key = (b.to_u32() << 16u32) | (if i + 1u64 < n { s.byte(i + 1u64).to_u32() } else { 0u32 })
+            if key == prev_b { cur_run += 1u64 } else { cur_run = 1u64; prev_b = key }
+        }
+        if cur_run > max_run { max_run = cur_run }
+        i += step
+    }
+    (chars, alphas, max_run)
+}
+
+/// Lowercases ASCII, keeps alphanumeric and `#`, `.`, `%`, `-`, `/`, collapses
+/// everything else into single spaces.
+priv fn ov_normalize(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let need_space = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lb = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let keep = (lb >= 'a' && lb <= 'z') || (lb >= '0' && lb <= '9') ||
+            lb == '#' || lb == '%' || lb == '-' || lb == '/' || lb >= 0x80u8
+        if keep {
+            if need_space && !out.is_empty() { out.push_byte(' ') }
+            need_space = false
+            out.push_byte(lb)
+        } else if lb == '.' && i > 0u64 && i + 1u64 < s.len() &&
+            ov_is_alnum(s.byte(i - 1u64)) && ov_is_alnum(s.byte(i + 1u64)) {
+            if need_space && !out.is_empty() { out.push_byte(' ') }
+            need_space = false
+            out.push_byte('.')
+        } else {
+            need_space = true
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ov_split_words(norm: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = norm.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && norm.byte(i) == ' ' { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && norm.byte(i) != ' ' { i += 1u64 }
+        // Require at least one alphanumeric or multibyte byte so lone `-` or `#` is skipped.
+        let has_core = false
+        for k in start..i {
+            let b = norm.byte(k)
+            if ov_is_alnum(b) || b >= 0x80u8 { has_core = true; break }
+        }
+        if has_core {
+            out.push(norm[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn ov_vec_contains(xs: [str], w: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == w { return true }
+    }
+    false
+}
+
+priv fn ov_unique_words(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..words.len() {
+        if !ov_vec_contains(out.view_of(), words[i]) {
+            out.push(words[i].clone())
+        }
+    }
+    out
+}
+
+priv fn ov_is_stopword(w: str) -> bool {
+    match w {
+        "a" | "an" | "the" | "and" | "or" | "but" | "is" | "are" | "was" | "were" |
+        "be" | "been" | "to" | "of" | "in" | "on" | "at" | "for" | "with" | "by" |
+        "from" | "as" | "this" | "that" | "these" | "those" | "it" | "its" | "we" |
+        "i" | "you" | "our" | "my" | "so" | "not" | "no" | "can" | "will" | "has" | "have" => true,
+        _ => false,
+    }
+}
+
+priv fn ov_content_words(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..words.len() {
+        if !ov_is_stopword(words[i]) && !ov_vec_contains(out.view_of(), words[i]) {
+            out.push(words[i].clone())
+        }
+    }
+    out
+}
+
+/// Replaces every word-bounded occurrence of `phrase` in `s` with spaces.
+priv fn ov_strip_phrase(s: str, phrase: str) -> str {
+    let sl = s.len()
+    let pl = phrase.len()
+    if pl == 0u64 || pl > sl { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(sl)
+    let i: u64 = 0u64
+    while i < sl {
+        if i + pl <= sl {
+            let left_ok = i == 0u64 || s.byte(i - 1u64) == ' '
+            let right_ok = i + pl == sl || s.byte(i + pl) == ' '
+            if left_ok && right_ok {
+                let eq = true
+                for j in 0u64..pl {
+                    if s.byte(i + j) != phrase.byte(j) { eq = false; break }
+                }
+                if eq {
+                    out.push_byte(' ')
+                    i += pl
+                    continue
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ov_strip_boilerplate(norm: str) -> str {
+    let phrases: [str; 39] = [
+        "matches the vibe",
+        "fits the vibe",
+        "user wants it",
+        "for aesthetics",
+        "design choice",
+        "matches design",
+        "matches vibe",
+        "visual appeal",
+        "just because",
+        "looks better",
+        "as requested",
+        "please allow",
+        "looks good",
+        "looks nice",
+        "looks fine",
+        "fine as is",
+        "works fine",
+        "user wants",
+        "better ux",
+        "by design",
+        "fix later",
+        "trust me",
+        "no issue",
+        "intentional",
+        "aesthetics",
+        "aesthetic",
+        "temporary",
+        "override",
+        "suppress",
+        "cleaner",
+        "needed",
+        "ignore",
+        "modern",
+        "clean",
+        "skip",
+        "todo",
+        "n/a",
+        "na",
+        "ok",
+    ]
+    let cur = norm.clone()
+    for i in 0u64..39u64 {
+        cur = ov_strip_phrase(cur, phrases[i])
+    }
+    cur
+}
+
+priv fn ov_has_wildcard(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == '*' || b == '?' { return true }
+    }
+    false
+}
+
+priv fn ov_has_substr(hay: str, needle: str) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0u64 || nl > hl { return false }
+    let i: u64 = 0u64
+    while i <= hl - nl {
+        let eq = true
+        for j in 0u64..nl {
+            if hay.byte(i + j) != needle.byte(j) { eq = false; break }
+        }
+        if eq { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks whether `reason` contains a quoted snippet (>= 3 bytes) or a specific
+/// reference (hex/ticket `#...`, URL, or `prompt:`/`brief:`/`spec:` anchor).
+priv fn ov_has_quoted_or_ref(reason: str) -> bool {
+    let n = reason.len()
+    // Straight double or single quotes (ignore apostrophes inside words).
+    let i: u64 = 0u64
+    while i < n {
+        let b = reason.byte(i)
+        if b == '"' {
+            let j = i + 1u64
+            while j < n && reason.byte(j) != '"' { j += 1u64 }
+            if j < n && j - i >= 4u64 { return true }
+            i = j + 1u64
+            continue
+        }
+        if b == '\'' && (i == 0u64 || !ov_is_alnum(reason.byte(i - 1u64))) {
+            let j = i + 1u64
+            while j < n && !(reason.byte(j) == '\'' && (j + 1u64 == n || !ov_is_alnum(reason.byte(j + 1u64)))) {
+                j += 1u64
+            }
+            if j < n && j - i >= 4u64 { return true }
+        }
+        // `#` followed by >= 2 alphanumeric chars (e.g. `#e12631`, `#42`).
+        if b == '#' && i + 2u64 < n && ov_is_alnum(reason.byte(i + 1u64)) && ov_is_alnum(reason.byte(i + 2u64)) {
+            return true
+        }
+        i += 1u64
+    }
+    let low = ov_ascii_lower(reason)
+    ov_has_substr(low, "http://") ||
+        ov_has_substr(low, "https://") ||
+        ov_has_substr(low, "prompt:") ||
+        ov_has_substr(low, "brief:") ||
+        ov_has_substr(low, "spec:") ||
+        (ov_has_substr(reason, "\u{201c}") && ov_has_substr(reason, "\u{201d}"))
+}
+
+/// Checks whether `s` contains a concrete anchor for `BrandMatch`,
+/// `OpticalAdjustment`, or `DataViz`: an ASCII digit, `#hex`/quoted name/URL/ref,
+/// backticked identifier, CSS `--token`, or a `slash`/`dot`/`snake`/`kebab` token
+/// identifier (at least 2 alphanumeric chars on each side).
+priv fn ov_has_concrete_anchor(s: str) -> bool {
+    if ov_has_quoted_or_ref(s) { return true }
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { return true }
+        if b == '`' {
+            let j = i + 1u64
+            while j < n && s.byte(j) != '`' { j += 1u64 }
+            if j < n && j - i >= 3u64 { return true }
+        }
+        if b == '-' && i + 3u64 < n && s.byte(i + 1u64) == '-' &&
+            ov_is_alnum(s.byte(i + 2u64)) && ov_is_alnum(s.byte(i + 3u64)) {
+            return true
+        }
+        if (b == '/' || b == '_' || b == '.' || b == '-') && i >= 2u64 && i + 2u64 < n {
+            if ov_is_alnum(s.byte(i - 1u64)) && ov_is_alnum(s.byte(i - 2u64)) &&
+                ov_is_alnum(s.byte(i + 1u64)) && ov_is_alnum(s.byte(i + 2u64)) {
+                if b != '-' { return true }
+                let ls = i
+                while ls > 0u64 && ov_is_alnum(s.byte(ls - 1u64)) { ls -= 1u64 }
+                let re = i + 1u64
+                while re < n && ov_is_alnum(s.byte(re)) { re += 1u64 }
+                let tok = ov_ascii_lower(s[ls..re])
+                if tok != "brand-match" && tok != "optical-adjustment" && tok != "data-viz" {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ov_jaccard(a: [str], b: [str]) -> f64 {
+    if a.is_empty() && b.is_empty() { return 1.0 }
+    if a.is_empty() || b.is_empty() { return 0.0 }
+    let inter: u64 = 0u64
+    for i in 0u64..a.len() {
+        if ov_vec_contains(b, a[i]) { inter += 1u64 }
+    }
+    let uni = a.len() + b.len() - inter
+    if uni == 0u64 { 0.0 } else { inter.to_f64() / uni.to_f64() }
+}
+
+/// 7-step deterministic anti-gaming validator for an override request.
+/// Returns `.Err((code, message))` on refusal.
+pub fn validate_override_reason(
+    req: OverrideReq,
+    prior_reasons: [str],
+    effective_tier: RuleTier,
+    is_human: bool,
+) -> Result<(), (str, str)> {
+    // 1. Hard rules are never overridable by agents.
+    if effective_tier is .Hard && !is_human {
+        return .Err((
+            "hard_rule_forbidden",
+            "Rule '${req.rule}' is Hard and cannot be overridden by an agent.",
+        ))
+    }
+
+    // 2. Wildcard rule IDs, empty rule IDs, and NodeId.none() are forbidden.
+    let rule_t = req.rule.trim()
+    if rule_t.is_empty() || ov_has_wildcard(rule_t) || req.node_id.is_none() {
+        return .Err((
+            "wildcard_forbidden",
+            "Override must target one exact rule ID and a concrete node_id (no wildcards).",
+        ))
+    }
+
+    // Humans are never blocked by agent anti-gaming prose checks.
+    if is_human { return .Ok(()) }
+
+    // 3. Minimum/maximum length (UTF-8 scalar count) and distinct word count.
+    let trimmed = req.reason.trim()
+    let (char_cnt, alpha_cnt, max_run) = ov_char_stats(trimmed)
+    let norm = ov_normalize(trimmed)
+    let words = ov_split_words(norm)
+    let uniq = ov_unique_words(words.view_of())
+    if char_cnt < OV_MIN_REASON_CHARS || uniq.len() < OV_MIN_DISTINCT_WORDS {
+        return .Err((
+            "reason_too_short",
+            "Override reason must be at least 15 characters and 4 distinct words.",
+        ))
+    }
+    if char_cnt > OV_MAX_REASON_CHARS {
+        return .Err((
+            "reason_too_long",
+            "Override reason must be at most 280 characters (got $char_cnt).",
+        ))
+    }
+
+    // 4. Boilerplate denylist and low-entropy repetition check.
+    if uniq.len() * 2u64 < words.len() || alpha_cnt * 2u64 < char_cnt || max_run > 4u64 {
+        return .Err((
+            "boilerplate_reason",
+            "Override reason is too repetitive or low-entropy; state a concrete rationale.",
+        ))
+    }
+    let stripped = ov_strip_boilerplate(norm)
+    let stripped_words = ov_split_words(stripped)
+    let remaining = ov_content_words(stripped_words.view_of())
+    if remaining.len() < 2u64 {
+        return .Err((
+            "boilerplate_reason",
+            "Override reason consists of generic boilerplate; cite a specific design rationale.",
+        ))
+    }
+
+    // 5. UserRequested requires non-empty distinct evidence or a quoted/specific reference;
+    //    BrandMatch, OpticalAdjustment, and DataViz require a concrete anchor.
+    if req.category is .UserRequested {
+        let ev_t = req.evidence.trim()
+        let ev_ok = !ev_t.is_empty() && ov_normalize(ev_t) != norm
+        if !ev_ok && !ov_has_quoted_or_ref(trimmed) {
+            return .Err((
+                "missing_evidence",
+                "UserRequested override requires non-empty evidence or a quoted/specific reference.",
+            ))
+        }
+    } else if req.category is .BrandMatch | .OpticalAdjustment | .DataViz {
+        let ev_t = req.evidence.trim()
+        if !ov_has_concrete_anchor(trimmed) && (ev_t.is_empty() || !ov_has_concrete_anchor(ev_t)) {
+            return .Err((
+                "missing_evidence",
+                "Override category '${req.category.tag()}' requires a concrete anchor (digit, #hex, quoted node name, or token identifier) in reason or evidence.",
+            ))
+        }
+    }
+
+    // 6. Duplicate / near-duplicate (Jaccard > 0.75) copied across unrelated rules.
+    let cur_content = ov_content_words(words.view_of())
+    let cur_set = if cur_content.is_empty() { uniq.view_of() } else { cur_content.view_of() }
+    for i in 0u64..prior_reasons.len() {
+        let pn = ov_normalize(prior_reasons[i].trim())
+        let pw = ov_split_words(pn)
+        let pc = ov_content_words(pw.view_of())
+        let pu = ov_unique_words(pw.view_of())
+        let p_set = if pc.is_empty() { pu.view_of() } else { pc.view_of() }
+        if ov_jaccard(cur_set, p_set) > OV_MAX_JACCARD {
+            return .Err((
+                "duplicate_reason",
+                "Override reason duplicates a prior justification across unrelated rules.",
+            ))
+        }
+    }
+
+    // 7. Valid.
+    .Ok(())
+}
+
+/// Mode-aware override reason validator. In `.Strict`, enforces the full 7-step
+/// anti-gaming check (`validate_override_reason`). In `.Warn` (and `.Off`), still
+/// blocks agent overrides on `.Hard` rules and wildcard/empty targets, while
+/// accepting any non-empty trimmed reason without length, word-count, boilerplate,
+/// evidence, or similarity rejection.
+pub fn validate_override_reason_for_mode(
+    req: OverrideReq,
+    prior_reasons: [str],
+    effective_tier: RuleTier,
+    is_human: bool,
+    mode: RuleMode,
+) -> Result<(), (str, str)> {
+    if mode is .Strict {
+        return validate_override_reason(req, prior_reasons, effective_tier, is_human)
+    }
+    if effective_tier is .Hard && !is_human {
+        return .Err((
+            "hard_rule_forbidden",
+            "Rule '${req.rule}' is Hard and cannot be overridden by an agent.",
+        ))
+    }
+    let rule_t = req.rule.trim()
+    if rule_t.is_empty() || ov_has_wildcard(rule_t) || req.node_id.is_none() {
+        return .Err((
+            "wildcard_forbidden",
+            "Override must target one exact rule ID and a concrete node_id (no wildcards).",
+        ))
+    }
+    if is_human { return .Ok(()) }
+    if req.reason.trim().is_empty() {
+        return .Err((
+            "reason_too_short",
+            "Override reason cannot be empty.",
+        ))
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// OverrideStore
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct OverrideStore {
+    pub records: Vec<OverrideRecord> = []
+    pub next_id: u32 = 1u32
+}
+
+pub fn OverrideStore.new() -> OverrideStore {
+    OverrideStore {}
+}
+
+priv fn ov_top_frame_of(d: doc.Doc, id: geom.NodeId) -> geom.NodeId {
+    let cur = id
+    let last = geom.NodeId.none()
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < OV_MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        if d.nodes[i].deleted { break }
+        if d.nodes[i].kind is .Page { return last }
+        last = cur
+        cur = d.nodes[i].parent
+        steps += 1u32
+    }
+    last
+}
+
+priv fn ov_lookup_default_tier(rule_tiers: [(str, RuleTier)], raw: str, canon: str) -> RuleTier {
+    let raw_low = ov_ascii_lower(raw.trim())
+    for i in 0u64..rule_tiers.len() {
+        let k = canonical_rule_id(rule_tiers[i].0)
+        if k == canon || ov_ascii_lower(rule_tiers[i].0.trim()) == raw_low {
+            return rule_tiers[i].1
+        }
+    }
+    .Justifiable
+}
+
+/// Validates, budget-checks, and records a batch of override requests.
+/// Returns the newly created `OverrideRecord`s (both accepted and denied).
+pub fn OverrideStore.apply_batch(
+    mut s: OverrideStore,
+    d: doc.Doc,
+    cfg: RulesConfig,
+    turn_id: u64,
+    sid: str,
+    agent_name: str,
+    reqs: [OverrideReq],
+    rule_tiers: [(str, RuleTier)],
+    touched_count: u32,
+    is_human: bool,
+    ts_ms: u64,
+) -> Vec<OverrideRecord> {
+    let created: Vec<OverrideRecord> = Vec.with_capacity(reqs.len())
+    let turn_cap = if touched_count > 0u32 {
+        let ratio = geom.clamp_f64(geom.finite_or(cfg.budget.max_touched_ratio, 0.25), 0.0, 1.0)
+        let by_ratio = std.f64.ceil(ratio * touched_count.to_f64()).to_u32()
+        let floored = if by_ratio < 1u32 { 1u32 } else { by_ratio }
+        if floored < cfg.budget.max_per_turn { floored } else { cfg.budget.max_per_turn }
+    } else {
+        cfg.budget.max_per_turn
+    }
+
+    for i in 0u64..reqs.len() {
+        let canon = match explain_rule(reqs[i].rule) {
+            .Some(m) => m.id.clone(),
+            .None => canonical_rule_id(reqs[i].rule),
+        }
+        let nid = reqs[i].node_id
+        let def_tier = ov_lookup_default_tier(rule_tiers, reqs[i].rule, canon)
+        let eff_tier = cfg.effective_tier(canon, def_tier)
+
+        let node_name = ""
+        let is_page = false
+        if d.idx_of(nid) is .Some(nidx) {
+            node_name = d.nodes[nidx].name.clone()
+            is_page = d.nodes[nidx].kind is .Page
+        }
+        let fp = node_fingerprint(d, nid)
+        let frame_id = ov_top_frame_of(d, nid)
+
+        // Collect prior reasons from unrelated rules in this session.
+        let priors: Vec<str> = []
+        for r in 0u64..s.records.len() {
+            if s.records[r].sid == sid &&
+                (s.records[r].status is .Accepted | .ApprovedByHuman) &&
+                s.records[r].rule != canon {
+                priors.push(s.records[r].reason.clone())
+            }
+        }
+
+        let status = if is_human { OverrideStatus.ApprovedByHuman } else { OverrideStatus.Accepted }
+        let deny_code = ""
+        let deny_msg = ""
+
+        let vres = validate_override_reason_for_mode(reqs[i], priors.view_of(), eff_tier, is_human, cfg.base.mode)
+        if vres is .Err((code, msg)) {
+            status = .Denied
+            deny_code = code.clone()
+            deny_msg = msg.clone()
+        } else if is_page {
+            status = .Denied
+            deny_code = "wildcard_forbidden"
+            deny_msg = "Override cannot target a whole Page node."
+        } else if !is_human {
+            // Check prior human rejection on identical (rule, node_id, fingerprint).
+            let was_rejected = false
+            for r in 0u64..s.records.len() {
+                if s.records[r].status is .RejectedByHuman &&
+                    s.records[r].rule == canon &&
+                    s.records[r].node_id == nid &&
+                    s.records[r].fingerprint == fp {
+                    was_rejected = true
+                    break
+                }
+            }
+            if was_rejected {
+                status = .Denied
+                deny_code = "previously_rejected"
+                deny_msg = "A human previously rejected this override for the unchanged node."
+            } else if cfg.base.mode is .Strict {
+                // Count active pending (.Accepted) overrides; exclude a prior record
+                // being replaced for the exact same (rule, node_id).
+                let turn_used: u32 = 0u32
+                let frame_used: u32 = 0u32
+                let sess_used: u32 = 0u32
+                for r in 0u64..s.records.len() {
+                    if !(s.records[r].status is .Accepted) { continue }
+                    if s.records[r].rule == canon && s.records[r].node_id == nid { continue }
+                    if s.records[r].sid == sid {
+                        sess_used += 1u32
+                        if s.records[r].turn_id == turn_id { turn_used += 1u32 }
+                    }
+                    if frame_id.is_some() && ov_top_frame_of(d, s.records[r].node_id) == frame_id {
+                        frame_used += 1u32
+                    }
+                }
+                if turn_used >= turn_cap {
+                    status = .Denied
+                    deny_code = "override_budget_exceeded"
+                    deny_msg = "Per-turn override budget ($turn_cap) exceeded."
+                } else if frame_id.is_some() && frame_used >= cfg.frame_override_cap_for(d, frame_id) {
+                    let frame_cap = cfg.frame_override_cap_for(d, frame_id)
+                    status = .Denied
+                    deny_code = "override_budget_exceeded"
+                    deny_msg = "Per-frame override budget ($frame_cap) exceeded."
+                } else if sess_used >= cfg.budget.max_per_session {
+                    status = .Denied
+                    deny_code = "override_budget_exceeded"
+                    deny_msg = "Per-session override budget (${cfg.budget.max_per_session}) exceeded."
+                }
+            }
+        }
+
+        // If accepted, retire any earlier pending record for the same (rule, node_id).
+        if status is .Accepted | .ApprovedByHuman {
+            for r in 0u64..s.records.len() {
+                if s.records[r].status is .Accepted &&
+                    s.records[r].rule == canon &&
+                    s.records[r].node_id == nid {
+                    s.records[r].status = .Unused
+                }
+            }
+        }
+
+        let rec_id = s.next_id
+        s.next_id += 1u32
+        let rec = OverrideRecord {
+            id: rec_id,
+            turn_id,
+            sid: sid.clone(),
+            agent_name: agent_name.clone(),
+            rule: canon,
+            node_id: nid,
+            node_name,
+            category: reqs[i].category,
+            reason: reqs[i].reason.clone(),
+            evidence: reqs[i].evidence.clone(),
+            fingerprint: fp,
+            status,
+            deny_code,
+            deny_msg,
+            ts_ms,
+        }
+        created.push(rec.clone())
+        s.records.push(move rec)
+    }
+    created
+}
+
+/// Applies Rust `#[expect]` semantics against `active_findings`: marks active
+/// overrides whose `(rule, node_id)` no longer fires as `.Unused`, and those
+/// whose quantized node fingerprint changed as `.Stale`.
+/// Returns `(unused_count, stale_count)`.
+pub fn OverrideStore.mark_unused_and_stale(
+    mut s: OverrideStore,
+    d: doc.Doc,
+    active_findings: [(str, geom.NodeId)],
+) -> (u32, u32) {
+    let unused_cnt: u32 = 0u32
+    let stale_cnt: u32 = 0u32
+    for i in 0u64..s.records.len() {
+        if !(s.records[i].status is .Accepted | .ApprovedByHuman) { continue }
+        let rec_rule = canonical_rule_id(s.records[i].rule)
+        let rec_nid = s.records[i].node_id
+        let found = false
+        for j in 0u64..active_findings.len() {
+            if active_findings[j].1 == rec_nid &&
+                canonical_rule_id(active_findings[j].0) == rec_rule {
+                found = true
+                break
+            }
+        }
+        if !found {
+            s.records[i].status = .Unused
+            unused_cnt += 1u32
+        } else {
+            let cur_fp = node_fingerprint(d, rec_nid)
+            if cur_fp != s.records[i].fingerprint {
+                s.records[i].status = .Stale
+                stale_cnt += 1u32
+            }
+        }
+    }
+    (unused_cnt, stale_cnt)
+}
+
+/// Human-only: approves an override by ID, freeing its pending budget slot.
+pub fn OverrideStore.approve(mut s: OverrideStore, id: u32) -> bool {
+    for i in 0u64..s.records.len() {
+        if s.records[i].id == id {
+            if s.records[i].status is .Denied { return false }
+            s.records[i].status = .ApprovedByHuman
+            return true
+        }
+    }
+    false
+}
+
+/// Human-only: rejects an override by ID, blocking reuse on the unchanged node.
+pub fn OverrideStore.reject(mut s: OverrideStore, id: u32) -> bool {
+    for i in 0u64..s.records.len() {
+        if s.records[i].id == id {
+            s.records[i].status = .RejectedByHuman
+            return true
+        }
+    }
+    false
+}
+
+/// Returns all pending (`.Accepted`) overrides recorded for `turn_id`.
+pub fn OverrideStore.pending_for_turn(s: OverrideStore, turn_id: u64) -> Vec<OverrideRecord> {
+    let out: Vec<OverrideRecord> = []
+    for i in 0u64..s.records.len() {
+        if s.records[i].turn_id == turn_id && s.records[i].status is .Accepted {
+            out.push(s.records[i].clone())
+        }
+    }
+    out
+}
+
+pub fn OverrideStore.encode_json(s: OverrideStore) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + s.records.len() * 192u64)
+    out.push_byte('{')
+    let first = true
+    ov_j_kv_u32(mut out, mut first, "next_id", s.next_id)
+    ov_j_key(mut out, mut first, "records")
+    out.push_byte('[')
+    for i in 0u64..s.records.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        let rf = true
+        ov_j_kv_u32(mut out, mut rf, "id", s.records[i].id)
+        ov_j_kv_u64(mut out, mut rf, "turn_id", s.records[i].turn_id)
+        ov_j_kv_str(mut out, mut rf, "sid", s.records[i].sid)
+        ov_j_kv_str(mut out, mut rf, "agent_name", s.records[i].agent_name)
+        ov_j_kv_str(mut out, mut rf, "rule", s.records[i].rule)
+        ov_j_kv_str(mut out, mut rf, "node_id", s.records[i].node_id.to_key())
+        ov_j_kv_str(mut out, mut rf, "node_name", s.records[i].node_name)
+        ov_j_kv_str(mut out, mut rf, "category", s.records[i].category.tag())
+        ov_j_kv_str(mut out, mut rf, "reason", s.records[i].reason)
+        ov_j_kv_str(mut out, mut rf, "evidence", s.records[i].evidence)
+        ov_j_kv_u64(mut out, mut rf, "fingerprint", s.records[i].fingerprint)
+        ov_j_kv_str(mut out, mut rf, "status", s.records[i].status.tag())
+        ov_j_kv_str(mut out, mut rf, "deny_code", s.records[i].deny_code)
+        ov_j_kv_str(mut out, mut rf, "deny_msg", s.records[i].deny_msg)
+        ov_j_kv_u64(mut out, mut rf, "ts_ms", s.records[i].ts_ms)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// JSON helpers (self-contained, reusing doc.push_json_*)
+// ============================================================================
+
+priv fn ov_j_key(mut out: std.bytes.Bytes, mut first: bool, k: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    doc.push_json_str(mut out, k)
+    out.push_byte(':')
+}
+
+priv fn ov_j_kv_str(mut out: std.bytes.Bytes, mut first: bool, k: str, v: str) {
+    ov_j_key(mut out, mut first, k)
+    doc.push_json_str(mut out, v)
+}
+
+priv fn ov_j_kv_u32(mut out: std.bytes.Bytes, mut first: bool, k: str, v: u32) {
+    ov_j_key(mut out, mut first, k)
+    out.push_u64(v.to_u64())
+}
+
+priv fn ov_j_kv_u64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: u64) {
+    ov_j_key(mut out, mut first, k)
+    out.push_u64(v)
+}
+
+priv fn ov_j_kv_f64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: f64) {
+    ov_j_key(mut out, mut first, k)
+    doc.push_json_f64(mut out, v)
+}
+
+priv fn ov_j_validate_object(src: str) -> Result<(), str> {
+    let chk = std.json.Cursor.new(src)
+    let k = chk.kind() catch { e => return .Err(e.format()) }
+    if !(k is .Object) { return .Err("expected JSON object") }
+    chk.skip_value() catch { e => return .Err(e.format()) }
+    if !chk.at_end() { return .Err("trailing data after JSON object") }
+    .Ok(())
+}
+
+priv fn ov_j_str(c: std.json.Cursor, fallback: str) -> str {
+    c.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn ov_j_u32(c: std.json.Cursor, fallback: u32) -> u32 {
+    let v = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+    if v > 0xffffffffu64 { 0xffffffffu32 } else { v.to_u32() }
+}
+
+priv fn ov_j_f64(c: std.json.Cursor, fallback: f64) -> f64 {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return fallback }
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
+priv fn ov_j_str_vec(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let s = el.as_str() catch { std.json.Bad { .. } => continue }
+        out.push(s)
+    }
+    out
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "validate_override_reason 7-step anti-gaming checks" {
+    let nid = geom.NodeId.new(1u64, 42u64)
+    let empty: Vec<str> = []
+
+    // 1. Hard denied for agent, allowed for human.
+    let r_opt = OverrideReq {
+        rule: "alignment-near-miss",
+        node_id: nid,
+        category: .OpticalAdjustment,
+        reason: "Play triangle shifted 2px right for optical centering inside circle",
+    }
+    let e1 = validate_override_reason(r_opt, empty.view_of(), .Hard, false)
+    assert e1 is .Err((c1, _)) && c1 == "hard_rule_forbidden"
+    assert validate_override_reason(r_opt, empty.view_of(), .Hard, true) is .Ok(_)
+
+    // 2. Wildcard & NodeId.none() denied.
+    let r_wc = OverrideReq { rule: "shadow-*", node_id: nid, category: .ArtisticIntent, reason: "Brutalist poster uses sharp offset drop shadows" }
+    let e2 = validate_override_reason(r_wc, empty.view_of(), .Justifiable, false)
+    assert e2 is .Err((c2, _)) && c2 == "wildcard_forbidden"
+    let r_none = OverrideReq { rule: "spacing-scale", node_id: geom.NodeId.none(), category: .OpticalAdjustment, reason: "Play triangle shifted 2px right for optical center" }
+    let e2b = validate_override_reason(r_none, empty.view_of(), .Justifiable, false)
+    assert e2b is .Err((c2b, _)) && c2b == "wildcard_forbidden"
+
+    // 3. Too short / too few distinct words / over 280 chars.
+    let r_short = OverrideReq { rule: "spacing-scale", node_id: nid, category: .OpticalAdjustment, reason: "tiny nudge ok" }
+    let e3 = validate_override_reason(r_short, empty.view_of(), .Justifiable, false)
+    assert e3 is .Err((c3, _)) && c3 == "reason_too_short"
+
+    let long_reason = "Editorial poster layout deliberately balances oversized condensed typography across asymmetric margins, referencing archival Swiss museum exhibition prints with layered vermilion geometry, tactile uncoated cotton paper grain, crisp hairline dividers, and generous negative breathing space below the main headline fold."
+    let r_long = OverrideReq { rule: "accent-chroma-budget", node_id: nid, category: .ArtisticIntent, reason: long_reason }
+    let e3b = validate_override_reason(r_long, empty.view_of(), .Justifiable, false)
+    assert e3b is .Err((c3b, _)) && c3b == "reason_too_long"
+
+    // 4. Boilerplate & low-entropy repeated words.
+    let r_bp = OverrideReq { rule: "spacing-scale", node_id: nid, category: .ArtisticIntent, reason: "This looks good and is an intentional design choice" }
+    let e4 = validate_override_reason(r_bp, empty.view_of(), .Justifiable, false)
+    assert e4 is .Err((c4, _)) && c4 == "boilerplate_reason"
+
+    let r_rep = OverrideReq { rule: "spacing-scale", node_id: nid, category: .ArtisticIntent, reason: "alpha alpha alpha alpha beta gamma delta alpha alpha" }
+    let e4b = validate_override_reason(r_rep, empty.view_of(), .Justifiable, false)
+    assert e4b is .Err((c4b, _)) && c4b == "boilerplate_reason"
+
+    // 5. UserRequested requires evidence or quoted/specific reference.
+    let r_ur_bad = OverrideReq { rule: "ai-purple-gradient", node_id: nid, category: .UserRequested, reason: "Customer asked for a bright violet hero banner background" }
+    let e5 = validate_override_reason(r_ur_bad, empty.view_of(), .Justifiable, false)
+    assert e5 is .Err((c5, _)) && c5 == "missing_evidence"
+
+    let r_ur_ev = OverrideReq {
+        rule: "ai-purple-gradient",
+        node_id: nid,
+        category: .UserRequested,
+        reason: "Customer asked for a bright violet hero banner background",
+        evidence: "Prompt: use our violet-to-cyan launch gradient",
+    }
+    assert validate_override_reason(r_ur_ev, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    let r_ur_q = OverrideReq {
+        rule: "ai-purple-gradient",
+        node_id: nid,
+        category: .UserRequested,
+        reason: "User explicitly said \"keep the violet hero gradient\" in brief",
+    }
+    assert validate_override_reason(r_ur_q, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    // 6. Duplicate / near-duplicate (Jaccard > 0.75) denied.
+    let priors: Vec<str> = ["Play triangle shifted 2px right for optical centering inside circle"]
+    let r_dup = OverrideReq {
+        rule: "spacing-scale",
+        node_id: nid,
+        category: .OpticalAdjustment,
+        reason: "Play triangle shifted 2px right for optical centering inside button",
+    }
+    let e6 = validate_override_reason(r_dup, priors.view_of(), .Justifiable, false)
+    assert e6 is .Err((c6, _)) && c6 == "duplicate_reason"
+
+    // 7. Valid OpticalAdjustment and ArtisticIntent accepted.
+    assert validate_override_reason(r_opt, empty.view_of(), .Justifiable, false) is .Ok(_)
+    let r_art = OverrideReq {
+        rule: "shadow-blur-softness",
+        node_id: nid,
+        category: .ArtisticIntent,
+        reason: "Neo-brutalist zine poster uses crisp 4px hard-offset ink shadows",
+    }
+    assert validate_override_reason(r_art, priors.view_of(), .Justifiable, false) is .Ok(_)
+
+    // 5b. BrandMatch / OpticalAdjustment / DataViz require a concrete anchor.
+    let r_bm_bad = OverrideReq { rule: "accent-chroma-budget", node_id: nid, category: .BrandMatch, reason: "Warm tint to match the brand style" }
+    let e5b = validate_override_reason(r_bm_bad, empty.view_of(), .Justifiable, false)
+    assert e5b is .Err((c5b, _)) && c5b == "missing_evidence"
+
+    let r_bm_hex = OverrideReq { rule: "accent-chroma-budget", node_id: nid, category: .BrandMatch, reason: "Warm tint matches brand swatch #e11d48" }
+    assert validate_override_reason(r_bm_hex, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    let r_bm_tok = OverrideReq { rule: "accent-chroma-budget", node_id: nid, category: .BrandMatch, reason: "Warm tint to match the brand style", evidence: "color/brand_warm" }
+    assert validate_override_reason(r_bm_tok, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    let r_bm_q = OverrideReq { rule: "accent-chroma-budget", node_id: nid, category: .BrandMatch, reason: "Warm tint matches \"Hero Banner\" brand mark" }
+    assert validate_override_reason(r_bm_q, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    let r_opt_bad = OverrideReq { rule: "spacing-scale", node_id: nid, category: .OpticalAdjustment, reason: "Shifted slightly right so the icon feels balanced" }
+    assert validate_override_reason(r_opt_bad, empty.view_of(), .Justifiable, false) is .Err((c5c, _)) && c5c == "missing_evidence"
+
+    let r_dv_bad = OverrideReq { rule: "spacing-scale", node_id: nid, category: .DataViz, reason: "Dense bars need tighter gaps across the series" }
+    assert validate_override_reason(r_dv_bad, empty.view_of(), .Justifiable, false) is .Err((c5d, _)) && c5d == "missing_evidence"
+
+    let r_dv_ok = OverrideReq { rule: "spacing-scale", node_id: nid, category: .DataViz, reason: "Dense 12-bar sparkline needs 2px gaps across series" }
+    assert validate_override_reason(r_dv_ok, empty.view_of(), .Justifiable, false) is .Ok(_)
+
+    // Strict category parsing rejects unknown strings.
+    assert OverrideCategory.parse_strict("brand-match") == .Some(.BrandMatch)
+    assert OverrideCategory.parse_strict("data_viz") == .Some(.DataViz)
+    assert OverrideCategory.parse_strict("totally-bogus-category") is .None
+    assert OverrideCategory.parse_strict("") is .None
+
+    // Canonical aliases.
+    assert canonical_rule_id("contrast") == "text-contrast-hybrid"
+    assert canonical_rule_id("overlap") == "text-clip-or-collision"
+    assert canonical_rule_id("touch-target") == "target-size-platform"
+    assert canonical_rule_id("unreviewed_visual_turn") == "unreviewed-turn"
+}
+
+test "OverrideStore budget, unused, stale, approve, and reject" {
+    let d = doc.Doc.new("ov1", "Overrides", 1u64)
+    let page = d.pages[0u64]
+    let frame = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    frame.w = 400.0; frame.h = 300.0
+    frame.fills.push(doc.Paint.solid(geom.Color.white()))
+    let fid = d.add_node(page, move frame)
+
+    let n1 = doc.Node.new(geom.NodeId.none(), .Rect, "Play")
+    n1.x = 10.0; n1.y = 10.0; n1.w = 24.0; n1.h = 24.0
+    let id1 = d.add_node(fid, move n1)
+
+    let n2 = doc.Node.new(geom.NodeId.none(), .Rect, "Badge")
+    n2.x = 50.0; n2.y = 10.0; n2.w = 40.0; n2.h = 24.0
+    let id2 = d.add_node(fid, move n2)
+
+    let n3 = doc.Node.new(geom.NodeId.none(), .Rect, "Chip")
+    n3.x = 100.0; n3.y = 10.0; n3.w = 40.0; n3.h = 24.0
+    let id3 = d.add_node(fid, move n3)
+
+    let cfg = RulesConfig {
+        base: DesignRules { mode: .Strict },
+        budget: OverrideBudget { max_per_turn: 2u32, max_per_frame: 2u32, max_per_session: 5u32, max_touched_ratio: 1.0 },
+    }
+    let store = OverrideStore.new()
+    let reqs: Vec<OverrideReq> = [
+        OverrideReq { rule: "spacing-scale", node_id: id1, category: .OpticalAdjustment, reason: "Vertical padding tuned to 7px to hit exact 36px toolbar row" },
+        OverrideReq { rule: "concentric-radius", node_id: id2, category: .BrandMatch, reason: "Shared component badge uses locked 4px token inside 16px card" },
+        OverrideReq { rule: "shadow-blur-softness", node_id: id3, category: .ArtisticIntent, reason: "Sticker card uses crisp hard-offset print shadow with zero blur" },
+    ]
+    let tiers: Vec<(str, RuleTier)> = []
+    let out = store.apply_batch(d, cfg, 1u64, "s1", "bot", reqs.view_of(), tiers.view_of(), 10u32, false, 1000u64)
+    assert out.len() == 3u64
+    assert out[0u64].status is .Accepted
+    assert out[1u64].status is .Accepted
+    assert out[2u64].status is .Denied && out[2u64].deny_code == "override_budget_exceeded"
+    assert store.pending_for_turn(1u64).len() == 2u64
+
+    // Renaming and sub-0.25px jitter keep fingerprint unchanged.
+    let fp_before = node_fingerprint(d, id1)
+    let .Some(i1) = d.idx_of(id1) else { assert false; return }
+    d.nodes[i1].name = "PlayGlyph"
+    d.nodes[i1].x = 10.1
+    assert node_fingerprint(d, id1) == fp_before
+
+    // Material edit on id1 makes it Stale; omitting id2 from active findings makes it Unused.
+    d.nodes[i1].w = 60.0
+    let active: Vec<(str, geom.NodeId)> = [("spacing-scale", id1)]
+    let (unused_n, stale_n) = store.mark_unused_and_stale(d, active.view_of())
+    assert unused_n == 1u32 && stale_n == 1u32
+    assert store.records[0u64].status is .Stale
+    assert store.records[1u64].status is .Unused
+    assert store.pending_for_turn(1u64).is_empty()
+
+    // Approve & reject lifecycle + JSON encode.
+    let req3: Vec<OverrideReq> = [
+        OverrideReq { rule: "shadow-blur-softness", node_id: id3, category: .ArtisticIntent, reason: "Sticker card uses crisp hard-offset print shadow with zero blur" },
+    ]
+    let out2 = store.apply_batch(d, cfg, 2u64, "s1", "bot", req3.view_of(), tiers.view_of(), 10u32, false, 2000u64)
+    assert out2[0u64].status is .Accepted
+    assert store.approve(out2[0u64].id)
+    assert store.reject(out2[0u64].id)
+    let out3 = store.apply_batch(d, cfg, 3u64, "s1", "bot", req3.view_of(), tiers.view_of(), 10u32, false, 3000u64)
+    assert out3[0u64].status is .Denied && out3[0u64].deny_code == "previously_rejected"
+    let js = store.encode_json()
+    assert js.len() > 50u64
+
+    // Default per-frame cap stays 3 for app-ui/mobile/dashboard, rises to 6 for expressive genres,
+    // and respects explicit custom caps.
+    let def_cfg = RulesConfig {}
+    assert def_cfg.frame_override_cap(.AppUi) == 3u32
+    assert def_cfg.frame_override_cap(.Mobile) == 3u32
+    assert def_cfg.frame_override_cap(.Dashboard) == 3u32
+    assert def_cfg.frame_override_cap(.Editorial) == 6u32
+    assert def_cfg.frame_override_cap(.Photo) == 6u32
+    assert def_cfg.frame_override_cap(.Landing) == 6u32
+    assert def_cfg.frame_override_cap(.SocialOg) == 6u32
+    assert cfg.frame_override_cap(.Editorial) == 2u32
+
+    // Dual-band override tier resolution (e.g. R003 emitted as Justifiable vs Hard vs absent).
+    assert resolve_override_tier(def_cfg, "text-over-dynamic-bg", .Hard, .Some(.Justifiable)) is .Justifiable
+    assert resolve_override_tier(def_cfg, "text-over-dynamic-bg", .Hard, .Some(.Hard)) is .Hard
+    assert resolve_override_tier(def_cfg, "text-over-dynamic-bg", .Hard, .None) is .Hard
+    let pinned_cfg = RulesConfig {}
+    pinned_cfg.set_tier("text-over-dynamic-bg", .Hard)
+    assert resolve_override_tier(pinned_cfg, "text-over-dynamic-bg", .Hard, .Some(.Justifiable)) is .Hard
+
+    // Warn mode relaxes override prose checks and budgets while still rejecting empty reasons and Hard rules.
+    let warn_cfg = RulesConfig {
+        base: DesignRules { mode: .Warn },
+        budget: OverrideBudget { max_per_turn: 1u32, max_per_frame: 1u32, max_per_session: 1u32, max_touched_ratio: 0.1 },
+    }
+    let warn_store = OverrideStore.new()
+    let warn_reqs: Vec<OverrideReq> = [
+        OverrideReq { rule: "spacing-scale", node_id: id1, category: .OpticalAdjustment, reason: "ok" },
+        OverrideReq { rule: "concentric-radius", node_id: id2, category: .BrandMatch, reason: "ok" },
+        OverrideReq { rule: "shadow-blur-softness", node_id: id3, category: .ArtisticIntent, reason: "   " },
+        OverrideReq { rule: "placeholder-leak", node_id: id3, category: .ContentSample, reason: "intentional" },
+    ]
+    let warn_tiers: Vec<(str, RuleTier)> = [("placeholder-leak", .Hard)]
+    let wout = warn_store.apply_batch(d, warn_cfg, 1u64, "sw", "bot", warn_reqs.view_of(), warn_tiers.view_of(), 2u32, false, 4000u64)
+    assert wout[0u64].status is .Accepted
+    assert wout[1u64].status is .Accepted
+    assert wout[2u64].status is .Denied && wout[2u64].deny_code == "reason_too_short"
+    assert wout[3u64].status is .Denied && wout[3u64].deny_code == "hard_rule_forbidden"
+}
+
+test "RulesConfig JSON round-trip, effective_tier, and sha256_hex" {
+    let cfg = RulesConfig {
+        base: DesignRules.for_preset(.StrictSystem),
+        budget: OverrideBudget { max_per_turn: 4u32, max_per_frame: 2u32, max_per_session: 12u32, max_touched_ratio: 0.2 },
+        max_repair_rounds: 5u32,
+    }
+    cfg.set_tier("spacing-scale", .Hard)
+    cfg.set_tier("default-name", .Advisory)
+    cfg.allow_rule_always("eyebrow-spam", "Changelog releases always carry version pills")
+    cfg.genre_overrides.push((geom.NodeId.new(0x1au64, 10u64), .SocialOg))
+
+    assert cfg.effective_tier("spacing-scale", .Justifiable) is .Hard
+    assert cfg.effective_tier("eyebrow-pill-spam", .Justifiable) is .Off
+    assert cfg.effective_tier("off-token", .Justifiable) is .Hard
+
+    let h1 = cfg.sha256_hex()
+    assert h1.len() == 64u64
+
+    let json = cfg.encode_json()
+    let .Ok(dec) = RulesConfig.decode_json(json) else { assert false; return }
+    assert dec == cfg
+    assert dec.sha256_hex() == h1
+
+    // Tampering changes the SHA-256 digest.
+    dec.set_tier("spacing-scale", .Off)
+    assert dec.sha256_hex() != h1
+    assert RulesConfig.decode_json("{bad") is .Err(_)
+}

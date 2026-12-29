@@ -1,0 +1,706 @@
+/// Smart guides & snapping (edges, centers, parent frame, ruler guides, equal sibling spacing,
+/// pixel grid) and Alt-measure distance/extension lines. Candidate scans are capped for 100k-node speed.
+namespace scene
+
+priv const SN_THRESH_PX: f64 = 6.0
+priv const SN_MAX_SCAN: u64 = 2048u64
+priv const SN_MAX_CANDS: u64 = 512u64
+priv const SN_MAX_SPACE_SIBS: u64 = 64u64
+priv const SN_MAX_GUIDES: u64 = 64u64
+priv const SN_MAX_MARKS: u64 = 128u64
+
+/// A single smart-guide or equal-spacing segment in world space.
+@derive(Copy, Eq, Show)
+pub struct SnapGuide {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub is_spacing: bool = false
+}
+
+/// Numeric distance pill anchored at `(x, y)` in world space.
+@derive(Eq, Show)
+pub struct DistBadge {
+    pub x: f64
+    pub y: f64
+    pub label: str
+}
+
+/// Result of `snap_move` or `snap_point`.
+@derive(Eq, Show)
+pub struct SnapResult {
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub snapped_x: bool = false
+    pub snapped_y: bool = false
+    pub guides: Vec<SnapGuide> = []
+    pub marks: Vec<geom.Pt> = []
+    pub badges: Vec<DistBadge> = []
+}
+
+pub fn SnapResult.empty() -> SnapResult { SnapResult {} }
+
+/// One Alt-measure line (solid distance line with optional `label`, or dashed extension line).
+@derive(Eq, Show)
+pub struct MeasureLine {
+    pub x0: f64
+    pub y0: f64
+    pub x1: f64
+    pub y1: f64
+    pub dashed: bool = false
+    pub label: str = ""
+}
+
+@inline
+priv fn sn_id_in(ids: [geom.NodeId], id: geom.NodeId) -> bool {
+    for i in 0u64..ids.len() {
+        if ids[i] == id { return true }
+    }
+    false
+}
+
+priv fn sn_push_mark(mut marks: Vec<geom.Pt>, x: f64, y: f64, eps: f64) {
+    if marks.len() >= SN_MAX_MARKS { return }
+    for i in 0u64..marks.len() {
+        if std.f64.abs(marks[i].x - x) <= eps && std.f64.abs(marks[i].y - y) <= eps {
+            return
+        }
+    }
+    marks.push(geom.Pt.new(x, y))
+}
+
+priv fn sn_push_guide(mut guides: Vec<SnapGuide>, x0: f64, y0: f64, x1: f64, y1: f64, is_spacing: bool) {
+    if guides.len() >= SN_MAX_GUIDES { return }
+    for i in 0u64..guides.len() {
+        let g = guides[i]
+        if g.is_spacing == is_spacing
+            && std.f64.abs(g.x0 - x0) <= 1.0e-4
+            && std.f64.abs(g.y0 - y0) <= 1.0e-4
+            && std.f64.abs(g.x1 - x1) <= 1.0e-4
+            && std.f64.abs(g.y1 - y1) <= 1.0e-4
+        {
+            return
+        }
+    }
+    guides.push(SnapGuide { x0, y0, x1, y1, is_spacing })
+}
+
+priv fn sn_collect_candidates(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    exclude: [geom.NodeId],
+    focus: geom.Rect,
+    z: f64,
+    mut parent_rect: Option<geom.Rect>,
+    mut sibs: Vec<geom.Rect>,
+    mut v_guides: Vec<f64>,
+    mut h_guides: Vec<f64>,
+) {
+    let parent_id = page_id
+    for i in 0u64..exclude.len() {
+        if d.idx_of(exclude[i]) is .Some(ni) && !d.nodes[ni].deleted {
+            let p = d.nodes[ni].parent
+            if p.is_some() && d.contains(p) {
+                parent_id = p
+                break
+            }
+        }
+    }
+
+    // Page ruler guides
+    if d.idx_of(page_id) is .Some(pgi) && !d.nodes[pgi].deleted {
+        for i in 0u64..d.nodes[pgi].guides.len() {
+            let g = d.nodes[pgi].guides[i]
+            if !std.f64.is_finite(g.pos) { continue }
+            if g.vertical { v_guides.push(g.pos) } else { h_guides.push(g.pos) }
+        }
+    }
+
+    let .Some(pi) = d.idx_of(parent_id) else { return }
+    if d.nodes[pi].deleted { return }
+
+    if parent_id != page_id && !(d.nodes[pi].kind is .Page) {
+        let pwb = d.nodes[pi].world_bounds
+        if pwb.is_valid() {
+            parent_rect = .Some(pwb)
+            for i in 0u64..d.nodes[pi].guides.len() {
+                let g = d.nodes[pi].guides[i]
+                if !std.f64.is_finite(g.pos) { continue }
+                if g.vertical { v_guides.push(pwb.x + g.pos) } else { h_guides.push(pwb.y + g.pos) }
+            }
+        }
+    }
+
+    let reach = geom.max_f64(4000.0, 4000.0 / z)
+    let win = focus.expand(reach)
+    let clen = d.nodes[pi].children.len()
+    let scan_n = if clen < SN_MAX_SCAN { clen } else { SN_MAX_SCAN }
+    for k in 0u64..scan_n {
+        if sibs.len() >= SN_MAX_CANDS { break }
+        let cid = d.nodes[pi].children[k]
+        if sn_id_in(exclude, cid) { continue }
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !d.nodes[ci].visible { continue }
+        let wb = d.nodes[ci].world_bounds
+        if !wb.is_valid() || !wb.intersects(win) { continue }
+        sibs.push(wb)
+    }
+}
+
+@inline
+priv fn sn_try_delta(delta: f64, thresh: f64, mut best_d: f64, mut best_abs: f64, mut snapped: bool) {
+    let ad = std.f64.abs(delta)
+    if ad <= thresh && (!snapped || ad < best_abs - 1.0e-9) {
+        best_d = delta
+        best_abs = ad
+        snapped = true
+    }
+}
+
+priv fn sn_emit_align_for_rect(
+    sb: geom.Rect,
+    c: geom.Rect,
+    eps: f64,
+    do_x: bool,
+    do_y: bool,
+    mut guides: Vec<SnapGuide>,
+    mut marks: Vec<geom.Pt>,
+) {
+    if do_x {
+        let mxs: [f64; 3] = [sb.x, sb.cx(), sb.right()]
+        let cxs: [f64; 3] = [c.x, c.cx(), c.right()]
+        for mi in 0u64..3u64 {
+            for ci in 0u64..3u64 {
+                if std.f64.abs(mxs[mi] - cxs[ci]) <= eps {
+                    let gx = cxs[ci]
+                    let y0 = geom.min_f64(sb.y, c.y)
+                    let y1 = geom.max_f64(sb.bottom(), c.bottom())
+                    sn_push_guide(mut guides, gx, y0, gx, y1, false)
+                    sn_push_mark(mut marks, gx, if mi == 1u64 { sb.cy() } else { sb.y }, eps)
+                    if mi != 1u64 { sn_push_mark(mut marks, gx, sb.bottom(), eps) }
+                    sn_push_mark(mut marks, gx, if ci == 1u64 { c.cy() } else { c.y }, eps)
+                    if ci != 1u64 { sn_push_mark(mut marks, gx, c.bottom(), eps) }
+                    break
+                }
+            }
+        }
+    }
+    if do_y {
+        let mys: [f64; 3] = [sb.y, sb.cy(), sb.bottom()]
+        let cys: [f64; 3] = [c.y, c.cy(), c.bottom()]
+        for mi in 0u64..3u64 {
+            for ci in 0u64..3u64 {
+                if std.f64.abs(mys[mi] - cys[ci]) <= eps {
+                    let gy = cys[ci]
+                    let x0 = geom.min_f64(sb.x, c.x)
+                    let x1 = geom.max_f64(sb.right(), c.right())
+                    sn_push_guide(mut guides, x0, gy, x1, gy, false)
+                    sn_push_mark(mut marks, if mi == 1u64 { sb.cx() } else { sb.x }, gy, eps)
+                    if mi != 1u64 { sn_push_mark(mut marks, sb.right(), gy, eps) }
+                    sn_push_mark(mut marks, if ci == 1u64 { c.cx() } else { c.x }, gy, eps)
+                    if ci != 1u64 { sn_push_mark(mut marks, c.right(), gy, eps) }
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn sn_filter_row_sibs(sibs: [geom.Rect], mb: geom.Rect, thresh: f64) -> Vec<geom.Rect> {
+    let out: Vec<geom.Rect> = []
+    for i in 0u64..sibs.len() {
+        let s = sibs[i]
+        if s.bottom() >= mb.y - thresh && s.y <= mb.bottom() + thresh {
+            out.push(s)
+            if out.len() >= SN_MAX_SPACE_SIBS { break }
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort_unstable_by { a, b =>
+            if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+        }
+    }
+    out
+}
+
+priv fn sn_filter_col_sibs(sibs: [geom.Rect], mb: geom.Rect, thresh: f64) -> Vec<geom.Rect> {
+    let out: Vec<geom.Rect> = []
+    for i in 0u64..sibs.len() {
+        let s = sibs[i]
+        if s.right() >= mb.x - thresh && s.x <= mb.right() + thresh {
+            out.push(s)
+            if out.len() >= SN_MAX_SPACE_SIBS { break }
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort_unstable_by { a, b =>
+            if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal }
+        }
+    }
+    out
+}
+
+/// Snaps a moving bounding box against sibling edges/centers, parent frame, ruler guides,
+/// equal sibling spacing (`6.0 / zoom` threshold), and optionally the integer pixel grid.
+pub fn snap_move(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    moving_ids: [geom.NodeId],
+    moving_bounds: geom.Rect,
+    zoom: f64,
+    snap_objs: bool,
+    snap_px: bool,
+) -> SnapResult {
+    let res = SnapResult {}
+    if !moving_bounds.is_valid() { return res }
+    let z = geom.clamp_f64(geom.finite_or(zoom, 1.0), 0.001, 1024.0)
+    let thresh = SN_THRESH_PX / z
+    let mb = moving_bounds
+
+    let parent_rect: Option<geom.Rect> = .None
+    let sibs: Vec<geom.Rect> = []
+    let v_guides: Vec<f64> = []
+    let h_guides: Vec<f64> = []
+
+    let best_dx = 0.0
+    let best_ax = thresh + 1.0
+    let snapped_x = false
+    let best_dy = 0.0
+    let best_ay = thresh + 1.0
+    let snapped_y = false
+
+    let row_sibs: Vec<geom.Rect> = []
+    let col_sibs: Vec<geom.Rect> = []
+
+    if snap_objs {
+        sn_collect_candidates(d, page_id, moving_ids, mb, z, mut parent_rect, mut sibs, mut v_guides, mut h_guides)
+        let mxs: [f64; 3] = [mb.x, mb.cx(), mb.right()]
+        let mys: [f64; 3] = [mb.y, mb.cy(), mb.bottom()]
+
+        if parent_rect is .Some(pr) {
+            let pxs: [f64; 3] = [pr.x, pr.cx(), pr.right()]
+            let pys: [f64; 3] = [pr.y, pr.cy(), pr.bottom()]
+            for mi in 0u64..3u64 {
+                for ci in 0u64..3u64 {
+                    sn_try_delta(pxs[ci] - mxs[mi], thresh, mut best_dx, mut best_ax, mut snapped_x)
+                    sn_try_delta(pys[ci] - mys[mi], thresh, mut best_dy, mut best_ay, mut snapped_y)
+                }
+            }
+        }
+
+        for si in 0u64..sibs.len() {
+            let c = sibs[si]
+            let cxs: [f64; 3] = [c.x, c.cx(), c.right()]
+            let cys: [f64; 3] = [c.y, c.cy(), c.bottom()]
+            for mi in 0u64..3u64 {
+                for ci in 0u64..3u64 {
+                    sn_try_delta(cxs[ci] - mxs[mi], thresh, mut best_dx, mut best_ax, mut snapped_x)
+                    sn_try_delta(cys[ci] - mys[mi], thresh, mut best_dy, mut best_ay, mut snapped_y)
+                }
+            }
+        }
+
+        for gi in 0u64..v_guides.len() {
+            for mi in 0u64..3u64 {
+                sn_try_delta(v_guides[gi] - mxs[mi], thresh, mut best_dx, mut best_ax, mut snapped_x)
+            }
+        }
+        for gi in 0u64..h_guides.len() {
+            for mi in 0u64..3u64 {
+                sn_try_delta(h_guides[gi] - mys[mi], thresh, mut best_dy, mut best_ay, mut snapped_y)
+            }
+        }
+
+        // Equal-spacing candidates among row-overlapping and column-overlapping siblings.
+        row_sibs = sn_filter_row_sibs(sibs.view_of(), mb, thresh)
+        if row_sibs.len() >= 2u64 {
+            for i in 0u64..(row_sibs.len() - 1u64) {
+                let a = row_sibs[i]
+                let b = row_sibs[i + 1u64]
+                let gap = b.x - a.right()
+                if gap < 0.0 { continue }
+                // Between a and b
+                if gap >= mb.w {
+                    let g = (gap - mb.w) * 0.5
+                    sn_try_delta((a.right() + g) - mb.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+                }
+                // Right of (a, b)
+                sn_try_delta((b.right() + gap) - mb.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+                // Left of (a, b)
+                sn_try_delta((a.x - gap - mb.w) - mb.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            }
+        }
+
+        col_sibs = sn_filter_col_sibs(sibs.view_of(), mb, thresh)
+        if col_sibs.len() >= 2u64 {
+            for i in 0u64..(col_sibs.len() - 1u64) {
+                let a = col_sibs[i]
+                let b = col_sibs[i + 1u64]
+                let gap = b.y - a.bottom()
+                if gap < 0.0 { continue }
+                if gap >= mb.h {
+                    let g = (gap - mb.h) * 0.5
+                    sn_try_delta((a.bottom() + g) - mb.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+                }
+                sn_try_delta((b.bottom() + gap) - mb.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+                sn_try_delta((a.y - gap - mb.h) - mb.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+            }
+        }
+    }
+
+    let dx = if snapped_x { best_dx } else if snap_px { std.f64.round(mb.x) - mb.x } else { 0.0 }
+    let dy = if snapped_y { best_dy } else if snap_px { std.f64.round(mb.y) - mb.y } else { 0.0 }
+    res.dx = dx
+    res.dy = dy
+    res.snapped_x = snapped_x
+    res.snapped_y = snapped_y
+
+    if !snap_objs || (!snapped_x && !snapped_y) { return res }
+
+    let sb = mb.offset(dx, dy)
+    let eps = geom.max_f64(1.0e-4, 0.25 / z)
+
+    if parent_rect is .Some(pr) {
+        sn_emit_align_for_rect(sb, pr, eps, snapped_x, snapped_y, mut res.guides, mut res.marks)
+    }
+    for si in 0u64..sibs.len() {
+        sn_emit_align_for_rect(sb, sibs[si], eps, snapped_x, snapped_y, mut res.guides, mut res.marks)
+    }
+
+    let pad = 32.0 / z
+    if snapped_x {
+        let sxs: [f64; 3] = [sb.x, sb.cx(), sb.right()]
+        for gi in 0u64..v_guides.len() {
+            let gx = v_guides[gi]
+            for mi in 0u64..3u64 {
+                if std.f64.abs(sxs[mi] - gx) <= eps {
+                    sn_push_guide(mut res.guides, gx, sb.y - pad, gx, sb.bottom() + pad, false)
+                    sn_push_mark(mut res.marks, gx, sb.cy(), eps)
+                    break
+                }
+            }
+        }
+        if row_sibs.len() >= 2u64 {
+            for i in 0u64..(row_sibs.len() - 1u64) {
+                let a = row_sibs[i]
+                let b = row_sibs[i + 1u64]
+                let gap = b.x - a.right()
+                if gap < 0.0 { continue }
+                let my = sb.cy()
+                if gap >= sb.w {
+                    let g = (gap - sb.w) * 0.5
+                    if g > 0.5 && std.f64.abs((a.right() + g) - sb.x) <= eps {
+                        let lbl = geom.fmt_num(g, 1u32)
+                        sn_push_guide(mut res.guides, a.right(), my, sb.x, my, true)
+                        sn_push_guide(mut res.guides, sb.right(), my, b.x, my, true)
+                        res.badges.push(DistBadge { x: a.right() + g * 0.5, y: my, label: lbl.clone() })
+                        res.badges.push(DistBadge { x: sb.right() + g * 0.5, y: my, label: lbl })
+                        break
+                    }
+                }
+                if gap > 0.5 && std.f64.abs((b.right() + gap) - sb.x) <= eps {
+                    let lbl = geom.fmt_num(gap, 1u32)
+                    sn_push_guide(mut res.guides, a.right(), my, b.x, my, true)
+                    sn_push_guide(mut res.guides, b.right(), my, sb.x, my, true)
+                    res.badges.push(DistBadge { x: a.right() + gap * 0.5, y: my, label: lbl.clone() })
+                    res.badges.push(DistBadge { x: b.right() + gap * 0.5, y: my, label: lbl })
+                    break
+                }
+                if gap > 0.5 && std.f64.abs((a.x - gap - sb.w) - sb.x) <= eps {
+                    let lbl = geom.fmt_num(gap, 1u32)
+                    sn_push_guide(mut res.guides, sb.right(), my, a.x, my, true)
+                    sn_push_guide(mut res.guides, a.right(), my, b.x, my, true)
+                    res.badges.push(DistBadge { x: sb.right() + gap * 0.5, y: my, label: lbl.clone() })
+                    res.badges.push(DistBadge { x: a.right() + gap * 0.5, y: my, label: lbl })
+                    break
+                }
+            }
+        }
+    }
+
+    if snapped_y {
+        let sys: [f64; 3] = [sb.y, sb.cy(), sb.bottom()]
+        for gi in 0u64..h_guides.len() {
+            let gy = h_guides[gi]
+            for mi in 0u64..3u64 {
+                if std.f64.abs(sys[mi] - gy) <= eps {
+                    sn_push_guide(mut res.guides, sb.x - pad, gy, sb.right() + pad, gy, false)
+                    sn_push_mark(mut res.marks, sb.cx(), gy, eps)
+                    break
+                }
+            }
+        }
+        if col_sibs.len() >= 2u64 {
+            for i in 0u64..(col_sibs.len() - 1u64) {
+                let a = col_sibs[i]
+                let b = col_sibs[i + 1u64]
+                let gap = b.y - a.bottom()
+                if gap < 0.0 { continue }
+                let mx = sb.cx()
+                if gap >= sb.h {
+                    let g = (gap - sb.h) * 0.5
+                    if g > 0.5 && std.f64.abs((a.bottom() + g) - sb.y) <= eps {
+                        let lbl = geom.fmt_num(g, 1u32)
+                        sn_push_guide(mut res.guides, mx, a.bottom(), mx, sb.y, true)
+                        sn_push_guide(mut res.guides, mx, sb.bottom(), mx, b.y, true)
+                        res.badges.push(DistBadge { x: mx, y: a.bottom() + g * 0.5, label: lbl.clone() })
+                        res.badges.push(DistBadge { x: mx, y: sb.bottom() + g * 0.5, label: lbl })
+                        break
+                    }
+                }
+                if gap > 0.5 && std.f64.abs((b.bottom() + gap) - sb.y) <= eps {
+                    let lbl = geom.fmt_num(gap, 1u32)
+                    sn_push_guide(mut res.guides, mx, a.bottom(), mx, b.y, true)
+                    sn_push_guide(mut res.guides, mx, b.bottom(), mx, sb.y, true)
+                    res.badges.push(DistBadge { x: mx, y: a.bottom() + gap * 0.5, label: lbl.clone() })
+                    res.badges.push(DistBadge { x: mx, y: b.bottom() + gap * 0.5, label: lbl })
+                    break
+                }
+                if gap > 0.5 && std.f64.abs((a.y - gap - sb.h) - sb.y) <= eps {
+                    let lbl = geom.fmt_num(gap, 1u32)
+                    sn_push_guide(mut res.guides, mx, sb.bottom(), mx, a.y, true)
+                    sn_push_guide(mut res.guides, mx, a.bottom(), mx, b.y, true)
+                    res.badges.push(DistBadge { x: mx, y: sb.bottom() + gap * 0.5, label: lbl.clone() })
+                    res.badges.push(DistBadge { x: mx, y: a.bottom() + gap * 0.5, label: lbl })
+                    break
+                }
+            }
+        }
+    }
+
+    res
+}
+
+/// Snaps a single world point (draw/resize/pen) to sibling/parent edges, centers, and ruler guides.
+pub fn snap_point(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    exclude: [geom.NodeId],
+    pt: geom.Pt,
+    zoom: f64,
+    snap_objs: bool,
+    snap_px: bool,
+) -> SnapResult {
+    let res = SnapResult {}
+    if !std.f64.is_finite(pt.x) || !std.f64.is_finite(pt.y) { return res }
+    let z = geom.clamp_f64(geom.finite_or(zoom, 1.0), 0.001, 1024.0)
+    let thresh = SN_THRESH_PX / z
+
+    let parent_rect: Option<geom.Rect> = .None
+    let sibs: Vec<geom.Rect> = []
+    let v_guides: Vec<f64> = []
+    let h_guides: Vec<f64> = []
+
+    let best_dx = 0.0
+    let best_ax = thresh + 1.0
+    let snapped_x = false
+    let best_dy = 0.0
+    let best_ay = thresh + 1.0
+    let snapped_y = false
+
+    if snap_objs {
+        let focus = geom.Rect.new(pt.x, pt.y, 0.0, 0.0)
+        sn_collect_candidates(d, page_id, exclude, focus, z, mut parent_rect, mut sibs, mut v_guides, mut h_guides)
+        if parent_rect is .Some(pr) {
+            sn_try_delta(pr.x - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(pr.cx() - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(pr.right() - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(pr.y - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+            sn_try_delta(pr.cy() - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+            sn_try_delta(pr.bottom() - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+        }
+        for i in 0u64..sibs.len() {
+            let c = sibs[i]
+            sn_try_delta(c.x - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(c.cx() - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(c.right() - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+            sn_try_delta(c.y - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+            sn_try_delta(c.cy() - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+            sn_try_delta(c.bottom() - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+        }
+        for i in 0u64..v_guides.len() {
+            sn_try_delta(v_guides[i] - pt.x, thresh, mut best_dx, mut best_ax, mut snapped_x)
+        }
+        for i in 0u64..h_guides.len() {
+            sn_try_delta(h_guides[i] - pt.y, thresh, mut best_dy, mut best_ay, mut snapped_y)
+        }
+    }
+
+    let dx = if snapped_x { best_dx } else if snap_px { std.f64.round(pt.x) - pt.x } else { 0.0 }
+    let dy = if snapped_y { best_dy } else if snap_px { std.f64.round(pt.y) - pt.y } else { 0.0 }
+    res.dx = dx
+    res.dy = dy
+    res.snapped_x = snapped_x
+    res.snapped_y = snapped_y
+
+    if !snap_objs || (!snapped_x && !snapped_y) { return res }
+
+    let sp = geom.Rect.new(pt.x + dx, pt.y + dy, 0.0, 0.0)
+    let eps = geom.max_f64(1.0e-4, 0.25 / z)
+    if parent_rect is .Some(pr) {
+        sn_emit_align_for_rect(sp, pr, eps, snapped_x, snapped_y, mut res.guides, mut res.marks)
+    }
+    for i in 0u64..sibs.len() {
+        sn_emit_align_for_rect(sp, sibs[i], eps, snapped_x, snapped_y, mut res.guides, mut res.marks)
+    }
+    let pad = 32.0 / z
+    if snapped_x {
+        for i in 0u64..v_guides.len() {
+            if std.f64.abs(v_guides[i] - sp.x) <= eps {
+                sn_push_guide(mut res.guides, v_guides[i], sp.y - pad, v_guides[i], sp.y + pad, false)
+                sn_push_mark(mut res.marks, v_guides[i], sp.y, eps)
+            }
+        }
+    }
+    if snapped_y {
+        for i in 0u64..h_guides.len() {
+            if std.f64.abs(h_guides[i] - sp.y) <= eps {
+                sn_push_guide(mut res.guides, sp.x - pad, h_guides[i], sp.x + pad, h_guides[i], false)
+                sn_push_mark(mut res.marks, sp.x, h_guides[i], eps)
+            }
+        }
+    }
+    res
+}
+
+priv fn sn_push_measure(mut out: Vec<MeasureLine>, x0: f64, y0: f64, x1: f64, y1: f64, dist: f64) {
+    if dist <= 0.05 { return }
+    out.push(MeasureLine { x0, y0, x1, y1, dashed: false, label: geom.fmt_num(dist, 1u32) })
+}
+
+priv fn sn_emit_contained(inner: geom.Rect, outer: geom.Rect, mut out: Vec<MeasureLine>) {
+    let cx = inner.cx()
+    let cy = inner.cy()
+    sn_push_measure(mut out, outer.x, cy, inner.x, cy, inner.x - outer.x)
+    sn_push_measure(mut out, inner.right(), cy, outer.right(), cy, outer.right() - inner.right())
+    sn_push_measure(mut out, cx, outer.y, cx, inner.y, inner.y - outer.y)
+    sn_push_measure(mut out, cx, inner.bottom(), cx, outer.bottom(), outer.bottom() - inner.bottom())
+}
+
+/// Computes Alt/Option distance & dashed-extension lines between `a` and `b`.
+/// Handles `a` inside `b`, `b` inside `a`, disjoint (1-axis and diagonal), and overlapping rects.
+pub fn compute_alt_measures(a_in: geom.Rect, b_in: geom.Rect) -> Vec<MeasureLine> {
+    let out: Vec<MeasureLine> = []
+    let a = a_in.normalize()
+    let b = b_in.normalize()
+    if !a.is_valid() || !b.is_valid() { return out }
+
+    if b.contains_rect(a) {
+        sn_emit_contained(a, b, mut out)
+        return out
+    }
+    if a.contains_rect(b) {
+        sn_emit_contained(b, a, mut out)
+        return out
+    }
+
+    let sep_x = a.right() < b.x - 0.05 || b.right() < a.x - 0.05
+    let sep_y = a.bottom() < b.y - 0.05 || b.bottom() < a.y - 0.05
+
+    if sep_x {
+        let oy0 = geom.max_f64(a.y, b.y)
+        let oy1 = geom.min_f64(a.bottom(), b.bottom())
+        let my = if oy1 >= oy0 { (oy0 + oy1) * 0.5 } else { a.cy() }
+        let (x0, x1, bx) = if a.right() < b.x {
+            (a.right(), b.x, b.x)
+        } else {
+            (b.right(), a.x, b.right())
+        }
+        sn_push_measure(mut out, x0, my, x1, my, x1 - x0)
+        if my < b.y - 0.05 {
+            out.push(MeasureLine { x0: bx, y0: my, x1: bx, y1: b.y, dashed: true, label: "" })
+        } else if my > b.bottom() + 0.05 {
+            out.push(MeasureLine { x0: bx, y0: b.bottom(), x1: bx, y1: my, dashed: true, label: "" })
+        }
+    }
+
+    if sep_y {
+        let ox0 = geom.max_f64(a.x, b.x)
+        let ox1 = geom.min_f64(a.right(), b.right())
+        let mx = if ox1 >= ox0 { (ox0 + ox1) * 0.5 } else { a.cx() }
+        let (y0, y1, by) = if a.bottom() < b.y {
+            (a.bottom(), b.y, b.y)
+        } else {
+            (b.bottom(), a.y, b.bottom())
+        }
+        sn_push_measure(mut out, mx, y0, mx, y1, y1 - y0)
+        if mx < b.x - 0.05 {
+            out.push(MeasureLine { x0: mx, y0: by, x1: b.x, y1: by, dashed: true, label: "" })
+        } else if mx > b.right() + 0.05 {
+            out.push(MeasureLine { x0: b.right(), y0: by, x1: mx, y1: by, dashed: true, label: "" })
+        }
+    }
+
+    if !sep_x && !sep_y {
+        // Partially overlapping: report edge-to-edge offsets from `a` to `b`.
+        let cy = a.cy()
+        let cx = a.cx()
+        let dl = std.f64.abs(a.x - b.x)
+        if dl > 0.05 {
+            sn_push_measure(mut out, geom.min_f64(a.x, b.x), cy, geom.max_f64(a.x, b.x), cy, dl)
+        }
+        let dr = std.f64.abs(a.right() - b.right())
+        if dr > 0.05 {
+            sn_push_measure(mut out, geom.min_f64(a.right(), b.right()), cy, geom.max_f64(a.right(), b.right()), cy, dr)
+        }
+        let dt = std.f64.abs(a.y - b.y)
+        if dt > 0.05 {
+            sn_push_measure(mut out, cx, geom.min_f64(a.y, b.y), cx, geom.max_f64(a.y, b.y), dt)
+        }
+        let db = std.f64.abs(a.bottom() - b.bottom())
+        if db > 0.05 {
+            sn_push_measure(mut out, cx, geom.min_f64(a.bottom(), b.bottom()), cx, geom.max_f64(a.bottom(), b.bottom()), db)
+        }
+    }
+
+    out
+}
+
+test "snap_move edge, equal-spacing, guide, pixel, and compute_alt_measures" {
+    let d = doc.Doc.new("s1", "Snap", 1u64)
+    let page = d.pages[0u64]
+    let .Some(pi) = d.idx_of(page) else { assert false; return }
+    d.nodes[pi].guides.push(doc.Guide { id: 1u32, vertical: true, pos: 500.0 })
+
+    let a = doc.Node.new(geom.NodeId.none(), .Rect, "A")
+    a.x = 0.0; a.y = 100.0; a.w = 40.0; a.h = 40.0
+    let _ = d.add_node(page, move a)
+
+    let b = doc.Node.new(geom.NodeId.none(), .Rect, "B")
+    b.x = 60.0; b.y = 100.0; b.w = 40.0; b.h = 40.0 // gap = 20 after A (40..60)
+    let _ = d.add_node(page, move b)
+
+    let c = doc.Node.new(geom.NodeId.none(), .Rect, "C")
+    c.x = 123.0; c.y = 104.0; c.w = 40.0; c.h = 40.0
+    let cid = d.add_node(page, move c)
+
+    // Equal spacing (x=120, dx=-3) + top edge align (y=100, dy=-4)
+    let sr = snap_move(d, page, [cid], geom.Rect.new(123.0, 104.0, 40.0, 40.0), 1.0, true, true)
+    assert sr.snapped_x && geom.approx_eq(sr.dx, -3.0, 1.0e-6)
+    assert sr.snapped_y && geom.approx_eq(sr.dy, -4.0, 1.0e-6)
+    assert sr.badges.len() == 2u64 && sr.badges[0u64].label == "20"
+
+    // Ruler guide snap at x=500
+    let sg = snap_point(d, page, [cid], geom.Pt.new(497.0, 300.4), 1.0, true, true)
+    assert sg.snapped_x && geom.approx_eq(sg.dx, 3.0, 1.0e-6)
+    assert !sg.snapped_y && geom.approx_eq(sg.dy, -0.4, 1.0e-6)
+
+    // Alt-measure: inside (4 lines)
+    let m_in = compute_alt_measures(geom.Rect.new(20.0, 30.0, 60.0, 40.0), geom.Rect.new(0.0, 0.0, 200.0, 100.0))
+    assert m_in.len() == 4u64
+    assert m_in[0u64].label == "20" && m_in[1u64].label == "120"
+    assert m_in[2u64].label == "30" && m_in[3u64].label == "30"
+
+    // Alt-measure: diagonal disjoint (2 solid + 2 dashed extensions)
+    let m_dis = compute_alt_measures(geom.Rect.new(0.0, 0.0, 40.0, 40.0), geom.Rect.new(100.0, 80.0, 50.0, 50.0))
+    assert m_dis.len() == 4u64
+    assert !m_dis[0u64].dashed && m_dis[0u64].label == "60"
+    assert m_dis[1u64].dashed
+    assert !m_dis[2u64].dashed && m_dis[2u64].label == "40"
+    assert m_dis[3u64].dashed
+
+    // Alt-measure: overlapping
+    let m_ov = compute_alt_measures(geom.Rect.new(10.0, 10.0, 50.0, 50.0), geom.Rect.new(30.0, 20.0, 50.0, 50.0))
+    assert m_ov.len() == 4u64
+}

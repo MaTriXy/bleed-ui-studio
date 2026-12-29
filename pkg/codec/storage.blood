@@ -1,0 +1,830 @@
+/// Pure-Blood storage policy for Bleed: relative-path safety, filename key
+/// sanitization, canonical OPFS paths, project library index JSON, FNV-1a 64-bit
+/// hashing, and crash-ordered directory sync planning / external-change detection.
+namespace codec
+
+priv const ST_ROOT_PREFIX: str = "blood-design/v1"
+priv const ST_DEFAULT_KEY_MAX: u64 = 120u64
+priv const ST_FNV_OFFSET: u64 = 0xcbf29ce484222325u64
+priv const ST_FNV_PRIME: u64 = 0x100000001b3u64
+priv const ST_HEX_LO: str = "0123456789abcdef"
+
+// ============================================================================
+// Hashing
+// ============================================================================
+
+/// Computes the 64-bit FNV-1a digest of `bytes` using wrapping arithmetic.
+@overflow(wrap)
+pub fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = ST_FNV_OFFSET
+    let n = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        h = (h ^ bytes[i].to_u64()) * ST_FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+priv fn st_hex_u64(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (v >> shift) & 0xfu64
+        out.push_byte(ST_HEX_LO.byte(nib))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn st_file_hash(f: VirtualFile) -> u64 {
+    if f.is_bin {
+        fnv1a_64(f.bytes.view_of())
+    } else {
+        fnv1a_64(f.text)
+    }
+}
+
+// ============================================================================
+// Path safety & canonical storage paths
+// ============================================================================
+
+priv fn st_is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn st_is_ascii_alnum(b: u8) -> bool {
+    st_is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn st_is_key_byte(b: u8) -> bool {
+    st_is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+}
+
+priv fn st_is_git_seg(seg: str) -> bool {
+    if seg.len() != 4u64 || seg.byte(0u64) != '.' { return false }
+    let b1 = seg.byte(1u64)
+    let b2 = seg.byte(2u64)
+    let b3 = seg.byte(3u64)
+    (b1 == 'g' || b1 == 'G') && (b2 == 'i' || b2 == 'I') && (b3 == 't' || b3 == 'T')
+}
+
+/// Validates a forward-slash relative path for storage and linked-directory I/O.
+/// Rejects empty strings, leading `/`, `\`, NUL, ASCII control characters,
+/// Windows drive letters, `.` / `..` segments, `.git` segments, and empty segments.
+pub fn sanitize_rel_path(raw: str) -> Option<str> {
+    let n = raw.len()
+    if n == 0u64 { return .None }
+    if raw.byte(0u64) == '/' { return .None }
+    if n >= 2u64 && st_is_ascii_alpha(raw.byte(0u64)) && raw.byte(1u64) == ':' {
+        return .None
+    }
+    for i in 0u64..n {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return .None
+        }
+    }
+    let parts = std.text.split(raw, "/")
+    for i in 0u64..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." || st_is_git_seg(seg) {
+            return .None
+        }
+    }
+    .Some(raw.clone())
+}
+
+/// Maps an arbitrary key (project ID, font key, asset hash) to a deterministic,
+/// safe single filename segment of at most `max_len` bytes (defaults to 120 when 0).
+/// Appends a 12-hex-char FNV-1a suffix whenever characters are altered, the key
+/// starts with `.`, is empty, or exceeds `max_len`.
+pub fn safe_key_name(raw: str, max_len: u64) -> str {
+    let limit = if max_len == 0u64 { ST_DEFAULT_KEY_MAX } else { max_len }
+    let s = raw.trim()
+    let n = s.len()
+    let cleaned = std.bytes.Bytes.with_capacity(n)
+    let altered = false
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if st_is_key_byte(b) {
+            cleaned.push_byte(b)
+        } else {
+            cleaned.push_byte('_')
+            altered = true
+        }
+    }
+    let starts_dot = cleaned.len() > 0u64 && cleaned.byte(0u64) == '.'
+    let needs_suffix = n == 0u64 || altered || starts_dot || cleaned.len() > limit
+    if !needs_suffix {
+        return std.bytes.Bytes.into_str_lossy(move cleaned)
+    }
+    let tag = st_hex_u64(fnv1a_64(s))
+    if limit <= 13u64 {
+        return tag[0u64..limit].clone()
+    }
+    let base_max = limit - 13u64
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let ci: u64 = 0u64
+    let clen = cleaned.len()
+    if clen > 0u64 && cleaned.byte(0u64) == '.' {
+        while ci < clen && cleaned.byte(ci) == '.' {
+            ci += 1u64
+        }
+        out.push_byte('_')
+    }
+    while ci < clen && out.len() < base_max {
+        out.push_byte(cleaned.byte(ci))
+        ci += 1u64
+    }
+    if out.is_empty() {
+        out.push_byte('k')
+    }
+    out.push_byte('_')
+    for i in 0u64..12u64 {
+        out.push_byte(tag.byte(i))
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn st_safe_ext(ext: str) -> str {
+    let s = ext.trim()
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n && s.byte(i) == '.' {
+        i += 1u64
+    }
+    if i >= n { return "bin" }
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let prev_dot = false
+    while i < n && out.len() < 16u64 {
+        let b = s.byte(i)
+        let lo = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if (lo >= 'a' && lo <= 'z') || (lo >= '0' && lo <= '9') {
+            out.push_byte(lo)
+            prev_dot = false
+        } else if out.len() > 0u64 && (lo == '_' || lo == '-') {
+            out.push_byte(lo)
+            prev_dot = false
+        } else if out.len() > 0u64 && lo == '.' && !prev_dot {
+            out.push_byte('.')
+            prev_dot = true
+        } else {
+            return "bin"
+        }
+        i += 1u64
+    }
+    if i < n || out.is_empty() || out.byte(out.len() - 1u64) == '.' {
+        return "bin"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Returns the canonical storage path for a project's serialized document JSON.
+pub fn project_doc_path(id: str) -> str {
+    let safe_id = safe_key_name(id, ST_DEFAULT_KEY_MAX)
+    "$ST_ROOT_PREFIX/projects/$safe_id/doc.json"
+}
+
+/// Returns the canonical storage path for the project library index JSON.
+pub fn library_index_path() -> str {
+    "$ST_ROOT_PREFIX/library.json"
+}
+
+/// Returns the canonical storage path for a content-addressed binary asset.
+pub fn asset_rel_path(hash: str, ext: str) -> str {
+    let safe_hash = safe_key_name(hash, ST_DEFAULT_KEY_MAX)
+    let safe_ext = st_safe_ext(ext)
+    "$ST_ROOT_PREFIX/assets/$safe_hash.$safe_ext"
+}
+
+/// Returns the canonical storage path for a content-addressed raster tile (`.bdt`).
+pub fn tile_rel_path(hash: str) -> str {
+    let safe_hash = safe_key_name(hash, ST_DEFAULT_KEY_MAX)
+    "$ST_ROOT_PREFIX/tiles/$safe_hash.bdt"
+}
+
+/// Returns the canonical storage path for a cached/imported font blob.
+pub fn font_rel_path(key: str) -> str {
+    let safe_key = safe_key_name(key, ST_DEFAULT_KEY_MAX)
+    "$ST_ROOT_PREFIX/fonts/$safe_key"
+}
+
+// ============================================================================
+// Project library index
+// ============================================================================
+
+/// Metadata row for one saved project in the local library index.
+@derive(Eq, Show)
+pub struct LibraryEntry {
+    pub id: str
+    pub name: str
+    pub updated_ms: u64
+    pub created_ms: u64
+    pub node_count: u32
+    pub page_count: u32
+    pub linked_dir: str = ""
+    pub thumb_data_url: str = ""
+}
+
+/// Versioned local project library index, kept sorted newest-first by `updated_ms`.
+@derive(Eq, Show)
+pub struct LibraryIndex {
+    pub version: u32 = 1u32
+    pub items: Vec<LibraryEntry> = []
+}
+
+priv fn st_entry_before(a: LibraryEntry, b: LibraryEntry) -> bool {
+    if a.updated_ms != b.updated_ms { return a.updated_ms > b.updated_ms }
+    if a.created_ms != b.created_ms { return a.created_ms > b.created_ms }
+    a.id < b.id
+}
+
+priv fn st_sort_entries(mut items: Vec<LibraryEntry>) {
+    let n = items.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && st_entry_before(items[j], items[j - 1u64]) {
+            let tmp = items[j].clone()
+            items[j] = items[j - 1u64].clone()
+            items[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn st_decode_entry(cur: std.json.Cursor) -> Option<LibraryEntry> {
+    let k = cur.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) { return .None }
+    let id: str = ""
+    let name: str = "Untitled"
+    let updated_ms: u64 = 0u64
+    let created_ms: u64 = 0u64
+    let node_count: u32 = 0u32
+    let page_count: u32 = 0u32
+    let linked_dir: str = ""
+    let thumb_data_url: str = ""
+    let it = cur
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") || f.key_eq("doc_id") {
+            let v = cc_j_str(f.value, "").trim()
+            if !v.is_empty() { id = v }
+        } else if f.key_eq("name") || f.key_eq("title") {
+            name = cc_j_str(f.value, "Untitled")
+        } else if f.key_eq("updated_ms") || f.key_eq("updatedMs") {
+            updated_ms = cc_j_u64(f.value, 0u64)
+        } else if f.key_eq("created_ms") || f.key_eq("createdMs") {
+            created_ms = cc_j_u64(f.value, 0u64)
+        } else if f.key_eq("node_count") || f.key_eq("nodeCount") {
+            node_count = cc_j_u32(f.value, 0u32)
+        } else if f.key_eq("page_count") || f.key_eq("pageCount") {
+            page_count = cc_j_u32(f.value, 0u32)
+        } else if f.key_eq("linked_dir") || f.key_eq("linkedDir")
+            || f.key_eq("linkedDirName") || f.key_eq("linked_dir_name") {
+            linked_dir = cc_j_str(f.value, "")
+        } else if f.key_eq("thumb_data_url") || f.key_eq("thumbDataUrl") {
+            thumb_data_url = cc_j_str(f.value, "")
+        }
+    }
+    if id.is_empty() { return .None }
+    .Some(LibraryEntry {
+        id: move id,
+        name: move name,
+        updated_ms,
+        created_ms,
+        node_count,
+        page_count,
+        linked_dir: move linked_dir,
+        thumb_data_url: move thumb_data_url,
+    })
+}
+
+/// Creates an empty v1 library index.
+pub fn LibraryIndex.new() -> LibraryIndex {
+    LibraryIndex { version: 1u32, items: [] }
+}
+
+/// Inserts or replaces an entry by `id` (preserving prior `created_ms` when the
+/// incoming value is 0) and keeps `items` sorted newest-first.
+pub fn LibraryIndex.upsert(mut idx: LibraryIndex, entry: LibraryEntry) {
+    let clean_id = entry.id.trim()
+    if clean_id.is_empty() { return }
+    let next = entry.clone()
+    next.id = clean_id
+    for i in 0u64..idx.items.len() {
+        if idx.items[i].id == next.id {
+            if next.created_ms == 0u64 && idx.items[i].created_ms > 0u64 {
+                next.created_ms = idx.items[i].created_ms
+            }
+            idx.items[i] = move next
+            st_sort_entries(mut idx.items)
+            return
+        }
+    }
+    idx.items.push(move next)
+    st_sort_entries(mut idx.items)
+}
+
+/// Removes the entry matching `id`, returning `true` if one was removed.
+pub fn LibraryIndex.remove(mut idx: LibraryIndex, id: str) -> bool {
+    let before = idx.items.len()
+    idx.items.retain { e => e.id != id }
+    idx.items.len() < before
+}
+
+/// Looks up a copy of the entry matching `id`.
+pub fn LibraryIndex.find(idx: LibraryIndex, id: str) -> Option<LibraryEntry> {
+    for i in 0u64..idx.items.len() {
+        if idx.items[i].id == id {
+            return .Some(idx.items[i].clone())
+        }
+    }
+    .None
+}
+
+/// Serializes the library index as deterministic JSON sorted newest-first.
+pub fn LibraryIndex.encode_json(idx: LibraryIndex) -> str {
+    let sorted = idx.items.clone()
+    st_sort_entries(mut sorted)
+    let out = std.bytes.Bytes.with_capacity(64u64 + sorted.len() * 160u64)
+    out.push_str("{\"version\":")
+    out.push_u64(if idx.version == 0u32 { 1u64 } else { idx.version.to_u64() })
+    out.push_str(",\"items\":[")
+    for i in 0u64..sorted.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e = sorted[i]
+        out.push_str("{\"id\":")
+        doc.push_json_str(mut out, e.id)
+        out.push_str(",\"name\":")
+        doc.push_json_str(mut out, e.name)
+        out.push_str(",\"updated_ms\":")
+        out.push_u64(e.updated_ms)
+        out.push_str(",\"created_ms\":")
+        out.push_u64(e.created_ms)
+        out.push_str(",\"node_count\":")
+        out.push_u64(e.node_count.to_u64())
+        out.push_str(",\"page_count\":")
+        out.push_u64(e.page_count.to_u64())
+        out.push_str(",\"linked_dir\":")
+        doc.push_json_str(mut out, e.linked_dir)
+        out.push_str(",\"thumb_data_url\":")
+        doc.push_json_str(mut out, e.thumb_data_url)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Parses a library index JSON string (accepting both `items` and legacy `projects`
+/// arrays), deduplicates by `id`, and returns entries sorted newest-first.
+/// Returns an empty v1 index on empty or malformed input.
+pub fn LibraryIndex.decode_json(src: str) -> LibraryIndex {
+    let trimmed = cc_strip_bom(src).trim()
+    if trimmed.is_empty() { return LibraryIndex.new() }
+    if cc_validate_json_object(trimmed) is .Err(_) {
+        return LibraryIndex.new()
+    }
+    let idx = LibraryIndex.new()
+    let seen: Set<str> = Set.new()
+    let it = std.json.Cursor.new(trimmed)
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("version") {
+            let v = cc_j_u32(f.value, 1u32)
+            idx.version = if v == 0u32 { 1u32 } else { v }
+        } else if f.key_eq("items") || f.key_eq("projects") {
+            let ak = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if ak is .Array {
+                let ai = f.value
+                loop {
+                    let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    if st_decode_entry(el) is .Some(entry) {
+                        if !seen.contains(entry.id) {
+                            let _ = seen.insert(entry.id.clone())
+                            idx.items.push(move entry)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    st_sort_entries(mut idx.items)
+    idx
+}
+
+// ============================================================================
+// Linked-directory sync planning & external-change detection
+// ============================================================================
+
+/// Crash-ordered set of writes and stale-file deletions for a linked project folder.
+@derive(Eq, Show)
+pub struct DirSyncPlan {
+    pub writes: Vec<VirtualFile>
+    pub deletes: Vec<str>
+}
+
+/// Only paths in the linked project layout may participate in sync. An external
+/// scan of such a path establishes a hash, never permission to delete it.
+pub fn is_bleed_owned_rel_path(path: str) -> bool {
+    let .Some(clean) = sanitize_rel_path(path) else { return false }
+    if clean != path { return false }
+    if path == "project.bd.json" || path == "project.bleed.json" || path == "tokens.json"
+        || path == "styles.json" || path == "comments.jsonl" || path == "rules.json"
+        || path == "surfaces.json" { return true }
+    let parts = std.text.split(path, "/")
+    if parts.len() != 2u64 { return false }
+    let base = parts[1u64]
+    if parts[0u64] == "pages" { return base.len() > 6u64 && base.ends_with(".jsonl") }
+    if parts[0u64] == "tiles" {
+        return base.ends_with(".bdt") && bf_is_safe_tile_hash(base[0u64..base.len() - 4u64])
+    }
+    if parts[0u64] != "assets" { return false }
+    let (stem, ext) = bf_split_asset_name(base)
+    if stem == base || safe_key_name(stem, ST_DEFAULT_KEY_MAX) != stem { return false }
+    match ext {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "svg" | "bmp" | "cube" => true,
+        _ => false,
+    }
+}
+
+/// Tracks per-path 64-bit FNV-1a content hashes for a linked project directory.
+pub struct DirSyncTracker {
+    pub hashes: Map<str, u64> = Map.new()
+    pub owned: Set<str> = Set.new()
+}
+
+priv fn st_write_rank(path: str) -> u32 {
+    if path.starts_with("assets/") || path.starts_with("tiles/") {
+        return 0u32
+    }
+    if path.starts_with("pages/") {
+        return 1u32
+    }
+    if path == "tokens.json" || path == "styles.json" || path == "comments.jsonl" {
+        return 2u32
+    }
+    if path == "project.bd.json" || path == "project.bleed.json" {
+        return 4u32
+    }
+    3u32
+}
+
+priv fn st_write_before(a: str, b: str) -> bool {
+    let ra = st_write_rank(a)
+    let rb = st_write_rank(b)
+    if ra != rb { return ra < rb }
+    a < b
+}
+
+priv fn st_sort_writes(mut writes: Vec<VirtualFile>) {
+    let n = writes.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && st_write_before(writes[j].path, writes[j - 1u64].path) {
+            let tmp = writes[j].clone()
+            writes[j] = writes[j - 1u64].clone()
+            writes[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+/// Creates an empty directory sync tracker.
+pub fn DirSyncTracker.new() -> DirSyncTracker {
+    DirSyncTracker { hashes: Map.new(), owned: Set.new() }
+}
+
+/// Seed only from an export of a successfully loaded project, never from a directory scan.
+pub fn DirSyncTracker.seed_owned(mut t: DirSyncTracker, files: [VirtualFile]) {
+    t.owned.clear()
+    for i in 0u64..files.len() {
+        if is_bleed_owned_rel_path(files[i].path) { let _ = t.owned.insert(files[i].path.clone()) }
+    }
+}
+
+/// Computes a crash-ordered write/delete plan against previously recorded hashes,
+/// skipping unchanged files and rejecting unsafe relative paths.
+/// Writes are ordered: assets and tiles, pages, metadata, then the project manifest.
+/// Only paths in the new plan remain eligible for subsequent deletion.
+pub fn DirSyncTracker.plan_write(mut t: DirSyncTracker, files: [VirtualFile]) -> DirSyncPlan {
+    let by_path: Map<str, u64> = Map.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        if is_bleed_owned_rel_path(files[i].path) {
+            by_path.insert(files[i].path.clone(), i)
+        }
+    }
+
+    let next_hashes: Map<str, u64> = Map.with_capacity(by_path.len())
+    let next_owned: Set<str> = Set.new()
+    let writes: Vec<VirtualFile> = []
+    let keys = by_path.keys_view()
+    for i in 0u64..keys.len() {
+        let path = keys[i]
+        let .Some(fi) = by_path.lookup(path) else { continue }
+        let h = st_file_hash(files[fi])
+        let unchanged = match t.hashes.lookup(path) {
+            .Some(prev) => prev == h,
+            .None => false,
+        }
+        if !unchanged {
+            let vf = files[fi].clone()
+            vf.path = path.clone()
+            writes.push(move vf)
+        }
+        next_hashes.insert(path.clone(), h)
+        let _ = next_owned.insert(path.clone())
+    }
+    st_sort_writes(mut writes)
+
+    let deletes: Vec<str> = []
+    let old_keys = t.owned.items()
+    for i in 0u64..old_keys.len() {
+        let old_p = old_keys[i]
+        if is_bleed_owned_rel_path(old_p) && !next_hashes.contains(old_p) {
+            deletes.push(old_p.clone())
+        }
+    }
+    deletes.sort()
+
+    t.hashes = move next_hashes
+    t.owned = move next_owned
+    DirSyncPlan { writes: move writes, deletes: move deletes }
+}
+
+/// Replaces the tracked hash snapshot with `files` read from disk and returns
+/// `true` if any tracked file was added, removed, or modified.
+pub fn DirSyncTracker.record_external(mut t: DirSyncTracker, files: [VirtualFile]) -> bool {
+    let next_hashes: Map<str, u64> = Map.with_capacity(files.len())
+    for i in 0u64..files.len() {
+        if is_bleed_owned_rel_path(files[i].path) {
+            let h = st_file_hash(files[i])
+            next_hashes.insert(files[i].path.clone(), h)
+        }
+    }
+    let changed = next_hashes.len() != t.hashes.len()
+    if !changed {
+        let keys = next_hashes.keys_view()
+        for i in 0u64..keys.len() {
+            let k = keys[i]
+            let nh = next_hashes.lookup(k) ?? 0u64
+            match t.hashes.lookup(k) {
+                .Some(oh) => {
+                    if oh != nh {
+                        changed = true
+                        break
+                    }
+                },
+                .None => {
+                    changed = true
+                    break
+                },
+            }
+        }
+    }
+    t.hashes = move next_hashes
+    changed
+}
+
+/// Clears all tracked file hashes.
+pub fn DirSyncTracker.clear(mut t: DirSyncTracker) {
+    t.hashes.clear()
+    t.owned.clear()
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "external scans never authorize linked folder deletions" {
+    let t = DirSyncTracker.new()
+    let empty: Vec<VirtualFile> = []
+    let disk: Vec<VirtualFile> = [
+        VirtualFile { path: ".env" }, VirtualFile { path: "README.md" },
+        VirtualFile { path: "src/app.js" }, VirtualFile { path: "pages/index.tsx" },
+        VirtualFile { path: "notes.txt" }, VirtualFile { path: "src/photo.raw" },
+        VirtualFile { path: "assets/sub/x.png" }, VirtualFile { path: "tiles/sub/a.bdt" },
+        VirtualFile { path: "pages/sub/x.jsonl" }, VirtualFile { path: "fonts/user.ttf" },
+    ]
+    assert !t.record_external(disk.view_of())
+    assert is_bleed_owned_rel_path("tiles/test_1.bdt") && is_bleed_owned_rel_path("rules.json")
+    disk.push(VirtualFile { path: "assets/user-photo.png" })
+    assert t.record_external(disk.view_of())
+    assert t.plan_write(empty.view_of()).deletes.is_empty()
+    let project: Vec<VirtualFile> = [VirtualFile { path: "pages/02-old.jsonl" }]
+    let _ = t.plan_write(project.view_of())
+    disk.push(project[0u64].clone())
+    assert t.record_external(disk.view_of())
+    assert t.plan_write(empty.view_of()).deletes == ["pages/02-old.jsonl"]
+    t.seed_owned(project.view_of())
+    t.clear()
+    assert t.plan_write(empty.view_of()).deletes.is_empty()
+}
+
+test "storage fnv1a_64 known vectors" {
+    assert fnv1a_64("") == 0xcbf29ce484222325u64
+    assert fnv1a_64("a") == 0xaf63dc4c8601ec8cu64
+    assert fnv1a_64("foobar") == 0x85944171f73967e8u64
+}
+
+test "storage sanitize_rel_path rejects traversal and unsafe paths" {
+    assert sanitize_rel_path("project.bd.json") == .Some("project.bd.json")
+    assert sanitize_rel_path("pages/01-home.jsonl") == .Some("pages/01-home.jsonl")
+    assert sanitize_rel_path("assets/a_b-1.2.png") == .Some("assets/a_b-1.2.png")
+    assert sanitize_rel_path(".gitignore") == .Some(".gitignore")
+
+    assert sanitize_rel_path("") is .None
+    assert sanitize_rel_path("/etc/passwd") is .None
+    assert sanitize_rel_path("pages/") is .None
+    assert sanitize_rel_path("pages//01.jsonl") is .None
+    assert sanitize_rel_path("..") is .None
+    assert sanitize_rel_path(".") is .None
+    assert sanitize_rel_path("../secret.json") is .None
+    assert sanitize_rel_path("pages/../../secret.json") is .None
+    assert sanitize_rel_path("pages/./01.jsonl") is .None
+    assert sanitize_rel_path("pages\\01.jsonl") is .None
+    assert sanitize_rel_path("C:/Windows/win.ini") is .None
+    assert sanitize_rel_path("c:foo.json") is .None
+    assert sanitize_rel_path(".git") is .None
+    assert sanitize_rel_path(".git/config") is .None
+    assert sanitize_rel_path("sub/.GIT/HEAD") is .None
+    assert sanitize_rel_path("a\0b.json") is .None
+    assert sanitize_rel_path("a\nb.json") is .None
+    assert sanitize_rel_path("a\tb.json") is .None
+    assert sanitize_rel_path("a\x7fb.json") is .None
+}
+
+test "storage safe_key_name and canonical paths" {
+    assert safe_key_name("proj_01-abc.v2", 120u64) == "proj_01-abc.v2"
+    assert safe_key_name("  proj_01  ", 120u64) == "proj_01"
+
+    let a = safe_key_name("../evil/key", 120u64)
+    let b = safe_key_name(".._evil_key", 120u64)
+    assert a != b
+    assert !a.starts_with(".")
+    assert !a.contains("/")
+    assert sanitize_rel_path(a) is .Some(_)
+
+    let dot = safe_key_name("..", 120u64)
+    assert !dot.starts_with(".") && dot.len() <= 120u64
+
+    let empty = safe_key_name("   ", 120u64)
+    assert !empty.is_empty() && empty.starts_with("k_")
+
+    let long_in = "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz"
+    let capped = safe_key_name(long_in, 24u64)
+    assert capped.len() == 24u64
+    let tiny = safe_key_name(long_in, 8u64)
+    assert tiny.len() == 8u64
+
+    assert project_doc_path("demo-1") == "blood-design/v1/projects/demo-1/doc.json"
+    assert library_index_path() == "blood-design/v1/library.json"
+    assert asset_rel_path("deadbeef", ".PNG") == "blood-design/v1/assets/deadbeef.png"
+    assert asset_rel_path("deadbeef", "../bad") == "blood-design/v1/assets/deadbeef.bin"
+    assert tile_rel_path("t0") == "blood-design/v1/tiles/t0.bdt"
+    assert font_rel_path("Inter-400.woff2") == "blood-design/v1/fonts/Inter-400.woff2"
+}
+
+test "storage LibraryIndex JSON round-trip, upsert, remove, and newest-first sort" {
+    let idx = LibraryIndex.new()
+    idx.upsert(LibraryEntry {
+        id: "p1",
+        name: "Alpha \"One\"",
+        updated_ms: 100u64,
+        created_ms: 50u64,
+        node_count: 10u32,
+        page_count: 1u32,
+    })
+    idx.upsert(LibraryEntry {
+        id: "p2",
+        name: "Beta",
+        updated_ms: 300u64,
+        created_ms: 200u64,
+        node_count: 42u32,
+        page_count: 3u32,
+        linked_dir: "beta-folder",
+        thumb_data_url: "data:image/png;base64,AA==",
+    })
+    idx.upsert(LibraryEntry {
+        id: "p3",
+        name: "Gamma",
+        updated_ms: 200u64,
+        created_ms: 150u64,
+        node_count: 5u32,
+        page_count: 2u32,
+    })
+    assert idx.items.len() == 3u64
+    assert idx.items[0u64].id == "p2"
+    assert idx.items[1u64].id == "p3"
+    assert idx.items[2u64].id == "p1"
+
+    // Upsert existing preserves created_ms when 0 and re-sorts newest-first.
+    idx.upsert(LibraryEntry {
+        id: "p1",
+        name: "Alpha \"Updated\"",
+        updated_ms: 500u64,
+        created_ms: 0u64,
+        node_count: 12u32,
+        page_count: 2u32,
+    })
+    assert idx.items[0u64].id == "p1"
+    assert idx.items[0u64].created_ms == 50u64
+
+    let json = idx.encode_json()
+    let decoded = LibraryIndex.decode_json(json)
+    assert decoded == idx
+    assert decoded.find("p2") is .Some(_)
+    assert decoded.find("missing") is .None
+
+    assert decoded.remove("p3")
+    assert !decoded.remove("p3")
+    assert decoded.items.len() == 2u64
+
+    // Legacy `projects` + camelCase + duplicate IDs + malformed input.
+    let legacy = "{\"version\":1,\"projects\":[{\"id\":\"a\",\"name\":\"Old\",\"updatedMs\":10,\"nodeCount\":2,\"linkedDirName\":\"dirA\"},{\"id\":\"b\",\"name\":\"New\",\"updatedMs\":99},{\"id\":\"a\",\"name\":\"Dup\",\"updatedMs\":999}]}"
+    let dleg = LibraryIndex.decode_json(legacy)
+    assert dleg.items.len() == 2u64
+    assert dleg.items[0u64].id == "b"
+    assert dleg.items[1u64].id == "a"
+    assert dleg.items[1u64].linked_dir == "dirA"
+    assert LibraryIndex.decode_json("{not json").items.is_empty()
+}
+
+test "storage DirSyncTracker crash order, skip unchanged, delete stale, external change" {
+    let t = DirSyncTracker.new()
+    let v1: Vec<VirtualFile> = [
+        VirtualFile { path: "project.bd.json", text: "{\"v\":1}" },
+        VirtualFile { path: "comments.jsonl", text: "" },
+        VirtualFile { path: "styles.json", text: "{}" },
+        VirtualFile { path: "tokens.json", text: "{}" },
+        VirtualFile { path: "pages/02-b.jsonl", text: "b1\n" },
+        VirtualFile { path: "pages/01-a.jsonl", text: "a1\n" },
+        VirtualFile { path: "assets/img.png", bytes: [1u8, 2u8, 3u8], is_bin: true },
+        VirtualFile { path: "../escape.json", text: "nope" },
+        VirtualFile { path: ".git/HEAD", text: "ref" },
+    ]
+    let p1 = t.plan_write(v1.view_of())
+    assert p1.deletes.is_empty()
+    assert p1.writes.len() == 7u64
+    assert p1.writes[0u64].path == "assets/img.png"
+    assert p1.writes[1u64].path == "pages/01-a.jsonl"
+    assert p1.writes[2u64].path == "pages/02-b.jsonl"
+    assert p1.writes[3u64].path == "comments.jsonl"
+    assert p1.writes[4u64].path == "styles.json"
+    assert p1.writes[5u64].path == "tokens.json"
+    assert p1.writes[6u64].path == "project.bd.json"
+
+    // Re-planning identical files emits zero writes and zero deletes.
+    let p2 = t.plan_write(v1.view_of())
+    assert p2.writes.is_empty()
+    assert p2.deletes.is_empty()
+
+    // Modify one page + manifest, remove pages/02-b.jsonl.
+    let v2: Vec<VirtualFile> = [
+        VirtualFile { path: "project.bd.json", text: "{\"v\":2}" },
+        VirtualFile { path: "comments.jsonl", text: "" },
+        VirtualFile { path: "styles.json", text: "{}" },
+        VirtualFile { path: "tokens.json", text: "{}" },
+        VirtualFile { path: "pages/01-a.jsonl", text: "a2\n" },
+        VirtualFile { path: "assets/img.png", bytes: [1u8, 2u8, 3u8], is_bin: true },
+    ]
+    let p3 = t.plan_write(v2.view_of())
+    assert p3.writes.len() == 2u64
+    assert p3.writes[0u64].path == "pages/01-a.jsonl"
+    assert p3.writes[1u64].path == "project.bd.json"
+    assert p3.deletes == ["pages/02-b.jsonl"]
+
+    // External read returning identical bytes (even as is_bin) is NOT a change.
+    let ext_same: Vec<VirtualFile> = [
+        VirtualFile { path: "project.bd.json", bytes: std.bytes.of_str("{\"v\":2}"), is_bin: true },
+        VirtualFile { path: "comments.jsonl", bytes: [], is_bin: true },
+        VirtualFile { path: "styles.json", bytes: std.bytes.of_str("{}"), is_bin: true },
+        VirtualFile { path: "tokens.json", bytes: std.bytes.of_str("{}"), is_bin: true },
+        VirtualFile { path: "pages/01-a.jsonl", bytes: std.bytes.of_str("a2\n"), is_bin: true },
+        VirtualFile { path: "assets/img.png", bytes: [1u8, 2u8, 3u8], is_bin: true },
+    ]
+    assert !t.record_external(ext_same.view_of())
+
+    // External edit is detected once, then baseline matches.
+    let ext_edit = ext_same.clone()
+    ext_edit[4u64] = VirtualFile { path: "pages/01-a.jsonl", bytes: std.bytes.of_str("a3\n"), is_bin: true }
+    assert t.record_external(ext_edit.view_of())
+    assert !t.record_external(ext_edit.view_of())
+
+    // External deletion is detected.
+    let ext_del: Vec<VirtualFile> = [ext_edit[0u64].clone()]
+    assert t.record_external(ext_del.view_of())
+
+    t.clear()
+    assert t.hashes.is_empty()
+}

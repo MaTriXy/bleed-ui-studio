@@ -1,0 +1,1877 @@
+/// Pure-Blood, sans-I/O LWW-register CRDT log, state vectors, deterministic cycle-safe tree repair,
+/// and fine-grained scalar node diff/apply for Bleed.
+namespace crdt
+
+// Property keys (u16) for per-(entity, prop, sub) LWW registers.
+pub const PK_ALIVE: u16 = 1u16
+pub const PK_KIND: u16 = 2u16
+pub const PK_NAME: u16 = 3u16
+pub const PK_PARENT: u16 = 4u16
+pub const PK_ORDER: u16 = 5u16
+pub const PK_X: u16 = 6u16
+pub const PK_Y: u16 = 7u16
+pub const PK_W: u16 = 8u16
+pub const PK_H: u16 = 9u16
+pub const PK_ROT: u16 = 10u16
+pub const PK_FLIP: u16 = 11u16
+pub const PK_VISIBLE: u16 = 12u16
+pub const PK_LOCKED: u16 = 13u16
+pub const PK_OPACITY: u16 = 14u16
+pub const PK_BLEND: u16 = 15u16
+pub const PK_CLIP: u16 = 16u16
+pub const PK_RADII: u16 = 17u16
+pub const PK_FILLS: u16 = 18u16
+pub const PK_STROKES: u16 = 19u16
+pub const PK_EFFECTS: u16 = 20u16
+pub const PK_ADJUSTS: u16 = 21u16
+pub const PK_LAYOUT: u16 = 22u16
+pub const PK_TEXT: u16 = 23u16
+pub const PK_VECTOR: u16 = 24u16
+pub const PK_SHAPE: u16 = 25u16
+pub const PK_PIXEL: u16 = 26u16
+pub const PK_NODE_FULL: u16 = 27u16
+pub const PK_PAGE_BG: u16 = 28u16
+pub const PK_VAR: u16 = 29u16
+pub const PK_COLLECTION: u16 = 30u16
+pub const PK_STYLE: u16 = 31u16
+pub const PK_COMMENT: u16 = 32u16
+pub const PK_ASSET: u16 = 33u16
+pub const PK_DOC_NAME: u16 = 34u16
+pub const PK_INTERACTIONS: u16 = 35u16
+pub const PK_EXPORTS: u16 = 36u16
+pub const PK_TILE: u16 = 37u16
+pub const PK_MASK: u16 = 38u16
+pub const PK_BINDINGS: u16 = 39u16
+pub const PK_GRIDS: u16 = 40u16
+pub const PK_GUIDES: u16 = 41u16
+pub const PK_CODE: u16 = 42u16
+
+pub const DEFAULT_MAX_OPS: u64 = 50_000u64
+pub const MAX_FUTURE_SKEW_MS: u64 = 60_000u64
+pub const MAX_OOO_OPS: u64 = 4_096u64
+pub const MAX_OP_VAL_BYTES: u64 = 16_777_000u64
+
+/// Strongly typed wrapper around a `PK_*` `u16` property code.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PropKey {
+    pub code: u16
+}
+
+@inline
+pub fn PropKey.new(code: u16) -> PropKey { PropKey { code } }
+
+/// True when `apply_scalar_op` can apply `prop` directly without JSON decoding.
+pub fn PropKey.is_scalar(prop: u16) -> bool {
+    match prop {
+        1u16 | 2u16 | 3u16 | 4u16 | 5u16 | 6u16 | 7u16 | 8u16 | 9u16 | 10u16 |
+        11u16 | 12u16 | 13u16 | 14u16 | 15u16 | 16u16 | 17u16 | 25u16 | 28u16 |
+        34u16 | 37u16 | 38u16 | 42u16 => true,
+        _ => false,
+    }
+}
+
+/// Human-readable diagnostic name for a `PK_*` property code.
+pub fn PropKey.name(prop: u16) -> str {
+    match prop {
+        1u16 => "alive",
+        2u16 => "kind",
+        3u16 => "name",
+        4u16 => "parent",
+        5u16 => "order",
+        6u16 => "x",
+        7u16 => "y",
+        8u16 => "w",
+        9u16 => "h",
+        10u16 => "rot",
+        11u16 => "flip",
+        12u16 => "visible",
+        13u16 => "locked",
+        14u16 => "opacity",
+        15u16 => "blend",
+        16u16 => "clip",
+        17u16 => "radii",
+        18u16 => "fills",
+        19u16 => "strokes",
+        20u16 => "effects",
+        21u16 => "adjusts",
+        22u16 => "layout",
+        23u16 => "text",
+        24u16 => "vector",
+        25u16 => "shape",
+        26u16 => "pixel",
+        27u16 => "node_full",
+        28u16 => "page_bg",
+        29u16 => "var",
+        30u16 => "collection",
+        31u16 => "style",
+        32u16 => "comment",
+        33u16 => "asset",
+        34u16 => "doc_name",
+        35u16 => "interactions",
+        36u16 => "exports",
+        37u16 => "tile",
+        38u16 => "mask",
+        39u16 => "bindings",
+        40u16 => "grids",
+        41u16 => "guides",
+        42u16 => "code",
+        _ => "unknown",
+    }
+}
+
+/// Packs signed 256x256 tile coordinates `(tx, ty)` into a `PK_TILE` `sub` key.
+@inline
+pub fn pack_tile_sub(tx: i32, ty: i32) -> u64 {
+    (tx.to_u32().to_u64() << 32u64) | ty.to_u32().to_u64()
+}
+
+/// Unpacks a `PK_TILE` `sub` key back into signed `(tx, ty)` tile coordinates.
+@inline
+pub fn unpack_tile_sub(sub: u64) -> (i32, i32) {
+    let tx = (sub >> 32u64).to_u32().to_i32()
+    let ty = (sub & 0xffffffffu64).to_u32().to_i32()
+    (tx, ty)
+}
+
+/// Compact, zero-allocation LWW register key `(entity, prop, sub)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct RegKey {
+    pub entity: geom.NodeId
+    pub prop: u16
+    pub sub: u64
+}
+
+@inline
+pub fn RegKey.new(entity: geom.NodeId, prop: u16, sub: u64) -> RegKey {
+    RegKey { entity, prop, sub }
+}
+
+/// Single replicated LWW-register mutation.
+@derive(Eq, Show)
+pub struct Op {
+    pub peer: u64
+    pub seq: u64
+    pub hlc: geom.Hlc
+    pub entity: geom.NodeId
+    pub prop: u16
+    pub sub: u64
+    pub val: Vec<u8>
+}
+
+@inline
+pub fn Op.reg_key(op: Op) -> RegKey {
+    RegKey { entity: op.entity, prop: op.prop, sub: op.sub }
+}
+
+/// Compact binary encoding flags for `Op`:
+/// bit 0 = `hlc.peer == peer` (omits 8 bytes), bit 1 = `sub != 0` (includes 8 bytes).
+priv const OPF_SAME_HLC_PEER: u8 = 1u8
+priv const OPF_HAS_SUB: u8 = 2u8
+
+pub fn Op.encode_into(op: Op, mut out: Vec<u8>) {
+    let flags: u8 = 0u8
+    let same_peer = op.hlc.peer == op.peer
+    let has_sub = op.sub != 0u64
+    if same_peer { flags = flags | OPF_SAME_HLC_PEER }
+    if has_sub { flags = flags | OPF_HAS_SUB }
+    out.push_byte(flags)
+    out.push_u64_le(op.peer)
+    push_uvar(mut out, op.seq)
+    push_uvar(mut out, op.hlc.wall_ms)
+    push_uvar(mut out, op.hlc.logical.to_u64())
+    if !same_peer {
+        out.push_u64_le(op.hlc.peer)
+    }
+    out.push_u64_le(op.entity.peer)
+    push_uvar(mut out, op.entity.seq)
+    out.push_u16_le(op.prop)
+    if has_sub {
+        out.push_u64_le(op.sub)
+    }
+    push_wire_bytes(mut out, op.val.view_of())
+}
+
+pub fn Op.encode(op: Op) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(48u64 + op.val.len())
+    op.encode_into(mut out)
+    out
+}
+
+priv fn read_op(mut r: std.bytes.Reader) -> Result<Op, str> {
+    let .Some(flags) = r.u8() else { return .Err("truncated op flags") }
+    if (flags & 0xfcu8) != 0u8 { return .Err("invalid op flags") }
+    let same_peer = (flags & OPF_SAME_HLC_PEER) != 0u8
+    let has_sub = (flags & OPF_HAS_SUB) != 0u8
+    let .Some(peer) = r.u64_le() else { return .Err("truncated op peer") }
+    let seq = read_uvar(mut r)?
+    let wall_ms = read_uvar(mut r)?
+    let logical_u64 = read_uvar(mut r)?
+    if logical_u64 > std.u32.MAX.to_u64() { return .Err("op hlc logical overflow") }
+    let hlc_peer = if same_peer {
+        peer
+    } else {
+        let .Some(hp) = r.u64_le() else { return .Err("truncated op hlc peer") }
+        hp
+    }
+    let .Some(ent_peer) = r.u64_le() else { return .Err("truncated op entity peer") }
+    let ent_seq = read_uvar(mut r)?
+    let .Some(prop) = r.u16_le() else { return .Err("truncated op prop") }
+    let sub = if has_sub {
+        let .Some(sv) = r.u64_le() else { return .Err("truncated op sub") }
+        sv
+    } else {
+        0u64
+    }
+    let val = read_wire_bytes(mut r, MAX_OP_VAL_BYTES)?
+    .Ok(Op {
+        peer,
+        seq,
+        hlc: geom.Hlc { wall_ms, logical: logical_u64.to_u32(), peer: hlc_peer },
+        entity: geom.NodeId { peer: ent_peer, seq: ent_seq },
+        prop,
+        sub,
+        val: move val,
+    })
+}
+
+pub fn Op.decode(bytes: [u8]) -> Result<Op, str> {
+    let r = std.bytes.Reader.new(bytes)
+    let op = read_op(mut r)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes after op") }
+    .Ok(move op)
+}
+
+/// Per-peer contiguous sequence watermark vector (`peer -> highest contiguous seq`, absent = 0).
+@derive(Eq, Show)
+pub struct StateVec {
+    pub entries: Map<u64, u64> = Map.new()
+}
+
+pub fn StateVec.new() -> StateVec { StateVec {} }
+
+@inline
+pub fn StateVec.len(sv: StateVec) -> u64 { sv.entries.len() }
+
+@inline
+pub fn StateVec.is_empty(sv: StateVec) -> bool { sv.entries.is_empty() }
+
+pub fn StateVec.get(sv: StateVec, peer: u64) -> u64 {
+    match sv.entries.lookup(peer) {
+        .Some(seq) => seq,
+        .None => 0u64,
+    }
+}
+
+/// Advances `peer`'s watermark to `max(current, seq)`. Ignores `seq == 0`.
+pub fn StateVec.observe(mut sv: StateVec, peer: u64, seq: u64) {
+    if seq == 0u64 { return }
+    if seq > sv.get(peer) {
+        sv.entries.insert(peer, seq)
+    }
+}
+
+/// Pointwise maximum merge of `other` into `sv`.
+pub fn StateVec.merge(mut sv: StateVec, other: StateVec) {
+    let peers = other.entries.keys()
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        sv.observe(p, other.get(p))
+    }
+}
+
+/// Returns sorted `(peer, remote_seq, local_seq)` tuples for every peer where `sv` is strictly
+/// ahead of `remote` (i.e. ops `(remote_seq + 1)..=local_seq` are missing from `remote`).
+pub fn StateVec.missing_from(sv: StateVec, remote: StateVec) -> Vec<(u64, u64, u64)> {
+    let peers = sv.entries.keys()
+    peers.sort_u64()
+    let out: Vec<(u64, u64, u64)> = []
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        let local_seq = sv.get(p)
+        let remote_seq = remote.get(p)
+        if local_seq > remote_seq {
+            out.push((p, remote_seq, local_seq))
+        }
+    }
+    out
+}
+
+/// Order-independent semantic equality (ignores `Map` insertion order and zero entries).
+pub fn StateVec.same_as(a: StateVec, b: StateVec) -> bool {
+    let ka = a.entries.keys_view()
+    for i in 0u64..ka.len() {
+        let p = ka[i]
+        if a.get(p) != b.get(p) { return false }
+    }
+    let kb = b.entries.keys_view()
+    for i in 0u64..kb.len() {
+        let p = kb[i]
+        if a.get(p) != b.get(p) { return false }
+    }
+    true
+}
+
+/// Canonical encoding (sorted ascending by `peer`, omitting zero entries).
+pub fn StateVec.encode_into(sv: StateVec, mut out: Vec<u8>) {
+    let peers = sv.entries.keys()
+    peers.sort_u64()
+    let count: u64 = 0u64
+    for i in 0u64..peers.len() {
+        if sv.get(peers[i]) > 0u64 { count += 1u64 }
+    }
+    push_uvar(mut out, count)
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        let seq = sv.get(p)
+        if seq > 0u64 {
+            out.push_u64_le(p)
+            push_uvar(mut out, seq)
+        }
+    }
+}
+
+pub fn StateVec.encode(sv: StateVec) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(4u64 + sv.entries.len() * 12u64)
+    sv.encode_into(mut out)
+    out
+}
+
+priv fn read_state_vec(mut r: std.bytes.Reader) -> Result<StateVec, str> {
+    let count = read_uvar(mut r)?
+    if count > MAX_SV_ENTRIES { return .Err("state vec entry count exceeds limit") }
+    // Each entry is at least 8 (peer) + 1 (seq uvar) = 9 bytes.
+    if count > r.remaining() / 9u64 { return .Err("truncated state vec entries") }
+    let entries: Map<u64, u64> = Map.with_capacity(count)
+    for _ in 0u64..count {
+        let .Some(peer) = r.u64_le() else { return .Err("truncated state vec peer") }
+        let seq = read_uvar(mut r)?
+        if seq == 0u64 { return .Err("zero seq in state vec") }
+        if entries.contains(peer) { return .Err("duplicate peer in state vec") }
+        entries.insert(peer, seq)
+    }
+    .Ok(StateVec { entries: move entries })
+}
+
+pub fn StateVec.decode(bytes: [u8]) -> Result<StateVec, str> {
+    let r = std.bytes.Reader.new(bytes)
+    let sv = read_state_vec(mut r)?
+    if r.remaining() != 0u64 { return .Err("trailing bytes after state vec") }
+    .Ok(move sv)
+}
+
+/// Deterministic, well-mixed 64-bit hash of a `(RegKey, Hlc)` register binding.
+@overflow(wrap)
+priv fn hash_reg_hlc(rk: RegKey, hlc: geom.Hlc) -> u64 {
+    let h = std.hash.mix64(rk.entity.peer ^ 0x42445231_9e3779b9u64)
+    h = std.hash.mix64(h ^ (rk.entity.seq + 0x9e3779b97f4a7c15u64))
+    h = std.hash.mix64(h ^ (rk.prop.to_u64() * 0xbf58476d1ce4e5b9u64 + 0x517cc1b727220a95u64))
+    h = std.hash.mix64(h ^ (rk.sub + 0x94d049bb133111ebu64))
+    h = std.hash.mix64(h ^ (hlc.wall_ms + 0xd6e8feb86659fd93u64))
+    h = std.hash.mix64(h ^ (hlc.logical.to_u64() * 0xa0761d6478bd642fu64 + 1u64))
+    h = std.hash.mix64(h ^ (hlc.peer + 0xe7037ed1a0b428dbu64))
+    // Avoid 0 so inserting/removing a register always flips at least one bit in the XOR digest.
+    if h == 0u64 { 0x9e3779b97f4a7c15u64 } else { h }
+}
+
+/// Overflow-safe wrapper around `geom.Hlc.tick`.
+priv fn safe_hlc_tick(cur: geom.Hlc, now_ms: u64) -> geom.Hlc {
+    if now_ms <= cur.wall_ms && cur.logical == std.u32.MAX {
+        let w = if cur.wall_ms < std.u64.MAX { cur.wall_ms + 1u64 } else { std.u64.MAX }
+        geom.Hlc { wall_ms: w, logical: 0u32, peer: cur.peer }
+    } else {
+        cur.tick(now_ms)
+    }
+}
+
+/// Overflow-safe wrapper around `geom.Hlc.recv` (guards `now_ms + 60000` and `logical + 1`).
+priv fn safe_hlc_recv(cur: geom.Hlc, remote: geom.Hlc, now_ms: u64) -> geom.Hlc {
+    if now_ms <= std.u64.MAX - MAX_FUTURE_SKEW_MS && cur.logical < std.u32.MAX && remote.logical < std.u32.MAX {
+        return cur.recv(remote, now_ms)
+    }
+    let cap = if now_ms > std.u64.MAX - MAX_FUTURE_SKEW_MS { std.u64.MAX } else { now_ms + MAX_FUTURE_SKEW_MS }
+    let max_remote = if now_ms > 0u64 && remote.wall_ms > cap { cap } else { remote.wall_ms }
+    let w = std.num.max(now_ms, std.num.max(cur.wall_ms, max_remote))
+    let base_l: u32 = if w == cur.wall_ms && w == max_remote {
+        std.num.max(cur.logical, remote.logical)
+    } else if w == cur.wall_ms {
+        cur.logical
+    } else if w == max_remote {
+        remote.logical
+    } else {
+        return geom.Hlc { wall_ms: w, logical: 0u32, peer: cur.peer }
+    }
+    if base_l == std.u32.MAX {
+        let nw = if w < std.u64.MAX { w + 1u64 } else { std.u64.MAX }
+        geom.Hlc { wall_ms: nw, logical: 0u32, peer: cur.peer }
+    } else {
+        geom.Hlc { wall_ms: w, logical: base_l + 1u32, peer: cur.peer }
+    }
+}
+
+/// Replicated LWW-register table + bounded, compacting operation log for one peer.
+@derive(Eq, Show)
+pub struct CrdtLog {
+    pub peer_id: u64
+    pub clock: geom.Hlc
+    pub local_seq: u64 = 0u64
+    pub seen: StateVec = StateVec {}
+    pub lww: Map<RegKey, geom.Hlc> = Map.new()
+    pub ops: Vec<Op> = []
+    pub max_ops: u64 = 50_000u64
+    pub compacted_seq: Map<u64, u64> = Map.new()
+    /// Out-of-order `(peer, seq)` markers received strictly above `seen[peer] + 1`.
+    pub ooo: Set<geom.NodeId> = Set.new()
+    /// True LWW-winning parent for nodes temporarily diverted by `reconcile_parent_cycles`,
+    /// restored and re-projected on later tree merges so convergence does not depend on frame order.
+    pub intended_parents: Map<geom.NodeId, geom.NodeId> = Map.new()
+    /// Incrementally maintained XOR of `hash_reg_hlc(k, v)` for every entry in `lww`.
+    priv digest: u64 = 0u64
+}
+
+pub fn CrdtLog.new(peer_id: u64) -> CrdtLog {
+    let p = if peer_id == 0u64 { 1u64 } else { peer_id }
+    CrdtLog { peer_id: p, clock: geom.Hlc.zero(p) }
+}
+
+pub fn CrdtLog.with_max_ops(peer_id: u64, max_ops: u64) -> CrdtLog {
+    let p = if peer_id == 0u64 { 1u64 } else { peer_id }
+    CrdtLog { peer_id: p, clock: geom.Hlc.zero(p), max_ops }
+}
+
+priv fn update_lww(mut c: CrdtLog, rk: RegKey, hlc: geom.Hlc) -> bool {
+    match c.lww.lookup(rk) {
+        .Some(prev) => {
+            if !hlc.beats(prev) { return false }
+            c.digest = c.digest ^ hash_reg_hlc(rk, prev) ^ hash_reg_hlc(rk, hlc)
+            c.lww.insert(rk, hlc)
+            true
+        },
+        .None => {
+            c.digest = c.digest ^ hash_reg_hlc(rk, hlc)
+            c.lww.insert(rk, hlc)
+            true
+        },
+    }
+}
+
+priv fn record_compacted(mut c: CrdtLog, peer: u64, seq: u64) {
+    if seq == 0u64 { return }
+    let prev = match c.compacted_seq.lookup(peer) {
+        .Some(s) => s,
+        .None => 0u64,
+    }
+    if seq > prev {
+        c.compacted_seq.insert(peer, seq)
+    }
+}
+
+/// Compacts the front of `c.ops` so at most `keep` entries remain, advancing `compacted_seq`.
+pub fn CrdtLog.compact_to(mut c: CrdtLog, keep: u64) {
+    let n = c.ops.len()
+    if n <= keep { return }
+    let drop_n = n - keep
+    for i in 0u64..drop_n {
+        let p = c.ops[i].peer
+        let s = c.ops[i].seq
+        record_compacted(mut c, p, s)
+    }
+    c.ops.drop_front(drop_n)
+}
+
+/// Drops all retained operation payloads while preserving `peer_id`, `clock`, `local_seq`,
+/// `seen`, `ooo`, and `lww`, advancing `compacted_seq` to cover every seen sequence so new
+/// external peers receive a sanitized snapshot while existing same-doc tabs keep monotonic seqs.
+pub fn CrdtLog.compact_all(mut c: CrdtLog) {
+    c.compact_to(0u64)
+    let peers = c.seen.entries.keys()
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        record_compacted(mut c, p, c.seen.get(p))
+    }
+}
+
+priv fn compact_if_needed(mut c: CrdtLog) {
+    let n = c.ops.len()
+    if n <= c.max_ops { return }
+    // Drop a small batch when `max_ops` is large for amortized O(1) while strictly keeping len <= max_ops.
+    let batch = if c.max_ops > 64u64 { c.max_ops / 16u64 } else { 0u64 }
+    let keep = if c.max_ops > batch { c.max_ops - batch } else { c.max_ops }
+    c.compact_to(keep)
+}
+
+/// Records a new local mutation, advances `clock`, `local_seq`, `seen`, and `lww`, and returns the `Op`.
+pub fn CrdtLog.record_local(
+    mut c: CrdtLog,
+    now_ms: u64,
+    entity: geom.NodeId,
+    prop: u16,
+    sub: u64,
+    move val: Vec<u8>,
+) -> Op {
+    let hlc = safe_hlc_tick(c.clock, now_ms)
+    c.clock = hlc
+    if c.local_seq < doc.MAX_SAFE_SEQ { c.local_seq += 1u64 }
+    let seq = c.local_seq
+    c.seen.observe(c.peer_id, seq)
+    let rk = RegKey { entity, prop, sub }
+    let _ = update_lww(mut c, rk, hlc)
+    if prop == PK_PARENT || prop == PK_NODE_FULL {
+        let _ = c.intended_parents.remove(entity)
+    }
+    let op = Op {
+        peer: c.peer_id,
+        seq,
+        hlc,
+        entity,
+        prop,
+        sub,
+        val: move val,
+    }
+    c.ops.push(op.clone())
+    compact_if_needed(mut c)
+    op
+}
+
+/// Applies a remote `Op`. Returns `true` iff it was not already seen AND `op.hlc` strictly beats
+/// the current LWW register for `(op.entity, op.prop, op.sub)`.
+/// Updates `clock` via `Hlc.recv` and advances the contiguous `seen` watermark (tracking
+/// out-of-order arrivals in `ooo` so gaps are never silently skipped during delta sync).
+pub fn CrdtLog.apply_remote(mut c: CrdtLog, op: Op, now_ms: u64) -> bool {
+    // Reject before observing even the sequence: a valid retransmit must still be accepted.
+    if op.peer == c.peer_id { return false }
+    if op.seq == 0u64 || op.seq > doc.MAX_SAFE_SEQ { return false }
+    if now_ms > 0u64 && op.hlc.wall_ms > now_ms && op.hlc.wall_ms - now_ms > MAX_FUTURE_SKEW_MS { return false }
+    // Reserve space for receive + the next local tick at the end of the HLC range.
+    if op.hlc.wall_ms == std.u64.MAX && op.hlc.logical >= std.u32.MAX - 1u32 { return false }
+    let cur_seen = c.seen.get(op.peer)
+    if op.seq <= cur_seen { return false }
+    let key = geom.NodeId.new(op.peer, op.seq)
+    if c.ooo.contains(key) { return false }
+    c.clock = safe_hlc_recv(c.clock, op.hlc, now_ms)
+    if op.seq == cur_seen + 1u64 {
+        let next = op.seq
+        while next < std.u64.MAX && c.ooo.remove(geom.NodeId.new(op.peer, next + 1u64)) {
+            next += 1u64
+        }
+        c.seen.observe(op.peer, next)
+    } else if c.ooo.len() < MAX_OOO_OPS {
+        let _ = c.ooo.insert(key)
+    }
+    let won = update_lww(mut c, op.reg_key(), op.hlc)
+    if won && (op.prop == PK_PARENT || op.prop == PK_NODE_FULL) {
+        let _ = c.intended_parents.remove(op.entity)
+    }
+    c.ops.push(op.clone())
+    compact_if_needed(mut c)
+    won
+}
+
+priv fn cmp_op_causal(a: Op, b: Op) -> Ordering {
+    if a.hlc.wall_ms != b.hlc.wall_ms {
+        return if a.hlc.wall_ms < b.hlc.wall_ms { .Less } else { .Greater }
+    }
+    if a.hlc.logical != b.hlc.logical {
+        return if a.hlc.logical < b.hlc.logical { .Less } else { .Greater }
+    }
+    if a.hlc.peer != b.hlc.peer {
+        return if a.hlc.peer < b.hlc.peer { .Less } else { .Greater }
+    }
+    if a.peer != b.peer {
+        return if a.peer < b.peer { .Less } else { .Greater }
+    }
+    if a.seq != b.seq {
+        return if a.seq < b.seq { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+/// Returns `(missing_ops, needs_full_snapshot)`. When `remote_sv` is behind `compacted_seq` for
+/// any peer, returns `([], true)` so the caller sends a full snapshot instead of an incomplete delta.
+pub fn CrdtLog.ops_since(c: CrdtLog, remote_sv: StateVec) -> (Vec<Op>, bool) {
+    let base_peers = c.compacted_seq.keys_view()
+    for i in 0u64..base_peers.len() {
+        let p = base_peers[i]
+        let base = match c.compacted_seq.lookup(p) {
+            .Some(s) => s,
+            .None => 0u64,
+        }
+        if remote_sv.get(p) < base {
+            let empty: Vec<Op> = []
+            return (move empty, true)
+        }
+    }
+    let out: Vec<Op> = []
+    for i in 0u64..c.ops.len() {
+        let p = c.ops[i].peer
+        let s = c.ops[i].seq
+        if s > remote_sv.get(p) {
+            out.push(c.ops[i].clone())
+        }
+    }
+    if out.len() > 1u64 {
+        out.sort_by { a, b => cmp_op_causal(a, b) }
+    }
+    (move out, false)
+}
+
+/// Adopts a remote full-snapshot state vector (advancing `seen` and `compacted_seq` and dropping
+/// superseded out-of-order markers and ops).
+pub fn CrdtLog.adopt_snapshot(mut c: CrdtLog, snap_sv: StateVec) {
+    c.intended_parents.clear()
+    let peers = snap_sv.entries.keys()
+    for i in 0u64..peers.len() {
+        let p = peers[i]
+        let s = snap_sv.get(p)
+        if s == 0u64 || s > doc.MAX_SAFE_SEQ { continue }
+        // Never allow a remote snapshot to advance our own peer watermark past what we issued locally.
+        if p == c.peer_id && s > c.local_seq { continue }
+        if s > c.seen.get(p) {
+            let next = s
+            while next < std.u64.MAX && c.ooo.remove(geom.NodeId.new(p, next + 1u64)) {
+                next += 1u64
+            }
+            c.seen.observe(p, next)
+            record_compacted(mut c, p, s)
+        }
+    }
+    if !c.ooo.is_empty() {
+        let items = c.ooo.items()
+        for i in 0u64..items.len() {
+            let k = items[i]
+            if k.seq <= c.seen.get(k.peer) {
+                let _ = c.ooo.remove(k)
+            }
+        }
+    }
+}
+
+/// True when at least one out-of-order op was received above a missing sequence gap.
+@inline
+pub fn CrdtLog.has_gaps(c: CrdtLog) -> bool { !c.ooo.is_empty() }
+
+/// Looks up the winning HLC for `(entity, prop, sub)`.
+@inline
+pub fn CrdtLog.reg_hlc(c: CrdtLog, entity: geom.NodeId, prop: u16, sub: u64) -> Option<geom.Hlc> {
+    c.lww.lookup(RegKey { entity, prop, sub })
+}
+
+/// Extracts `entity -> Hlc` for all recorded `PK_PARENT` registers (ready for `repair_cycles`).
+pub fn CrdtLog.parent_hlcs(c: CrdtLog) -> Map<geom.NodeId, geom.Hlc> {
+    let out: Map<geom.NodeId, geom.Hlc> = Map.new()
+    let ks = c.lww.keys_view()
+    let vs = c.lww.values_view()
+    for i in 0u64..ks.len() {
+        if ks[i].prop == PK_PARENT && ks[i].sub == 0u64 {
+            out.insert(ks[i].entity, vs[i])
+        }
+    }
+    out
+}
+
+/// O(1) order-independent XOR of mixed `(RegKey, Hlc)` hashes for instant convergence checks.
+@inline
+pub fn CrdtLog.state_digest(c: CrdtLog) -> u64 { c.digest }
+
+/// Recomputes the XOR digest from scratch over `c.lww` (useful after external `lww` inspection/edits).
+pub fn CrdtLog.recompute_digest(c: CrdtLog) -> u64 {
+    let acc: u64 = 0u64
+    let ks = c.lww.keys_view()
+    let vs = c.lww.values_view()
+    for i in 0u64..ks.len() {
+        acc = acc ^ hash_reg_hlc(ks[i], vs[i])
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic cycle-safe tree repair
+// ---------------------------------------------------------------------------
+
+priv fn hlc_lt_with_id(ha: geom.Hlc, ia: geom.NodeId, hb: geom.Hlc, ib: geom.NodeId) -> bool {
+    if ha != hb { return hb.beats(ha) }
+    if ia.peer != ib.peer { return ia.peer < ib.peer }
+    ia.seq < ib.seq
+}
+
+priv fn resolve_fallback_page(d: doc.Doc, fallback_page: geom.NodeId) -> geom.NodeId {
+    if fallback_page.is_some() {
+        if d.idx_of(fallback_page) is .Some(fi) && !d.nodes[fi].deleted && d.nodes[fi].kind is .Page {
+            return fallback_page
+        }
+    }
+    // Deterministically pick the smallest-NodeId live Page (independent of `d.nodes` insertion order).
+    let best = geom.NodeId.none()
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && d.nodes[i].kind is .Page {
+            let id = d.nodes[i].id
+            if best.is_none() || id.peer < best.peer || (id.peer == best.peer && id.seq < best.seq) {
+                best = id
+            }
+        }
+    }
+    if best.is_some() { best } else { fallback_page }
+}
+
+/// Breaks every directed parent cycle among live nodes at its **lowest-HLC** edge (tie-breaking
+/// deterministically by smallest `NodeId`) and attaches that node to `fallback_page`.
+/// Because every node has out-degree <= 1, all directed cycles are vertex-disjoint, so the result
+/// is strictly identical across all peers regardless of message arrival or `d.nodes` order.
+/// Returns the number of broken edges (and calls `d.rebuild_tree()` iff `> 0`).
+pub fn repair_cycles(
+    mut d: doc.Doc,
+    parent_hlc: Map<geom.NodeId, geom.Hlc>,
+    fallback_page: geom.NodeId,
+) -> u32 {
+    let ignored: Map<geom.NodeId, geom.NodeId> = Map.new()
+    repair_cycles_impl(mut d, parent_hlc, fallback_page, mut ignored)
+}
+
+/// Order-independent cycle projection: restores any previously diverted LWW-winning parent
+/// edges, then breaks only cycles that still exist (recording the diverted edges again).
+pub fn CrdtLog.reconcile_parent_cycles(mut c: CrdtLog, mut d: doc.Doc, fallback_page: geom.NodeId) -> u32 {
+    let restored = false
+    if !c.intended_parents.is_empty() {
+        let prev = std.mem.replace(mut c.intended_parents, Map.new())
+        let ks = prev.keys_view()
+        let vs = prev.values_view()
+        for i in 0u64..ks.len() {
+            let nid = ks[i]
+            let want = vs[i]
+            if want == nid { continue }
+            if d.idx_of(nid) is .Some(ni) {
+                if !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) && d.nodes[ni].parent != want {
+                    d.nodes[ni].parent = want
+                    d.nodes[ni].rev += 1u64
+                    restored = true
+                }
+            }
+        }
+    }
+    let broken = repair_cycles_impl(mut d, c.parent_hlcs(), fallback_page, mut c.intended_parents)
+    if restored && broken == 0u32 {
+        d.rebuild_tree()
+    }
+    broken
+}
+
+priv fn repair_cycles_impl(
+    mut d: doc.Doc,
+    parent_hlc: Map<geom.NodeId, geom.Hlc>,
+    fallback_page: geom.NodeId,
+    mut diverted: Map<geom.NodeId, geom.NodeId>,
+) -> u32 {
+    let n = d.nodes.len()
+    if n == 0u64 { return 0u32 }
+    if d.index.len() != n {
+        d.index = Map.with_capacity(n)
+        for i in 0u64..n {
+            d.index.insert(d.nodes[i].id, i)
+        }
+    }
+    let target_page = resolve_fallback_page(d, fallback_page)
+    let broken: u32 = 0u32
+
+    // Pages must never have a parent.
+    for i in 0u64..n {
+        if !d.nodes[i].deleted && d.nodes[i].kind is .Page && d.nodes[i].parent.is_some() {
+            d.nodes[i].parent = geom.NodeId.none()
+            d.nodes[i].rev += 1u64
+            broken += 1u32
+        }
+    }
+
+    // 3-color iterative walk: 0 = unvisited, 1 = on current path, 2 = resolved acyclic.
+    let state = Vec.zeroed_u8(n)
+    let path: Vec<u64> = []
+    for start in 0u64..n {
+        if state[start] != 0u8 { continue }
+        path.clear()
+        let cur = start
+        let walking = true
+        while walking {
+            let st = state[cur]
+            if st == 2u8 {
+                walking = false
+            } else if st == 1u8 {
+                // Locate the entry of the cycle inside `path` (excluding any acyclic lead-in tail).
+                let cyc_start: u64 = 0u64
+                for k in 0u64..path.len() {
+                    if path[k] == cur { cyc_start = k; break }
+                }
+                let victim_idx = path[cyc_start]
+                let victim_id = d.nodes[victim_idx].id
+                let victim_hlc = match parent_hlc.lookup(victim_id) {
+                    .Some(h) => h,
+                    .None => geom.Hlc.zero(0u64),
+                }
+                let target_in_cycle = victim_id == target_page
+                for k in (cyc_start + 1u64)..path.len() {
+                    let ci = path[k]
+                    let cid = d.nodes[ci].id
+                    if cid == target_page { target_in_cycle = true }
+                    let ch = match parent_hlc.lookup(cid) {
+                        .Some(h) => h,
+                        .None => geom.Hlc.zero(0u64),
+                    }
+                    if hlc_lt_with_id(ch, cid, victim_hlc, victim_id) {
+                        victim_idx = ci
+                        victim_id = cid
+                        victim_hlc = ch
+                    }
+                }
+                let attach = if target_in_cycle { geom.NodeId.none() } else { target_page }
+                let orig_p = d.nodes[victim_idx].parent
+                if orig_p != attach && orig_p != victim_id {
+                    diverted.insert(victim_id, orig_p)
+                }
+                d.nodes[victim_idx].parent = attach
+                d.nodes[victim_idx].rev += 1u64
+                broken += 1u32
+                walking = false
+            } else if d.nodes[cur].deleted || d.nodes[cur].kind is .Page {
+                state[cur] = 2u8
+                walking = false
+            } else {
+                state[cur] = 1u8
+                path.push(cur)
+                let p = d.nodes[cur].parent
+                if p.is_none() {
+                    walking = false
+                } else if d.index.lookup(p) is .Some(pi) && pi < n {
+                    cur = pi
+                } else {
+                    walking = false
+                }
+            }
+        }
+        for k in 0u64..path.len() {
+            state[path[k]] = 2u8
+        }
+    }
+
+    if broken > 0u32 {
+        d.rebuild_tree()
+    }
+    broken
+}
+
+// ---------------------------------------------------------------------------
+// Scalar value encoders
+// ---------------------------------------------------------------------------
+
+pub fn enc_bool(v: bool) -> Vec<u8> {
+    [if v { 1u8 } else { 0u8 }]
+}
+
+pub fn enc_u32(v: u32) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(4u64)
+    b.push_u32_le(v)
+    b
+}
+
+pub fn enc_f32(v: f32) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(4u64)
+    b.push_u32_le(std.f32.to_bits(v))
+    b
+}
+
+pub fn enc_f64(v: f64) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(8u64)
+    b.push_u64_le(std.f64.to_bits(v))
+    b
+}
+
+pub fn enc_str(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+pub fn enc_node_id(id: geom.NodeId) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(16u64)
+    b.push_u64_le(id.peer)
+    b.push_u64_le(id.seq)
+    b
+}
+
+pub fn enc_flip(flip_x: bool, flip_y: bool) -> Vec<u8> {
+    let bits: u8 = (if flip_x { 1u8 } else { 0u8 }) | (if flip_y { 2u8 } else { 0u8 })
+    [bits]
+}
+
+pub fn enc_opacity(opacity: f32, fill_opacity: f32) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(8u64)
+    b.push_u32_le(std.f32.to_bits(opacity))
+    b.push_u32_le(std.f32.to_bits(fill_opacity))
+    b
+}
+
+pub fn enc_blend(blend: doc.BlendMode, bi: doc.BlendIf) -> Vec<u8> {
+    if !bi.is_active() { return enc_u32(blend.to_u32()) }
+    let b = Vec.with_capacity_u8(13u64)
+    b.push_u32_le(blend.to_u32())
+    b.push(bi.channel)
+    b.push(bi.this_lo_a); b.push(bi.this_lo_b); b.push(bi.this_hi_a); b.push(bi.this_hi_b)
+    b.push(bi.under_lo_a); b.push(bi.under_lo_b); b.push(bi.under_hi_a); b.push(bi.under_hi_b)
+    b
+}
+
+pub fn enc_radii(r: geom.Radii) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(40u64)
+    b.push_u64_le(std.f64.to_bits(r.tl))
+    b.push_u64_le(std.f64.to_bits(r.tr))
+    b.push_u64_le(std.f64.to_bits(r.br))
+    b.push_u64_le(std.f64.to_bits(r.bl))
+    b.push_u64_le(std.f64.to_bits(r.smoothing))
+    b
+}
+
+pub fn enc_mask(mask: doc.MaskKind, clipped_to_below: bool) -> Vec<u8> {
+    let tag: u8 = match mask {
+        .None => 0u8,
+        .Vector => 1u8,
+        .Alpha => 2u8,
+        .Luminance => 3u8,
+    }
+    [tag, if clipped_to_below { 1u8 } else { 0u8 }]
+}
+
+pub fn enc_shape(s: doc.ShapeGeom) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(36u64)
+    b.push_u64_le(std.f64.to_bits(s.arc_start))
+    b.push_u64_le(std.f64.to_bits(s.arc_sweep))
+    b.push_u64_le(std.f64.to_bits(s.arc_inner))
+    b.push_u64_le(std.f64.to_bits(s.star_ratio))
+    b.push_u32_le(s.point_count)
+    b
+}
+
+pub fn enc_page_bg(color: geom.Color, visible: bool) -> Vec<u8> {
+    let b = Vec.with_capacity_u8(17u64)
+    b.push_u32_le(std.f32.to_bits(color.r))
+    b.push_u32_le(std.f32.to_bits(color.g))
+    b.push_u32_le(std.f32.to_bits(color.b))
+    b.push_u32_le(std.f32.to_bits(color.a))
+    b.push_byte(if visible { 1u8 } else { 0u8 })
+    b
+}
+
+// ---------------------------------------------------------------------------
+// Fine-grained node diff & scalar apply
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn f64_changed(a: f64, b: f64) -> bool {
+    if !std.f64.is_finite(a) && !std.f64.is_finite(b) {
+        std.f64.to_bits(a) != std.f64.to_bits(b)
+    } else {
+        a != b
+    }
+}
+
+@inline
+priv fn f32_changed(a: f32, b: f32) -> bool {
+    if !std.f32.is_finite(a) && !std.f32.is_finite(b) {
+        std.f32.to_bits(a) != std.f32.to_bits(b)
+    } else {
+        a != b
+    }
+}
+
+priv fn text_semantic_changed(a: Option<doc.TextData>, b: Option<doc.TextData>) -> bool {
+    match a {
+        .None => b.is_some(),
+        .Some(ta) => match b {
+            .None => true,
+            .Some(tb) => {
+                ta.content != tb.content ||
+                ta.style != tb.style ||
+                ta.spans != tb.spans ||
+                ta.align_h != tb.align_h ||
+                ta.align_v != tb.align_v ||
+                ta.auto_resize != tb.auto_resize ||
+                ta.max_lines != tb.max_lines ||
+                ta.trim_cap != tb.trim_cap
+            },
+        },
+    }
+}
+
+priv fn rich_fields_changed(b: doc.Node, a: doc.Node) -> bool {
+    b.fills != a.fills ||
+    b.strokes != a.strokes ||
+    b.effects != a.effects ||
+    b.adjustments != a.adjustments ||
+    b.layout != a.layout ||
+    b.grids != a.grids ||
+    b.guides != a.guides ||
+    text_semantic_changed(b.text, a.text) ||
+    b.vector != a.vector ||
+    b.pixel != a.pixel ||
+    b.aspect_locked != a.aspect_locked ||
+    b.ready_for_dev != a.ready_for_dev ||
+    b.alt_text != a.alt_text ||
+    b.notes != a.notes ||
+    b.component_id != a.component_id ||
+    b.source_node_id != a.source_node_id ||
+    b.component_props != a.component_props ||
+    b.overrides != a.overrides ||
+    b.variant_key != a.variant_key ||
+    b.bindings != a.bindings ||
+    b.mode_overrides != a.mode_overrides ||
+    b.fill_style_id != a.fill_style_id ||
+    b.stroke_style_id != a.stroke_style_id ||
+    b.text_style_id != a.text_style_id ||
+    b.effect_style_id != a.effect_style_id ||
+    b.interactions != a.interactions ||
+    b.flow_name != a.flow_name ||
+    b.scroll != a.scroll ||
+    b.scroll_pos != a.scroll_pos ||
+    b.exports != a.exports
+}
+
+/// Diffs `before` and `after` for a single node and records fine-grained scalar `Op`s in `c`
+/// so concurrent edits to independent properties (e.g. drag `x`/`y` vs `opacity` or `name`) merge
+/// cleanly. Emits `PK_NODE_FULL` carrying `after_json` (when non-empty) on node creation or when
+/// rich fields (fills, strokes, effects, layout, text, vector, pixel, bindings, etc.) change.
+pub fn diff_node_ops(
+    mut c: CrdtLog,
+    now_ms: u64,
+    before: Option<doc.Node>,
+    after: Option<doc.Node>,
+    after_json: str,
+) -> Vec<Op> {
+    let out: Vec<Op> = []
+    match before {
+        .None => {
+            let .Some(a) = after else { return out }
+            let id = a.id
+            if !after_json.is_empty() {
+                out.push(c.record_local(now_ms, id, PK_NODE_FULL, 0u64, enc_str(after_json)))
+                if a.deleted {
+                    out.push(c.record_local(now_ms, id, PK_ALIVE, 0u64, enc_bool(false)))
+                }
+                return out
+            }
+            out.push(c.record_local(now_ms, id, PK_ALIVE, 0u64, enc_bool(!a.deleted)))
+            out.push(c.record_local(now_ms, id, PK_KIND, 0u64, enc_str(a.kind.tag())))
+            out.push(c.record_local(now_ms, id, PK_NAME, 0u64, enc_str(a.name)))
+            out.push(c.record_local(now_ms, id, PK_PARENT, 0u64, enc_node_id(a.parent)))
+            out.push(c.record_local(now_ms, id, PK_ORDER, 0u64, enc_str(a.order_key)))
+            out.push(c.record_local(now_ms, id, PK_X, 0u64, enc_f64(a.x)))
+            out.push(c.record_local(now_ms, id, PK_Y, 0u64, enc_f64(a.y)))
+            out.push(c.record_local(now_ms, id, PK_W, 0u64, enc_f64(a.w)))
+            out.push(c.record_local(now_ms, id, PK_H, 0u64, enc_f64(a.h)))
+            out.push(c.record_local(now_ms, id, PK_ROT, 0u64, enc_f64(a.rotation)))
+            out.push(c.record_local(now_ms, id, PK_FLIP, 0u64, enc_flip(a.flip_x, a.flip_y)))
+            out.push(c.record_local(now_ms, id, PK_VISIBLE, 0u64, enc_bool(a.visible)))
+            out.push(c.record_local(now_ms, id, PK_LOCKED, 0u64, enc_bool(a.locked)))
+            out.push(c.record_local(now_ms, id, PK_OPACITY, 0u64, enc_opacity(a.opacity, a.fill_opacity)))
+            out.push(c.record_local(now_ms, id, PK_BLEND, 0u64, enc_blend(a.blend, a.blend_if)))
+            out.push(c.record_local(now_ms, id, PK_CLIP, 0u64, enc_bool(a.clip_content)))
+            out.push(c.record_local(now_ms, id, PK_RADII, 0u64, enc_radii(a.radii)))
+            out.push(c.record_local(now_ms, id, PK_MASK, 0u64, enc_mask(a.mask, a.clipped_to_below)))
+            out.push(c.record_local(now_ms, id, PK_SHAPE, 0u64, enc_shape(a.shape)))
+            if a.kind is .Page {
+                out.push(c.record_local(now_ms, id, PK_PAGE_BG, 0u64, enc_page_bg(a.page_bg, a.page_bg_visible)))
+            }
+            if !a.code_html.is_empty() {
+                out.push(c.record_local(now_ms, id, PK_CODE, 0u64, enc_str(a.code_html)))
+            }
+            out
+        },
+        .Some(b) => {
+            let .Some(a) = after else {
+                if !b.deleted {
+                    out.push(c.record_local(now_ms, b.id, PK_ALIVE, 0u64, enc_bool(false)))
+                }
+                return out
+            }
+            let id = a.id
+            // Emit PK_NODE_FULL first so in-batch scalar ops always carry strictly higher HLCs.
+            if rich_fields_changed(b, a) && !after_json.is_empty() {
+                out.push(c.record_local(now_ms, id, PK_NODE_FULL, 0u64, enc_str(after_json)))
+            }
+            if b.deleted != a.deleted {
+                out.push(c.record_local(now_ms, id, PK_ALIVE, 0u64, enc_bool(!a.deleted)))
+            }
+            if b.kind != a.kind {
+                out.push(c.record_local(now_ms, id, PK_KIND, 0u64, enc_str(a.kind.tag())))
+            }
+            if b.name != a.name {
+                out.push(c.record_local(now_ms, id, PK_NAME, 0u64, enc_str(a.name)))
+            }
+            if b.parent != a.parent {
+                out.push(c.record_local(now_ms, id, PK_PARENT, 0u64, enc_node_id(a.parent)))
+            }
+            if b.order_key != a.order_key {
+                out.push(c.record_local(now_ms, id, PK_ORDER, 0u64, enc_str(a.order_key)))
+            }
+            if f64_changed(b.x, a.x) {
+                out.push(c.record_local(now_ms, id, PK_X, 0u64, enc_f64(a.x)))
+            }
+            if f64_changed(b.y, a.y) {
+                out.push(c.record_local(now_ms, id, PK_Y, 0u64, enc_f64(a.y)))
+            }
+            if f64_changed(b.w, a.w) {
+                out.push(c.record_local(now_ms, id, PK_W, 0u64, enc_f64(a.w)))
+            }
+            if f64_changed(b.h, a.h) {
+                out.push(c.record_local(now_ms, id, PK_H, 0u64, enc_f64(a.h)))
+            }
+            if f64_changed(b.rotation, a.rotation) {
+                out.push(c.record_local(now_ms, id, PK_ROT, 0u64, enc_f64(a.rotation)))
+            }
+            if b.flip_x != a.flip_x || b.flip_y != a.flip_y {
+                out.push(c.record_local(now_ms, id, PK_FLIP, 0u64, enc_flip(a.flip_x, a.flip_y)))
+            }
+            if b.visible != a.visible {
+                out.push(c.record_local(now_ms, id, PK_VISIBLE, 0u64, enc_bool(a.visible)))
+            }
+            if b.locked != a.locked {
+                out.push(c.record_local(now_ms, id, PK_LOCKED, 0u64, enc_bool(a.locked)))
+            }
+            if f32_changed(b.opacity, a.opacity) || f32_changed(b.fill_opacity, a.fill_opacity) {
+                out.push(c.record_local(now_ms, id, PK_OPACITY, 0u64, enc_opacity(a.opacity, a.fill_opacity)))
+            }
+            if b.blend != a.blend || b.blend_if != a.blend_if {
+                out.push(c.record_local(now_ms, id, PK_BLEND, 0u64, enc_blend(a.blend, a.blend_if)))
+            }
+            if b.clip_content != a.clip_content {
+                out.push(c.record_local(now_ms, id, PK_CLIP, 0u64, enc_bool(a.clip_content)))
+            }
+            if b.radii != a.radii {
+                out.push(c.record_local(now_ms, id, PK_RADII, 0u64, enc_radii(a.radii)))
+            }
+            if b.mask != a.mask || b.clipped_to_below != a.clipped_to_below {
+                out.push(c.record_local(now_ms, id, PK_MASK, 0u64, enc_mask(a.mask, a.clipped_to_below)))
+            }
+            if b.shape != a.shape {
+                out.push(c.record_local(now_ms, id, PK_SHAPE, 0u64, enc_shape(a.shape)))
+            }
+            if b.page_bg != a.page_bg || b.page_bg_visible != a.page_bg_visible {
+                out.push(c.record_local(now_ms, id, PK_PAGE_BG, 0u64, enc_page_bg(a.page_bg, a.page_bg_visible)))
+            }
+            if b.code_html != a.code_html {
+                out.push(c.record_local(now_ms, id, PK_CODE, 0u64, enc_str(a.code_html)))
+            }
+            out
+        },
+    }
+}
+
+priv fn remove_node_id(mut list: Vec<geom.NodeId>, id: geom.NodeId) {
+    let out: Vec<geom.NodeId> = Vec.with_capacity(list.len())
+    for i in 0u64..list.len() {
+        if list[i] != id { out.push(list[i]) }
+    }
+    list = move out
+}
+
+priv fn detach_child(mut d: doc.Doc, parent: geom.NodeId, child: geom.NodeId) {
+    if parent.is_none() { return }
+    let .Some(pi) = d.idx_of(parent) else { return }
+    let cur = std.mem.take(mut d.nodes[pi].children)
+    let out: Vec<geom.NodeId> = Vec.with_capacity(cur.len())
+    for i in 0u64..cur.len() {
+        if cur[i] != child { out.push(cur[i]) }
+    }
+    d.nodes[pi].children = move out
+}
+
+priv fn attach_child(mut d: doc.Doc, parent: geom.NodeId, child: geom.NodeId) {
+    if parent.is_none() || parent == child { return }
+    let .Some(pi) = d.idx_of(parent) else { return }
+    if !d.nodes[pi].children.contains(child) {
+        d.nodes[pi].children.push(child)
+    }
+    d.sort_children(parent)
+}
+
+priv fn dec_bool(bs: [u8]) -> Option<bool> {
+    if bs.len() != 1u64 { return .None }
+    if bs[0u64] == 0u8 { .Some(false) } else if bs[0u64] == 1u8 { .Some(true) } else { .None }
+}
+
+priv fn dec_finite_f64(bs: [u8], at: u64) -> Option<f64> {
+    if at + 8u64 > bs.len() { return .None }
+    let v = std.f64.from_bits(std.bytes.load_u64_le(bs, at))
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn dec_finite_f32(bs: [u8], at: u64) -> Option<f32> {
+    if at + 4u64 > bs.len() { return .None }
+    let v = std.f32.from_bits(std.bytes.load_u32_le(bs, at))
+    if std.f32.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// Applies a scalar `Op` directly to `d`.
+/// Returns `false` for `PK_NODE_FULL`, JSON/rich-collection props, missing target nodes, or
+/// malformed payloads so the caller can decode `PK_NODE_FULL` via `doc.decode_node`.
+/// Note: `PK_PARENT` intentionally permits a temporary cycle so `repair_cycles` can break it
+/// identically across all peers regardless of arrival order.
+pub fn apply_scalar_op(mut d: doc.Doc, op: Op) -> bool {
+    let bs = op.val.view_of()
+    if op.prop == PK_DOC_NAME {
+        let s = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+        d.name = move s
+        d.bump()
+        return true
+    }
+    if !PropKey.is_scalar(op.prop) { return false }
+    let .Some(i) = d.idx_of(op.entity) else { return false }
+    let id = op.entity
+    match op.prop {
+        1u16 => {
+            // PK_ALIVE
+            let .Some(alive) = dec_bool(bs) else { return false }
+            let del = !alive
+            d.nodes[i].deleted = del
+            d.nodes[i].rev += 1u64
+            let is_page = d.nodes[i].kind is .Page
+            let parent = d.nodes[i].parent
+            if is_page {
+                if del {
+                    remove_node_id(mut d.pages, id)
+                } else if !d.pages.contains(id) {
+                    d.pages.push(id)
+                    d.sort_pages()
+                }
+            } else if parent.is_some() {
+                if del {
+                    detach_child(mut d, parent, id)
+                } else {
+                    attach_child(mut d, parent, id)
+                    if !d.is_ancestor(id, parent) {
+                        d.recompute_subtree_transforms(id)
+                    }
+                }
+            }
+            d.bump_layout()
+            true
+        },
+        2u16 => {
+            // PK_KIND
+            let tag = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+            if tag.is_empty() { return false }
+            let nk = doc.NodeKind.from_tag(tag)
+            if nk.tag() != tag { return false }
+            let was_page = d.nodes[i].kind is .Page
+            let now_page = nk is .Page
+            let is_del = d.nodes[i].deleted
+            let parent = d.nodes[i].parent
+            d.nodes[i].kind = nk
+            d.nodes[i].rev += 1u64
+            if was_page && !now_page {
+                remove_node_id(mut d.pages, id)
+                if !is_del && parent.is_some() { attach_child(mut d, parent, id) }
+            } else if !was_page && now_page {
+                detach_child(mut d, parent, id)
+                if !is_del && !d.pages.contains(id) {
+                    d.pages.push(id)
+                    d.sort_pages()
+                }
+            }
+            d.bump_layout()
+            true
+        },
+        3u16 => {
+            // PK_NAME
+            let s = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+            d.nodes[i].name = move s
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        4u16 => {
+            // PK_PARENT
+            if bs.len() != 16u64 { return false }
+            let raw_np = geom.NodeId {
+                peer: std.bytes.load_u64_le(bs, 0u64),
+                seq: std.bytes.load_u64_le(bs, 8u64),
+            }
+            if raw_np.seq > doc.MAX_SAFE_SEQ { return false }
+            let np = if raw_np == id { geom.NodeId.none() } else { raw_np }
+            let old_p = d.nodes[i].parent
+            let is_page = d.nodes[i].kind is .Page
+            let is_del = d.nodes[i].deleted
+            if old_p != np && old_p.is_some() {
+                detach_child(mut d, old_p, id)
+            }
+            d.nodes[i].parent = if is_page { geom.NodeId.none() } else { np }
+            d.nodes[i].rev += 1u64
+            if !is_page && !is_del && np.is_some() {
+                attach_child(mut d, np, id)
+                if !d.is_ancestor(id, np) {
+                    d.recompute_subtree_transforms(id)
+                }
+            }
+            d.bump_layout()
+            true
+        },
+        5u16 => {
+            // PK_ORDER
+            let s = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+            d.nodes[i].order_key = move s
+            d.nodes[i].rev += 1u64
+            if d.nodes[i].kind is .Page {
+                d.sort_pages()
+            } else {
+                let p = d.nodes[i].parent
+                if p.is_some() { d.sort_children(p) }
+            }
+            d.bump_layout()
+            true
+        },
+        6u16 => {
+            // PK_X
+            if bs.len() != 8u64 { return false }
+            let .Some(v) = dec_finite_f64(bs, 0u64) else { return false }
+            d.nodes[i].x = v
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        7u16 => {
+            // PK_Y
+            if bs.len() != 8u64 { return false }
+            let .Some(v) = dec_finite_f64(bs, 0u64) else { return false }
+            d.nodes[i].y = v
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        8u16 => {
+            // PK_W
+            if bs.len() != 8u64 { return false }
+            let .Some(v) = dec_finite_f64(bs, 0u64) else { return false }
+            d.nodes[i].w = geom.max_f64(0.0, v)
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        9u16 => {
+            // PK_H
+            if bs.len() != 8u64 { return false }
+            let .Some(v) = dec_finite_f64(bs, 0u64) else { return false }
+            d.nodes[i].h = geom.max_f64(0.0, v)
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        10u16 => {
+            // PK_ROT
+            if bs.len() != 8u64 { return false }
+            let .Some(v) = dec_finite_f64(bs, 0u64) else { return false }
+            d.nodes[i].rotation = v
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        11u16 => {
+            // PK_FLIP
+            if bs.len() != 1u64 || (bs[0u64] & 0xfcu8) != 0u8 { return false }
+            d.nodes[i].flip_x = (bs[0u64] & 1u8) != 0u8
+            d.nodes[i].flip_y = (bs[0u64] & 2u8) != 0u8
+            d.nodes[i].rev += 1u64
+            d.recompute_subtree_transforms(id)
+            d.bump_layout()
+            true
+        },
+        12u16 => {
+            // PK_VISIBLE
+            let .Some(v) = dec_bool(bs) else { return false }
+            d.nodes[i].visible = v
+            d.nodes[i].rev += 1u64
+            d.bump_layout()
+            true
+        },
+        13u16 => {
+            // PK_LOCKED
+            let .Some(v) = dec_bool(bs) else { return false }
+            d.nodes[i].locked = v
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        14u16 => {
+            // PK_OPACITY (4 B = opacity only, 8 B = opacity + fill_opacity)
+            if bs.len() == 4u64 {
+                let .Some(v) = dec_finite_f32(bs, 0u64) else { return false }
+                d.nodes[i].opacity = geom.clamp_f32(v, 0.0f32, 1.0f32)
+            } else if bs.len() == 8u64 {
+                let .Some(v) = dec_finite_f32(bs, 0u64) else { return false }
+                let .Some(fv) = dec_finite_f32(bs, 4u64) else { return false }
+                d.nodes[i].opacity = geom.clamp_f32(v, 0.0f32, 1.0f32)
+                d.nodes[i].fill_opacity = geom.clamp_f32(fv, 0.0f32, 1.0f32)
+            } else {
+                return false
+            }
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        15u16 => {
+            // PK_BLEND (1/4 B = blend only, 13 B = blend + BlendIf)
+            let raw: u32 = if bs.len() == 4u64 || bs.len() == 13u64 {
+                std.bytes.load_u32_le(bs, 0u64)
+            } else if bs.len() == 1u64 {
+                bs[0u64].to_u32()
+            } else {
+                return false
+            }
+            if raw > 27u32 { return false }
+            if bs.len() == 13u64 {
+                let ch = bs[4u64]
+                if ch > 3u8 { return false }
+                d.nodes[i].blend_if = doc.BlendIf {
+                    channel: ch,
+                    this_lo_a: bs[5u64], this_lo_b: bs[6u64], this_hi_a: bs[7u64], this_hi_b: bs[8u64],
+                    under_lo_a: bs[9u64], under_lo_b: bs[10u64], under_hi_a: bs[11u64], under_hi_b: bs[12u64],
+                }
+            } else {
+                d.nodes[i].blend_if = doc.BlendIf {}
+            }
+            d.nodes[i].blend = doc.BlendMode.from_u32(raw)
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        16u16 => {
+            // PK_CLIP
+            let .Some(v) = dec_bool(bs) else { return false }
+            d.nodes[i].clip_content = v
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        17u16 => {
+            // PK_RADII
+            if bs.len() != 40u64 { return false }
+            let .Some(tl) = dec_finite_f64(bs, 0u64) else { return false }
+            let .Some(tr) = dec_finite_f64(bs, 8u64) else { return false }
+            let .Some(br) = dec_finite_f64(bs, 16u64) else { return false }
+            let .Some(bl) = dec_finite_f64(bs, 24u64) else { return false }
+            let .Some(sm) = dec_finite_f64(bs, 32u64) else { return false }
+            d.nodes[i].radii = geom.Radii {
+                tl: geom.max_f64(0.0, tl),
+                tr: geom.max_f64(0.0, tr),
+                br: geom.max_f64(0.0, br),
+                bl: geom.max_f64(0.0, bl),
+                smoothing: geom.clamp_f64(sm, 0.0, 1.0),
+            }
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        25u16 => {
+            // PK_SHAPE
+            if bs.len() != 36u64 { return false }
+            let .Some(arc_start) = dec_finite_f64(bs, 0u64) else { return false }
+            let .Some(arc_sweep) = dec_finite_f64(bs, 8u64) else { return false }
+            let .Some(arc_inner) = dec_finite_f64(bs, 16u64) else { return false }
+            let .Some(star_ratio) = dec_finite_f64(bs, 24u64) else { return false }
+            let point_count = std.bytes.load_u32_le(bs, 32u64)
+            d.nodes[i].shape = doc.ShapeGeom { arc_start, arc_sweep, arc_inner, point_count, star_ratio }
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        28u16 => {
+            // PK_PAGE_BG
+            if bs.len() != 17u64 { return false }
+            let .Some(r) = dec_finite_f32(bs, 0u64) else { return false }
+            let .Some(g) = dec_finite_f32(bs, 4u64) else { return false }
+            let .Some(b) = dec_finite_f32(bs, 8u64) else { return false }
+            let .Some(a) = dec_finite_f32(bs, 12u64) else { return false }
+            let vis_b = bs[16u64]
+            if vis_b > 1u8 { return false }
+            d.nodes[i].page_bg = geom.Color.new(r, g, b, a)
+            d.nodes[i].page_bg_visible = vis_b == 1u8
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        37u16 => {
+            // PK_TILE: sub = pack_tile_sub(tx, ty), val = UTF-8 .bdt hash (empty removes tile)
+            let hash = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+            let .Some(px_orig) = d.nodes[i].pixel else { return false }
+            let px = px_orig.clone()
+            let (tx, ty) = unpack_tile_sub(op.sub)
+            let found = false
+            let next_tiles: Vec<doc.TileHashEntry> = Vec.with_capacity(px.tile_hashes.len() + 1u64)
+            for k in 0u64..px.tile_hashes.len() {
+                if px.tile_hashes[k].tx == tx && px.tile_hashes[k].ty == ty {
+                    found = true
+                    if !hash.is_empty() {
+                        next_tiles.push(doc.TileHashEntry { tx, ty, hash: hash.clone() })
+                    }
+                } else {
+                    next_tiles.push(px.tile_hashes[k].clone())
+                }
+            }
+            if !found && !hash.is_empty() {
+                next_tiles.push(doc.TileHashEntry { tx, ty, hash: move hash })
+            }
+            px.tile_hashes = move next_tiles
+            d.nodes[i].pixel = .Some(move px)
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        38u16 => {
+            // PK_MASK
+            if bs.len() != 2u64 || bs[1u64] > 1u8 { return false }
+            let mk: doc.MaskKind = match bs[0u64] {
+                0u8 => .None,
+                1u8 => .Vector,
+                2u8 => .Alpha,
+                3u8 => .Luminance,
+                _ => return false,
+            }
+            d.nodes[i].mask = mk
+            d.nodes[i].clipped_to_below = bs[1u64] == 1u8
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        42u16 => {
+            // PK_CODE
+            let s = std.text.from_utf8_slice(bs) catch { std.Malformed { .. } => return false }
+            d.nodes[i].code_html = move s
+            d.nodes[i].rev += 1u64
+            d.bump()
+            true
+        },
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "future and invalid sequence ops cannot poison a register or consume a sequence" {
+    let host = CrdtLog.new(1u64)
+    let guest = CrdtLog.new(2u64)
+    let d = doc.Doc.new("clock", "Clock", 1u64)
+    let other = d.clone()
+    let id = d.pages[0u64]
+    let op = guest.record_local(1000u64, id, PK_NAME, 0u64, enc_str("guest"))
+    let bad = op.clone()
+    bad.hlc.wall_ms += 31_536_000_000u64
+    assert !host.apply_remote(bad, 1000u64)
+    bad.hlc.wall_ms = std.u64.MAX
+    bad.hlc.logical = std.u32.MAX
+    assert !host.apply_remote(bad, 0u64)
+    bad.hlc = op.hlc
+    bad.seq = 0u64
+    assert !host.apply_remote(bad, 1000u64)
+    bad.seq = doc.MAX_SAFE_SEQ + 1u64
+    assert !host.apply_remote(bad, 1000u64)
+    assert host == CrdtLog.new(1u64)
+    assert host.apply_remote(op, 1000u64)
+    assert apply_scalar_op(mut d, op) && apply_scalar_op(mut other, op)
+    let local = host.record_local(1000u64, id, PK_NAME, 0u64, enc_str("host"))
+    assert apply_scalar_op(mut d, local) && guest.apply_remote(local, 1000u64)
+    assert apply_scalar_op(mut other, local)
+    assert d.nodes[0u64].name == "host" && other.nodes[0u64].name == "host"
+    assert host.state_digest() == guest.state_digest()
+
+    let edge = guest.record_local(1000u64 + MAX_FUTURE_SKEW_MS, id, PK_NAME, 0u64, enc_str("edge"))
+    edge.hlc.logical = std.u32.MAX
+    assert host.apply_remote(edge, 1000u64)
+    let next = host.record_local(1000u64, id, PK_NAME, 0u64, enc_str("next"))
+    assert next.hlc.beats(edge.hlc) && guest.apply_remote(next, 1001u64)
+    assert host.state_digest() == guest.state_digest()
+
+    // Remote ops claiming our own peer_id and snapshots inflating our own watermark are ignored.
+    let prev_seq = host.local_seq
+    let spoof = next.clone()
+    spoof.peer = host.peer_id
+    spoof.seq = doc.MAX_SAFE_SEQ
+    assert !host.apply_remote(spoof, 1002u64)
+    assert host.local_seq == prev_seq
+    let poison_sv = StateVec.new()
+    poison_sv.observe(host.peer_id, doc.MAX_SAFE_SEQ)
+    host.adopt_snapshot(poison_sv)
+    assert host.local_seq == prev_seq && host.seen.get(host.peer_id) == prev_seq
+    // compact_all drops retained op payloads while preserving local_seq for existing peers.
+    host.compact_all()
+    assert host.ops.is_empty() && host.local_seq == prev_seq
+    let (empty_ops, need_snap) = host.ops_since(StateVec.new())
+    assert empty_ops.is_empty() && need_snap
+    let after = host.record_local(1003u64, id, PK_NAME, 0u64, enc_str("after"))
+    assert after.seq == prev_seq + 1u64 && guest.apply_remote(after, 1003u64)
+}
+
+test "2-peer concurrent edit convergence (x vs opacity, both orders, same digest)" {
+    let base = doc.Doc.new("doc1", "Test", 1u64)
+    let page = base.pages[0u64]
+    let rect = doc.Node.new(geom.NodeId.new(1u64, 10u64), .Rect, "Box")
+    rect.x = 10.0; rect.y = 20.0; rect.opacity = 1.0f32
+    let rid = base.add_node(page, move rect)
+
+    let d1 = base.clone()
+    let d2 = base.clone()
+    let l1 = CrdtLog.new(1u64)
+    let l2 = CrdtLog.new(2u64)
+
+    // Peer 1 drags x (and edits name); Peer 2 concurrently edits opacity (and same-prop name at same ms -> peer 2 wins).
+    let b1 = d1.get_cloned(rid)
+    let .Some(i1) = d1.idx_of(rid) else { assert false; return }
+    d1.nodes[i1].x = 250.0
+    d1.nodes[i1].name = "FromP1"
+    let ops1 = diff_node_ops(mut l1, 1000u64, b1, d1.get_cloned(rid), "")
+    assert ops1.len() == 2u64
+
+    let b2 = d2.get_cloned(rid)
+    let .Some(i2) = d2.idx_of(rid) else { assert false; return }
+    d2.nodes[i2].opacity = 0.4f32
+    d2.nodes[i2].name = "FromP2"
+    let ops2 = diff_node_ops(mut l2, 1000u64, b2, d2.get_cloned(rid), "")
+    assert ops2.len() == 2u64
+
+    // Deliver ops2 -> peer 1, and ops1 -> peer 2 (including duplicate + out-of-order check).
+    for k in 0u64..ops2.len() {
+        if l1.apply_remote(ops2[k], 1005u64) {
+            assert apply_scalar_op(mut d1, ops2[k])
+        }
+    }
+    // Duplicate delivery must be ignored.
+    assert !l1.apply_remote(ops2[0u64], 1006u64)
+
+    // Reverse order delivery to peer 2 (seq 2 then seq 1).
+    let k = ops1.len()
+    while k > 0u64 {
+        k -= 1u64
+        if l2.apply_remote(ops1[k], 1005u64) {
+            assert apply_scalar_op(mut d2, ops1[k])
+        }
+    }
+    assert !l2.has_gaps()
+    assert l1.seen.same_as(l2.seen)
+    assert l1.state_digest() == l2.state_digest()
+    assert l1.state_digest() == l1.recompute_digest()
+    assert l2.state_digest() == l2.recompute_digest()
+
+    let .Some(n1) = d1.get_cloned(rid) else { assert false; return }
+    let .Some(n2) = d2.get_cloned(rid) else { assert false; return }
+    assert n1.x == 250.0 && n2.x == 250.0
+    assert n1.opacity == 0.4f32 && n2.opacity == 0.4f32
+    assert n1.name == "FromP2" && n2.name == "FromP2"
+
+    // Rich field change emits PK_NODE_FULL which apply_scalar_op leaves to the caller.
+    let before_fill = d1.get_cloned(rid)
+    d1.nodes[i1].fills.push(doc.Paint.solid(geom.Color.white()))
+    let rich_ops = diff_node_ops(mut l1, 1010u64, before_fill, d1.get_cloned(rid), "{\"id\":\"n_1:10\"}")
+    assert rich_ops.len() == 1u64
+    assert rich_ops[0u64].prop == PK_NODE_FULL
+    assert !apply_scalar_op(mut d2, rich_ops[0u64])
+}
+
+test "state vec, delta sync, compaction, and tile sub-key" {
+    let sub = pack_tile_sub(-3i32, 42i32)
+    let (tx, ty) = unpack_tile_sub(sub)
+    assert tx == -3i32 && ty == 42i32
+
+    let log = CrdtLog.with_max_ops(7u64, 3u64)
+    let id = geom.NodeId.new(7u64, 1u64)
+    let _ = log.record_local(100u64, id, PK_X, 0u64, enc_f64(1.0))
+    let _ = log.record_local(101u64, id, PK_X, 0u64, enc_f64(2.0))
+    let _ = log.record_local(102u64, id, PK_X, 0u64, enc_f64(3.0))
+
+    let sv_mid = StateVec.new()
+    sv_mid.observe(7u64, 1u64)
+    let (delta, need_snap) = log.ops_since(sv_mid)
+    assert !need_snap && delta.len() == 2u64
+    assert delta[0u64].seq == 2u64 && delta[1u64].seq == 3u64
+
+    let miss = log.seen.missing_from(sv_mid)
+    assert miss.len() == 1u64
+    assert miss[0u64] == (7u64, 1u64, 3u64)
+
+    // Pushing 4th and 5th ops compacts seq 1 and 2.
+    let _ = log.record_local(103u64, id, PK_X, 0u64, enc_f64(4.0))
+    let _ = log.record_local(104u64, id, PK_X, 0u64, enc_f64(5.0))
+    assert log.ops.len() <= 3u64
+    let (d_old, need_old) = log.ops_since(sv_mid)
+    assert need_old && d_old.is_empty()
+
+    let sv_ok = StateVec.new()
+    sv_ok.observe(7u64, 2u64)
+    let (d_ok, need_ok) = log.ops_since(sv_ok)
+    assert !need_ok && d_ok.len() == 3u64
+
+    // StateVec & Op binary round-trip.
+    let sv_bytes = log.seen.encode()
+    let .Ok(sv_dec) = StateVec.decode(sv_bytes.view_of()) else { assert false; return }
+    assert sv_dec.same_as(log.seen)
+    let op_bytes = d_ok[0u64].encode()
+    let .Ok(op_dec) = Op.decode(op_bytes.view_of()) else { assert false; return }
+    assert op_dec == d_ok[0u64]
+}
+
+test "concurrent cycle A->B vs B->A repair is identical in both orders" {
+    let base = doc.Doc.new("cyc", "Cycle", 1u64)
+    let page = base.pages[0u64]
+    let a = base.add_node(page, doc.Node.new(geom.NodeId.new(1u64, 2u64), .Frame, "A"))
+    let b = base.add_node(page, doc.Node.new(geom.NodeId.new(2u64, 2u64), .Frame, "B"))
+    let leaf = base.add_node(a, doc.Node.new(geom.NodeId.new(1u64, 3u64), .Rect, "Leaf"))
+
+    let l1 = CrdtLog.new(1u64)
+    let l2 = CrdtLog.new(2u64)
+    // Peer 1 moves A under B at t=100 (lower HLC -> must be the broken edge).
+    let op_ab = l1.record_local(100u64, a, PK_PARENT, 0u64, enc_node_id(b))
+    // Peer 2 moves B under A at t=200 (higher HLC -> survives).
+    let op_ba = l2.record_local(200u64, b, PK_PARENT, 0u64, enc_node_id(a))
+
+    // Replica 1: A->B then B->A.
+    let d1 = base.clone()
+    assert apply_scalar_op(mut d1, op_ab)
+    assert l1.apply_remote(op_ba, 210u64)
+    assert apply_scalar_op(mut d1, op_ba)
+    let fixed1 = repair_cycles(mut d1, l1.parent_hlcs(), page)
+    assert fixed1 == 1u32
+
+    // Replica 2: B->A then A->B.
+    let d2 = base.clone()
+    assert apply_scalar_op(mut d2, op_ba)
+    assert l2.apply_remote(op_ab, 210u64)
+    assert apply_scalar_op(mut d2, op_ab)
+    let fixed2 = repair_cycles(mut d2, l2.parent_hlcs(), page)
+    assert fixed2 == 1u32
+
+    // Both replicas: page <- A <- B, and Leaf remains under A (zero lost subtrees).
+    let .Some(a1) = d1.get_cloned(a) else { assert false; return }
+    let .Some(b1) = d1.get_cloned(b) else { assert false; return }
+    let .Some(a2) = d2.get_cloned(a) else { assert false; return }
+    let .Some(b2) = d2.get_cloned(b) else { assert false; return }
+    assert a1.parent == page && b1.parent == a
+    assert a2.parent == page && b2.parent == a
+
+    // Multi-frame convergence: A->B (t=100), B->A (t=200), then B->page (t=300) in either order.
+    let m1 = CrdtLog.new(1u64)
+    let m2 = CrdtLog.new(2u64)
+    let ma = m1.record_local(100u64, a, PK_PARENT, 0u64, enc_node_id(b))
+    let mb1 = m2.record_local(200u64, b, PK_PARENT, 0u64, enc_node_id(a))
+    let mb2 = m2.record_local(300u64, b, PK_PARENT, 0u64, enc_node_id(page))
+    let r1 = base.clone()
+    assert apply_scalar_op(mut r1, ma)
+    assert m1.apply_remote(mb1, 210u64) && apply_scalar_op(mut r1, mb1)
+    assert m1.reconcile_parent_cycles(mut r1, page) == 1u32
+    assert m1.apply_remote(mb2, 310u64) && apply_scalar_op(mut r1, mb2)
+    assert m1.reconcile_parent_cycles(mut r1, page) == 0u32
+    let r2 = base.clone()
+    assert apply_scalar_op(mut r2, mb1) && apply_scalar_op(mut r2, mb2)
+    assert m2.apply_remote(ma, 310u64) && apply_scalar_op(mut r2, ma)
+    assert m2.reconcile_parent_cycles(mut r2, page) == 0u32
+    let .Some(ra1) = r1.get_cloned(a) else { assert false; return }
+    let .Some(rb1) = r1.get_cloned(b) else { assert false; return }
+    let .Some(ra2) = r2.get_cloned(a) else { assert false; return }
+    let .Some(rb2) = r2.get_cloned(b) else { assert false; return }
+    assert ra1.parent == b && rb1.parent == page && ra2.parent == b && rb2.parent == page
+    assert d1.page_of(leaf) == page && d2.page_of(leaf) == page
+    assert d1.page_of(b) == page && d2.page_of(b) == page
+    assert repair_cycles(mut d1, l1.parent_hlcs(), page) == 0u32
+    assert l1.state_digest() == l2.state_digest()
+
+    // 3-node cycle with lead-in tail + self-loop.
+    let d3 = doc.Doc.new("cyc3", "C3", 1u64)
+    let p3 = d3.pages[0u64]
+    let x = d3.add_node(p3, doc.Node.new(geom.NodeId.new(1u64, 10u64), .Frame, "X"))
+    let y = d3.add_node(p3, doc.Node.new(geom.NodeId.new(1u64, 11u64), .Frame, "Y"))
+    let z = d3.add_node(p3, doc.Node.new(geom.NodeId.new(1u64, 12u64), .Frame, "Z"))
+    let tail = d3.add_node(x, doc.Node.new(geom.NodeId.new(1u64, 13u64), .Rect, "Tail"))
+    let .Some(xi) = d3.idx_of(x) else { assert false; return }
+    let .Some(yi) = d3.idx_of(y) else { assert false; return }
+    let .Some(zi) = d3.idx_of(z) else { assert false; return }
+    d3.nodes[xi].parent = y
+    d3.nodes[yi].parent = z
+    d3.nodes[zi].parent = x
+    let hlcs: Map<geom.NodeId, geom.Hlc> = Map.new()
+    hlcs.insert(x, geom.Hlc { wall_ms: 50u64, logical: 0u32, peer: 1u64 })
+    hlcs.insert(y, geom.Hlc { wall_ms: 10u64, logical: 0u32, peer: 1u64 })
+    hlcs.insert(z, geom.Hlc { wall_ms: 90u64, logical: 0u32, peer: 1u64 })
+    assert repair_cycles(mut d3, hlcs, p3) == 1u32
+    let .Some(yn) = d3.get_cloned(y) else { assert false; return }
+    let .Some(tn) = d3.get_cloned(tail) else { assert false; return }
+    assert yn.parent == p3
+    assert tn.parent == x
+    assert d3.page_of(tail) == p3 && d3.page_of(z) == p3
+
+    // Self-loop repair.
+    let .Some(ti) = d3.idx_of(tail) else { assert false; return }
+    d3.nodes[ti].parent = tail
+    assert repair_cycles(mut d3, hlcs, p3) == 1u32
+    let .Some(tn2) = d3.get_cloned(tail) else { assert false; return }
+    assert tn2.parent == p3
+}
+
+test "scalar ops round-trip, PK_TILE, and malformed payload rejection" {
+    let d = doc.Doc.new("s1", "Old", 1u64)
+    let page = d.pages[0u64]
+    let px_node = doc.Node.new(geom.NodeId.new(1u64, 20u64), .Pixel, "Layer")
+    px_node.pixel = .Some(doc.PixelRef { surface_id: 1u64, width: 512u32, height: 512u32 })
+    let pid = d.add_node(page, move px_node)
+    let log = CrdtLog.new(1u64)
+
+    let before = d.get_cloned(pid)
+    let .Some(pi) = d.idx_of(pid) else { assert false; return }
+    let mod_d = d.clone()
+    mod_d.nodes[pi].y = 33.5
+    mod_d.nodes[pi].w = 220.0
+    mod_d.nodes[pi].h = 110.0
+    mod_d.nodes[pi].rotation = 15.0
+    mod_d.nodes[pi].flip_x = true
+    mod_d.nodes[pi].visible = false
+    mod_d.nodes[pi].locked = true
+    mod_d.nodes[pi].blend = .Multiply
+    mod_d.nodes[pi].clip_content = true
+    mod_d.nodes[pi].radii = geom.Radii { tl: 4.0, tr: 8.0, br: 12.0, bl: 16.0, smoothing: 0.6 }
+    mod_d.nodes[pi].mask = .Alpha
+    mod_d.nodes[pi].clipped_to_below = true
+    mod_d.nodes[pi].code_html = "<div>hi</div>"
+    let ops = diff_node_ops(mut log, 500u64, before, mod_d.get_cloned(pid), "")
+    assert ops.len() == 12u64
+    for k in 0u64..ops.len() {
+        assert apply_scalar_op(mut d, ops[k])
+    }
+    let .Some(got) = d.get_cloned(pid) else { assert false; return }
+    assert got.y == 33.5 && got.w == 220.0 && got.h == 110.0 && got.rotation == 15.0
+    assert got.flip_x && !got.flip_y && !got.visible && got.locked && got.clip_content
+    assert got.blend is .Multiply && got.radii.br == 12.0 && got.radii.smoothing == 0.6
+    assert got.mask is .Alpha && got.clipped_to_below && got.code_html == "<div>hi</div>"
+
+    // Doc name + page bg + tile insert/update/delete.
+    let op_dn = log.record_local(501u64, geom.NodeId.none(), PK_DOC_NAME, 0u64, enc_str("Renamed"))
+    assert apply_scalar_op(mut d, op_dn) && d.name == "Renamed"
+    let op_bg = log.record_local(502u64, page, PK_PAGE_BG, 0u64, enc_page_bg(geom.Color.white(), false))
+    assert apply_scalar_op(mut d, op_bg)
+    let tsub = pack_tile_sub(-2i32, 5i32)
+    let op_t1 = log.record_local(503u64, pid, PK_TILE, tsub, enc_str("hash_a"))
+    assert apply_scalar_op(mut d, op_t1)
+    let op_t2 = log.record_local(504u64, pid, PK_TILE, tsub, enc_str("hash_b"))
+    assert apply_scalar_op(mut d, op_t2)
+    let .Some(g2) = d.get_cloned(pid) else { assert false; return }
+    let .Some(pr) = g2.pixel else { assert false; return }
+    assert pr.tile_hashes.len() == 1u64 && pr.tile_hashes[0u64].hash == "hash_b"
+    let op_td = log.record_local(505u64, pid, PK_TILE, tsub, [])
+    assert apply_scalar_op(mut d, op_td)
+    let .Some(g3) = d.get_cloned(pid) else { assert false; return }
+    let .Some(pr3) = g3.pixel else { assert false; return }
+    assert pr3.tile_hashes.is_empty()
+
+    // Malformed payloads rejected cleanly.
+    let bad_x = log.record_local(506u64, pid, PK_X, 0u64, enc_f64(std.f64.NAN))
+    assert !apply_scalar_op(mut d, bad_x)
+    let bad_b = log.record_local(507u64, pid, PK_VISIBLE, 0u64, [2u8])
+    assert !apply_scalar_op(mut d, bad_b)
+    let bad_bl = log.record_local(508u64, pid, PK_BLEND, 0u64, enc_u32(99u32))
+    assert !apply_scalar_op(mut d, bad_bl)
+    let bad_op = log.record_local(509u64, pid, PK_OPACITY, 0u64, [1u8, 2u8])
+    assert !apply_scalar_op(mut d, bad_op)
+}

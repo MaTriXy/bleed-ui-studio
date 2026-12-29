@@ -1,0 +1,3085 @@
+/// Pure-Blood CPU renderer for headless CLI/MCP PNG/JPEG export and thumbnails.
+/// Renders `doc.Doc` in exact painter's order (straight-alpha encoded sRGB8) using
+/// `photo.composite_px` for all 28 blend modes, `pkg/vector` for paths/strokes/booleans,
+/// `pkg/photo` for pixel/mask surfaces and adjustments, and `pkg/image` for PNG/JPEG codecs.
+namespace raster
+
+priv const INV_SQRT2: f64 = 0.7071067811865475
+priv const MAX_DEPTH: u32 = 128u32
+priv const MAX_PIXELS_SAFE: u64 = 67_108_864u64
+priv const MAX_BLUR_RADIUS_PX: f64 = 128.0
+
+/// Decoded straight-alpha RGBA8 image asset supplied to `render_*`.
+@derive(Eq, Show)
+pub struct DecodedImage {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+/// Options controlling headless CPU rendering.
+@derive(Copy, Eq, Show)
+pub struct RenderOpts {
+    pub scale: f64 = 1.0
+    pub bg: Option<geom.Color> = .None
+    pub max_dim: u32 = 8192u32
+    pub set_of_marks: bool = false
+}
+
+/// Rendered straight-alpha RGBA8 output buffer (`rgba.len() == w * h * 4`).
+@derive(Eq, Show)
+pub struct RasterOut {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+    pub clamped: bool = false
+}
+
+// ---------------------------------------------------------------------------
+// Internal canvas, clip stack & set-of-marks
+// ---------------------------------------------------------------------------
+
+priv struct Canvas {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
+@derive(Copy)
+priv struct ClipRect {
+    pub inv_xf: geom.Affine
+    pub w: f64
+    pub h: f64
+    pub radii: geom.Radii
+    pub px_scale: f64
+    pub sx0: i32
+    pub sy0: i32
+    pub sx1: i32
+    pub sy1: i32
+}
+
+@derive(Copy)
+priv struct SomMark {
+    pub x0: i32
+    pub y0: i32
+    pub x1: i32
+    pub y1: i32
+}
+
+priv fn canvas_new(w: u32, h: u32, bg: Option<geom.Color>) -> Canvas {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let rgba = Vec.zeroed_u8(n)
+    if bg is .Some(c) && c.a > 0.0f32 {
+        let r = c.r8()
+        let g = c.g8()
+        let b = c.b8()
+        let a = c.a8()
+        let i: u64 = 0u64
+        while i + 3u64 < n {
+            rgba[i] = r
+            rgba[i + 1u64] = g
+            rgba[i + 2u64] = b
+            rgba[i + 3u64] = a
+            i += 4u64
+        }
+    }
+    Canvas { w, h, rgba: move rgba }
+}
+
+@inline
+priv fn canvas_blend_px(
+    mut dst: Canvas,
+    x: u32,
+    y: u32,
+    sr: u8,
+    sg: u8,
+    sb: u8,
+    sa: u8,
+    opacity: f32,
+    blend: doc.BlendMode,
+    seed_base: u32,
+) {
+    if x >= dst.w || y >= dst.h || sa == 0u8 || opacity <= 0.0f32 { return }
+    let o = (y.to_u64() * dst.w.to_u64() + x.to_u64()) * 4u64
+    let dr = dst.rgba[o]
+    let dg = dst.rgba[o + 1u64]
+    let db = dst.rgba[o + 2u64]
+    let da = dst.rgba[o + 3u64]
+    let seed = if blend is .Dissolve {
+        let (h, _, _) = photo.pcg3d(x, y, seed_base)
+        h
+    } else {
+        0u32
+    }
+    let (nr, ng, nb, na) = photo.composite_px(blend, dr, dg, db, da, sr, sg, sb, sa, opacity, seed)
+    dst.rgba[o] = nr
+    dst.rgba[o + 1u64] = ng
+    dst.rgba[o + 2u64] = nb
+    dst.rgba[o + 3u64] = na
+}
+
+@inline
+priv fn safe_floor_i32(x: f64) -> i32 {
+    geom.clamp_f64(std.f64.floor(x), -1000000.0, 1000000.0).to_i32()
+}
+
+@inline
+priv fn safe_ceil_i32(x: f64) -> i32 {
+    geom.clamp_f64(std.f64.ceil(x), -1000000.0, 1000000.0).to_i32()
+}
+
+@inline
+priv fn max_i32(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline
+priv fn min_i32(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline
+priv fn affine_px_scale(xf: geom.Affine) -> f64 {
+    let sx = xf.scale_x()
+    let sy = xf.scale_y()
+    let s = 0.5 * (sx + sy)
+    if std.f64.is_finite(s) && s > 1.0e-6 { s } else { 1.0 }
+}
+
+@inline
+priv fn node_seed(id: geom.NodeId) -> u32 {
+    (id.hash64() & 0xFFFF_FFFFu64).to_u32()
+}
+
+priv fn clipped_screen_bounds(
+    cw: u32,
+    ch: u32,
+    clips: [ClipRect],
+    r: geom.Rect,
+    pad: f64,
+) -> (i32, i32, i32, i32) {
+    if cw == 0u32 || ch == 0u32 || !r.is_valid() {
+        return (0i32, 0i32, 0i32, 0i32)
+    }
+    let x0 = max_i32(0i32, safe_floor_i32(r.x - pad))
+    let y0 = max_i32(0i32, safe_floor_i32(r.y - pad))
+    let x1 = min_i32(cw.to_i32(), safe_ceil_i32(r.x + r.w + pad))
+    let y1 = min_i32(ch.to_i32(), safe_ceil_i32(r.y + r.h + pad))
+    let i: u64 = 0u64
+    while i < clips.len() {
+        x0 = max_i32(x0, clips[i].sx0)
+        y0 = max_i32(y0, clips[i].sy0)
+        x1 = min_i32(x1, clips[i].sx1)
+        y1 = min_i32(y1, clips[i].sy1)
+        i += 1u64
+    }
+    if x0 >= x1 || y0 >= y1 {
+        (0i32, 0i32, 0i32, 0i32)
+    } else {
+        (x0, y0, x1, y1)
+    }
+}
+
+@inline
+priv fn clip_coverage(clips: [ClipRect], sx: f64, sy: f64) -> f64 {
+    let cov = 1.0f64
+    let i: u64 = 0u64
+    while i < clips.len() {
+        let c = clips[i]
+        let lp = c.inv_xf.apply(geom.Pt.new(sx, sy))
+        let d = sd_rrect(lp.x, lp.y, c.w, c.h, c.radii)
+        let cc = geom.clamp_f64(0.5 - d * c.px_scale, 0.0, 1.0)
+        cov *= cc
+        if cov <= 0.0005 { return 0.0 }
+        i += 1u64
+    }
+    cov
+}
+
+// ---------------------------------------------------------------------------
+// Signed distance fields (rounded rect + squircle, ellipse + donut + arc)
+// ---------------------------------------------------------------------------
+
+/// Signed distance in local pixels to `[0, 0, w, h]` with per-corner radii and
+/// optional squircle smoothing (`radii.smoothing` in `0..=1`). Negative = inside.
+@inline
+priv fn sd_rrect(lx: f64, ly: f64, w: f64, h: f64, radii: geom.Radii) -> f64 {
+    let hw = w * 0.5
+    let hh = h * 0.5
+    if hw <= 0.0 || hh <= 0.0 { return 1.0e6 }
+    let px = lx - hw
+    let py = ly - hh
+    if radii.is_zero() {
+        let qx = std.f64.abs(px) - hw
+        let qy = std.f64.abs(py) - hh
+        let ox = geom.max_f64(qx, 0.0)
+        let oy = geom.max_f64(qy, 0.0)
+        return geom.min_f64(geom.max_f64(qx, qy), 0.0) + std.f64.sqrt(ox * ox + oy * oy)
+    }
+    let rc = radii.clamped(w, h)
+    let r = if py < 0.0 {
+        if px < 0.0 { rc.tl } else { rc.tr }
+    } else {
+        if px < 0.0 { rc.bl } else { rc.br }
+    }
+    let qx = std.f64.abs(px) - (hw - r)
+    let qy = std.f64.abs(py) - (hh - r)
+    if qx > 0.0 && qy > 0.0 {
+        let sm = geom.clamp_f64(rc.smoothing, 0.0, 1.0)
+        if r > 1.0e-6 && sm > 1.0e-3 {
+            // Superellipse corner approximation for continuous squircle smoothing.
+            let p = 2.0 + sm * 2.6
+            let m = geom.max_f64(qx, qy)
+            let ax = qx / m
+            let ay = qy / m
+            let lp = m * std.f64.pow(std.f64.pow(ax, p) + std.f64.pow(ay, p), 1.0 / p)
+            return lp - r
+        }
+        return std.f64.sqrt(qx * qx + qy * qy) - r
+    }
+    geom.max_f64(qx, qy) - r
+}
+
+@inline
+priv fn sd_ellipse_raw(dx: f64, dy: f64, rx: f64, ry: f64) -> f64 {
+    if rx <= 1.0e-9 || ry <= 1.0e-9 { return 1.0e6 }
+    if std.f64.abs(rx - ry) <= 1.0e-6 {
+        return std.f64.sqrt(dx * dx + dy * dy) - rx
+    }
+    let nx = dx / rx
+    let ny = dy / ry
+    let k0 = std.f64.sqrt(nx * nx + ny * ny)
+    let gx = nx / rx
+    let gy = ny / ry
+    let k1 = std.f64.sqrt(gx * gx + gy * gy)
+    if k1 <= 1.0e-12 {
+        -geom.min_f64(rx, ry)
+    } else {
+        k0 * (k0 - 1.0) / k1
+    }
+}
+
+@inline
+priv fn dist_to_ray(px: f64, py: f64, dx: f64, dy: f64) -> f64 {
+    let len_sq = dx * dx + dy * dy
+    if len_sq <= 1.0e-12 { return std.f64.sqrt(px * px + py * py) }
+    let t = geom.max_f64(0.0, (px * dx + py * dy) / len_sq)
+    let ex = px - dx * t
+    let ey = py - dy * t
+    std.f64.sqrt(ex * ex + ey * ey)
+}
+
+@inline
+priv fn wrap_pi(a: f64) -> f64 {
+    let r = a - geom.TAU * std.f64.floor((a + geom.PI) / geom.TAU)
+    r
+}
+
+/// Signed distance to an ellipse, donut (`arc_inner > 0`), or arc/pie sector (`|arc_sweep| < 360`).
+@inline
+priv fn sd_ellipse_shape(lx: f64, ly: f64, w: f64, h: f64, sg: doc.ShapeGeom) -> f64 {
+    let rx = w * 0.5
+    let ry = h * 0.5
+    if rx <= 1.0e-9 || ry <= 1.0e-9 { return 1.0e6 }
+    let sweep_deg = geom.finite_or(sg.arc_sweep, 360.0)
+    let abs_sweep = std.f64.abs(sweep_deg)
+    if abs_sweep <= 1.0e-4 { return 1.0e6 }
+
+    let dx = lx - rx
+    let dy = ly - ry
+    let d = sd_ellipse_raw(dx, dy, rx, ry)
+    let inner = geom.clamp_f64(sg.arc_inner, 0.0, 0.99)
+    if inner > 1.0e-4 {
+        let di = sd_ellipse_raw(dx, dy, rx * inner, ry * inner)
+        d = geom.max_f64(d, -di)
+    }
+    if abs_sweep < 359.999 {
+        let start_deg = geom.finite_or(sg.arc_start, 0.0)
+        let a0 = start_deg * geom.DEG_TO_RAD
+        let a1 = a0 + sweep_deg * geom.DEG_TO_RAD
+        let lo = geom.min_f64(a0, a1)
+        let span = abs_sweep * geom.DEG_TO_RAD
+        let mid = lo + span * 0.5
+        let half = span * 0.5
+        let ang = std.f64.atan2(dy / ry, dx / rx)
+        let da = std.f64.abs(wrap_pi(ang - mid))
+        let (s0, c0) = std.f64.sin_cos(lo)
+        let (s1, c1) = std.f64.sin_cos(lo + span)
+        let dr = geom.min_f64(
+            dist_to_ray(dx, dy, rx * c0, ry * s0),
+            dist_to_ray(dx, dy, rx * c1, ry * s1),
+        )
+        let d_sec = if da <= half { -dr } else { dr }
+        d = geom.max_f64(d, d_sec)
+    }
+    d
+}
+
+@inline
+priv fn eval_node_sdf(is_ellipse: bool, lx: f64, ly: f64, w: f64, h: f64, radii: geom.Radii, sg: doc.ShapeGeom) -> f64 {
+    if is_ellipse {
+        sd_ellipse_shape(lx, ly, w, h, sg)
+    } else {
+        sd_rrect(lx, ly, w, h, radii)
+    }
+}
+
+/// Analytic Gaussian-blurred edge coverage from a signed distance via `std.f64.erf`.
+@inline
+priv fn shadow_erf_cov(d_local: f64, radius_local: f64, px_scale: f64) -> f64 {
+    let sigma = geom.max_f64(0.0, radius_local) * 0.5
+    if sigma * px_scale <= 0.35 {
+        geom.clamp_f64(0.5 - d_local * px_scale, 0.0, 1.0)
+    } else {
+        geom.clamp_f64(0.5 * (1.0 - std.f64.erf(d_local * INV_SQRT2 / sigma)), 0.0, 1.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3-pass separable box blur (Gaussian approximation, O(W * H))
+// ---------------------------------------------------------------------------
+
+priv fn gauss_box_radii(sigma: f64) -> (i32, i32, i32) {
+    if !std.f64.is_finite(sigma) || sigma <= 0.25 {
+        return (0i32, 0i32, 0i32)
+    }
+    let s = geom.min_f64(sigma, MAX_BLUR_RADIUS_PX * 0.5)
+    let w_ideal = std.f64.sqrt((12.0 * s * s / 3.0) + 1.0)
+    let wl = std.f64.floor(w_ideal).to_i32()
+    if wl % 2i32 == 0i32 { wl -= 1i32 }
+    if wl < 1i32 { wl = 1i32 }
+    let wu = wl + 2i32
+    let wlf = wl.to_f64()
+    let m_ideal = (12.0 * s * s - 3.0 * wlf * wlf - 12.0 * wlf - 9.0) / (-4.0 * wlf - 4.0)
+    let m = geom.clamp_f64(std.f64.round(m_ideal), 0.0, 3.0).to_i32()
+    let b0 = if 0i32 < m { wl } else { wu }
+    let b1 = if 1i32 < m { wl } else { wu }
+    let b2 = if 2i32 < m { wl } else { wu }
+    ((b0 - 1i32) / 2i32, (b1 - 1i32) / 2i32, (b2 - 1i32) / 2i32)
+}
+
+priv fn box_blur_1ch_h(src: [f32], mut dst: Vec<f32>, w: u32, h: u32, r: i32, clamp_edge: bool) {
+    if r <= 0i32 || w == 0u32 || h == 0u32 { return }
+    let iw = w.to_i32()
+    let inv = 1.0f32 / (r * 2i32 + 1i32).to_f32()
+    let y: u32 = 0u32
+    while y < h {
+        let row = y.to_u64() * w.to_u64()
+        let first = if clamp_edge { src[row] } else { 0.0f32 }
+        let last = if clamp_edge { src[row + (w - 1u32).to_u64()] } else { 0.0f32 }
+        let acc = 0.0f32
+        let k = -r
+        while k <= r {
+            if k < 0i32 { acc += first }
+            else if k >= iw { acc += last }
+            else { acc += src[row + k.to_u64()] }
+            k += 1i32
+        }
+        let x = 0i32
+        while x < iw {
+            dst[row + x.to_u64()] = acc * inv
+            let add_i = x + r + 1i32
+            let sub_i = x - r
+            let av = if add_i >= iw { last } else { src[row + add_i.to_u64()] }
+            let sv = if sub_i < 0i32 { first } else { src[row + sub_i.to_u64()] }
+            acc += av - sv
+            x += 1i32
+        }
+        y += 1u32
+    }
+}
+
+priv fn box_blur_1ch_v(src: [f32], mut dst: Vec<f32>, w: u32, h: u32, r: i32, clamp_edge: bool) {
+    if r <= 0i32 || w == 0u32 || h == 0u32 { return }
+    let ih = h.to_i32()
+    let stride = w.to_u64()
+    let inv = 1.0f32 / (r * 2i32 + 1i32).to_f32()
+    let x: u32 = 0u32
+    while x < w {
+        let col = x.to_u64()
+        let first = if clamp_edge { src[col] } else { 0.0f32 }
+        let last = if clamp_edge { src[(h - 1u32).to_u64() * stride + col] } else { 0.0f32 }
+        let acc = 0.0f32
+        let k = -r
+        while k <= r {
+            if k < 0i32 { acc += first }
+            else if k >= ih { acc += last }
+            else { acc += src[k.to_u64() * stride + col] }
+            k += 1i32
+        }
+        let y = 0i32
+        while y < ih {
+            dst[y.to_u64() * stride + col] = acc * inv
+            let add_i = y + r + 1i32
+            let sub_i = y - r
+            let av = if add_i >= ih { last } else { src[add_i.to_u64() * stride + col] }
+            let sv = if sub_i < 0i32 { first } else { src[sub_i.to_u64() * stride + col] }
+            acc += av - sv
+            y += 1i32
+        }
+        x += 1u32
+    }
+}
+
+priv fn blur_1ch(mut buf: Vec<f32>, w: u32, h: u32, radius_px: f64, clamp_edge: bool) {
+    if w == 0u32 || h == 0u32 || radius_px <= 0.5 { return }
+    let (r0, r1, r2) = gauss_box_radii(radius_px * 0.5)
+    if r0 == 0i32 && r1 == 0i32 && r2 == 0i32 { return }
+    let tmp: Vec<f32> = Vec.filled(w.to_u64() * h.to_u64(), 0.0f32)
+    let rs: [i32; 3] = [r0, r1, r2]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let r = rs[i]
+        if r > 0i32 {
+            box_blur_1ch_h(buf.view_of(), mut tmp, w, h, r, clamp_edge)
+            box_blur_1ch_v(tmp.view_of(), mut buf, w, h, r, clamp_edge)
+        }
+        i += 1u64
+    }
+}
+
+priv fn blur_canvas_rgba(mut c: Canvas, radius_px: f64, clamp_edge: bool) {
+    if c.w == 0u32 || c.h == 0u32 || radius_px <= 0.5 { return }
+    let (r0, r1, r2) = gauss_box_radii(radius_px * 0.5)
+    if r0 == 0i32 && r1 == 0i32 && r2 == 0i32 { return }
+    let np = c.w.to_u64() * c.h.to_u64()
+    let cr: Vec<f32> = Vec.filled(np, 0.0f32)
+    let cg: Vec<f32> = Vec.filled(np, 0.0f32)
+    let cb: Vec<f32> = Vec.filled(np, 0.0f32)
+    let ca: Vec<f32> = Vec.filled(np, 0.0f32)
+    let inv255 = 1.0f32 / 255.0f32
+    let i: u64 = 0u64
+    while i < np {
+        let o = i * 4u64
+        let a = c.rgba[o + 3u64].to_f32() * inv255
+        if a > 0.0f32 {
+            cr[i] = c.rgba[o].to_f32() * inv255 * a
+            cg[i] = c.rgba[o + 1u64].to_f32() * inv255 * a
+            cb[i] = c.rgba[o + 2u64].to_f32() * inv255 * a
+            ca[i] = a
+        }
+        i += 1u64
+    }
+    let tmp: Vec<f32> = Vec.filled(np, 0.0f32)
+    let rs: [i32; 3] = [r0, r1, r2]
+    let p: u64 = 0u64
+    while p < 3u64 {
+        let r = rs[p]
+        if r > 0i32 {
+            box_blur_1ch_h(cr.view_of(), mut tmp, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_v(tmp.view_of(), mut cr, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_h(cg.view_of(), mut tmp, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_v(tmp.view_of(), mut cg, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_h(cb.view_of(), mut tmp, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_v(tmp.view_of(), mut cb, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_h(ca.view_of(), mut tmp, c.w, c.h, r, clamp_edge)
+            box_blur_1ch_v(tmp.view_of(), mut ca, c.w, c.h, r, clamp_edge)
+        }
+        p += 1u64
+    }
+    i = 0u64
+    while i < np {
+        let o = i * 4u64
+        let a = geom.clamp_f32(ca[i], 0.0f32, 1.0f32)
+        if a <= 1.0e-5f32 {
+            c.rgba[o] = 0u8
+            c.rgba[o + 1u64] = 0u8
+            c.rgba[o + 2u64] = 0u8
+            c.rgba[o + 3u64] = 0u8
+        } else {
+            let inv = 1.0f32 / a
+            c.rgba[o] = geom.ch_to_u8(cr[i] * inv)
+            c.rgba[o + 1u64] = geom.ch_to_u8(cg[i] * inv)
+            c.rgba[o + 2u64] = geom.ch_to_u8(cb[i] * inv)
+            c.rgba[o + 3u64] = geom.ch_to_u8(a)
+        }
+        i += 1u64
+    }
+}
+
+/// Applies a simple separable max (dilate, `r > 0`) or min (erode, `r < 0`) for shadow spread on alpha masks.
+priv fn morph_alpha(mut buf: Vec<f32>, w: u32, h: u32, spread_px: i32) {
+    if spread_px == 0i32 || w == 0u32 || h == 0u32 { return }
+    let dilate = spread_px > 0i32
+    let r = min_i32(if dilate { spread_px } else { -spread_px }, 64i32)
+    let iw = w.to_i32()
+    let ih = h.to_i32()
+    let tmp: Vec<f32> = Vec.filled(w.to_u64() * h.to_u64(), 0.0f32)
+    let y = 0i32
+    while y < ih {
+        let row = y.to_u64() * w.to_u64()
+        let x = 0i32
+        while x < iw {
+            let best = if dilate { 0.0f32 } else { 1.0f32 }
+            let k = -r
+            while k <= r {
+                let xx = x + k
+                let v = if xx < 0i32 || xx >= iw { 0.0f32 } else { buf[row + xx.to_u64()] }
+                best = if dilate { std.f32.max(best, v) } else { std.f32.min(best, v) }
+                k += 1i32
+            }
+            tmp[row + x.to_u64()] = best
+            x += 1i32
+        }
+        y += 1i32
+    }
+    let stride = w.to_u64()
+    y = 0i32
+    while y < ih {
+        let x = 0i32
+        while x < iw {
+            let best = if dilate { 0.0f32 } else { 1.0f32 }
+            let k = -r
+            while k <= r {
+                let yy = y + k
+                let v = if yy < 0i32 || yy >= ih { 0.0f32 } else { tmp[yy.to_u64() * stride + x.to_u64()] }
+                best = if dilate { std.f32.max(best, v) } else { std.f32.min(best, v) }
+                k += 1i32
+            }
+            buf[y.to_u64() * stride + x.to_u64()] = best
+            x += 1i32
+        }
+        y += 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact signed-area AA scanline rasterizer + triangle mesh rasterizer
+// ---------------------------------------------------------------------------
+
+priv fn accum_edge_row(mut cov: Vec<f32>, row_off: u64, bw: i32, x0_in: f64, x1_in: f64, dy: f64) {
+    if std.f64.abs(dy) <= 1.0e-12 || bw <= 0i32 { return }
+    let fbw = bw.to_f64()
+    // Entirely to the left of the mask: contributes full winding to column 0.
+    if x0_in <= 0.0 && x1_in <= 0.0 {
+        cov[row_off] += dy.to_f32()
+        return
+    }
+    // Entirely to the right of the mask: no effect on [0, bw).
+    if x0_in >= fbw && x1_in >= fbw {
+        return
+    }
+    let x0 = x0_in
+    let x1 = x1_in
+    let dx = x1 - x0
+    if std.f64.abs(dx) <= 1.0e-12 {
+        let ix = std.f64.floor(x0).to_i32()
+        if ix < 0i32 {
+            cov[row_off] += dy.to_f32()
+        } else if ix < bw {
+            let fx = x0 - ix.to_f64()
+            cov[row_off + ix.to_u64()] += (dy * (1.0 - fx)).to_f32()
+            cov[row_off + (ix + 1i32).to_u64()] += (dy * fx).to_f32()
+        }
+        return
+    }
+    // Clip horizontally to [0, fbw], dumping any left-of-0 portion into column 0.
+    let slope = dy / dx
+    let xa = x0
+    let xb = x1
+    if xa < 0.0 {
+        let d_left = (0.0 - xa) * slope
+        cov[row_off] += d_left.to_f32()
+        xa = 0.0
+    } else if xb < 0.0 {
+        let d_left = (xb - 0.0) * slope
+        cov[row_off] += d_left.to_f32()
+        xb = 0.0
+    }
+    if xa > fbw { xa = fbw }
+    if xb > fbw { xb = fbw }
+    if std.f64.abs(xb - xa) <= 1.0e-12 { return }
+
+    // Walk pixel columns from min(xa, xb) to max(xa, xb), preserving signed `slope`.
+    let dir = if xb >= xa { 1.0f64 } else { -1.0f64 }
+    let cur = xa
+    let steps = 0i32
+    while steps <= bw + 2i32 {
+        let ix = if dir > 0.0 {
+            std.f64.floor(cur).to_i32()
+        } else {
+            let c = std.f64.ceil(cur).to_i32() - 1i32
+            if c < 0i32 { 0i32 } else { c }
+        }
+        if ix < 0i32 || ix >= bw { break }
+        let next_x = if dir > 0.0 {
+            geom.min_f64(xb, (ix + 1i32).to_f64())
+        } else {
+            geom.max_f64(xb, ix.to_f64())
+        }
+        let seg_dy = (next_x - cur) * slope
+        let xm = 0.5 * (cur + next_x) - ix.to_f64()
+        cov[row_off + ix.to_u64()] += (seg_dy * (1.0 - xm)).to_f32()
+        cov[row_off + (ix + 1i32).to_u64()] += (seg_dy * xm).to_f32()
+        cur = next_x
+        if std.f64.abs(xb - cur) <= 1.0e-12 { break }
+        steps += 1i32
+    }
+}
+
+priv fn accum_edge(mut cov: Vec<f32>, bw: u32, bh: u32, x0_in: f64, y0_in: f64, x1_in: f64, y1_in: f64) {
+    if !std.f64.is_finite(x0_in) || !std.f64.is_finite(y0_in) || !std.f64.is_finite(x1_in) || !std.f64.is_finite(y1_in) {
+        return
+    }
+    if std.f64.abs(y1_in - y0_in) <= 1.0e-12 { return }
+    let fbh = bh.to_f64()
+    if (y0_in <= 0.0 && y1_in <= 0.0) || (y0_in >= fbh && y1_in >= fbh) { return }
+
+    // Orient downward (y0 < y1) and remember winding sign.
+    let (x0, y0, x1, y1, sign) = if y0_in < y1_in {
+        (x0_in, y0_in, x1_in, y1_in, 1.0f64)
+    } else {
+        (x1_in, y1_in, x0_in, y0_in, -1.0f64)
+    }
+    let dxdy = (x1 - x0) / (y1 - y0)
+    let cy0 = y0
+    let cx0 = x0
+    if cy0 < 0.0 {
+        cx0 += (0.0 - cy0) * dxdy
+        cy0 = 0.0
+    }
+    let cy1 = y1
+    let cx1 = x1
+    if cy1 > fbh {
+        cx1 += (fbh - cy1) * dxdy
+        cy1 = fbh
+    }
+    if cy1 <= cy0 { return }
+
+    let stride = bw.to_u64() + 1u64
+    let ibw = bw.to_i32()
+    let ibh = bh.to_i32()
+    let iy0 = max_i32(0i32, std.f64.floor(cy0).to_i32())
+    let iy1 = min_i32(ibh, std.f64.ceil(cy1).to_i32())
+    let iy = iy0
+    while iy < iy1 {
+        let sy0 = geom.max_f64(cy0, iy.to_f64())
+        let sy1 = geom.min_f64(cy1, (iy + 1i32).to_f64())
+        if sy1 > sy0 {
+            let sx0 = cx0 + (sy0 - cy0) * dxdy
+            let sx1 = cx0 + (sy1 - cy0) * dxdy
+            accum_edge_row(mut cov, iy.to_u64() * stride, ibw, sx0, sx1, (sy1 - sy0) * sign)
+        }
+        iy += 1i32
+    }
+    let _ = cx1
+}
+
+/// Rasterizes flattened local-space polylines transformed by `xf` into an AA `0..=255`
+/// coverage mask covering screen rect `[bx0, by0, bx0 + bw, by0 + bh)`.
+priv fn raster_polylines_mask(
+    polys: [vector.Polyline],
+    xf: geom.Affine,
+    fill_rule: doc.FillRule,
+    bx0: i32,
+    by0: i32,
+    bw: u32,
+    bh: u32,
+) -> Vec<u8> {
+    let np = bw.to_u64() * bh.to_u64()
+    let out = Vec.zeroed_u8(np)
+    if bw == 0u32 || bh == 0u32 || polys.len() == 0u64 { return out }
+    let stride = bw.to_u64() + 1u64
+    let cov: Vec<f32> = Vec.filled(stride * bh.to_u64(), 0.0f32)
+    let ox = bx0.to_f64()
+    let oy = by0.to_f64()
+
+    let pi: u64 = 0u64
+    while pi < polys.len() {
+        let n = polys[pi].pts.len()
+        if n >= 2u64 {
+            let prev = xf.apply(polys[pi].pts[0u64])
+            let first = prev
+            let i: u64 = 1u64
+            while i < n {
+                let cur = xf.apply(polys[pi].pts[i])
+                accum_edge(mut cov, bw, bh, prev.x - ox, prev.y - oy, cur.x - ox, cur.y - oy)
+                prev = cur
+                i += 1u64
+            }
+            // Implicitly close every contour when filling (SVG/Canvas2D rule).
+            accum_edge(mut cov, bw, bh, prev.x - ox, prev.y - oy, first.x - ox, first.y - oy)
+        }
+        pi += 1u64
+    }
+
+    let even_odd = fill_rule is .EvenOdd
+    let y: u32 = 0u32
+    while y < bh {
+        let row_c = y.to_u64() * stride
+        let row_o = y.to_u64() * bw.to_u64()
+        let acc = 0.0f32
+        let x: u32 = 0u32
+        while x < bw {
+            acc += cov[row_c + x.to_u64()]
+            let a = std.f32.abs(acc)
+            let c = if even_odd {
+                let m = a - 2.0f32 * std.f32.floor(a * 0.5f32)
+                if m > 1.0f32 { 2.0f32 - m } else { m }
+            } else {
+                a
+            }
+            if c > 0.001f32 {
+                out[row_o + x.to_u64()] = geom.ch_to_u8(c)
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+/// Rasterizes a `vector.Mesh` (with per-vertex AA coverage `cov`) into a `0..=255`
+/// mask using `max` so overlapping stroke triangles/joins/caps never double-blend.
+priv fn raster_mesh_mask(
+    mesh: vector.Mesh,
+    xf: geom.Affine,
+    bx0: i32,
+    by0: i32,
+    bw: u32,
+    bh: u32,
+) -> Vec<u8> {
+    let np = bw.to_u64() * bh.to_u64()
+    let out = Vec.zeroed_u8(np)
+    if bw == 0u32 || bh == 0u32 || mesh.indices.len() < 3u64 { return out }
+    let npts = mesh.pts.len()
+    let has_cov = mesh.cov.len() == npts
+    let spts: Vec<geom.Pt> = Vec.with_capacity(npts)
+    let i: u64 = 0u64
+    while i < npts {
+        spts.push(xf.apply(mesh.pts[i]))
+        i += 1u64
+    }
+    let bx1 = bx0 + bw.to_i32()
+    let by1 = by0 + bh.to_i32()
+    let ti: u64 = 0u64
+    while ti + 2u64 < mesh.indices.len() {
+        let i0 = mesh.indices[ti].to_u64()
+        let i1 = mesh.indices[ti + 1u64].to_u64()
+        let i2 = mesh.indices[ti + 2u64].to_u64()
+        ti += 3u64
+        if i0 >= npts || i1 >= npts || i2 >= npts { continue }
+        let p0 = spts[i0]
+        let p1 = spts[i1]
+        let p2 = spts[i2]
+        let c0 = if has_cov { mesh.cov[i0] } else { 1.0f32 }
+        let c1 = if has_cov { mesh.cov[i1] } else { 1.0f32 }
+        let c2 = if has_cov { mesh.cov[i2] } else { 1.0f32 }
+
+        let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)
+        if !std.f64.is_finite(area) || std.f64.abs(area) <= 1.0e-10 { continue }
+        let (q1, q2, k1, k2, inv_a) = if area > 0.0 {
+            (p1, p2, c1, c2, 1.0 / area)
+        } else {
+            (p2, p1, c2, c1, -1.0 / area)
+        }
+        let min_x = geom.min_f64(p0.x, geom.min_f64(q1.x, q2.x))
+        let max_x = geom.max_f64(p0.x, geom.max_f64(q1.x, q2.x))
+        let min_y = geom.min_f64(p0.y, geom.min_f64(q1.y, q2.y))
+        let max_y = geom.max_f64(p0.y, geom.max_f64(q1.y, q2.y))
+        let x0 = max_i32(bx0, safe_floor_i32(min_x))
+        let y0 = max_i32(by0, safe_floor_i32(min_y))
+        let x1 = min_i32(bx1, safe_ceil_i32(max_x))
+        let y1 = min_i32(by1, safe_ceil_i32(max_y))
+        if x0 >= x1 || y0 >= y1 { continue }
+
+        let py = y0
+        while py < y1 {
+            let sy = py.to_f64() + 0.5
+            let row = (py - by0).to_u64() * bw.to_u64()
+            let px = x0
+            while px < x1 {
+                let sx = px.to_f64() + 0.5
+                let w0 = ((q2.x - q1.x) * (sy - q1.y) - (q2.y - q1.y) * (sx - q1.x)) * inv_a
+                let w1 = ((p0.x - q2.x) * (sy - q2.y) - (p0.y - q2.y) * (sx - q2.x)) * inv_a
+                let w2 = 1.0 - w0 - w1
+                if w0 >= -1.0e-5 && w1 >= -1.0e-5 && w2 >= -1.0e-5 {
+                    let cv = geom.clamp_f32(w0.to_f32() * c0 + w1.to_f32() * k1 + w2.to_f32() * k2, 0.0f32, 1.0f32)
+                    let u = geom.ch_to_u8(cv)
+                    let idx = row + (px - bx0).to_u64()
+                    if u > out[idx] { out[idx] = u }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+    out
+}
+
+/// Composites a `doc.Paint` through a screen-space `u8` coverage mask `[bx0, by0, bw, bh]`.
+priv fn paint_mask(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    images: Map<str, DecodedImage>,
+    inv_xf: geom.Affine,
+    node_w: f64,
+    node_h: f64,
+    mask: [u8],
+    bx0: i32,
+    by0: i32,
+    bw: u32,
+    bh: u32,
+    extra_opacity: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+) {
+    if !p.visible { return }
+    let op = geom.clamp_f32(p.opacity, 0.0f32, 1.0f32) * geom.clamp_f32(extra_opacity, 0.0f32, 1.0f32)
+    if op <= 0.0005f32 { return }
+    let blend = match blend_override { .Some(bm) => bm, .None => p.blend }
+    let is_solid = p.kind is .Solid
+    let solid_c = if is_solid { d.resolve_paint_color(p, ctx_id) } else { geom.Color.clear() }
+    let sr0 = solid_c.r8()
+    let sg0 = solid_c.g8()
+    let sb0 = solid_c.b8()
+    let sa0 = solid_c.a8()
+    let inv255 = 1.0f32 / 255.0f32
+
+    let y: u32 = 0u32
+    while y < bh {
+        let py = by0 + y.to_i32()
+        if py >= 0i32 && py < dst.h.to_i32() {
+            let sy = py.to_f64() + 0.5
+            let row = y.to_u64() * bw.to_u64()
+            let x: u32 = 0u32
+            while x < bw {
+                let mv = mask[row + x.to_u64()]
+                if mv > 0u8 {
+                    let px = bx0 + x.to_i32()
+                    if px >= 0i32 && px < dst.w.to_i32() {
+                        let sx = px.to_f64() + 0.5
+                        let cc = clip_coverage(clips, sx, sy).to_f32()
+                        let eff = mv.to_f32() * inv255 * cc * op
+                        if eff > 0.0005f32 {
+                            if is_solid {
+                                canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr0, sg0, sb0, sa0, eff, blend, seed_base)
+                            } else {
+                                let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+                                let col = sample_paint(d, ctx_id, p, images, lp.x, lp.y, node_w, node_h)
+                                canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), col.r8(), col.g8(), col.b8(), col.a8(), eff, blend, seed_base)
+                            }
+                        }
+                    }
+                }
+                x += 1u32
+            }
+        }
+        y += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Non-destructive adjustments & effects helpers
+// ---------------------------------------------------------------------------
+
+priv fn apply_adjustments_to_canvas(mut c: Canvas, adjs: [doc.Adjustment], view_scale: f64) {
+    if c.w == 0u32 || c.h == 0u32 || adjs.len() == 0u64 { return }
+    let inv255 = 1.0f32 / 255.0f32
+    let np = c.w.to_u64() * c.h.to_u64()
+    let ai: u64 = 0u64
+    while ai < adjs.len() {
+        let adj = adjs[ai].clone()
+        ai += 1u64
+        if !adj.visible { continue }
+        let op = geom.clamp_f32(adj.opacity, 0.0f32, 1.0f32)
+        if op <= 0.0005f32 { continue }
+
+        if adj.kind.is_filter() || adj.kind is .ShadowsHighlights || adj.kind is .Dehaze {
+            // Route filters and spatial adjustments through pkg/photo so preview matches destructive apply.
+            if (adj.kind is .GaussianBlur || adj.kind is .BoxBlur) && std.f32.is_finite(adj.params.p0) {
+                let scaled = geom.clamp_f64(adj.params.p0.to_f64() * view_scale, 0.0, 250.0)
+                adj.params.p0 = scaled.to_f32()
+            } else if adj.kind is .LensBlur && std.f32.is_finite(adj.params.p0) {
+                adj.params.p0 = geom.clamp_f64(adj.params.p0.to_f64() * view_scale, 0.0, 32.0).to_f32()
+            } else if adj.kind is .Wave {
+                if std.f32.is_finite(adj.params.p0) { adj.params.p0 = geom.clamp_f64(adj.params.p0.to_f64() * view_scale, 0.0, 60.0).to_f32() }
+                if std.f32.is_finite(adj.params.p1) { adj.params.p1 = geom.clamp_f64(adj.params.p1.to_f64() * view_scale, 0.0, 60.0).to_f32() }
+            } else if adj.kind is .ShadowsHighlights && std.f32.is_finite(adj.params.p3) {
+                adj.params.p3 = geom.clamp_f64(adj.params.p3.to_f64() * view_scale, 2.0, 64.0).to_f32()
+            } else if adj.kind is .Dehaze && std.f32.is_finite(adj.params.p1) {
+                adj.params.p1 = geom.clamp_f64(adj.params.p1.to_f64() * view_scale, 2.0, 24.0).to_f32()
+            }
+            let surf = photo.TileSurface.from_rgba(1u64, c.w, c.h, c.rgba.view_of())
+            let undo = photo.TileUndo.begin(surf)
+            if adj.kind.is_filter() {
+                photo.apply_filter(mut surf, adj, .None, mut undo)
+            } else {
+                photo.apply_adjustment(mut surf, adj, .None, mut undo)
+            }
+            let rect = photo.IRect.new(0i32, 0i32, c.w.to_i32(), c.h.to_i32())
+            c.rgba = surf.to_rgba(rect)
+            continue
+        }
+
+        let lut: Vec<u8> = if adj.kind is .Curves {
+            photo.build_curves_lut_rgba(adj)
+        } else if adj.kind is .GradientMap {
+            photo.build_gradient_lut_rgba(adj.stops.view_of(), adj.params.p0 > 0.5f32)
+        } else {
+            []
+        }
+        let is_normal = adj.blend is .Normal || adj.blend is .PassThrough
+        let i: u64 = 0u64
+        while i < np {
+            let o = i * 4u64
+            let a = c.rgba[o + 3u64]
+            if a > 0u8 {
+                let r0 = c.rgba[o].to_f32() * inv255
+                let g0 = c.rgba[o + 1u64].to_f32() * inv255
+                let b0 = c.rgba[o + 2u64].to_f32() * inv255
+                let (ar, ag, ab) = photo.apply_adjustment_px(adj, r0, g0, b0, lut.view_of())
+                let (mr, mg, mb) = if is_normal {
+                    (ar, ag, ab)
+                } else {
+                    photo.blend_rgb(adj.blend, (r0, g0, b0), (ar, ag, ab))
+                }
+                c.rgba[o] = geom.ch_to_u8(r0 + (mr - r0) * op)
+                c.rgba[o + 1u64] = geom.ch_to_u8(g0 + (mg - g0) * op)
+                c.rgba[o + 2u64] = geom.ch_to_u8(b0 + (mb - b0) * op)
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn node_layer_blur_radius(n: doc.Node) -> f64 {
+    let r = 0.0f64
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        if n.effects[i].visible && n.effects[i].kind is .LayerBlur && n.effects[i].radius > r {
+            r = n.effects[i].radius
+        }
+        i += 1u64
+    }
+    geom.finite_or(r, 0.0)
+}
+
+priv fn node_has_visible_adjustments(n: doc.Node) -> bool {
+    let i: u64 = 0u64
+    while i < n.adjustments.len() {
+        if n.adjustments[i].visible && n.adjustments[i].opacity > 0.0005f32 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn node_effect_pad_world(n: doc.Node) -> f64 {
+    let pad = 0.0f64
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        let ef = n.effects[i]
+        if ef.visible {
+            if ef.kind is .DropShadow {
+                let p = std.f64.hypot(ef.x, ef.y) + geom.max_f64(0.0, ef.radius) * 1.6 + geom.max_f64(0.0, ef.spread) + 2.0
+                if p > pad { pad = p }
+            } else if ef.kind is .OuterGlow {
+                let p = geom.max_f64(0.0, ef.radius) * 1.6 + geom.max_f64(0.0, ef.spread) + 2.0
+                if p > pad { pad = p }
+            } else if ef.kind is .LayerBlur {
+                let p = geom.max_f64(0.0, ef.radius) * 1.6 + 2.0
+                if p > pad { pad = p }
+            }
+        }
+        i += 1u64
+    }
+    let si: u64 = 0u64
+    while si < n.strokes.len() {
+        let st = n.strokes[si]
+        if st.paint.visible && st.weight > 0.0 {
+            let p = match st.align {
+                .Inside => 1.0f64,
+                .Center => st.weight * 0.5 + 2.0,
+                .Outside => st.weight + 2.0,
+            }
+            if p > pad { pad = p }
+        }
+        si += 1u64
+    }
+    geom.finite_or(pad, 0.0)
+}
+
+priv fn node_needs_isolation(n: doc.Node) -> bool {
+    if n.kind is .Adjustment { return false }
+    if n.blend_if.is_active() { return true }
+    if node_layer_blur_radius(n) > 0.01 { return true }
+    if node_has_visible_adjustments(n) { return true }
+    let has_kids = n.children.len() > 0u64 && !(n.kind is .Boolean)
+    let op_lt_1 = geom.clamp_f32(n.opacity, 0.0f32, 1.0f32) < 0.999f32
+    let non_normal = !(n.blend is .Normal || n.blend is .PassThrough)
+    if n.kind is .Group {
+        return op_lt_1 || !(n.blend is .PassThrough)
+    }
+    let layers = 0u32
+    let i: u64 = 0u64
+    while i < n.fills.len() { if n.fills[i].visible { layers += 1u32 }; i += 1u64 }
+    i = 0u64
+    while i < n.strokes.len() { if n.strokes[i].paint.visible { layers += 1u32 }; i += 1u64 }
+    i = 0u64
+    while i < n.effects.len() { if n.effects[i].visible { layers += 1u32 }; i += 1u64 }
+    if (op_lt_1 || non_normal) && (has_kids || layers > 1u32 || n.kind is .Text) {
+        return true
+    }
+    false
+}
+
+/// Computes the screen-space union bbox of a node and its visible descendants (for isolation).
+priv fn subtree_screen_bounds(d: doc.Doc, id: geom.NodeId, parent_xf: geom.Affine, view_scale: f64, depth: u32) -> geom.Rect {
+    if depth > MAX_DEPTH { return geom.Rect.empty() }
+    let .Some(idx) = d.idx_of(id) else { return geom.Rect.empty() }
+    if d.nodes[idx].deleted || !d.nodes[idx].visible || d.nodes[idx].kind is .Slice {
+        return geom.Rect.empty()
+    }
+    let xf = parent_xf.mul(d.nodes[idx].local_transform())
+    let w = geom.max_f64(0.0, d.nodes[idx].w)
+    let h = geom.max_f64(0.0, d.nodes[idx].h)
+    let pad = node_effect_pad_world(d.nodes[idx]) * view_scale + 2.0
+    let bb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h)).expand(pad)
+    if !d.nodes[idx].clip_content && !(d.nodes[idx].kind is .Boolean) {
+        let k: u64 = 0u64
+        while k < d.nodes[idx].children.len() {
+            let cid = d.nodes[idx].children[k]
+            let cbb = subtree_screen_bounds(d, cid, xf, view_scale, depth + 1u32)
+            if !cbb.is_empty() {
+                bb = bb.union(cbb)
+            }
+            k += 1u64
+        }
+    }
+    bb
+}
+
+// ---------------------------------------------------------------------------
+// SDF shape rendering (Rect, Frame-like, Ellipse/Arc/Donut, Shader, Code)
+// ---------------------------------------------------------------------------
+
+priv fn render_sdf_drop_shadows(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    n: doc.Node,
+    is_ellipse: bool,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+    node_op: f32,
+    seed_base: u32,
+) {
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    if w <= 0.0 || h <= 0.0 { return }
+    let base_sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        let ef = n.effects[i]
+        i += 1u64
+        if !ef.visible || !(ef.kind is .DropShadow || ef.kind is .OuterGlow) || ef.color.a <= 0.0f32 { continue }
+        let is_glow = ef.kind is .OuterGlow
+        let ox = if is_glow { 0.0 } else { ef.x * view_scale }
+        let oy = if is_glow { 0.0 } else { ef.y * view_scale }
+        let rad = geom.clamp_f64(ef.radius, 0.0, 512.0)
+        let spr = geom.finite_or(ef.spread, 0.0)
+        let pad = (rad * 1.6 + geom.max_f64(0.0, spr)) * px_scale + 2.0
+        let sbb = base_sbb.offset(ox, oy)
+        let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, pad)
+        if x0 >= x1 || y0 >= y1 { continue }
+        let sr = ef.color.r8()
+        let sg = ef.color.g8()
+        let sb = ef.color.b8()
+        let sa = ef.color.a8()
+        let py = y0
+        while py < y1 {
+            let sy = py.to_f64() + 0.5
+            let px = x0
+            while px < x1 {
+                let sx = px.to_f64() + 0.5
+                let lp = inv_xf.apply(geom.Pt.new(sx - ox, sy - oy))
+                let d = eval_node_sdf(is_ellipse, lp.x, lp.y, w, h, n.radii, n.shape) - spr
+                let scov = shadow_erf_cov(d, rad, px_scale)
+                if scov > 0.001 {
+                    if !ef.show_behind {
+                        let lp0 = inv_xf.apply(geom.Pt.new(sx, sy))
+                        let d0 = eval_node_sdf(is_ellipse, lp0.x, lp0.y, w, h, n.radii, n.shape)
+                        let shape_cov = geom.clamp_f64(0.5 - d0 * px_scale, 0.0, 1.0)
+                        scov *= 1.0 - shape_cov
+                    }
+                    if scov > 0.001 {
+                        let cc = clip_coverage(clips, sx, sy)
+                        let eff = (scov * cc).to_f32() * node_op
+                        if eff > 0.001f32 {
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr, sg, sb, sa, eff, ef.blend, seed_base)
+                        }
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+}
+
+priv fn render_sdf_bg_blur(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    n: doc.Node,
+    is_ellipse: bool,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+) {
+    let rad = 0.0f64
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        if n.effects[i].visible && n.effects[i].kind is .BackgroundBlur && n.effects[i].radius > rad {
+            rad = n.effects[i].radius
+        }
+        i += 1u64
+    }
+    let rad_px = geom.min_f64(rad * view_scale, MAX_BLUR_RADIUS_PX)
+    if rad_px <= 0.5 { return }
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+    let pad = safe_ceil_i32(rad_px * 1.2)
+    let bx0 = max_i32(0i32, x0 - pad)
+    let by0 = max_i32(0i32, y0 - pad)
+    let bx1 = min_i32(dst.w.to_i32(), x1 + pad)
+    let by1 = min_i32(dst.h.to_i32(), y1 + pad)
+    let bw = (bx1 - bx0).to_u32()
+    let bh = (by1 - by0).to_u32()
+    let sub = canvas_new(bw, bh, .None)
+    let y: u32 = 0u32
+    while y < bh {
+        let dy = (by0 + y.to_i32()).to_u64()
+        let x: u32 = 0u32
+        while x < bw {
+            let dx = (bx0 + x.to_i32()).to_u64()
+            let so = (dy * dst.w.to_u64() + dx) * 4u64
+            let doff = (y.to_u64() * bw.to_u64() + x.to_u64()) * 4u64
+            sub.rgba[doff] = dst.rgba[so]
+            sub.rgba[doff + 1u64] = dst.rgba[so + 1u64]
+            sub.rgba[doff + 2u64] = dst.rgba[so + 2u64]
+            sub.rgba[doff + 3u64] = dst.rgba[so + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    blur_canvas_rgba(mut sub, rad_px, true)
+    let py = y0
+    while py < y1 {
+        let sy = py.to_f64() + 0.5
+        let px = x0
+        while px < x1 {
+            let sx = px.to_f64() + 0.5
+            let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+            let d = eval_node_sdf(is_ellipse, lp.x, lp.y, w, h, n.radii, n.shape)
+            let cov = geom.clamp_f64(0.5 - d * px_scale, 0.0, 1.0) * clip_coverage(clips, sx, sy)
+            if cov > 0.001 {
+                let so = ((py - by0).to_u64() * bw.to_u64() + (px - bx0).to_u64()) * 4u64
+                canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sub.rgba[so], sub.rgba[so + 1u64], sub.rgba[so + 2u64], sub.rgba[so + 3u64], cov.to_f32(), .Normal, 0u32)
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn render_sdf_fills(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    n: doc.Node,
+    fills: [doc.Paint],
+    images: Map<str, DecodedImage>,
+    is_ellipse: bool,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    fill_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+) {
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    if w <= 0.0 || h <= 0.0 || fill_op <= 0.0005f32 || fills.len() == 0u64 { return }
+    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let fi: u64 = 0u64
+    while fi < fills.len() {
+        let p = fills[fi]
+        fi += 1u64
+        if !p.visible { continue }
+        let op = geom.clamp_f32(p.opacity, 0.0f32, 1.0f32) * fill_op
+        if op <= 0.0005f32 { continue }
+        let blend = match blend_override { .Some(bm) => bm, .None => p.blend }
+        let is_solid = p.kind is .Solid
+        let sc = if is_solid { d.resolve_paint_color(p, n.id) } else { geom.Color.clear() }
+        let sr0 = sc.r8()
+        let sg0 = sc.g8()
+        let sb0 = sc.b8()
+        let sa0 = sc.a8()
+        if is_solid && sa0 == 0u8 { continue }
+
+        let py = y0
+        while py < y1 {
+            let sy = py.to_f64() + 0.5
+            let px = x0
+            while px < x1 {
+                let sx = px.to_f64() + 0.5
+                let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+                let dist = eval_node_sdf(is_ellipse, lp.x, lp.y, w, h, n.radii, n.shape)
+                let cov = geom.clamp_f64(0.5 - dist * px_scale, 0.0, 1.0)
+                if cov > 0.001 {
+                    let cc = clip_coverage(clips, sx, sy)
+                    let eff = (cov * cc).to_f32() * op
+                    if eff > 0.0005f32 {
+                        if is_solid {
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr0, sg0, sb0, sa0, eff, blend, seed_base)
+                        } else {
+                            let col = sample_paint(d, n.id, p, images, lp.x, lp.y, w, h)
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), col.r8(), col.g8(), col.b8(), col.a8(), eff, blend, seed_base)
+                        }
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+}
+
+priv fn render_sdf_inner_effects(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    n: doc.Node,
+    is_ellipse: bool,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+    node_op: f32,
+    seed_base: u32,
+) {
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    if w <= 0.0 || h <= 0.0 { return }
+    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+    let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        let ef = n.effects[i]
+        i += 1u64
+        if !ef.visible { continue }
+        if (ef.kind is .InnerShadow || ef.kind is .InnerGlow) && ef.color.a > 0.0f32 {
+            let is_glow = ef.kind is .InnerGlow
+            let ox = if is_glow { 0.0 } else { ef.x * view_scale }
+            let oy = if is_glow { 0.0 } else { ef.y * view_scale }
+            let rad = geom.clamp_f64(ef.radius, 0.0, 512.0)
+            let spr = geom.finite_or(ef.spread, 0.0)
+            let sr = ef.color.r8()
+            let sg = ef.color.g8()
+            let sb = ef.color.b8()
+            let sa = ef.color.a8()
+            let py = y0
+            while py < y1 {
+                let sy = py.to_f64() + 0.5
+                let px = x0
+                while px < x1 {
+                    let sx = px.to_f64() + 0.5
+                    let lp0 = inv_xf.apply(geom.Pt.new(sx, sy))
+                    let d0 = eval_node_sdf(is_ellipse, lp0.x, lp0.y, w, h, n.radii, n.shape)
+                    let shape_cov = geom.clamp_f64(0.5 - d0 * px_scale, 0.0, 1.0)
+                    if shape_cov > 0.001 {
+                        let lp = inv_xf.apply(geom.Pt.new(sx - ox, sy - oy))
+                        let ds = eval_node_sdf(is_ellipse, lp.x, lp.y, w, h, n.radii, n.shape) + spr
+                        // Outside of the shifted, contracted shape casts the inner shadow.
+                        let icov = 1.0 - shadow_erf_cov(ds, rad, px_scale)
+                        let cov = shape_cov * icov
+                        if cov > 0.001 {
+                            let cc = clip_coverage(clips, sx, sy)
+                            let eff = (cov * cc).to_f32() * node_op
+                            if eff > 0.001f32 {
+                                canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr, sg, sb, sa, eff, ef.blend, seed_base)
+                            }
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        } else if ef.kind is .ColorOverlay && ef.color.a > 0.0f32 {
+            let sr = ef.color.r8(); let sg = ef.color.g8(); let sb = ef.color.b8(); let sa = ef.color.a8()
+            let py = y0
+            while py < y1 {
+                let sy = py.to_f64() + 0.5
+                let px = x0
+                while px < x1 {
+                    let sx = px.to_f64() + 0.5
+                    let lp0 = inv_xf.apply(geom.Pt.new(sx, sy))
+                    let d0 = eval_node_sdf(is_ellipse, lp0.x, lp0.y, w, h, n.radii, n.shape)
+                    let shape_cov = geom.clamp_f64(0.5 - d0 * px_scale, 0.0, 1.0)
+                    if shape_cov > 0.001 {
+                        let eff = (shape_cov * clip_coverage(clips, sx, sy)).to_f32() * node_op
+                        if eff > 0.001f32 {
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr, sg, sb, sa, eff, ef.blend, seed_base)
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        } else if ef.kind is .BevelEmboss && ef.color.a > 0.0f32 && ef.spread > 0.001 {
+            let llen = std.f64.hypot(ef.x, ef.y)
+            let ldx = if llen > 1e-6 { ef.x / llen } else { -0.70710678 }
+            let ldy = if llen > 1e-6 { ef.y / llen } else { -0.70710678 }
+            let rad = geom.clamp_f64(ef.radius, 0.5, 512.0)
+            let step_px = geom.clamp_f64(rad * view_scale * 0.45, 0.75, 24.0)
+            let stx = ldx * step_px; let sty = ldy * step_px
+            let gain = geom.clamp_f64(ef.spread, 0.0, 100.0) * 0.018
+            let hr = ef.color.r8(); let hg = ef.color.g8(); let hb = ef.color.b8(); let ha = ef.color.a8()
+            let sha = geom.ch_to_u8(geom.clamp_f32(ef.color.a * 0.83f32, 0.0f32, 1.0f32))
+            let py = y0
+            while py < y1 {
+                let sy = py.to_f64() + 0.5
+                let px = x0
+                while px < x1 {
+                    let sx = px.to_f64() + 0.5
+                    let lp0 = inv_xf.apply(geom.Pt.new(sx, sy))
+                    let d0 = eval_node_sdf(is_ellipse, lp0.x, lp0.y, w, h, n.radii, n.shape)
+                    let shape_cov = geom.clamp_f64(0.5 - d0 * px_scale, 0.0, 1.0)
+                    if shape_cov > 0.001 {
+                        let lpt = inv_xf.apply(geom.Pt.new(sx + stx, sy + sty))
+                        let lpa = inv_xf.apply(geom.Pt.new(sx - stx, sy - sty))
+                        let at = shadow_erf_cov(eval_node_sdf(is_ellipse, lpt.x, lpt.y, w, h, n.radii, n.shape), rad, px_scale)
+                        let aa = shadow_erf_cov(eval_node_sdf(is_ellipse, lpa.x, lpa.y, w, h, n.radii, n.shape), rad, px_scale)
+                        let diff = (aa - at) * gain
+                        if diff > 0.001 {
+                            let eff = (shape_cov * geom.min_f64(diff, 1.0) * clip_coverage(clips, sx, sy)).to_f32() * node_op
+                            if eff > 0.001f32 { canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), hr, hg, hb, ha, eff, .Screen, seed_base) }
+                        } else if diff < -0.001 {
+                            let eff = (shape_cov * geom.min_f64(-diff, 1.0) * clip_coverage(clips, sx, sy)).to_f32() * node_op
+                            if eff > 0.001f32 { canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), 0u8, 0u8, 0u8, sha, eff, .Multiply, seed_base) }
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        } else if ef.kind is .Noise && ef.density > 0.0f32 {
+            let dens = geom.clamp_f32(ef.density, 0.0f32, 1.0f32)
+            let sr = ef.color.r8()
+            let sg = ef.color.g8()
+            let sb = ef.color.b8()
+            let sa = ef.color.a8()
+            let py = y0
+            while py < y1 {
+                let sy = py.to_f64() + 0.5
+                let px = x0
+                while px < x1 {
+                    let sx = px.to_f64() + 0.5
+                    let (h0, _, _) = photo.pcg3d(px.to_u32(), py.to_u32(), seed_base ^ ef.id)
+                    let nv = photo.u32_to_unit_f32(h0)
+                    if nv < dens {
+                        let lp0 = inv_xf.apply(geom.Pt.new(sx, sy))
+                        let d0 = eval_node_sdf(is_ellipse, lp0.x, lp0.y, w, h, n.radii, n.shape)
+                        let cov = geom.clamp_f64(0.5 - d0 * px_scale, 0.0, 1.0) * clip_coverage(clips, sx, sy)
+                        let eff = cov.to_f32() * node_op * (nv / geom.clamp_f32(dens, 1.0e-4f32, 1.0f32))
+                        if eff > 0.001f32 {
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr, sg, sb, sa, eff, ef.blend, seed_base)
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        }
+    }
+}
+
+priv fn render_sdf_strokes(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    n: doc.Node,
+    images: Map<str, DecodedImage>,
+    is_ellipse: bool,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    node_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+) {
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    if w <= 0.0 || h <= 0.0 || n.strokes.len() == 0u64 { return }
+    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+
+    let si: u64 = 0u64
+    while si < n.strokes.len() {
+        let st = n.strokes[si]
+        si += 1u64
+        if !st.paint.visible { continue }
+        let op = geom.clamp_f32(st.paint.opacity, 0.0f32, 1.0f32) * node_op
+        if op <= 0.0005f32 { continue }
+
+        // Dashed strokes delegate to `pkg/vector` tessellation for exact dash/gap/cap fidelity.
+        if st.dash.len() > 0u64 && st.weight > 0.0 {
+            let vd = vector.shape_to_path(n.kind, w, h, n.radii, n.shape)
+            render_vector_stroke(mut dst, clips, d, n.id, vd, st, images, xf, inv_xf, px_scale, w, h, node_op, blend_override, seed_base)
+            continue
+        }
+
+        let wt = geom.max_f64(0.0, geom.finite_or(st.weight, 0.0))
+        let max_wt = if st.per_side && !is_ellipse {
+            geom.max_f64(geom.max_f64(st.sides.top, st.sides.bottom), geom.max_f64(st.sides.left, st.sides.right))
+        } else {
+            wt
+        }
+        if max_wt <= 1.0e-6 { continue }
+
+        let (d_out, d_in) = match st.align {
+            .Inside => (0.0f64, -wt),
+            .Center => (wt * 0.5, -wt * 0.5),
+            .Outside => (wt, 0.0f64),
+        }
+        let out_pad = match st.align {
+            .Inside => 1.0f64,
+            .Center => max_wt * 0.5 * px_scale + 1.5,
+            .Outside => max_wt * px_scale + 1.5,
+        }
+        let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, out_pad)
+        if x0 >= x1 || y0 >= y1 { continue }
+
+        let blend = match blend_override { .Some(bm) => bm, .None => st.paint.blend }
+        let is_solid = st.paint.kind is .Solid
+        let sc = if is_solid { d.resolve_paint_color(st.paint, n.id) } else { geom.Color.clear() }
+        let sr0 = sc.r8()
+        let sg0 = sc.g8()
+        let sb0 = sc.b8()
+        let sa0 = sc.a8()
+        if is_solid && sa0 == 0u8 { continue }
+
+        let per_side = st.per_side && !is_ellipse
+        let py = y0
+        while py < y1 {
+            let sy = py.to_f64() + 0.5
+            let px = x0
+            while px < x1 {
+                let sx = px.to_f64() + 0.5
+                let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+                let cov = if per_side {
+                    let k_out = match st.align { .Inside => 0.0f64, .Center => 0.5f64, .Outside => 1.0f64 }
+                    let k_in = 1.0 - k_out
+                    let ol = st.sides.left * k_out
+                    let ot = st.sides.top * k_out
+                    let or_ = st.sides.right * k_out
+                    let ob = st.sides.bottom * k_out
+                    let il = st.sides.left * k_in
+                    let it = st.sides.top * k_in
+                    let ir = st.sides.right * k_in
+                    let ib = st.sides.bottom * k_in
+                    let do_ = sd_rrect(lp.x + ol, lp.y + ot, w + ol + or_, h + ot + ob, n.radii)
+                    let iw = w - il - ir
+                    let ih = h - it - ib
+                    let co = geom.clamp_f64(0.5 - do_ * px_scale, 0.0, 1.0)
+                    let ci = if iw > 0.0 && ih > 0.0 {
+                        let di = sd_rrect(lp.x - il, lp.y - it, iw, ih, n.radii)
+                        geom.clamp_f64(0.5 - di * px_scale, 0.0, 1.0)
+                    } else {
+                        0.0f64
+                    }
+                    geom.max_f64(0.0, co - ci)
+                } else {
+                    let dist = eval_node_sdf(is_ellipse, lp.x, lp.y, w, h, n.radii, n.shape)
+                    let co = geom.clamp_f64(0.5 - (dist - d_out) * px_scale, 0.0, 1.0)
+                    let ci = geom.clamp_f64(0.5 - (dist - d_in) * px_scale, 0.0, 1.0)
+                    geom.max_f64(0.0, co - ci)
+                }
+                if cov > 0.001 {
+                    let cc = clip_coverage(clips, sx, sy)
+                    let eff = (cov * cc).to_f32() * op
+                    if eff > 0.0005f32 {
+                        if is_solid {
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sr0, sg0, sb0, sa0, eff, blend, seed_base)
+                        } else {
+                            let col = sample_paint(d, n.id, st.paint, images, lp.x, lp.y, w, h)
+                            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), col.r8(), col.g8(), col.b8(), col.a8(), eff, blend, seed_base)
+                        }
+                    }
+                }
+                px += 1i32
+            }
+            py += 1i32
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vector / Polygon / Star / Line / Arrow / Boolean rendering
+// ---------------------------------------------------------------------------
+
+priv fn node_to_vector_data(d: doc.Doc, n: doc.Node, tol: f64, depth: u32) -> doc.VectorData {
+    match n.kind {
+        .Vector => {
+            if n.vector is .Some(v) { v.clone() } else { doc.VectorData {} }
+        },
+        .Boolean => {
+            if n.vector is .Some(v) && v.verbs.len() > 0u64 {
+                return v.clone()
+            }
+            if depth > MAX_DEPTH { return doc.VectorData {} }
+            let op = if n.vector is .Some(v) { v.bool_op } else { doc.BoolOp.Union }
+            let paths: Vec<doc.VectorData> = []
+            let k: u64 = 0u64
+            while k < n.children.len() {
+                let cid = n.children[k]
+                if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+                    let cv = node_to_vector_data(d, d.nodes[ci], tol, depth + 1u32)
+                    if cv.verbs.len() > 0u64 {
+                        let cxf = d.nodes[ci].local_transform()
+                        paths.push(vector.transform_path(cv, cxf))
+                    }
+                }
+                k += 1u64
+            }
+            if paths.len() == 0u64 {
+                doc.VectorData {}
+            } else {
+                vector.boolean_many(paths.view_of(), op, tol)
+            }
+        },
+        _ => vector.shape_to_path(n.kind, n.w, n.h, n.radii, n.shape),
+    }
+}
+
+priv fn render_vector_stroke(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    vd: doc.VectorData,
+    st: doc.Stroke,
+    images: Map<str, DecodedImage>,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    node_w: f64,
+    node_h: f64,
+    node_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+) {
+    if !st.paint.visible || st.weight <= 1.0e-6 || vd.verbs.len() == 0u64 { return }
+    let tol = geom.clamp_f64(0.35 / geom.max_f64(px_scale, 0.01), 0.02, 4.0)
+    let aa_local = 1.0 / geom.max_f64(px_scale, 0.01)
+    let mesh = vector.tessellate_stroke(
+        vd,
+        st.weight,
+        st.align,
+        st.cap_start,
+        st.cap_end,
+        st.join,
+        st.miter_limit,
+        st.dash.view_of(),
+        st.dash_offset,
+        tol,
+        aa_local,
+    )
+    if mesh.is_empty() { return }
+    let mbb = geom.Rect.empty()
+    let i: u64 = 0u64
+    while i < mesh.pts.len() {
+        mbb = mbb.include_pt(xf.apply(mesh.pts[i]))
+        i += 1u64
+    }
+    let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, mbb, 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+    let bw = (x1 - x0).to_u32()
+    let bh = (y1 - y0).to_u32()
+    let mask = raster_mesh_mask(mesh, xf, x0, y0, bw, bh)
+    paint_mask(mut dst, clips, d, ctx_id, st.paint, images, inv_xf, node_w, node_h, mask.view_of(), x0, y0, bw, bh, node_op, blend_override, seed_base)
+}
+
+priv fn render_mask_shadows(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    n: doc.Node,
+    base_mask: [u8],
+    mx0: i32,
+    my0: i32,
+    mw: u32,
+    mh: u32,
+    view_scale: f64,
+    node_op: f32,
+    inner: bool,
+    seed_base: u32,
+) {
+    if mw == 0u32 || mh == 0u32 { return }
+    let inv255 = 1.0f32 / 255.0f32
+    let i: u64 = 0u64
+    while i < n.effects.len() {
+        let ef = n.effects[i]
+        i += 1u64
+        if !ef.visible || ef.color.a <= 0.0f32 { continue }
+        if inner && !(ef.kind is .InnerShadow || ef.kind is .InnerGlow) { continue }
+        if !inner && !(ef.kind is .DropShadow || ef.kind is .OuterGlow) { continue }
+
+        let is_glow = ef.kind is .OuterGlow || ef.kind is .InnerGlow
+        let rad_px = geom.min_f64(geom.max_f64(0.0, ef.radius) * view_scale, MAX_BLUR_RADIUS_PX)
+        let spr_px = geom.clamp_f64(std.f64.round(ef.spread * view_scale), -64.0, 64.0).to_i32()
+        let ox = if is_glow { 0i32 } else { safe_floor_i32(ef.x * view_scale + 0.5) }
+        let oy = if is_glow { 0i32 } else { safe_floor_i32(ef.y * view_scale + 0.5) }
+        let pad = safe_ceil_i32(rad_px * 1.5) + (if spr_px > 0i32 { spr_px } else { -spr_px }) + 2i32
+        let pw = (mw.to_i32() + pad * 2i32).to_u32()
+        let ph = (mh.to_i32() + pad * 2i32).to_u32()
+        if pw.to_u64() * ph.to_u64() > 16_777_216u64 { continue }
+
+        let buf: Vec<f32> = Vec.filled(pw.to_u64() * ph.to_u64(), 0.0f32)
+        let y: u32 = 0u32
+        while y < mh {
+            let sr = y.to_u64() * mw.to_u64()
+            let dr = (y.to_i32() + pad).to_u64() * pw.to_u64() + pad.to_u64()
+            let x: u32 = 0u32
+            while x < mw {
+                buf[dr + x.to_u64()] = base_mask[sr + x.to_u64()].to_f32() * inv255
+                x += 1u32
+            }
+            y += 1u32
+        }
+        if inner {
+            if spr_px != 0i32 { morph_alpha(mut buf, pw, ph, -spr_px) }
+            blur_1ch(mut buf, pw, ph, rad_px, false)
+        } else {
+            if spr_px != 0i32 { morph_alpha(mut buf, pw, ph, spr_px) }
+            blur_1ch(mut buf, pw, ph, rad_px, false)
+        }
+
+        let cr = ef.color.r8()
+        let cg = ef.color.g8()
+        let cb = ef.color.b8()
+        let ca = ef.color.a8()
+        let px_orig = mx0 - pad + ox
+        let py_orig = my0 - pad + oy
+        let yy: u32 = 0u32
+        while yy < ph {
+            let sy_i = py_orig + yy.to_i32()
+            if sy_i >= 0i32 && sy_i < dst.h.to_i32() {
+                let sy = sy_i.to_f64() + 0.5
+                let row = yy.to_u64() * pw.to_u64()
+                let xx: u32 = 0u32
+                while xx < pw {
+                    let sx_i = px_orig + xx.to_i32()
+                    if sx_i >= 0i32 && sx_i < dst.w.to_i32() {
+                        let bv = geom.clamp_f32(buf[row + xx.to_u64()], 0.0f32, 1.0f32)
+                        let bx = sx_i - mx0
+                        let by = sy_i - my0
+                        let orig = if bx >= 0i32 && by >= 0i32 && bx < mw.to_i32() && by < mh.to_i32() {
+                            base_mask[by.to_u64() * mw.to_u64() + bx.to_u64()].to_f32() * inv255
+                        } else {
+                            0.0f32
+                        }
+                        let cov = if inner {
+                            orig * (1.0f32 - bv)
+                        } else if !ef.show_behind {
+                            bv * (1.0f32 - orig)
+                        } else {
+                            bv
+                        }
+                        if cov > 0.001f32 {
+                            let cc = clip_coverage(clips, sx_i.to_f64() + 0.5, sy).to_f32()
+                            let eff = cov * cc * node_op
+                            if eff > 0.001f32 {
+                                canvas_blend_px(mut dst, sx_i.to_u32(), sy_i.to_u32(), cr, cg, cb, ca, eff, ef.blend, seed_base)
+                            }
+                        }
+                    }
+                    xx += 1u32
+                }
+            }
+            yy += 1u32
+        }
+    }
+}
+
+priv fn render_vector_node(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    n: doc.Node,
+    images: Map<str, DecodedImage>,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+    node_op: f32,
+    fill_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+    depth: u32,
+) {
+    let tol = geom.clamp_f64(0.3 / geom.max_f64(px_scale, 0.01), 0.02, 4.0)
+    let vd = node_to_vector_data(d, n, tol, depth)
+    if vd.verbs.len() == 0u64 { return }
+    let w = geom.max_f64(1.0, n.w)
+    let h = geom.max_f64(1.0, n.h)
+
+    let has_fill = false
+    let fi: u64 = 0u64
+    while fi < n.fills.len() { if n.fills[fi].visible { has_fill = true }; fi += 1u64 }
+    let is_open_line = n.kind is .Line || n.kind is .Arrow
+
+    let has_shadow = false
+    let ei: u64 = 0u64
+    while ei < n.effects.len() {
+        if n.effects[ei].visible && (n.effects[ei].kind is .DropShadow || n.effects[ei].kind is .InnerShadow
+            || n.effects[ei].kind is .OuterGlow || n.effects[ei].kind is .InnerGlow) {
+            has_shadow = true
+        }
+        ei += 1u64
+    }
+
+    if (has_fill || has_shadow) && !is_open_line {
+        let pbb = vector.path_bounds(vd)
+        let sbb = if pbb.is_empty() {
+            xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+        } else {
+            xf.transform_rect(pbb)
+        }
+        let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+        if x0 < x1 && y0 < y1 {
+            let bw = (x1 - x0).to_u32()
+            let bh = (y1 - y0).to_u32()
+            let polys = vector.flatten(vd, tol)
+            let mask = raster_polylines_mask(polys.view_of(), xf, vd.fill_rule, x0, y0, bw, bh)
+            if has_shadow {
+                render_mask_shadows(mut dst, clips, n, mask.view_of(), x0, y0, bw, bh, view_scale, node_op, false, seed_base)
+            }
+            fi = 0u64
+            while fi < n.fills.len() {
+                if n.fills[fi].visible {
+                    paint_mask(mut dst, clips, d, n.id, n.fills[fi], images, inv_xf, w, h, mask.view_of(), x0, y0, bw, bh, fill_op, blend_override, seed_base)
+                }
+                fi += 1u64
+            }
+            if has_shadow {
+                render_mask_shadows(mut dst, clips, n, mask.view_of(), x0, y0, bw, bh, view_scale, node_op, true, seed_base)
+            }
+        }
+    }
+
+    let si: u64 = 0u64
+    while si < n.strokes.len() {
+        if n.strokes[si].paint.visible {
+            render_vector_stroke(mut dst, clips, d, n.id, vd, n.strokes[si], images, xf, inv_xf, px_scale, w, h, node_op, blend_override, seed_base)
+        }
+        si += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pixel layer rendering (`PhotoStore` TileSurface + MaskSurface)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn sample_mask_bilinear(m: photo.MaskSurface, u: f64, v: f64) -> f32 {
+    if m.width == 0u32 || m.height == 0u32 {
+        return m.default_val.to_f32() * (1.0f32 / 255.0f32)
+    }
+    let gx = geom.clamp_f64(u * m.width.to_f64() - 0.5, 0.0, (m.width - 1u32).to_f64())
+    let gy = geom.clamp_f64(v * m.height.to_f64() - 0.5, 0.0, (m.height - 1u32).to_f64())
+    let x0 = std.f64.floor(gx).to_i32()
+    let y0 = std.f64.floor(gy).to_i32()
+    let x1 = min_i32(x0 + 1i32, (m.width - 1u32).to_i32())
+    let y1 = min_i32(y0 + 1i32, (m.height - 1u32).to_i32())
+    let fx = (gx - x0.to_f64()).to_f32()
+    let fy = (gy - y0.to_f64()).to_f32()
+    let m00 = m.get(x0, y0).to_f32()
+    let m10 = m.get(x1, y0).to_f32()
+    let m01 = m.get(x0, y1).to_f32()
+    let m11 = m.get(x1, y1).to_f32()
+    let top = m00 + (m10 - m00) * fx
+    let bot = m01 + (m11 - m01) * fx
+    (top + (bot - top) * fy) * (1.0f32 / 255.0f32)
+}
+
+priv fn render_pixel_node(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    d: doc.Doc,
+    n: doc.Node,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+    node_op: f32,
+    fill_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    seed_base: u32,
+) {
+    let w = geom.max_f64(0.0, n.w)
+    let h = geom.max_f64(0.0, n.h)
+    if w <= 0.0 || h <= 0.0 { return }
+    render_sdf_drop_shadows(mut dst, clips, n, false, xf, inv_xf, px_scale, view_scale, node_op, seed_base)
+
+    let blend: doc.BlendMode = match blend_override { .Some(bm) => bm, .None => doc.BlendMode.Normal }
+    if n.pixel is .Some(pr) && fill_op > 0.0005f32 {
+        let s_idx: Option<u64> = if pr.surface_id != 0u64 { store.surface_idx(pr.surface_id) } else { Option.None }
+        let m_idx: Option<u64> = if pr.mask_enabled && pr.mask_surface_id != 0u64 { store.mask_idx(pr.mask_surface_id) } else { Option.None }
+        let dens = geom.clamp_f32(pr.mask_density, 0.0f32, 1.0f32)
+        let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, w, h))
+        let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+        if x0 < x1 && y0 < y1 {
+            let py = y0
+            while py < y1 {
+                let sy = py.to_f64() + 0.5
+                let px = x0
+                while px < x1 {
+                    let sx = px.to_f64() + 0.5
+                    let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+                    let dist = sd_rrect(lp.x, lp.y, w, h, n.radii)
+                    let cov = geom.clamp_f64(0.5 - dist * px_scale, 0.0, 1.0)
+                    if cov > 0.001 {
+                        let u = geom.clamp_f64(lp.x / w, 0.0, 1.0)
+                        let v = geom.clamp_f64(lp.y / h, 0.0, 1.0)
+                        let (r, g, b, a) = if s_idx is .Some(si) {
+                            let sw = if store.surfaces[si].width > 0u32 { store.surfaces[si].width } else { pr.width }
+                            let sh = if store.surfaces[si].height > 0u32 { store.surfaces[si].height } else { pr.height }
+                            if sw > 0u32 && sh > 0u32 {
+                                let tx = geom.clamp_f64(u * sw.to_f64() - 0.5, 0.0, (sw - 1u32).to_f64())
+                                let ty = geom.clamp_f64(v * sh.to_f64() - 0.5, 0.0, (sh - 1u32).to_f64())
+                                store.surfaces[si].sample_bilinear(tx, ty)
+                            } else {
+                                (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                            }
+                        } else if !pr.source_asset.is_empty() && images.get_view_str(pr.source_asset) is .Some(img) {
+                            let c = sample_decoded_bilinear(img, u, v, false)
+                            (c.r, c.g, c.b, c.a)
+                        } else {
+                            (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+                        }
+                        if a > 0.001f32 {
+                            let ma = if m_idx is .Some(mi) {
+                                let mv = sample_mask_bilinear(store.masks[mi], u, v)
+                                let mv2 = if pr.mask_inverted { 1.0f32 - mv } else { mv }
+                                1.0f32 - dens * (1.0f32 - mv2)
+                            } else {
+                                1.0f32
+                            }
+                            let cc = clip_coverage(clips, sx, sy).to_f32()
+                            let eff = cov.to_f32() * cc * ma * fill_op
+                            if eff > 0.0005f32 {
+                                canvas_blend_px(
+                                    mut dst,
+                                    px.to_u32(),
+                                    py.to_u32(),
+                                    geom.ch_to_u8(r),
+                                    geom.ch_to_u8(g),
+                                    geom.ch_to_u8(b),
+                                    geom.ch_to_u8(a),
+                                    eff,
+                                    blend,
+                                    seed_base,
+                                )
+                            }
+                        }
+                    }
+                    px += 1i32
+                }
+                py += 1i32
+            }
+        }
+    }
+    if n.fills.len() > 0u64 {
+        render_sdf_fills(mut dst, clips, d, n, n.fills.view_of(), images, false, xf, inv_xf, px_scale, fill_op, blend_override, seed_base)
+    }
+    render_sdf_inner_effects(mut dst, clips, n, false, xf, inv_xf, px_scale, view_scale, node_op, seed_base)
+    render_sdf_strokes(mut dst, clips, d, n, images, false, xf, inv_xf, px_scale, node_op, blend_override, seed_base)
+}
+
+/// Applies a standalone `NodeKind.Adjustment` layer directly over the current backdrop.
+priv fn render_adjustment_layer(
+    mut dst: Canvas,
+    clips: [ClipRect],
+    n: doc.Node,
+    store: photo.PhotoStore,
+    xf: geom.Affine,
+    inv_xf: geom.Affine,
+    px_scale: f64,
+    view_scale: f64,
+) {
+    if !node_has_visible_adjustments(n) { return }
+    let op = geom.clamp_f32(n.opacity, 0.0f32, 1.0f32)
+    if op <= 0.0005f32 { return }
+    let bounded = n.w > 0.0 && n.h > 0.0
+    let sbb = if bounded {
+        xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+    } else {
+        geom.Rect.new(0.0, 0.0, dst.w.to_f64(), dst.h.to_f64())
+    }
+    let (x0, y0, x1, y1) = clipped_screen_bounds(dst.w, dst.h, clips, sbb, 1.0)
+    if x0 >= x1 || y0 >= y1 { return }
+    let bw = (x1 - x0).to_u32()
+    let bh = (y1 - y0).to_u32()
+    let sub = canvas_new(bw, bh, .None)
+    let y: u32 = 0u32
+    while y < bh {
+        let dy = (y0 + y.to_i32()).to_u64()
+        let x: u32 = 0u32
+        while x < bw {
+            let dx = (x0 + x.to_i32()).to_u64()
+            let so = (dy * dst.w.to_u64() + dx) * 4u64
+            let doff = (y.to_u64() * bw.to_u64() + x.to_u64()) * 4u64
+            sub.rgba[doff] = dst.rgba[so]
+            sub.rgba[doff + 1u64] = dst.rgba[so + 1u64]
+            sub.rgba[doff + 2u64] = dst.rgba[so + 2u64]
+            sub.rgba[doff + 3u64] = dst.rgba[so + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    apply_adjustments_to_canvas(mut sub, n.adjustments.view_of(), view_scale)
+    let m_idx: Option<u64> = if n.pixel is .Some(pr) && pr.mask_enabled && pr.mask_surface_id != 0u64 {
+        store.mask_idx(pr.mask_surface_id)
+    } else {
+        Option.None
+    }
+    let m_inv = if n.pixel is .Some(pr) { pr.mask_inverted } else { false }
+    let seed = node_seed(n.id)
+    let py = y0
+    while py < y1 {
+        let sy = py.to_f64() + 0.5
+        let px = x0
+        while px < x1 {
+            let sx = px.to_f64() + 0.5
+            let lp = inv_xf.apply(geom.Pt.new(sx, sy))
+            let cov = if bounded {
+                geom.clamp_f64(0.5 - sd_rrect(lp.x, lp.y, n.w, n.h, n.radii) * px_scale, 0.0, 1.0)
+            } else {
+                1.0f64
+            }
+            let ma = if m_idx is .Some(mi) && bounded {
+                let mv = sample_mask_bilinear(store.masks[mi], geom.clamp_f64(lp.x / n.w, 0.0, 1.0), geom.clamp_f64(lp.y / n.h, 0.0, 1.0))
+                if m_inv { 1.0f32 - mv } else { mv }
+            } else {
+                1.0f32
+            }
+            let eff = (cov * clip_coverage(clips, sx, sy)).to_f32() * ma * op
+            if eff > 0.0005f32 {
+                let so = ((py - y0).to_u64() * bw.to_u64() + (px - x0).to_u64()) * 4u64
+                canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), sub.rgba[so], sub.rgba[so + 1u64], sub.rgba[so + 2u64], sub.rgba[so + 3u64], eff, n.blend, seed)
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive painter's-order scene traversal
+// ---------------------------------------------------------------------------
+
+priv fn render_children(
+    mut dst: Canvas,
+    mut clips: Vec<ClipRect>,
+    mut marks: Vec<SomMark>,
+    collect_marks: bool,
+    mark_ox: i32,
+    mark_oy: i32,
+    d: doc.Doc,
+    n: doc.Node,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    xf: geom.Affine,
+    view_scale: f64,
+    depth: u32,
+) {
+    let count = n.children.len()
+    if count == 0u64 { return }
+    let rev = n.layout.first_on_top && !(n.layout.mode is .Free)
+    let k: u64 = 0u64
+    while k < count {
+        let idx = if rev { count - 1u64 - k } else { k }
+        let cid = n.children[idx]
+        render_node_rec(mut dst, mut clips, mut marks, collect_marks, mark_ox, mark_oy, d, cid, store, images, xf, view_scale, depth + 1u32)
+        k += 1u64
+    }
+}
+
+priv fn render_node_body(
+    mut dst: Canvas,
+    mut clips: Vec<ClipRect>,
+    mut marks: Vec<SomMark>,
+    collect_marks: bool,
+    mark_ox: i32,
+    mark_oy: i32,
+    d: doc.Doc,
+    n: doc.Node,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    xf: geom.Affine,
+    view_scale: f64,
+    node_op: f32,
+    blend_override: Option<doc.BlendMode>,
+    depth: u32,
+) {
+    let .Some(inv_xf) = xf.invert() else { return }
+    let px_scale = affine_px_scale(xf)
+    let fill_op = node_op * geom.clamp_f32(n.fill_opacity, 0.0f32, 1.0f32)
+    let seed = node_seed(n.id)
+
+    match n.kind {
+        .Page => {
+            render_children(mut dst, mut clips, mut marks, collect_marks, mark_ox, mark_oy, d, n, store, images, xf, view_scale, depth)
+        },
+        .Slice => {},
+        .Group => {
+            render_children(mut dst, mut clips, mut marks, collect_marks, mark_ox, mark_oy, d, n, store, images, xf, view_scale, depth)
+        },
+        .Adjustment => {
+            render_adjustment_layer(mut dst, clips.view_of(), n, store, xf, inv_xf, px_scale, view_scale)
+        },
+        .Frame | .Section | .Component | .ComponentSet | .Instance | .Rect | .Shader | .Code => {
+            render_sdf_drop_shadows(mut dst, clips.view_of(), n, false, xf, inv_xf, px_scale, view_scale, node_op, seed)
+            render_sdf_bg_blur(mut dst, clips.view_of(), n, false, xf, inv_xf, px_scale, view_scale)
+            if n.fills.len() > 0u64 {
+                render_sdf_fills(mut dst, clips.view_of(), d, n, n.fills.view_of(), images, false, xf, inv_xf, px_scale, fill_op, blend_override, seed)
+            } else if n.kind is .Shader {
+                let fallback: [doc.Paint; 1] = [doc.Paint.shader("mesh_gradient", [])]
+                render_sdf_fills(mut dst, clips.view_of(), d, n, fallback, images, false, xf, inv_xf, px_scale, fill_op, blend_override, seed)
+            } else if n.kind is .Code {
+                let fallback: [doc.Paint; 1] = [doc.Paint.solid(geom.Color.rgb_u32(0x1e1e22u32))]
+                render_sdf_fills(mut dst, clips.view_of(), d, n, fallback, images, false, xf, inv_xf, px_scale, fill_op, blend_override, seed)
+            }
+
+            if n.children.len() > 0u64 {
+                let pushed = if n.clip_content {
+                    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, n.w), geom.max_f64(0.0, n.h)))
+                    let (cx0, cy0, cx1, cy1) = clipped_screen_bounds(dst.w, dst.h, clips.view_of(), sbb, 1.0)
+                    clips.push(ClipRect {
+                        inv_xf,
+                        w: geom.max_f64(0.0, n.w),
+                        h: geom.max_f64(0.0, n.h),
+                        radii: n.radii,
+                        px_scale,
+                        sx0: cx0,
+                        sy0: cy0,
+                        sx1: cx1,
+                        sy1: cy1,
+                    })
+                    true
+                } else {
+                    false
+                }
+                render_children(mut dst, mut clips, mut marks, collect_marks, mark_ox, mark_oy, d, n, store, images, xf, view_scale, depth)
+                if pushed {
+                    let _ = try clips.pop()
+                }
+            }
+
+            render_sdf_inner_effects(mut dst, clips.view_of(), n, false, xf, inv_xf, px_scale, view_scale, node_op, seed)
+            render_sdf_strokes(mut dst, clips.view_of(), d, n, images, false, xf, inv_xf, px_scale, node_op, blend_override, seed)
+        },
+        .Ellipse => {
+            render_sdf_drop_shadows(mut dst, clips.view_of(), n, true, xf, inv_xf, px_scale, view_scale, node_op, seed)
+            render_sdf_bg_blur(mut dst, clips.view_of(), n, true, xf, inv_xf, px_scale, view_scale)
+            render_sdf_fills(mut dst, clips.view_of(), d, n, n.fills.view_of(), images, true, xf, inv_xf, px_scale, fill_op, blend_override, seed)
+            render_sdf_inner_effects(mut dst, clips.view_of(), n, true, xf, inv_xf, px_scale, view_scale, node_op, seed)
+            render_sdf_strokes(mut dst, clips.view_of(), d, n, images, true, xf, inv_xf, px_scale, node_op, blend_override, seed)
+        },
+        .Polygon | .Star | .Line | .Arrow | .Vector | .Boolean => {
+            render_vector_node(mut dst, clips.view_of(), d, n, images, xf, inv_xf, px_scale, view_scale, node_op, fill_op, blend_override, seed, depth)
+        },
+        .Pixel => {
+            render_pixel_node(mut dst, clips.view_of(), d, n, store, images, xf, inv_xf, px_scale, view_scale, node_op, fill_op, blend_override, seed)
+        },
+        .Text => {
+            if n.text is .Some(td) {
+                // Determine default text color from first visible fill (or `td.style.color`).
+                let def_col = td.style.color
+                let found_fill = false
+                let fi: u64 = 0u64
+                while fi < n.fills.len() {
+                    if n.fills[fi].visible {
+                        let fc = d.resolve_paint_color(n.fills[fi], n.id)
+                        def_col = fc.with_alpha(fc.a * geom.clamp_f32(n.fills[fi].opacity, 0.0f32, 1.0f32))
+                        found_fill = true
+                        break
+                    }
+                    fi += 1u64
+                }
+                if !found_fill && !td.style.has_color {
+                    def_col = geom.Color.black()
+                }
+                let blend: doc.BlendMode = match blend_override { .Some(bm) => bm, .None => doc.BlendMode.Normal }
+                // Clip to box when Truncate is enabled.
+                let pushed = if (td.auto_resize is .Truncate || n.clip_content) && n.w > 0.0 && n.h > 0.0 {
+                    let sbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+                    let (cx0, cy0, cx1, cy1) = clipped_screen_bounds(dst.w, dst.h, clips.view_of(), sbb, 1.0)
+                    clips.push(ClipRect {
+                        inv_xf,
+                        w: n.w,
+                        h: n.h,
+                        radii: geom.Radii.zero(),
+                        px_scale,
+                        sx0: cx0,
+                        sy0: cy0,
+                        sx1: cx1,
+                        sy1: cy1,
+                    })
+                    true
+                } else {
+                    false
+                }
+                // Simple crisp drop shadow for text (drawn before glyphs).
+                let ei: u64 = 0u64
+                while ei < n.effects.len() {
+                    let ef = n.effects[ei]
+                    if ef.visible && ef.kind is .DropShadow && ef.color.a > 0.0f32 {
+                        let sxf = geom.Affine.translate(ef.x * view_scale, ef.y * view_scale).mul(xf)
+                        if sxf.invert() is .Some(sinv) {
+                            render_text_data(mut dst, clips.view_of(), sxf, sinv, px_scale, td, n.w, n.h, ef.color, node_op, ef.blend, seed)
+                        }
+                    }
+                    ei += 1u64
+                }
+                render_text_data(mut dst, clips.view_of(), xf, inv_xf, px_scale, td, n.w, n.h, def_col, fill_op, blend, seed)
+                if pushed {
+                    let _ = try clips.pop()
+                }
+            }
+        },
+    }
+}
+
+@inline
+priv fn rs_blend_if_chan(r: u8, g: u8, b: u8, ch: u8) -> f32 {
+    let inv = 1.0f32 / 255.0f32
+    match ch {
+        1u8 => r.to_f32() * inv,
+        2u8 => g.to_f32() * inv,
+        3u8 => b.to_f32() * inv,
+        _ => (0.2126f32 * r.to_f32() + 0.7152f32 * g.to_f32() + 0.0722f32 * b.to_f32()) * inv,
+    }
+}
+
+@inline
+priv fn rs_blend_if_ramp(v: f32, la8: u8, lb8: u8, ha8: u8, hb8: u8) -> f32 {
+    let inv = 1.0f32 / 255.0f32
+    let rla = la8.to_f32() * inv; let rlb = lb8.to_f32() * inv
+    let rha = ha8.to_f32() * inv; let rhb = hb8.to_f32() * inv
+    let la = std.f32.min(rla, rlb); let lb = std.f32.max(rla, rlb)
+    let ha = std.f32.min(rha, rhb); let hb = std.f32.max(rha, rhb)
+    let ml = if lb <= 0.0f32 { 1.0f32 }
+        else if lb - la <= 1.0e-5f32 { if v >= la { 1.0f32 } else { 0.0f32 } }
+        else { geom.clamp_f32((v - la) / (lb - la), 0.0f32, 1.0f32) }
+    let mh = if ha >= 1.0f32 { 1.0f32 }
+        else if hb - ha <= 1.0e-5f32 { if v <= hb { 1.0f32 } else { 0.0f32 } }
+        else { geom.clamp_f32((hb - v) / (hb - ha), 0.0f32, 1.0f32) }
+    ml * mh
+}
+
+@inline
+priv fn rs_blend_if_factor(bi: doc.BlendIf, sr: u8, sg: u8, sb: u8, dr: u8, dg: u8, db: u8, da: u8) -> f32 {
+    let mt = rs_blend_if_ramp(rs_blend_if_chan(sr, sg, sb, bi.channel), bi.this_lo_a, bi.this_lo_b, bi.this_hi_a, bi.this_hi_b)
+    if da == 0u8 { return mt }
+    let mu0 = rs_blend_if_ramp(rs_blend_if_chan(dr, dg, db, bi.channel), bi.under_lo_a, bi.under_lo_b, bi.under_hi_a, bi.under_hi_b)
+    let daf = da.to_f32() * (1.0f32 / 255.0f32)
+    mt * (1.0f32 + (mu0 - 1.0f32) * daf)
+}
+
+priv fn render_node_rec(
+    mut dst: Canvas,
+    mut clips: Vec<ClipRect>,
+    mut marks: Vec<SomMark>,
+    collect_marks: bool,
+    mark_ox: i32,
+    mark_oy: i32,
+    d: doc.Doc,
+    id: geom.NodeId,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    parent_xf: geom.Affine,
+    view_scale: f64,
+    depth: u32,
+) {
+    if depth > MAX_DEPTH { return }
+    let .Some(idx) = d.idx_of(id) else { return }
+    if d.nodes[idx].deleted || !d.nodes[idx].visible { return }
+    let kind = d.nodes[idx].kind
+    if kind is .Slice { return }
+    let op = geom.clamp_f32(d.nodes[idx].opacity, 0.0f32, 1.0f32)
+    if op <= 0.0005f32 && !(kind is .Page) { return }
+
+    let xf = if kind is .Page {
+        parent_xf
+    } else {
+        parent_xf.mul(d.nodes[idx].local_transform())
+    }
+
+    if collect_marks && !(kind is .Page) && !(kind is .Adjustment) {
+        let mbb = xf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, d.nodes[idx].w), geom.max_f64(0.0, d.nodes[idx].h)))
+        let mx0 = safe_floor_i32(mbb.x) + mark_ox
+        let my0 = safe_floor_i32(mbb.y) + mark_oy
+        let mx1 = safe_ceil_i32(mbb.x + mbb.w) + mark_ox
+        let my1 = safe_ceil_i32(mbb.y + mbb.h) + mark_oy
+        if mx1 > mx0 || my1 > my0 {
+            marks.push(SomMark { x0: mx0, y0: my0, x1: max_i32(mx0 + 1i32, mx1), y1: max_i32(my0 + 1i32, my1) })
+        }
+    }
+
+    let n = d.nodes[idx].clone()
+    if !node_needs_isolation(n) {
+        let bo: Option<doc.BlendMode> = if n.blend is .Normal || n.blend is .PassThrough {
+            .None
+        } else {
+            .Some(n.blend)
+        }
+        render_node_body(mut dst, mut clips, mut marks, collect_marks, mark_ox, mark_oy, d, n, store, images, xf, view_scale, op, bo, depth)
+        return
+    }
+
+    // Isolated offscreen rendering (for LayerBlur, non-destructive adjustments,
+    // group/multi-layer opacity, and non-normal blend modes).
+    let blur_px = geom.min_f64(node_layer_blur_radius(n) * view_scale, MAX_BLUR_RADIUS_PX)
+    let blur_pad = safe_ceil_i32(blur_px * 1.5) + 2i32
+    let sbb = subtree_screen_bounds(d, id, parent_xf, view_scale, depth)
+    if sbb.is_empty() { return }
+    let ox0 = max_i32(-blur_pad, safe_floor_i32(sbb.x) - blur_pad)
+    let oy0 = max_i32(-blur_pad, safe_floor_i32(sbb.y) - blur_pad)
+    let ox1 = min_i32(dst.w.to_i32() + blur_pad, safe_ceil_i32(sbb.x + sbb.w) + blur_pad)
+    let oy1 = min_i32(dst.h.to_i32() + blur_pad, safe_ceil_i32(sbb.y + sbb.h) + blur_pad)
+    if ox0 >= ox1 || oy0 >= oy1 { return }
+    let ow = (ox1 - ox0).to_u32()
+    let oh = (oy1 - oy0).to_u32()
+    if ow.to_u64() * oh.to_u64() > MAX_PIXELS_SAFE { return }
+
+    let off = canvas_new(ow, oh, .None)
+    let off_clips: Vec<ClipRect> = []
+    let off_xf = geom.Affine.translate(-ox0.to_f64(), -oy0.to_f64()).mul(xf)
+    render_node_body(mut off, mut off_clips, mut marks, collect_marks, mark_ox + ox0, mark_oy + oy0, d, n, store, images, off_xf, view_scale, 1.0f32, .None, depth)
+
+    if node_has_visible_adjustments(n) {
+        apply_adjustments_to_canvas(mut off, n.adjustments.view_of(), view_scale)
+    }
+    if blur_px > 0.5 {
+        blur_canvas_rgba(mut off, blur_px, false)
+    }
+
+    // Composite isolated buffer onto `dst` honoring parent `clips`, `n.opacity`, and `n.blend`.
+    let dst_x0 = max_i32(0i32, ox0)
+    let dst_y0 = max_i32(0i32, oy0)
+    let dst_x1 = min_i32(dst.w.to_i32(), ox1)
+    let dst_y1 = min_i32(dst.h.to_i32(), oy1)
+    let blend = if n.blend is .PassThrough { doc.BlendMode.Normal } else { n.blend }
+    let bi_on = n.blend_if.is_active()
+    let seed = node_seed(n.id)
+    let py = dst_y0
+    while py < dst_y1 {
+        let sy = py.to_f64() + 0.5
+        let row = (py - oy0).to_u64() * ow.to_u64()
+        let px = dst_x0
+        while px < dst_x1 {
+            let so = (row + (px - ox0).to_u64()) * 4u64
+            let sa = off.rgba[so + 3u64]
+            if sa > 0u8 {
+                let cc = clip_coverage(clips.view_of(), px.to_f64() + 0.5, sy).to_f32()
+                let eff = cc * op
+                if bi_on && eff > 0.0005f32 {
+                    let doff = (py.to_u64() * dst.w.to_u64() + px.to_u64()) * 4u64
+                    eff *= rs_blend_if_factor(
+                        n.blend_if,
+                        off.rgba[so], off.rgba[so + 1u64], off.rgba[so + 2u64],
+                        dst.rgba[doff], dst.rgba[doff + 1u64], dst.rgba[doff + 2u64], dst.rgba[doff + 3u64],
+                    )
+                }
+                if eff > 0.0005f32 {
+                    canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), off.rgba[so], off.rgba[so + 1u64], off.rgba[so + 2u64], sa, eff, blend, seed)
+                }
+            }
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Set-of-marks overlay (#e12631 outline + numbered badge 1, 2, 3...)
+// ---------------------------------------------------------------------------
+
+priv fn fill_screen_rect(mut dst: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, r: u8, g: u8, b: u8, a: u8) {
+    let rx0 = max_i32(0i32, x0)
+    let ry0 = max_i32(0i32, y0)
+    let rx1 = min_i32(dst.w.to_i32(), x1)
+    let ry1 = min_i32(dst.h.to_i32(), y1)
+    let py = ry0
+    while py < ry1 {
+        let px = rx0
+        while px < rx1 {
+            canvas_blend_px(mut dst, px.to_u32(), py.to_u32(), r, g, b, a, 1.0f32, .Normal, 0u32)
+            px += 1i32
+        }
+        py += 1i32
+    }
+}
+
+priv fn draw_set_of_marks(mut dst: Canvas, marks: [SomMark], view_scale: f64) {
+    if dst.w == 0u32 || dst.h == 0u32 || marks.len() == 0u64 { return }
+    let cw = dst.w.to_i32()
+    let ch = dst.h.to_i32()
+    let thick = if view_scale >= 1.75 { 2i32 } else { 1i32 }
+    let sc = if view_scale >= 1.75 { 2i32 } else { 1i32 }
+    // Blood Red #e12631 = (225, 38, 49)
+    let mr = 225u8
+    let mg = 38u8
+    let mb = 49u8
+
+    let num = 1u32
+    let i: u64 = 0u64
+    while i < marks.len() {
+        let m = marks[i]
+        i += 1u64
+        if m.x1 <= 0i32 || m.y1 <= 0i32 || m.x0 >= cw || m.y0 >= ch {
+            num += 1u32
+            continue
+        }
+        let x0 = max_i32(0i32, m.x0)
+        let y0 = max_i32(0i32, m.y0)
+        let x1 = min_i32(cw, m.x1)
+        let y1 = min_i32(ch, m.y1)
+        // Outline
+        fill_screen_rect(mut dst, x0, y0, x1, y0 + thick, mr, mg, mb, 255u8)
+        fill_screen_rect(mut dst, x0, y1 - thick, x1, y1, mr, mg, mb, 255u8)
+        fill_screen_rect(mut dst, x0, y0, x0 + thick, y1, mr, mg, mb, 255u8)
+        fill_screen_rect(mut dst, x1 - thick, y0, x1, y1, mr, mg, mb, 255u8)
+        // Numbered badge at top-left, clamped inside canvas
+        let label = "$num"
+        let digits = label.len().to_i32()
+        let pad_x = 2i32 * sc
+        let pad_y = 2i32 * sc
+        let bw = digits * 6i32 * sc - sc + pad_x * 2i32
+        let bh = 7i32 * sc + pad_y * 2i32
+        let bx = max_i32(0i32, min_i32(x0, cw - bw))
+        let by = max_i32(0i32, min_i32(y0, ch - bh))
+        fill_screen_rect(mut dst, bx, by, bx + bw, by + bh, mr, mg, mb, 255u8)
+        draw_screen_ascii(mut dst, bx + pad_x, by + pad_y, label, sc, 255u8, 255u8, 255u8, 255u8)
+        num += 1u32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewport sizing & ancestor transform helpers
+// ---------------------------------------------------------------------------
+
+priv fn compute_viewport(world_rect: geom.Rect, opts: RenderOpts) -> (u32, u32, f64, bool) {
+    if !world_rect.is_valid() || world_rect.w <= 0.0 || world_rect.h <= 0.0 {
+        return (1u32, 1u32, 1.0f64, false)
+    }
+    let req_scale = if std.f64.is_finite(opts.scale) && opts.scale > 0.0 { opts.scale } else { 1.0 }
+    let max_d = if opts.max_dim == 0u32 { 8192u32 } else { opts.max_dim }
+    let max_df = max_d.to_f64()
+    let sc = req_scale
+    let clamped = false
+    let longest = geom.max_f64(world_rect.w, world_rect.h)
+    if longest * sc > max_df {
+        sc = max_df / longest
+        clamped = true
+    }
+    // Also guard total pixel count against `MAX_PIXELS_SAFE`.
+    let est_px = (world_rect.w * sc) * (world_rect.h * sc)
+    if est_px > MAX_PIXELS_SAFE.to_f64() {
+        sc *= std.f64.sqrt(MAX_PIXELS_SAFE.to_f64() / est_px)
+        clamped = true
+    }
+    let w = geom.clamp_f64(std.f64.ceil(world_rect.w * sc), 1.0, max_df).to_u32()
+    let h = geom.clamp_f64(std.f64.ceil(world_rect.h * sc), 1.0, max_df).to_u32()
+    (w, h, sc, clamped)
+}
+
+priv fn compute_parent_world_xf(d: doc.Doc, node_id: geom.NodeId) -> geom.Affine {
+    let chain: Vec<geom.Affine> = []
+    let cur = node_id
+    let steps = 0u32
+    while steps < MAX_DEPTH {
+        let .Some(i) = d.idx_of(cur) else { break }
+        let pid = d.nodes[i].parent
+        if pid.is_none() { break }
+        let .Some(pi) = d.idx_of(pid) else { break }
+        if d.nodes[pi].kind is .Page { break }
+        chain.push(d.nodes[pi].local_transform())
+        cur = pid
+        steps += 1u32
+    }
+    let xf = geom.Affine.identity()
+    let k = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        xf = xf.mul(chain[k])
+    }
+    xf
+}
+
+// ---------------------------------------------------------------------------
+// Public rendering & codec API
+// ---------------------------------------------------------------------------
+
+/// Renders `world_rect` of `page_id` into a straight-alpha RGBA8 `RasterOut`.
+pub fn render_rect(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_rect: geom.Rect,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    opts: RenderOpts,
+) -> RasterOut {
+    let (w, h, sc, clamped) = compute_viewport(world_rect, opts)
+    let canvas = canvas_new(w, h, opts.bg)
+    if !world_rect.is_valid() || world_rect.w <= 0.0 || world_rect.h <= 0.0 {
+        return RasterOut { w: canvas.w, h: canvas.h, rgba: move canvas.rgba }
+    }
+    let .Some(pi) = d.idx_of(page_id) else {
+        return RasterOut { w: canvas.w, h: canvas.h, rgba: move canvas.rgba }
+    }
+    if d.nodes[pi].deleted {
+        return RasterOut { w: canvas.w, h: canvas.h, rgba: move canvas.rgba }
+    }
+    let view_xf = geom.Affine.scale(sc, sc).mul(geom.Affine.translate(-world_rect.x, -world_rect.y))
+    let clips: Vec<ClipRect> = []
+    let marks: Vec<SomMark> = []
+    render_node_rec(mut canvas, mut clips, mut marks, opts.set_of_marks, 0i32, 0i32, d, page_id, store, images, view_xf, sc, 0u32)
+    if opts.set_of_marks {
+        draw_set_of_marks(mut canvas, marks.view_of(), sc)
+    }
+    RasterOut { w: canvas.w, h: canvas.h, rgba: move canvas.rgba, clamped }
+}
+
+/// Renders a single node (and its visible subtree) tightly fitted to its world bounds.
+pub fn render_node(
+    d: doc.Doc,
+    node_id: geom.NodeId,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    opts: RenderOpts,
+) -> RasterOut {
+    let .Some(ni) = d.idx_of(node_id) else {
+        let empty = canvas_new(1u32, 1u32, opts.bg)
+        return RasterOut { w: 1u32, h: 1u32, rgba: move empty.rgba }
+    }
+    if d.nodes[ni].deleted {
+        let empty = canvas_new(1u32, 1u32, opts.bg)
+        return RasterOut { w: 1u32, h: 1u32, rgba: move empty.rgba }
+    }
+    if d.nodes[ni].kind is .Page {
+        return render_page(d, node_id, store, images, opts)
+    }
+    let parent_wxf = compute_parent_world_xf(d, node_id)
+    let node_wxf = parent_wxf.mul(d.nodes[ni].local_transform())
+    let bb = node_wxf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, d.nodes[ni].w), geom.max_f64(0.0, d.nodes[ni].h)))
+    if bb.is_empty() || bb.w <= 0.0 || bb.h <= 0.0 {
+        let empty = canvas_new(1u32, 1u32, opts.bg)
+        return RasterOut { w: 1u32, h: 1u32, rgba: move empty.rgba }
+    }
+    let (w, h, sc, clamped) = compute_viewport(bb, opts)
+    let canvas = canvas_new(w, h, opts.bg)
+    let view_xf = geom.Affine.scale(sc, sc).mul(geom.Affine.translate(-bb.x, -bb.y)).mul(parent_wxf)
+    let clips: Vec<ClipRect> = []
+    let marks: Vec<SomMark> = []
+    render_node_rec(mut canvas, mut clips, mut marks, opts.set_of_marks, 0i32, 0i32, d, node_id, store, images, view_xf, sc, 0u32)
+    if opts.set_of_marks {
+        draw_set_of_marks(mut canvas, marks.view_of(), sc)
+    }
+    RasterOut { w: canvas.w, h: canvas.h, rgba: move canvas.rgba, clamped }
+}
+
+/// Renders the combined bounding box of all visible top-level nodes on `page_id`.
+/// Uses `opts.bg` if provided, otherwise the page's `page_bg` when `page_bg_visible` is true.
+pub fn render_page(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    store: photo.PhotoStore,
+    images: Map<str, DecodedImage>,
+    opts: RenderOpts,
+) -> RasterOut {
+    let .Some(pi) = d.idx_of(page_id) else {
+        let empty = canvas_new(1u32, 1u32, opts.bg)
+        return RasterOut { w: 1u32, h: 1u32, rgba: move empty.rgba }
+    }
+    let eff_bg: Option<geom.Color> = match opts.bg {
+        .Some(c) => Option.Some(c),
+        .None => if d.nodes[pi].page_bg_visible { Option.Some(d.nodes[pi].page_bg) } else { Option.None },
+    }
+    let bb = geom.Rect.empty()
+    let k: u64 = 0u64
+    while k < d.nodes[pi].children.len() {
+        let cid = d.nodes[pi].children[k]
+        if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible && !(d.nodes[ci].kind is .Slice) {
+            let cxf = d.nodes[ci].local_transform()
+            let cbb = cxf.transform_rect(geom.Rect.new(0.0, 0.0, geom.max_f64(0.0, d.nodes[ci].w), geom.max_f64(0.0, d.nodes[ci].h)))
+            bb = bb.union(cbb)
+        }
+        k += 1u64
+    }
+    if bb.is_empty() || bb.w <= 0.0 || bb.h <= 0.0 {
+        let empty = canvas_new(1u32, 1u32, eff_bg)
+        return RasterOut { w: 1u32, h: 1u32, rgba: move empty.rgba }
+    }
+    let page_opts = RenderOpts { bg: eff_bg, ..opts }
+    render_rect(d, page_id, bb, store, images, page_opts)
+}
+
+priv fn format_image_err(e: image.Error) -> str {
+    match e {
+        .Malformed => "malformed image data",
+        .Unsupported => "unsupported image format",
+        .PixelLimit { w, h } => "image exceeds pixel limit (${w}x${h})",
+    }
+}
+
+/// Encodes a `RasterOut` (straight RGBA8) to PNG bytes via `pkg/image`.
+pub fn encode_png(out: RasterOut) -> Result<Vec<u8>, str> {
+    if out.w == 0u32 || out.h == 0u32 {
+        return .Err("cannot encode empty image")
+    }
+    let expected = out.w.to_u64() * out.h.to_u64() * 4u64
+    if out.rgba.len() != expected {
+        return .Err("RGBA buffer length does not match dimensions")
+    }
+    let img = image.Image { w: out.w, h: out.h, pixels: out.rgba.clone() }
+    let res = try image.png_encode(img)
+    match move res {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(e) => .Err(format_image_err(e)),
+    }
+}
+
+/// Encodes a `RasterOut` (straight RGBA8, composited over white for transparency)
+/// to JPEG bytes via `pkg/image`. `quality` is clamped to `1..=100`.
+pub fn encode_jpeg(out: RasterOut, quality: u8) -> Result<Vec<u8>, str> {
+    if out.w == 0u32 || out.h == 0u32 {
+        return .Err("cannot encode empty image")
+    }
+    let expected = out.w.to_u64() * out.h.to_u64() * 4u64
+    if out.rgba.len() != expected {
+        return .Err("RGBA buffer length does not match dimensions")
+    }
+    let flat = Vec.zeroed_u8(expected)
+    let i: u64 = 0u64
+    while i + 3u64 < expected {
+        let r = out.rgba[i]
+        let g = out.rgba[i + 1u64]
+        let b = out.rgba[i + 2u64]
+        let a = out.rgba[i + 3u64]
+        if a == 255u8 {
+            flat[i] = r
+            flat[i + 1u64] = g
+            flat[i + 2u64] = b
+        } else {
+            let (nr, ng, nb, _) = photo.composite_px(.Normal, 255u8, 255u8, 255u8, 255u8, r, g, b, a, 1.0f32, 0u32)
+            flat[i] = nr
+            flat[i + 1u64] = ng
+            flat[i + 2u64] = nb
+        }
+        flat[i + 3u64] = 255u8
+        i += 4u64
+    }
+    let q = if quality < 1u8 { 1u32 } else if quality > 100u8 { 100u32 } else { quality.to_u32() }
+    let img = image.Image { w: out.w, h: out.h, pixels: move flat }
+    let res = try image.jpeg_encode(img, q)
+    match move res {
+        .Ok(bytes) => .Ok(move bytes),
+        .Err(e) => .Err(format_image_err(e)),
+    }
+}
+
+/// Decodes PNG/JPEG/GIF/WebP/BMP/QOI/PPM bytes into a straight RGBA8 `DecodedImage`.
+pub fn decode_image_bytes(data: [u8]) -> Result<DecodedImage, str> {
+    if data.len() == 0u64 {
+        return .Err("empty image input")
+    }
+    let caps = image.Caps {}
+    let res = try image.decode(data, caps)
+    match move res {
+        .Ok(img) => {
+            let w = img.w
+            let h = img.h
+            .Ok(DecodedImage { w, h, rgba: move img.pixels })
+        },
+        .Err(e) => .Err(format_image_err(e)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn test_px(out: RasterOut, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let o = (y.to_u64() * out.w.to_u64() + x.to_u64()) * 4u64
+    (out.rgba[o], out.rgba[o + 1u64], out.rgba[o + 2u64], out.rgba[o + 3u64])
+}
+
+test "render full scene and encode PNG/JPEG round-trip" {
+    let d = doc.Doc.new("d1", "Test", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let images: Map<str, DecodedImage> = Map.new()
+
+    // Root frame 240x160 white background
+    let frame = doc.Node.new(geom.NodeId.none(), .Frame, "Card")
+    frame.x = 0.0
+    frame.y = 0.0
+    frame.w = 240.0
+    frame.h = 160.0
+    frame.fills = [doc.Paint.solid(geom.Color.white())]
+    let frame_id = d.add_node(page, move frame)
+
+    // 1. Rounded rect with squircle smoothing, red fill, drop shadow, inside blue stroke
+    let rr = doc.Node.new(geom.NodeId.none(), .Rect, "Rounded")
+    rr.x = 12.0
+    rr.y = 12.0
+    rr.w = 60.0
+    rr.h = 40.0
+    rr.radii = geom.Radii { tl: 10.0, tr: 10.0, br: 10.0, bl: 10.0, smoothing: 0.6 }
+    rr.fills = [doc.Paint.solid(geom.Color.from_u8(225u8, 38u8, 49u8, 255u8))]
+    rr.strokes = [doc.Stroke.solid(geom.Color.from_u8(0u8, 0u8, 255u8, 255u8), 2.0, .Inside)]
+    rr.effects = [doc.Effect.drop_shadow(0.0, 8.0, 8.0, 0.0, geom.Color.from_u8(0u8, 0u8, 0u8, 180u8))]
+    let _ = d.add_node(frame_id, move rr)
+
+    // 2. Linear gradient rect (black -> green, left to right)
+    let gr = doc.Node.new(geom.NodeId.none(), .Rect, "Grad")
+    gr.x = 90.0
+    gr.y = 12.0
+    gr.w = 60.0
+    gr.h = 40.0
+    gr.fills = [doc.Paint.linear(
+        geom.Color.from_u8(0u8, 0u8, 0u8, 255u8),
+        geom.Color.from_u8(0u8, 255u8, 0u8, 255u8),
+        geom.Pt.new(0.0, 0.5),
+        geom.Pt.new(1.0, 0.5),
+    )]
+    let _ = d.add_node(frame_id, move gr)
+
+    // 3. Rotated ellipse (45 deg)
+    let el = doc.Node.new(geom.NodeId.none(), .Ellipse, "Oval")
+    el.x = 168.0
+    el.y = 12.0
+    el.w = 56.0
+    el.h = 24.0
+    el.rotation = 45.0
+    el.fills = [doc.Paint.solid(geom.Color.from_u8(30u8, 144u8, 255u8, 255u8))]
+    let _ = d.add_node(frame_id, move el)
+
+    // 4. Vector star
+    let st = doc.Node.new(geom.NodeId.none(), .Star, "Star")
+    st.x = 12.0
+    st.y = 80.0
+    st.w = 50.0
+    st.h = 50.0
+    st.shape = doc.ShapeGeom { point_count: 5u32, star_ratio: 0.45 }
+    st.fills = [doc.Paint.solid(geom.Color.from_u8(255u8, 190u8, 0u8, 255u8))]
+    let _ = d.add_node(frame_id, move st)
+
+    // 5. Text with multi-span color + underline
+    let tx = doc.Node.new(geom.NodeId.none(), .Text, "Title")
+    tx.x = 80.0
+    tx.y = 80.0
+    tx.w = 90.0
+    tx.h = 50.0
+    tx.fills = [doc.Paint.solid(geom.Color.black())]
+    let span_style = doc.TextStyle {
+        font_size: 14.0,
+        decor: .Underline,
+        color: geom.Color.from_u8(200u8, 0u8, 100u8, 255u8),
+        has_color: true,
+    }
+    tx.text = .Some(doc.TextData {
+        content: "Hi Blood",
+        style: doc.TextStyle { font_size: 14.0 },
+        spans: [doc.TextSpan { start: 3u32, end: 8u32, style: move span_style }],
+        auto_resize: .Fixed,
+    })
+    let _ = d.add_node(frame_id, move tx)
+
+    // 6. Pixel layer with MaskSurface (left half visible magenta, right half masked out)
+    let px_rgba = Vec.zeroed_u8(16u64 * 16u64 * 4u64)
+    let i: u64 = 0u64
+    while i < 16u64 * 16u64 {
+        px_rgba[i * 4u64] = 255u8
+        px_rgba[i * 4u64 + 1u64] = 0u8
+        px_rgba[i * 4u64 + 2u64] = 255u8
+        px_rgba[i * 4u64 + 3u64] = 255u8
+        i += 1u64
+    }
+    let sid = store.create_from_rgba(16u32, 16u32, px_rgba.view_of())
+    let mid = store.create_mask(16u32, 16u32, 255u8)
+    if store.mask_idx(mid) is .Some(mi) {
+        let my = 0i32
+        while my < 16i32 {
+            let mx = 8i32
+            while mx < 16i32 {
+                store.masks[mi].set(mx, my, 0u8)
+                mx += 1i32
+            }
+            my += 1i32
+        }
+    }
+    let pl = doc.Node.new(geom.NodeId.none(), .Pixel, "Pixels")
+    pl.x = 185.0
+    pl.y = 85.0
+    pl.w = 32.0
+    pl.h = 32.0
+    pl.pixel = .Some(doc.PixelRef {
+        surface_id: sid,
+        width: 16u32,
+        height: 16u32,
+        mask_surface_id: mid,
+        mask_enabled: true,
+    })
+    let _ = d.add_node(frame_id, move pl)
+
+    let out = render_node(d, frame_id, store, images, RenderOpts {})
+    assert(out.w == 240u32 && out.h == 160u32)
+
+    // Rounded rect center is Blood Red
+    let (rr_r, rr_g, rr_b, rr_a) = test_px(out, 42u32, 32u32)
+    assert(rr_r == 225u8 && rr_g == 38u8 && rr_b == 49u8 && rr_a == 255u8)
+    // Rounded rect top-left corner (12, 12) is outside the rounded corner (still white)
+    let (rc_r, rc_g, rc_b, _) = test_px(out, 12u32, 12u32)
+    assert(rc_r > 245u8 && rc_g > 245u8 && rc_b > 245u8)
+    // Inside stroke along top edge (42, 12) is blue
+    let (sk_r, _, sk_b, _) = test_px(out, 42u32, 12u32)
+    assert(sk_b > 200u8 && sk_r < 50u8)
+    // Drop shadow directly below rounded rect (42, 56) darkens the white background
+    let (sh_r, sh_g, sh_b, _) = test_px(out, 42u32, 56u32)
+    assert(sh_r < 200u8 && sh_g < 200u8 && sh_b < 200u8)
+
+    // Linear gradient increases green from left to right
+    let (_, gl_g, _, _) = test_px(out, 94u32, 32u32)
+    let (_, gm_g, _, _) = test_px(out, 120u32, 32u32)
+    let (_, gr_g, _, _) = test_px(out, 146u32, 32u32)
+    assert(gl_g < 40u8 && gm_g > 100u8 && gm_g < 160u8 && gr_g > 215u8)
+
+    // Rotated ellipse center (196, 24) is blue
+    let (el_r, el_g, el_b, _) = test_px(out, 196u32, 24u32)
+    assert(el_r == 30u8 && el_g == 144u8 && el_b == 255u8)
+    // Along the +45 deg major axis (208, 36) is also blue; unrotated tip (222, 24) is white
+    let (ea_r, _, ea_b, _) = test_px(out, 208u32, 36u32)
+    assert(ea_b > 200u8 && ea_r < 80u8)
+    let (eu_r, eu_g, eu_b, _) = test_px(out, 222u32, 24u32)
+    assert(eu_r == 255u8 && eu_g == 255u8 && eu_b == 255u8)
+
+    // Vector star center (37, 105) is gold; corner (13, 81) is white
+    let (st_r, st_g, st_b, _) = test_px(out, 37u32, 105u32)
+    assert(st_r == 255u8 && st_g == 190u8 && st_b == 0u8)
+    let (sc_r, sc_g, sc_b, _) = test_px(out, 13u32, 81u32)
+    assert(sc_r == 255u8 && sc_g == 255u8 && sc_b == 255u8)
+
+    // Text region contains both dark ("Hi") and colored span ("Blood") pixels
+    let dark_cnt = 0u32
+    let span_cnt = 0u32
+    let ty = 80u32
+    while ty < 110u32 {
+        let txx = 80u32
+        while txx < 170u32 {
+            let (tr, tg, tb, _) = test_px(out, txx, ty)
+            if tr < 80u8 && tg < 80u8 && tb < 80u8 { dark_cnt += 1u32 }
+            if tr > 150u8 && tg < 60u8 && tb > 60u8 && tb < 150u8 { span_cnt += 1u32 }
+            txx += 1u32
+        }
+        ty += 1u32
+    }
+    assert(dark_cnt > 10u32)
+    assert(span_cnt > 10u32)
+
+    // Pixel layer: left half magenta, right half masked to white
+    let (pl_r, pl_g, pl_b, _) = test_px(out, 191u32, 100u32)
+    assert(pl_r == 255u8 && pl_g == 0u8 && pl_b == 255u8)
+    let (pm_r, pm_g, pm_b, _) = test_px(out, 210u32, 100u32)
+    assert(pm_r == 255u8 && pm_g == 255u8 && pm_b == 255u8)
+
+    // PNG encode & decode round-trip
+    let png_res = encode_png(out)
+    assert(png_res is .Ok(_))
+    if move png_res is .Ok(png) {
+        assert(png.len() > 8u64)
+        assert(png[0u64] == 0x89u8 && png[1u64] == 0x50u8 && png[2u64] == 0x4Eu8 && png[3u64] == 0x47u8)
+        let dec_res = decode_image_bytes(png.view_of())
+        assert(dec_res is .Ok(_))
+        if move dec_res is .Ok(dec) {
+            assert(dec.w == 240u32 && dec.h == 160u32)
+            assert(dec.rgba.len() == out.rgba.len())
+            let o = (32u64 * 240u64 + 42u64) * 4u64
+            assert(dec.rgba[o] == 225u8 && dec.rgba[o + 1u64] == 38u8 && dec.rgba[o + 2u64] == 49u8)
+        }
+    }
+
+    // JPEG encode
+    let jpg_res = encode_jpeg(out, 85u8)
+    assert(jpg_res is .Ok(_))
+    if move jpg_res is .Ok(jpg) {
+        assert(jpg.len() > 4u64)
+        assert(jpg[0u64] == 0xFFu8 && jpg[1u64] == 0xD8u8 && jpg[2u64] == 0xFFu8)
+    }
+}
+
+test "clipping, blend modes, blur, adjustments, image fill, boolean, and set-of-marks" {
+    let d = doc.Doc.new("d2", "Features", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let images: Map<str, DecodedImage> = Map.new()
+
+    // 2x2 image: pure red
+    images.insert("red2", DecodedImage {
+        w: 2u32,
+        h: 2u32,
+        rgba: [
+            255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8,
+            255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8,
+        ],
+    })
+
+    // Clipped frame 40x40 at (0, 0) with child overflowing to x=60
+    let cf = doc.Node.new(geom.NodeId.none(), .Frame, "Clip")
+    cf.x = 0.0; cf.y = 0.0; cf.w = 40.0; cf.h = 40.0
+    cf.clip_content = true
+    cf.fills = [doc.Paint.solid(geom.Color.white())]
+    let cf_id = d.add_node(page, move cf)
+
+    let child = doc.Node.new(geom.NodeId.none(), .Rect, "Overflow")
+    child.x = 20.0; child.y = 0.0; child.w = 60.0; child.h = 40.0
+    child.fills = [doc.Paint.solid(geom.Color.from_u8(0u8, 200u8, 0u8, 255u8))]
+    let _ = d.add_node(cf_id, move child)
+
+    // Image fill with Invert adjustment -> cyan
+    let im = doc.Node.new(geom.NodeId.none(), .Rect, "ImgInv")
+    im.x = 50.0; im.y = 0.0; im.w = 20.0; im.h = 20.0
+    im.fills = [doc.Paint.image("red2", 2u32, 2u32, .Fill)]
+    im.adjustments = [doc.Adjustment.default_for(.Invert, 1u32)]
+    let _ = d.add_node(page, move im)
+
+    // Multiply blend: red over yellow -> red
+    let base = doc.Node.new(geom.NodeId.none(), .Rect, "Yellow")
+    base.x = 80.0; base.y = 0.0; base.w = 20.0; base.h = 20.0
+    base.fills = [doc.Paint.solid(geom.Color.from_u8(255u8, 255u8, 0u8, 255u8))]
+    let _ = d.add_node(page, move base)
+    let mul = doc.Node.new(geom.NodeId.none(), .Rect, "CyanMul")
+    mul.x = 80.0; mul.y = 0.0; mul.w = 20.0; mul.h = 20.0
+    mul.blend = .Multiply
+    mul.fills = [doc.Paint.solid(geom.Color.from_u8(0u8, 255u8, 255u8, 255u8))]
+    let _ = d.add_node(page, move mul)
+
+    // LayerBlur: black square at (10, 55, 20, 20) blurred onto white bg
+    let bl = doc.Node.new(geom.NodeId.none(), .Rect, "Blur")
+    bl.x = 10.0; bl.y = 55.0; bl.w = 20.0; bl.h = 20.0
+    bl.fills = [doc.Paint.solid(geom.Color.black())]
+    bl.effects = [doc.Effect { kind: .LayerBlur, radius: 8.0 }]
+    let _ = d.add_node(page, move bl)
+
+    // Donut ellipse (arc_inner = 0.5)
+    let dn = doc.Node.new(geom.NodeId.none(), .Ellipse, "Donut")
+    dn.x = 50.0; dn.y = 45.0; dn.w = 40.0; dn.h = 40.0
+    dn.shape = doc.ShapeGeom { arc_start: 0.0, arc_sweep: 360.0, arc_inner: 0.5 }
+    dn.fills = [doc.Paint.solid(geom.Color.from_u8(120u8, 0u8, 200u8, 255u8))]
+    let _ = d.add_node(page, move dn)
+
+    let out = render_rect(d, page, geom.Rect.new(0.0, 0.0, 110.0, 95.0), store, images, RenderOpts { bg: .Some(geom.Color.white()) })
+
+    // Clipped child is green at x=30, NOT drawn at x=45
+    let (_, cg, _, _) = test_px(out, 30u32, 20u32)
+    assert(cg == 200u8)
+    let (or_, og, ob, _) = test_px(out, 45u32, 20u32)
+    assert(or_ == 255u8 && og == 255u8 && ob == 255u8)
+
+    // Inverted red image -> cyan
+    let (ir, ig, ib, _) = test_px(out, 60u32, 10u32)
+    assert(ir == 0u8 && ig == 255u8 && ib == 255u8)
+
+    // Yellow * Cyan = Green
+    let (mr, mg, mb, _) = test_px(out, 90u32, 10u32)
+    assert(mr == 0u8 && mg == 255u8 && mb == 0u8)
+
+    // LayerBlur bleeds gray just outside the black square at (8, 65)
+    let (br, bg, bb, _) = test_px(out, 8u32, 65u32)
+    assert(br > 20u8 && br < 240u8 && br == bg && bg == bb)
+
+    // Donut hole at center (70, 65) is white; ring at (54, 65) is purple
+    let (dh_r, dh_g, dh_b, _) = test_px(out, 70u32, 65u32)
+    assert(dh_r == 255u8 && dh_g == 255u8 && dh_b == 255u8)
+    let (dr_r, dr_g, dr_b, _) = test_px(out, 54u32, 65u32)
+    assert(dr_r == 120u8 && dr_g == 0u8 && dr_b == 200u8)
+
+    // Set-of-marks draws #e12631 outline/badge at (0, 0)
+    let som = render_page(d, page, store, images, RenderOpts { bg: .Some(geom.Color.white()), set_of_marks: true })
+    let (sr, sg, sb, sa) = test_px(som, 0u32, 0u32)
+    assert(sr == 225u8 && sg == 38u8 && sb == 49u8 && sa == 255u8)
+
+    // max_dim clamping
+    let small = render_page(d, page, store, images, RenderOpts { scale: 2.0, max_dim: 50u32 })
+    assert(small.w <= 50u32 && small.h <= 50u32 && (small.w == 50u32 || small.h == 50u32) && small.clamped)
+    let (vw2, vh2, _, vc2) = compute_viewport(geom.Rect.new(0.0, 0.0, 2582.0, 874.0), RenderOpts { scale: 2.0 })
+    assert(vw2 == 5164u32 && vh2 == 1748u32 && !vc2)
+    let (vw4, _, _, vc4) = compute_viewport(geom.Rect.new(0.0, 0.0, 2582.0, 874.0), RenderOpts { scale: 4.0 })
+    assert(vw4 == 8192u32 && vc4)
+
+// Malformed encode_png returns Err
+    let bad = encode_png(RasterOut { w: 4u32, h: 4u32, rgba: [0u8, 1u8] })
+    assert(bad is .Err(_))
+}
+
+test "gradients, shaders, boolean subtract, arrow, inner shadow, and text wrap" {
+    let d = doc.Doc.new("d3", "More", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let images: Map<str, DecodedImage> = Map.new()
+
+    // Empty page renders safely as 1x1
+    let empty_out = render_page(d, page, store, images, RenderOpts {})
+    assert(empty_out.w == 1u32 && empty_out.h == 1u32)
+
+    // Radial gradient (white center -> black edge)
+    let rg = doc.Node.new(geom.NodeId.none(), .Rect, "Radial")
+    rg.x = 0.0; rg.y = 0.0; rg.w = 40.0; rg.h = 40.0
+    rg.fills = [doc.Paint.radial(geom.Color.white(), geom.Color.black())]
+    let _ = d.add_node(page, move rg)
+
+    // Angular + Diamond + Noise + Shader (smoke + non-blank check)
+    let ag = doc.Node.new(geom.NodeId.none(), .Rect, "Angular")
+    ag.x = 42.0; ag.y = 0.0; ag.w = 20.0; ag.h = 20.0
+    ag.fills = [doc.Paint {
+        kind: .Angular,
+        p0: geom.Pt.new(0.5, 0.5),
+        p1: geom.Pt.new(1.0, 0.5),
+        p2: geom.Pt.new(0.5, 1.0),
+        stops: [doc.GradStop.new(0.0, geom.Color.from_u8(255u8, 0u8, 0u8, 255u8)), doc.GradStop.new(1.0, geom.Color.from_u8(0u8, 0u8, 255u8, 255u8))],
+    }]
+    let _ = d.add_node(page, move ag)
+
+    let sh = doc.Node.new(geom.NodeId.none(), .Shader, "Aurora")
+    sh.x = 64.0; sh.y = 0.0; sh.w = 20.0; sh.h = 20.0
+    sh.fills = [doc.Paint.shader("aurora", [])]
+    let _ = d.add_node(page, move sh)
+
+    // Inner shadow + outside stroke on white rect
+    let ins = doc.Node.new(geom.NodeId.none(), .Rect, "Inner")
+    ins.x = 90.0; ins.y = 4.0; ins.w = 30.0; ins.h = 30.0
+    ins.fills = [doc.Paint.solid(geom.Color.white())]
+    ins.effects = [doc.Effect { kind: .InnerShadow, x: 0.0, y: 4.0, radius: 6.0, color: geom.Color.from_u8(0u8, 0u8, 0u8, 200u8) }]
+    ins.strokes = [doc.Stroke.solid(geom.Color.from_u8(255u8, 0u8, 0u8, 255u8), 2.0, .Outside)]
+    let _ = d.add_node(page, move ins)
+
+    // Boolean subtract: 30x30 blue rect minus 14x14 centered rect
+    let bn = doc.Node.new(geom.NodeId.none(), .Boolean, "Sub")
+    bn.x = 0.0; bn.y = 45.0; bn.w = 30.0; bn.h = 30.0
+    bn.vector = .Some(doc.VectorData { bool_op: .Subtract })
+    bn.fills = [doc.Paint.solid(geom.Color.from_u8(0u8, 0u8, 255u8, 255u8))]
+    let bn_id = d.add_node(page, move bn)
+    let ba = doc.Node.new(geom.NodeId.none(), .Rect, "A")
+    ba.x = 0.0; ba.y = 0.0; ba.w = 30.0; ba.h = 30.0
+    let _ = d.add_node(bn_id, move ba)
+    let bb_n = doc.Node.new(geom.NodeId.none(), .Rect, "B")
+    bb_n.x = 8.0; bb_n.y = 8.0; bb_n.w = 14.0; bb_n.h = 14.0
+    let _ = d.add_node(bn_id, move bb_n)
+
+    // Arrow with stroke
+    let ar = doc.Node.new(geom.NodeId.none(), .Arrow, "Arr")
+    ar.x = 40.0; ar.y = 50.0; ar.w = 30.0; ar.h = 0.0
+    ar.strokes = [doc.Stroke.solid(geom.Color.black(), 2.0, .Center)]
+    let _ = d.add_node(page, move ar)
+
+    // Centered, wrapped, strikethrough text
+    let wt = doc.Node.new(geom.NodeId.none(), .Text, "Wrap")
+    wt.x = 75.0; wt.y = 42.0; wt.w = 48.0; wt.h = 36.0
+    wt.fills = [doc.Paint.solid(geom.Color.black())]
+    wt.text = .Some(doc.TextData {
+        content: "One Two",
+        style: doc.TextStyle { font_size: 10.0, decor: .Strikethrough },
+        align_h: .Center,
+        align_v: .Middle,
+        auto_resize: .Fixed,
+    })
+    let _ = d.add_node(page, move wt)
+
+    // Image fill with Fit + ImageAdjust exposure
+    images.insert("gray", DecodedImage {
+        w: 2u32,
+        h: 2u32,
+        rgba: [
+            64u8, 64u8, 64u8, 255u8, 64u8, 64u8, 64u8, 255u8,
+            64u8, 64u8, 64u8, 255u8, 64u8, 64u8, 64u8, 255u8,
+        ],
+    })
+    let ia = doc.Node.new(geom.NodeId.none(), .Rect, "ImgAdj")
+    ia.x = 42.0; ia.y = 22.0; ia.w = 20.0; ia.h = 20.0
+    let ip = doc.Paint.image("gray", 2u32, 2u32, .Fit)
+    ip.img_adjust = doc.ImageAdjust { exposure: 1.0f32 }
+    ia.fills = [move ip]
+    let _ = d.add_node(page, move ia)
+
+    let out = render_rect(d, page, geom.Rect.new(0.0, 0.0, 128.0, 80.0), store, images, RenderOpts { bg: .Some(geom.Color.white()) })
+
+    // Radial gradient center brighter than edge
+    let (rc, _, _, _) = test_px(out, 20u32, 20u32)
+    let (re, _, _, _) = test_px(out, 2u32, 2u32)
+    assert(rc > 220u8 && re < 40u8)
+
+    // Inner shadow darkens top inside of rect (105, 6); outside stroke is red at (105, 3)
+    let (isr, _, _, _) = test_px(out, 105u32, 6u32)
+    assert(isr < 200u8)
+    let (osr, osg, osb, _) = test_px(out, 105u32, 3u32)
+    assert(osr > 200u8 && osg < 50u8 && osb < 50u8)
+
+    // Boolean subtract: outer rim (3, 48) is blue, subtracted hole (15, 60) is white
+    let (br, _, bb, _) = test_px(out, 3u32, 48u32)
+    assert(bb == 255u8 && br == 0u8)
+    let (hr, hg, hb, _) = test_px(out, 15u32, 60u32)
+    assert(hr == 255u8 && hg == 255u8 && hb == 255u8)
+
+    // Arrow shaft at (55, 50) is dark
+    let (ar_r, ar_g, ar_b, _) = test_px(out, 55u32, 50u32)
+    assert(ar_r < 120u8 && ar_g < 120u8 && ar_b < 120u8)
+
+    // Exposure +1 stop doubles 64 -> ~128
+    let (er, _, _, _) = test_px(out, 52u32, 32u32)
+    assert(er >= 120u8 && er <= 136u8)
+}
+
+test "non-destructive GaussianBlur and BoxBlur match photo.apply_filter" {
+    let w = 64u32
+    let h = 64u32
+    let src = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            let o = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+            let v: u8 = if x >= 32u32 { 255u8 } else { 0u8 }
+            src[o] = v; src[o + 1u64] = v; src[o + 2u64] = v; src[o + 3u64] = 255u8
+        }
+    }
+    let rect = photo.IRect.new(0i32, 0i32, w.to_i32(), h.to_i32())
+
+    let g = doc.Adjustment.default_for(.GaussianBlur, 1u32)
+    g.params.p0 = 10.0f32
+    let ga: Vec<doc.Adjustment> = [g.clone()]
+    let cg = Canvas { w, h, rgba: src.clone() }
+    apply_adjustments_to_canvas(mut cg, ga.view_of(), 1.0)
+    let sg = photo.TileSurface.from_rgba(1u64, w, h, src.view_of())
+    let ug = photo.TileUndo.begin(sg)
+    photo.apply_filter(mut sg, g, .None, mut ug)
+    assert(cg.rgba == sg.to_rgba(rect))
+
+    let b = doc.Adjustment.default_for(.BoxBlur, 2u32)
+    b.params.p0 = 8.0f32
+    let ba: Vec<doc.Adjustment> = [b.clone()]
+    let cb = Canvas { w, h, rgba: src.clone() }
+    apply_adjustments_to_canvas(mut cb, ba.view_of(), 1.0)
+    let sb = photo.TileSurface.from_rgba(1u64, w, h, src.view_of())
+    let ub = photo.TileUndo.begin(sb)
+    photo.apply_filter(mut sb, b, .None, mut ub)
+    assert(cb.rgba == sb.to_rgba(rect))
+}

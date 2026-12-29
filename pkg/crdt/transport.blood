@@ -1,0 +1,1594 @@
+/// Pure-Blood transport protocol helpers: base64url, SHA-256, constant-time string equality,
+/// `bdp1o_`/`bdp1a_` raw-deflate SDP codes, 6-digit SAS, `#room=&key=&relay=` share links,
+/// WebSocket URL builders, `BDER` E2EE relay framing, agent WS JSON, backoff, and peer hex IDs.
+namespace crdt
+
+/// `BDER` relay frame payload kind: encrypted `BDSY` CRDT sync frame.
+pub const RELAY_KIND_SYNC: u8 = 1u8
+/// `BDER` relay frame payload kind: encrypted WebRTC signaling / control JSON.
+pub const RELAY_KIND_SIGNAL: u8 = 2u8
+/// `BDER` relay frame payload kind: encrypted ephemeral cursor / presence frame (droppable under backpressure).
+pub const RELAY_KIND_CURSOR: u8 = 3u8
+
+priv const TR_BDER_M0: u8 = 0x42u8
+priv const TR_BDER_M1: u8 = 0x44u8
+priv const TR_BDER_M2: u8 = 0x45u8
+priv const TR_BDER_M3: u8 = 0x52u8
+priv const TR_BDER_HEADER_LEN: u64 = 13u64
+priv const TR_BDER_IV_LEN: u64 = 12u64
+priv const TR_BDER_MIN_LEN: u64 = 41u64
+
+priv const TR_SDP_MAX_CODE_LEN: u64 = 16_384u64
+priv const TR_SDP_MAX_INFLATED_LEN: u64 = 32_768u64
+priv const TR_ROOM_ID_BYTES: u64 = 16u64
+priv const TR_ROOM_KEY_BYTES: u64 = 32u64
+priv const TR_RECONNECT_BASE_MS: u32 = 500u32
+priv const TR_RECONNECT_MAX_MS: u32 = 15_000u32
+
+/// Parsed `#room=<id>&key=<b64url>[&relay=<url>]` share-link fragment.
+/// `relay_url` is `""` when omitted or rejected.
+@derive(Eq, Show)
+pub struct RoomLink {
+    pub room_id: str
+    pub key_b64: str
+    pub relay_url: str
+}
+
+// ---------------------------------------------------------------------------
+// Encoding, hashing & constant-time comparison
+// ---------------------------------------------------------------------------
+
+/// Encodes raw bytes as unpadded URL-safe base64 (RFC 4648 section 5).
+pub fn to_base64url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+/// Decodes an unpadded URL-safe base64 string (rejects padding, `+`, `/`, and invalid lengths).
+pub fn from_base64url(s: str) -> Result<Vec<u8>, str> {
+    let n = s.len()
+    if n % 4u64 == 1u64 {
+        return .Err("invalid base64url length")
+    }
+    for i in 0u64..n {
+        if !tr_is_b64url_byte(std.text.byte(s, i)) {
+            return .Err("invalid base64url character")
+        }
+    }
+    match try std.enc.base64_decode_vec(s, .UrlNoPad) {
+        .Ok(v) => .Ok(v)
+        .Err(_) => .Err("invalid base64url string")
+    }
+}
+
+/// Computes the lowercase 64-character hex SHA-256 digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// Constant-time equality check over the UTF-8 bytes of two strings.
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+priv fn tr_is_b64url_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_'
+}
+
+// ---------------------------------------------------------------------------
+// Serverless WebRTC SDP codes (`bdp1o_` / `bdp1a_`) & 6-digit SAS
+// ---------------------------------------------------------------------------
+
+/// Compresses `sdp_json` with raw DEFLATE and returns `bdp1o_<b64url>` or `bdp1a_<b64url>`.
+pub fn encode_sdp_code(is_offer: bool, sdp_json: str) -> str {
+    let compressed = std.compress.deflate.deflate(sdp_json)
+    let out = std.text.with_capacity(6u64 + std.enc.base64_encoded_len(compressed.len(), .UrlNoPad))
+    if is_offer {
+        out.push("bdp1o_")
+    } else {
+        out.push("bdp1a_")
+    }
+    std.enc.push_base64(mut out, compressed.view_of(), compressed.len(), .UrlNoPad)
+    out
+}
+
+/// Decodes a `bdp1o_` or `bdp1a_` raw-DEFLATE SDP code into `(is_offer, sdp_json)`.
+pub fn decode_sdp_code(code: str) -> Result<(bool, str), str> {
+    let trimmed = std.text.trim(code)
+    if trimmed.len() > TR_SDP_MAX_CODE_LEN {
+        return .Err("SDP code exceeds 16 KiB limit")
+    }
+    let is_offer = if std.text.starts_with(trimmed, "bdp1o_") {
+        true
+    } else if std.text.starts_with(trimmed, "bdp1a_") {
+        false
+    } else {
+        return .Err("invalid SDP code prefix (expected bdp1o_ or bdp1a_)")
+    }
+    let body: view str = trimmed[6u64..trimmed.len()]
+    if body.len() == 0u64 {
+        return .Err("empty SDP code payload")
+    }
+    let compressed = from_base64url(body)?
+    let inflated = match try std.compress.deflate.inflate_raw(compressed.view_of(), TR_SDP_MAX_INFLATED_LEN) {
+        .Ok(v) => v
+        .Err(e) => match e {
+            .OutputTooLarge => return .Err("decompressed SDP exceeds 32 KiB limit")
+            .Truncated => return .Err("truncated SDP deflate stream")
+            _ => return .Err("malformed SDP deflate stream")
+        }
+    }
+    let text = match try std.text.from_utf8_slice(inflated.view_of()) {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid UTF-8 in SDP payload")
+    }
+    .Ok((is_offer, text))
+}
+
+/// Scans ALL `a=fingerprint:` lines (session and media level, case-insensitive).
+/// Returns `(saw_any, .Some("<alg> <HEX:>"))` only when at least one valid line exists
+/// and every `a=fingerprint:` line in the SDP normalizes to the exact same value.
+/// Returns `(true, .None)` if any line is malformed or if any two lines differ.
+priv fn tr_scan_dtls_fp(sdp: str) -> (bool, Option<str>) {
+    let prefix = "a=fingerprint:"
+    let plen = prefix.len()
+    let n = sdp.len()
+    let pos: u64 = 0u64
+    let saw_any = false
+    let first: str = ""
+    while pos < n {
+        let end = pos
+        while end < n && std.text.byte(sdp, end) != '\n' {
+            end += 1u64
+        }
+        let ls = pos
+        let le = if end > pos && std.text.byte(sdp, end - 1u64) == '\r' { end - 1u64 } else { end }
+        while ls < le && std.text.is_ascii_space(std.text.byte(sdp, ls)) {
+            ls += 1u64
+        }
+        while le > ls && std.text.is_ascii_space(std.text.byte(sdp, le - 1u64)) {
+            le -= 1u64
+        }
+        if le - ls >= plen {
+            let line: view str = sdp[ls..le]
+            if tr_starts_with_ci(line, prefix) {
+                saw_any = true
+                let i = ls + plen
+                while i < le && std.text.is_ascii_space(std.text.byte(sdp, i)) {
+                    i += 1u64
+                }
+                let alg_start = i
+                while i < le && !std.text.is_ascii_space(std.text.byte(sdp, i)) {
+                    let b = std.text.byte(sdp, i)
+                    let ok_alg = std.text.is_ascii_alnum(b) || b == '-'
+                    if !ok_alg { return (true, .None) }
+                    i += 1u64
+                }
+                if i == alg_start || i >= le { return (true, .None) }
+                let alg_end = i
+                while i < le && std.text.is_ascii_space(std.text.byte(sdp, i)) {
+                    i += 1u64
+                }
+                if i >= le { return (true, .None) }
+                let norm = std.text.with_capacity((alg_end - alg_start) + 1u64 + (le - i))
+                for k in alg_start..alg_end {
+                    norm.push_byte(std.text.ascii_lower(std.text.byte(sdp, k)))
+                }
+                norm.push_byte(' ')
+                let has_hex = false
+                for k in i..le {
+                    let b = std.text.byte(sdp, k)
+                    if std.text.is_ascii_hexdigit(b) {
+                        norm.push_byte(std.text.ascii_upper(b))
+                        has_hex = true
+                    } else if b == ':' {
+                        norm.push_byte(':')
+                    } else {
+                        return (true, .None)
+                    }
+                }
+                if !has_hex { return (true, .None) }
+                if first.is_empty() {
+                    first = move norm
+                } else if first != norm {
+                    return (true, .None)
+                }
+            }
+        }
+        pos = end + 1u64
+    }
+    if !saw_any || first.is_empty() { (saw_any, .None) } else { (true, .Some(first)) }
+}
+
+/// Extracts and validates the unique normalized DTLS `a=fingerprint:` across the entire SDP
+/// (session + media level). Returns `.None` if 0 fingerprints exist, any is malformed, or any two differ.
+pub fn extract_dtls_fingerprint(sdp: str) -> Option<str> {
+    let (_any, fp) = tr_scan_dtls_fp(sdp)
+    fp
+}
+
+/// Computes a symmetric, deterministic 6-digit zero-padded short authentication string.
+/// Uses sorted normalized DTLS `a=fingerprint:` values when both SDPs have a single consistent
+/// fingerprint; returns `""` if either SDP has malformed, conflicting, or one-sided-missing
+/// `a=fingerprint:` lines; otherwise hashes the sorted trimmed SDP strings separated by NUL.
+pub fn compute_sas(sdp_a: str, sdp_b: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update("bd-sas-v1:")
+    let sep: [u8; 1] = [0u8]
+    let (any_a, fp_a) = tr_scan_dtls_fp(sdp_a)
+    let (any_b, fp_b) = tr_scan_dtls_fp(sdp_b)
+    if fp_a is .Some(a) && fp_b is .Some(b) {
+        if a <= b {
+            h.update(a)
+            h.update(sep)
+            h.update(b)
+        } else {
+            h.update(b)
+            h.update(sep)
+            h.update(a)
+        }
+    } else if any_a || any_b {
+        return ""
+    } else {
+        let ta = std.text.trim(sdp_a)
+        let tb = std.text.trim(sdp_b)
+        if ta <= tb {
+            h.update(ta)
+            h.update(sep)
+            h.update(tb)
+        } else {
+            h.update(tb)
+            h.update(sep)
+            h.update(ta)
+        }
+    }
+    let digest = h.finish()
+    let word = std.bytes.load_u32_be(digest, 0u64)
+    let code = (word % 1_000_000u32).to_u64()
+    let out = std.text.with_capacity(6u64)
+    let div: u64 = 100_000u64
+    while div > 0u64 {
+        let digit = (code / div) % 10u64
+        out.push_byte((48u64 + digit).to_u8())
+        div = div / 10u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Room share links, credentials & WebSocket URL builders
+// ---------------------------------------------------------------------------
+
+priv fn tr_strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && std.text.byte(s, end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn tr_starts_with_ci(s: str, prefix: str) -> bool {
+    let plen = prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    for i in 0u64..plen {
+        if std.text.ascii_lower(std.text.byte(s, i)) != std.text.ascii_lower(std.text.byte(prefix, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tr_is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
+/// Parses `(is_secure, lowercase_host, normalized_port)` from an `http(s)://` or `ws(s)://` URL.
+/// Rejects userinfo (`@`), backslashes, whitespace, control characters, and malformed ports.
+priv fn tr_extract_url_origin(raw: str) -> Option<(bool, str, str)> {
+    let t = std.text.trim(raw)
+    if t.len() == 0u64 { return .None }
+    for i in 0u64..t.len() {
+        let b = std.text.byte(t, i)
+        if std.text.is_ascii_space(b) || b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return .None
+        }
+    }
+    let is_secure = false
+    let scheme_len: u64 = 0u64
+    if tr_starts_with_ci(t, "wss://") {
+        is_secure = true; scheme_len = 6u64
+    } else if tr_starts_with_ci(t, "https://") {
+        is_secure = true; scheme_len = 8u64
+    } else if tr_starts_with_ci(t, "ws://") {
+        scheme_len = 5u64
+    } else if tr_starts_with_ci(t, "http://") {
+        scheme_len = 7u64
+    } else {
+        return .None
+    }
+    let after: view str = t[scheme_len..t.len()]
+    let n = after.len()
+    let auth_end = n
+    for i in 0u64..n {
+        let b = std.text.byte(after, i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+        if b == '@' { return .None }
+    }
+    if auth_end == 0u64 { return .None }
+    let def_port = if is_secure { "443" } else { "80" }
+    let host = ""
+    let port = def_port
+    if std.text.byte(after, 0u64) == '[' {
+        let close: u64 = 1u64
+        while close < auth_end && std.text.byte(after, close) != ']' {
+            close += 1u64
+        }
+        if close >= auth_end { return .None }
+        host = std.text.ascii_lower_str(after[0u64..close + 1u64].clone())
+        if close + 1u64 < auth_end {
+            if std.text.byte(after, close + 1u64) != ':' { return .None }
+            let ps = close + 2u64
+            if ps >= auth_end { return .None }
+            for k in ps..auth_end {
+                if !std.text.is_ascii_digit(std.text.byte(after, k)) { return .None }
+            }
+            port = after[ps..auth_end].clone()
+        }
+    } else {
+        let colon = auth_end
+        for i in 0u64..auth_end {
+            if std.text.byte(after, i) == ':' {
+                colon = i
+                break
+            }
+        }
+        if colon == 0u64 { return .None }
+        host = std.text.ascii_lower_str(after[0u64..colon].clone())
+        if colon < auth_end {
+            let ps = colon + 1u64
+            if ps >= auth_end { return .None }
+            for k in ps..auth_end {
+                if !std.text.is_ascii_digit(std.text.byte(after, k)) { return .None }
+            }
+            port = after[ps..auth_end].clone()
+        }
+    }
+    if host.is_empty() { return .None }
+    .Some((is_secure, host, port))
+}
+
+/// Validates a relay URL: allows `wss://` and `https://`, plus `ws://` and `http://` on loopback.
+priv fn tr_normalize_relay_url(raw: str) -> str {
+    let t = std.text.trim(raw)
+    let .Some((is_secure, host, _port)) = tr_extract_url_origin(t) else { return "" }
+    if !is_secure && !tr_is_loopback_host(host) {
+        return ""
+    }
+    tr_strip_trailing_slashes(t)
+}
+
+/// Restricts an untrusted `relay=` URL from a `#room=` fragment to the app's own origin
+/// (matching TLS-ness, host, and normalized port), or to loopback (`127.0.0.1`/`localhost`/`[::1]`)
+/// when `app_origin` itself is loopback. Returns `""` to fall back to the default relay.
+pub fn filter_room_relay_url(relay_url: str, app_origin: str) -> str {
+    let norm = tr_normalize_relay_url(relay_url)
+    if norm.is_empty() { return "" }
+    let .Some((r_sec, r_host, r_port)) = tr_extract_url_origin(norm) else { return "" }
+    let .Some((o_sec, o_host, o_port)) = tr_extract_url_origin(app_origin) else { return "" }
+    if r_sec == o_sec && r_host == o_host && r_port == o_port {
+        return norm
+    }
+    if tr_is_loopback_host(o_host) && tr_is_loopback_host(r_host) {
+        return norm
+    }
+    ""
+}
+
+priv fn tr_decode_form_param(raw: str) -> Option<str> {
+    let out: str = ""
+    match try std.enc.push_percent_decode_form(mut out, raw) {
+        .Ok(_) => .Some(out)
+        .Err(_) => .None
+    }
+}
+
+priv fn tr_is_valid_room_id(room_id: str) -> bool {
+    let n = room_id.len()
+    if n < 4u64 || n > 64u64 {
+        return false
+    }
+    for i in 0u64..n {
+        if !tr_is_b64url_byte(std.text.byte(room_id, i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses a URL or `#room=<id>&key=<b64url>[&relay=<url>]` fragment into a `RoomLink`.
+/// Requires a room ID derived from the supplied 32-byte base64url AES-256 key.
+pub fn parse_room_hash(hash: str) -> Option<RoomLink> {
+    let trimmed = std.text.trim(hash)
+    if trimmed.len() == 0u64 {
+        return .None
+    }
+    let start: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        if std.text.byte(trimmed, i) == '#' {
+            start = i + 1u64
+            break
+        }
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    let frag: view str = trimmed[start..trimmed.len()]
+    let room_id: str = ""
+    let key_b64: str = ""
+    let relay_raw: str = ""
+    let has_room = false
+    let has_key = false
+    let has_relay = false
+
+    let n = frag.len()
+    let pos: u64 = 0u64
+    while pos <= n {
+        let amp = pos
+        while amp < n && std.text.byte(frag, amp) != '&' {
+            amp += 1u64
+        }
+        if amp > pos {
+            let eq = pos
+            while eq < amp && std.text.byte(frag, eq) != '=' {
+                eq += 1u64
+            }
+            let k_raw: view str = frag[pos..eq]
+            let v_raw: view str = if eq < amp { frag[eq + 1u64..amp] } else { "" }
+            if tr_decode_form_param(k_raw) is .Some(k) {
+                if k == "room" && !has_room {
+                    if tr_decode_form_param(v_raw) is .Some(v) {
+                        room_id = std.text.trim(v)
+                        has_room = true
+                    }
+                } else if k == "key" && !has_key {
+                    if tr_decode_form_param(v_raw) is .Some(v) {
+                        key_b64 = std.text.trim(v)
+                        has_key = true
+                    }
+                } else if k == "relay" && !has_relay {
+                    if tr_decode_form_param(v_raw) is .Some(v) {
+                        relay_raw = v
+                        has_relay = true
+                    }
+                }
+            }
+        }
+        if amp >= n {
+            break
+        }
+        pos = amp + 1u64
+    }
+
+    if !tr_is_valid_room_id(room_id) || key_b64.len() == 0u64 {
+        return .None
+    }
+    let .Ok(key_bytes) = from_base64url(key_b64) else { return .None }
+    if key_bytes.len() != TR_ROOM_KEY_BYTES || !verify_room_cap(room_id, derive_room_cap(key_bytes.view_of())) {
+        return .None
+    }
+    let relay_url = if has_relay { tr_normalize_relay_url(relay_raw) } else { "" }
+    if !relay_url.is_empty() && start > 1u64 {
+        let base_url: view str = trimmed[0u64..(start - 1u64)]
+        if tr_extract_url_origin(base_url) is .Some(_) {
+            relay_url = filter_room_relay_url(relay_url, base_url)
+        }
+    }
+    .Some(RoomLink { room_id, key_b64, relay_url })
+}
+
+/// Parses a `#room=` fragment and strips any cross-origin `relay=` relative to `app_origin`.
+pub fn parse_room_hash_for_origin(hash: str, app_origin: str) -> Option<RoomLink> {
+    let .Some(link) = parse_room_hash(hash) else { return .None }
+    let relay_url = filter_room_relay_url(link.relay_url, app_origin)
+    .Some(RoomLink { room_id: link.room_id, key_b64: link.key_b64, relay_url })
+}
+
+/// Formats a `#room=<id>&key=<b64url>[&relay=<url>]` URL fragment.
+pub fn format_room_hash(room_id: str, key_b64: str, relay_url: str) -> str {
+    let out: str = "#room="
+    std.enc.push_percent(mut out, room_id, .Component)
+    out.push("&key=")
+    out.push(key_b64)
+    let relay = std.text.trim(relay_url)
+    if relay.len() > 0u64 {
+        out.push("&relay=")
+        std.enc.push_percent(mut out, relay, .Component)
+    }
+    out
+}
+
+priv fn tr_to_ws_base(ws_origin: str, relay_url: str) -> str {
+    let r = std.text.trim(relay_url)
+    let src = if r.len() > 0u64 { r } else { std.text.trim(ws_origin) }
+    if src.len() == 0u64 {
+        return ""
+    }
+    let converted = if tr_starts_with_ci(src, "https:") {
+        let tail: view str = src[6u64..src.len()]
+        "wss:$tail"
+    } else if tr_starts_with_ci(src, "http:") {
+        let tail: view str = src[5u64..src.len()]
+        "ws:$tail"
+    } else {
+        src
+    }
+    tr_strip_trailing_slashes(converted)
+}
+
+priv fn tr_build_ws_endpoint(ws_origin: str, route: str, id: str, relay_url: str) -> str {
+    let base = tr_to_ws_base(ws_origin, relay_url)
+    if base.len() == 0u64 {
+        return ""
+    }
+    let enc: str = ""
+    std.enc.push_percent(mut enc, id, .Component)
+    let full_suffix = "$route/$enc"
+    if std.text.ends_with(base, full_suffix) {
+        return base
+    }
+    if std.text.ends_with(base, route) {
+        return "$base/$enc"
+    }
+    "$base$full_suffix"
+}
+
+/// Builds the WebSocket URL `<base>/ws/room/<room_id>` from `relay_url` (if non-empty) or `ws_origin`.
+pub fn build_room_ws_url(ws_origin: str, room_id: str, relay_url: str) -> str {
+    tr_build_ws_endpoint(ws_origin, "/ws/room", room_id, relay_url)
+}
+
+/// Builds the WebSocket URL `<base>/ws/agent/<sid>` from `relay_url` (if non-empty) or `ws_origin`.
+pub fn build_agent_ws_url(ws_origin: str, sid: str, relay_url: str) -> str {
+    tr_build_ws_endpoint(ws_origin, "/ws/agent", sid, relay_url)
+}
+
+/// Derives the room-scoped relay capability token (`Authorization: Bearer`) as `sha256_hex("bleed-relay-cap-v1:" || room_key_bytes)`.
+pub fn derive_room_cap(room_key_bytes: [u8]) -> str {
+    let prefix = "bleed-relay-cap-v1:"
+    let buf = Vec.with_capacity_u8(prefix.len() + room_key_bytes.len())
+    buf.push_str(prefix)
+    buf.push_bytes(room_key_bytes)
+    sha256_hex(buf.view_of())
+}
+
+/// Commits the public room name to the capability without exposing the encryption key.
+pub fn derive_room_id(room_cap: str) -> str {
+    let digest = std.crypto.sha256("bleed-room-id-v1:$room_cap")
+    to_base64url(digest[0u64..TR_ROOM_ID_BYTES])
+}
+
+pub fn verify_room_cap(room_id: str, room_cap: str) -> bool {
+    if !tr_is_valid_room_id(room_id) || room_cap.len() < 32u64 || room_cap.len() > 128u64 { return false }
+    for i in 0u64..room_cap.len() {
+        if !tr_is_b64url_byte(room_cap.byte(i)) { return false }
+    }
+    let expected = derive_room_id(room_cap)
+    if expected.len() != room_id.len() { return false }
+    let a = std.bytes.of_str(expected)
+    let b = std.bytes.of_str(room_id)
+    std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+pub fn format_room_auth(room_cap: str) -> str {
+    let w = std.json.Writer.with_capacity(32u64 + room_cap.len())
+    w.begin_object()
+    w.field_str("type", "auth")
+    w.field_str("cap", room_cap)
+    w.end_object()
+    w.finish()
+}
+
+/// Builds the HTTP(S) ephemeral blob relay URL `<base>/room/<room_id>/blob/<hash>`
+/// from `relay_url` (if non-empty, converting `ws:`/`wss:` and stripping `/ws/room`) or `origin`.
+pub fn build_blob_url(origin: str, room_id: str, hash: str, relay_url: str) -> str {
+    let r = std.text.trim(relay_url)
+    let src = if r.len() > 0u64 { r } else { std.text.trim(origin) }
+    if src.len() == 0u64 || room_id.len() == 0u64 || hash.len() == 0u64 {
+        return ""
+    }
+    let converted = if tr_starts_with_ci(src, "wss:") {
+        let tail: view str = src[4u64..src.len()]
+        "https:$tail"
+    } else if tr_starts_with_ci(src, "ws:") {
+        let tail: view str = src[3u64..src.len()]
+        "http:$tail"
+    } else {
+        src
+    }
+    let base = tr_strip_trailing_slashes(converted)
+    let enc_room: str = ""
+    std.enc.push_percent(mut enc_room, room_id, .Component)
+    let room_suffix = "/ws/room/$enc_room"
+    if std.text.ends_with(base, room_suffix) {
+        base = tr_strip_trailing_slashes(base[0u64..(base.len() - room_suffix.len())].clone())
+    } else if std.text.ends_with(base, "/ws/room") {
+        base = tr_strip_trailing_slashes(base[0u64..(base.len() - 8u64)].clone())
+    }
+    if base.len() == 0u64 {
+        return ""
+    }
+    let enc_hash: str = ""
+    std.enc.push_percent(mut enc_hash, hash, .Component)
+    "$base/room/$enc_room/blob/$enc_hash"
+}
+
+/// The first argument is retained for callers; only the AES key determines the room.
+pub fn make_room_credentials(_rand_room: [u8], rand_key: [u8]) -> (str, str) {
+    let klen = if rand_key.len() > TR_ROOM_KEY_BYTES { TR_ROOM_KEY_BYTES } else { rand_key.len() }
+    let cap = derive_room_cap(rand_key[0u64..klen])
+    (derive_room_id(cap), to_base64url(rand_key[0u64..klen]))
+}
+
+// ---------------------------------------------------------------------------
+// Per-file agent codes and persistent browser pairing keys
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct AgentCode {
+    pub sid: str
+    pub secret_b64: str
+    pub relay_token: str
+    pub e2ee_key: [u8; 32]
+}
+
+@derive(Eq, Show)
+pub struct BrowserKey {
+    pub bid: str
+    pub pair_token: str
+}
+
+priv fn tr_digest(domain: str, secret: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(domain)
+    h.update(secret)
+    h.finish()
+}
+
+// A 32-byte secret has exactly 43 unpadded base64url characters. Reject aliases
+// with nonzero unused bits as well as short, padded and non-URL encodings.
+priv fn tr_secret_bytes(encoded: str) -> Option<Vec<u8>> {
+    if encoded.len() != 43u64 { return .None }
+    let .Ok(bytes) = from_base64url(encoded) else { return .None }
+    if bytes.len() != 32u64 || !ct_eq_str(to_base64url(bytes.view_of()), encoded) { return .None }
+    .Some(move bytes)
+}
+
+priv fn tr_parse_code(code: str, prefix: str) -> Option<(str, str, Vec<u8>)> {
+    if !code.starts_with(prefix) || code.len() > prefix.len() + 64u64 + 44u64 { return .None }
+    let .Ok(parts) = (try std.text.split_once(code[prefix.len()..code.len()], ".")) else { return .None }
+    if !tr_is_valid_room_id(parts.before) { return .None }
+    let .Some(bytes) = tr_secret_bytes(parts.after) else { return .None }
+    .Some((parts.before, parts.after, move bytes))
+}
+
+pub fn derive_agent_relay_token(secret_bytes: [u8]) -> str {
+    let digest = tr_digest("bleed-agent-auth-v1:", secret_bytes)
+    "bda_${to_base64url(digest)}"
+}
+
+pub fn derive_agent_e2ee_key(secret_bytes: [u8]) -> [u8; 32] {
+    tr_digest("bleed-agent-enc-v1:", secret_bytes)
+}
+
+pub fn format_agent_code(sid: str, secret_bytes: [u8]) -> str {
+    "bdp_${sid}.${to_base64url(secret_bytes)}"
+}
+
+pub fn parse_agent_code(raw: str) -> Option<AgentCode> {
+    let .Some((sid, secret_b64, secret)) = tr_parse_code(raw.trim(), "bdp_") else { return .None }
+    .Some(AgentCode {
+        sid, secret_b64,
+        relay_token: derive_agent_relay_token(secret.view_of()),
+        e2ee_key: derive_agent_e2ee_key(secret.view_of()),
+    })
+}
+
+pub fn derive_browser_pair_token(secret_bytes: [u8]) -> str {
+    let digest = tr_digest("bleed-browser-auth-v1:", secret_bytes)
+    "bdt_${to_base64url(digest)}"
+}
+
+priv fn tr_is_lower_hex64(s: str) -> bool {
+    if s.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn tr_is_canon_id16(encoded: str) -> bool {
+    if encoded.len() != 22u64 { return false }
+    let .Ok(bytes) = from_base64url(encoded) else { return false }
+    bytes.len() == 16u64 && ct_eq_str(to_base64url(bytes.view_of()), encoded)
+}
+
+/// Binds a paired browser ID to both the caller-token digest and an independent
+/// publisher-only owner-token digest so a `bdk_` holder cannot hijack registration
+/// even when the relay holds no prior reservation.
+pub fn derive_browser_id(token_sha256: str, owner_sha256: str) -> str {
+    if !tr_is_lower_hex64(token_sha256) || !tr_is_lower_hex64(owner_sha256) || ct_eq_str(token_sha256, owner_sha256) {
+        return ""
+    }
+    derive_room_id("bleed-browser-id-v1:$token_sha256:$owner_sha256")
+}
+
+pub fn verify_browser_id(bid: str, token_sha256: str, owner_sha256: str) -> bool {
+    let expected = derive_browser_id(token_sha256, owner_sha256)
+    !expected.is_empty() && ct_eq_str(bid, expected)
+}
+
+/// Returns `(bid, pair_token, owner_token, bdk_code)`. Both CSPRNG inputs must be
+/// independent 32-byte values; `owner_token` stays strictly in the browser.
+pub fn make_browser_credentials(rand_secret_32: [u8], rand_owner_32: [u8]) -> (str, str, str, str) {
+    if rand_secret_32.len() < 32u64 || rand_owner_32.len() < 32u64 { return ("", "", "", "") }
+    let sec = rand_secret_32[0u64..32u64]
+    let own = rand_owner_32[0u64..32u64]
+    let pair_token = derive_browser_pair_token(sec)
+    let owner_token = to_base64url(own)
+    let token_sha = sha256_hex(pair_token)
+    let owner_sha = sha256_hex(owner_token)
+    let bid = derive_browser_id(token_sha, owner_sha)
+    if bid.is_empty() { return ("", "", "", "") }
+    let code = "bdk_${bid}.${to_base64url(sec)}"
+    (bid, pair_token, owner_token, code)
+}
+
+pub fn parse_browser_key(raw: str) -> Option<BrowserKey> {
+    let .Some((bid, _, secret)) = tr_parse_code(raw.trim(), "bdk_") else { return .None }
+    if !tr_is_canon_id16(bid) { return .None }
+    let pair_token = derive_browser_pair_token(secret.view_of())
+    .Some(BrowserKey { bid, pair_token })
+}
+
+pub fn build_browser_ws_url(ws_origin: str, bid: str) -> str {
+    tr_build_ws_endpoint(ws_origin, "/ws/browser", bid, "")
+}
+
+pub fn format_browser_register(token_sha256: str, owner_token: str, label: str) -> str {
+    let w = std.json.Writer.with_capacity(96u64 + token_sha256.len() + owner_token.len() + label.len())
+    w.begin_object()
+    w.field_str("type", "register_browser")
+    w.field_str("token_sha256", token_sha256)
+    w.field_str("owner_token", owner_token)
+    w.field_str("label", label)
+    w.end_object()
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Burn-after-read encrypted file drops and one-time pairing links
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct DropLink {
+    pub drop_id: str
+    pub key_b64: str
+}
+
+@derive(Eq, Show)
+pub struct PairLink {
+    pub pair_id: str
+    pub secret_b64: str
+    pub name: str
+}
+
+priv fn tr_fragment(hash: str) -> str {
+    let t = hash.trim()
+    if (try std.text.split_once(t, "#")) is .Ok(parts) { parts.after } else { t }
+}
+
+pub fn derive_drop_cap(key_bytes: [u8]) -> str {
+    std.enc.hex_32(tr_digest("bleed-drop-cap-v1:", key_bytes))
+}
+
+pub fn make_drop_credentials(rand_key_32: [u8]) -> (str, str, str) {
+    if rand_key_32.len() < 32u64 { return ("", "", "") }
+    let key = rand_key_32[0u64..32u64]
+    let cap = derive_drop_cap(key)
+    (derive_room_id(cap), cap, to_base64url(key))
+}
+
+pub fn format_drop_hash(drop_id: str, key_b64: str) -> str {
+    "#drop=$drop_id&key=$key_b64"
+}
+
+pub fn parse_drop_hash(hash: str) -> Option<DropLink> {
+    let frag = tr_fragment(hash)
+    if !frag.starts_with("drop=") { return .None }
+    let .Ok(parts) = (try std.text.split_once(frag[5u64..frag.len()], "&key=")) else { return .None }
+    let .Some(key) = tr_secret_bytes(parts.after) else { return .None }
+    if !verify_room_cap(parts.before, derive_drop_cap(key.view_of())) { return .None }
+    .Some(DropLink { drop_id: parts.before, key_b64: parts.after })
+}
+
+pub fn pack_drop_aad(drop_id: str) -> Vec<u8> {
+    std.bytes.of_str("bleed-drop-v1:$drop_id")
+}
+
+/// Use a fresh 96-bit IV for each encryption. The wire format is IV || ciphertext || GCM tag.
+pub fn seal_drop_bytes(key32: [u8], iv12: [u8], drop_id: str, plain: [u8]) -> Result<Vec<u8>, str> {
+    if key32.len() != 32u64 || iv12.len() != 12u64 { return .Err("Invalid drop key or IV length") }
+    let aad = pack_drop_aad(drop_id)
+    let out = std.bytes.Bytes.with_capacity(28u64 + plain.len())
+    out.push_bytes(iv12)
+    if (try std.crypto.aes_gcm_seal(key32, iv12, aad.view_of(), plain, mut out)) is .Err(_) {
+        return .Err("Drop encryption failed")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn open_drop_bytes(key32: [u8], drop_id: str, payload: [u8]) -> Result<Vec<u8>, str> {
+    if key32.len() != 32u64 || payload.len() < 28u64 { return .Err("Invalid drop key or payload length") }
+    let aad = pack_drop_aad(drop_id)
+    let out = std.bytes.Bytes.with_capacity(payload.len() - 28u64)
+    if (try std.crypto.aes_gcm_open(key32, payload[0u64..12u64], aad.view_of(), payload[12u64..payload.len()], mut out)) is .Err(_) {
+        return .Err("Drop authentication failed")
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn derive_pair_cap(secret_bytes: [u8]) -> str {
+    std.enc.hex_32(tr_digest("bleed-pair-cap-v1:", secret_bytes))
+}
+
+pub fn make_pair_credentials(rand_secret_32: [u8]) -> (str, str, str) {
+    if rand_secret_32.len() < 32u64 { return ("", "", "") }
+    let sec = rand_secret_32[0u64..32u64]
+    let cap = derive_pair_cap(sec)
+    (derive_room_id(cap), cap, to_base64url(sec))
+}
+
+priv fn tr_pair_name(name: str) -> str {
+    let t = name.trim()
+    let out = std.bytes.Bytes.with_capacity(80u64)
+    for i in 0u64..t.len() {
+        if out.len() >= 80u64 && std.text.is_char_boundary(t, i) { break }
+        let b = t.byte(i)
+        if b >= 0x20u8 && b != 0x7fu8 { out.push_byte(b) }
+    }
+    let clean = std.bytes.Bytes.into_str_lossy(move out)
+    clean[0u64..std.text.floor_char_boundary(clean, 80u64)].trim()
+}
+
+pub fn format_pair_hash(pair_id: str, secret_b64: str, name: str) -> str {
+    let out = "#pair=${pair_id}.$secret_b64"
+    let clean = tr_pair_name(name)
+    if !clean.is_empty() {
+        out.push("&name=")
+        std.enc.push_percent(mut out, clean, .Component)
+    }
+    out
+}
+
+pub fn parse_pair_hash(hash: str) -> Option<PairLink> {
+    let frag = tr_fragment(hash)
+    let (code, raw_name) = match try std.text.split_once(frag, "&name=") {
+        .Ok(parts) => (parts.before, parts.after),
+        .Err(_) => (frag, ""),
+    }
+    if raw_name.contains("&") { return .None }
+    let .Some((pair_id, secret_b64, sec)) = tr_parse_code(code, "pair=") else { return .None }
+    if !verify_room_cap(pair_id, derive_pair_cap(sec.view_of())) { return .None }
+    let clean = tr_pair_name(tr_decode_form_param(raw_name) ?? "")
+    let name = if clean.is_empty() { "Untitled" } else { clean }
+    .Some(PairLink { pair_id, secret_b64, name })
+}
+
+pub fn has_any_remote_hash(hash: str) -> bool {
+    has_share_fragment(hash) || (parse_room_hash(hash) is .Some(_))
+        || (parse_drop_hash(hash) is .Some(_)) || (parse_pair_hash(hash) is .Some(_))
+}
+
+// ---------------------------------------------------------------------------
+// Agent RPC: bind each encrypted JSON message to its file, direction and request.
+// ---------------------------------------------------------------------------
+
+priv fn tr_rpc_nonce_valid(n: str) -> bool {
+    if n.len() < 16u64 || n.len() > 64u64 { return false }
+    for i in 0u64..n.len() {
+        if !tr_is_b64url_byte(n.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn tr_agent_kind_valid(kind: str) -> bool {
+    kind == "rpc" || kind == "mcp"
+}
+
+priv fn tr_agent_aad(sid: str, kind: str, is_reply: bool, nonce: str) -> str {
+    let dir = if is_reply { "res" } else { "req" }
+    "bleed-agent-rpc-v1:$dir:$kind:$sid:$nonce"
+}
+
+/// The caller supplies a fresh IV for each message, including replies sharing a request nonce.
+/// `kind` must be `"rpc"` or `"mcp"` and is bound into the AES-GCM AAD to prevent cross-protocol replay.
+pub fn seal_agent_rpc(key32: [u8], sid: str, kind: str, is_reply: bool, nonce_b64: str, iv12: [u8], plain_json: str) -> Result<str, str> {
+    if key32.len() != 32u64 || iv12.len() != 12u64 || sid.is_empty() || !tr_agent_kind_valid(kind) || !tr_rpc_nonce_valid(nonce_b64) {
+        return .Err("Invalid agent key, IV, session ID, kind or nonce")
+    }
+    let aad = tr_agent_aad(sid, kind, is_reply, nonce_b64)
+    let sealed = std.bytes.Bytes.with_capacity(plain_json.len() + 16u64)
+    if (try std.crypto.aes_gcm_seal(key32, iv12, aad, plain_json, mut sealed)) is .Err(_) {
+        return .Err("Agent RPC encryption failed")
+    }
+    let w = std.json.Writer.with_capacity(128u64 + std.enc.base64_encoded_len(sealed.len(), .UrlNoPad))
+    w.begin_object()
+    w.field_u64("__bd_e2ee", 1u64)
+    w.field_str("n", nonce_b64)
+    w.field_str("iv", to_base64url(iv12))
+    w.field_str("ct", to_base64url(sealed.view_of()))
+    w.end_object()
+    .Ok(w.finish())
+}
+
+pub fn is_e2ee_agent_envelope(root: std.json.DocNode) -> bool {
+    root.is_object() && (root.get("__bd_e2ee") is .Some(_))
+}
+
+pub fn looks_like_e2ee_agent_json(text: str) -> bool {
+    if !text.contains("__bd_e2ee") && !text.contains("\\u") { return false }
+    let .Ok(jd) = (try std.json.Doc.parse(text)) else { return false }
+    is_e2ee_agent_envelope(jd.root())
+}
+
+priv fn tr_json_str(root: std.json.DocNode, key: str) -> str {
+    if root.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+pub fn open_agent_rpc(key32: [u8], sid: str, kind: str, is_reply: bool, expected_nonce: str, env_json: str) -> Result<(str, str), str> {
+    if key32.len() != 32u64 || sid.is_empty() || !tr_agent_kind_valid(kind) { return .Err("Invalid agent key, session ID or kind") }
+    let .Ok(jd) = (try std.json.Doc.parse(env_json)) else { return .Err("Invalid agent RPC JSON") }
+    let root = jd.root()
+    if !root.is_object() { return .Err("Expected agent RPC envelope") }
+    let .Some(version) = root.get("__bd_e2ee") else { return .Err("Missing agent RPC version") }
+    if version.as_u64() != .Some(1u64) { return .Err("Unsupported agent RPC version") }
+    let n = tr_json_str(root, "n")
+    if !tr_rpc_nonce_valid(n) || (is_reply && !expected_nonce.is_empty() && !ct_eq_str(n, expected_nonce)) {
+        return .Err("Invalid agent RPC nonce")
+    }
+    let iv_b64 = tr_json_str(root, "iv")
+    if iv_b64.len() != 16u64 { return .Err("Invalid agent RPC IV") }
+    let iv = from_base64url(iv_b64)?
+    let ct = from_base64url(tr_json_str(root, "ct"))?
+    if iv.len() != 12u64 || ct.len() < 16u64 { return .Err("Invalid agent RPC IV or ciphertext length") }
+    let aad = tr_agent_aad(sid, kind, is_reply, n)
+    let plain = std.bytes.Bytes.with_capacity(ct.len() - 16u64)
+    if (try std.crypto.aes_gcm_open(key32, iv.view_of(), aad, ct.view_of(), mut plain)) is .Err(_) {
+        return .Err("Agent RPC authentication failed")
+    }
+    let .Ok(text) = (try std.text.from_utf8_slice(plain.view_of())) else { return .Err("Invalid UTF-8 in agent RPC") }
+    .Ok((n, text))
+}
+
+// ---------------------------------------------------------------------------
+// `BDER` E2EE AES-256-GCM relay envelope
+// Layout: "BDER" (4 B) | sender_peer u64 LE (8 B) | kind u8 (1 B) | iv (12 B) | ct + 16 B tag
+// ---------------------------------------------------------------------------
+
+priv fn tr_push_bder_header(mut out: Vec<u8>, sender_peer: u64, kind: u8) {
+    out.push_byte(TR_BDER_M0)
+    out.push_byte(TR_BDER_M1)
+    out.push_byte(TR_BDER_M2)
+    out.push_byte(TR_BDER_M3)
+    out.push_u64_le(sender_peer)
+    out.push_byte(kind)
+}
+
+/// Builds the AES-256-GCM AAD binding the 13-byte `BDER` header and optional `room_id`.
+pub fn pack_relay_aad(room_id: str, sender_peer: u64, kind: u8) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(TR_BDER_HEADER_LEN + room_id.len())
+    tr_push_bder_header(mut out, sender_peer, kind)
+    if room_id.len() > 0u64 {
+        out.push_str(room_id)
+    }
+    out
+}
+
+/// Packs a `BDER` relay frame: 13-byte header, 12-byte IV, and `ciphertext` (including 16 B tag).
+pub fn pack_relay_frame(sender_peer: u64, kind: u8, iv12: [u8], ciphertext: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(TR_BDER_HEADER_LEN + TR_BDER_IV_LEN + ciphertext.len())
+    tr_push_bder_header(mut out, sender_peer, kind)
+    let copy_iv = if iv12.len() > TR_BDER_IV_LEN { TR_BDER_IV_LEN } else { iv12.len() }
+    out.push_bytes(iv12[0u64..copy_iv])
+    for _i in copy_iv..TR_BDER_IV_LEN {
+        out.push_byte(0u8)
+    }
+    out.push_bytes(ciphertext)
+    out
+}
+
+/// Unpacks and validates a `BDER` relay frame into `(sender_peer, kind, iv12, ciphertext)`.
+pub fn unpack_relay_frame(frame: [u8]) -> Result<(u64, u8, Vec<u8>, Vec<u8>), str> {
+    if frame.len() < TR_BDER_MIN_LEN {
+        return .Err("relay frame shorter than 41-byte minimum")
+    }
+    if frame[0u64] != TR_BDER_M0 || frame[1u64] != TR_BDER_M1 || frame[2u64] != TR_BDER_M2 || frame[3u64] != TR_BDER_M3 {
+        return .Err("invalid BDER relay frame magic")
+    }
+    let kind = frame[12u64]
+    if kind != RELAY_KIND_SYNC && kind != RELAY_KIND_SIGNAL && kind != RELAY_KIND_CURSOR {
+        return .Err("invalid relay frame kind")
+    }
+    let sender_peer = std.bytes.load_u64_le(frame, 4u64)
+    let iv_end = TR_BDER_HEADER_LEN + TR_BDER_IV_LEN
+    let iv = Vec.with_capacity_u8(TR_BDER_IV_LEN)
+    iv.push_bytes(frame[TR_BDER_HEADER_LEN..iv_end])
+    let ct_len = frame.len() - iv_end
+    let ct = Vec.with_capacity_u8(ct_len)
+    ct.push_bytes(frame[iv_end..frame.len()])
+    .Ok((sender_peer, kind, iv, ct))
+}
+
+// ---------------------------------------------------------------------------
+// `BDR2` authenticated inner replay-protection envelope (inside AES-256-GCM)
+// Layout: "BDR2" (4 B) | epoch u64 LE (8 B) | seq u64 LE (8 B) | payload
+// Keeps the outer 13-byte `BDER` header unchanged for relay servers & wire tests.
+// ---------------------------------------------------------------------------
+
+priv const TR_BDR2_HDR_LEN: u64 = 20u64
+priv const TR_REPLAY_MAX_SLOTS: u64 = 192u64
+priv const TR_REPLAY_MAX_RETIRED: u64 = 256u64
+
+/// Wraps an E2EE room plaintext with a per-sender `(epoch, seq)` header before AES-256-GCM encryption.
+pub fn pack_relay_payload(epoch: u64, seq: u64, inner: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity_u8(TR_BDR2_HDR_LEN + inner.len())
+    out.push_byte('B')
+    out.push_byte('D')
+    out.push_byte('R')
+    out.push_byte('2')
+    out.push_u64_le(epoch)
+    out.push_u64_le(seq)
+    out.push_bytes(inner)
+    out
+}
+
+/// Unwraps and validates a `BDR2` plaintext envelope into `(epoch, seq, inner)`.
+pub fn unpack_relay_payload(plain: [u8]) -> Result<(u64, u64, Vec<u8>), str> {
+    if plain.len() < TR_BDR2_HDR_LEN {
+        return .Err("relay payload shorter than BDR2 header")
+    }
+    if plain[0u64] != 'B' || plain[1u64] != 'D' || plain[2u64] != 'R' || plain[3u64] != '2' {
+        return .Err("invalid BDR2 relay payload magic")
+    }
+    let epoch = std.bytes.load_u64_le(plain, 4u64)
+    let seq = std.bytes.load_u64_le(plain, 12u64)
+    if epoch == 0u64 || seq == 0u64 {
+        return .Err("invalid BDR2 epoch or seq")
+    }
+    let ilen = plain.len() - TR_BDR2_HDR_LEN
+    let inner = Vec.with_capacity_u8(ilen)
+    inner.push_bytes(plain[TR_BDR2_HDR_LEN..plain.len()])
+    .Ok((epoch, seq, inner))
+}
+
+@derive(Eq, Show)
+pub struct RelayReplaySlot {
+    pub sender: u64
+    pub kind: u8
+    pub epoch: u64
+    pub max_seq: u64
+    pub window: u64
+}
+
+/// Per-`(sender, kind)` 64-frame sliding-window replay guard with retired-epoch tracking.
+@derive(Eq, Show)
+pub struct RelayReplayGuard {
+    pub slots: Vec<RelayReplaySlot> = []
+    pub retired: Vec<(u64, u64, u8)> = []
+}
+
+pub fn RelayReplayGuard.new() -> RelayReplayGuard {
+    RelayReplayGuard {}
+}
+
+pub fn RelayReplayGuard.clear(mut g: RelayReplayGuard) {
+    g.slots.clear()
+    g.retired.clear()
+}
+
+/// Returns `true` once for each fresh `(sender, kind, epoch, seq)` within the 64-frame window.
+/// Rejects duplicates, frames older than `max_seq - 63`, and previously retired epochs.
+pub fn RelayReplayGuard.accept(mut g: RelayReplayGuard, sender: u64, kind: u8, epoch: u64, seq: u64) -> bool {
+    if sender == 0u64 || epoch == 0u64 || seq == 0u64 { return false }
+    for i in 0u64..g.retired.len() {
+        let (rs, re, rk) = g.retired[i]
+        if rs == sender && re == epoch && rk == kind { return false }
+    }
+    for i in 0u64..g.slots.len() {
+        if g.slots[i].sender == sender && g.slots[i].kind == kind {
+            if g.slots[i].epoch != epoch {
+                if g.retired.len() >= TR_REPLAY_MAX_RETIRED { return false }
+                let old_ep = g.slots[i].epoch
+                g.retired.push((sender, old_ep, kind))
+                g.slots[i].epoch = epoch
+                g.slots[i].max_seq = seq
+                g.slots[i].window = 1u64
+                return true
+            }
+            let ms = g.slots[i].max_seq
+            if seq > ms {
+                let diff = seq - ms
+                g.slots[i].window = if diff >= 64u64 { 1u64 } else { (g.slots[i].window << diff) | 1u64 }
+                g.slots[i].max_seq = seq
+                return true
+            }
+            let diff = ms - seq
+            if diff >= 64u64 { return false }
+            let bit = 1u64 << diff
+            if (g.slots[i].window & bit) != 0u64 { return false }
+            g.slots[i].window = g.slots[i].window | bit
+            return true
+        }
+    }
+    if g.slots.len() >= TR_REPLAY_MAX_SLOTS { return false }
+    g.slots.push(RelayReplaySlot { sender, kind, epoch, max_seq: seq, window: 1u64 })
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Agent WebSocket control JSON, backoff & peer hex IDs
+// ---------------------------------------------------------------------------
+
+/// Formats the `/ws/agent/{sid}` registration JSON frame with proper string escaping.
+pub fn format_agent_register(token_sha256: str, expires_ms: u64, scope: str, name: str, owner_token: str = "") -> str {
+    let w = std.json.Writer.with_capacity(128u64 + token_sha256.len() + scope.len() + name.len())
+    w.begin_object()
+    w.field_str("type", "register")
+    w.field_str("token_sha256", token_sha256)
+    w.field_u64("expires_ms", expires_ms)
+    w.field_str("scope", scope)
+    w.field_str("name", name)
+    if !owner_token.is_empty() { w.field_str("owner_token", owner_token) }
+    w.end_object()
+    w.finish()
+}
+
+/// Formats an agent RPC/MCP reply frame `{"id":<id_raw_json>,"body":<body_raw_json>}`.
+pub fn format_agent_reply(id_raw_json: str, body_raw_json: str) -> str {
+    let id_t = std.text.trim(id_raw_json)
+    let body_t = std.text.trim(body_raw_json)
+    let id_s = if id_t.len() == 0u64 { "null" } else { id_t }
+    let body_s = if body_t.len() == 0u64 { "null" } else { body_t }
+    let out = std.text.with_capacity(16u64 + id_s.len() + body_s.len())
+    out.push("{\"id\":")
+    out.push(id_s)
+    out.push(",\"body\":")
+    out.push(body_s)
+    out.push("}")
+    out
+}
+
+/// Formats the `/ws/agent/{sid}` revocation JSON frame.
+pub fn format_agent_revoke() -> str {
+    "{\"type\":\"revoke\"}"
+}
+
+/// Capped exponential reconnect backoff in `500..=15_000` ms (`500 * 2^attempt`).
+pub fn reconnect_delay_ms(attempt: u32) -> u32 {
+    if attempt >= 5u32 {
+        return TR_RECONNECT_MAX_MS
+    }
+    let delay = TR_RECONNECT_BASE_MS << attempt
+    if delay > TR_RECONNECT_MAX_MS { TR_RECONNECT_MAX_MS } else { delay }
+}
+
+/// Formats a `u64` peer ID as minimal lowercase hex (no `0x` prefix; `"0"` for zero).
+pub fn format_peer_hex(peer: u64) -> str {
+    if peer == 0u64 {
+        return "0"
+    }
+    let buf: [u8; 16] = [0u8; 16]
+    let x = peer
+    let count: u64 = 0u64
+    while x > 0u64 {
+        buf[count] = std.enc.hex_digit_lower(x & 0xfu64)
+        x = x >> 4u64
+        count += 1u64
+    }
+    let out = std.text.with_capacity(count)
+    let i = count
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(buf[i])
+    }
+    out
+}
+
+/// Parses a `1..=16`-digit hex peer ID (optional `0x`/`0X` prefix, surrounding whitespace trimmed).
+pub fn parse_peer_hex(s: str) -> Option<u64> {
+    let t = std.text.trim(s)
+    let start: u64 = if tr_starts_with_ci(t, "0x") { 2u64 } else { 0u64 }
+    let n = t.len()
+    if n <= start || n - start > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..n {
+        let .Some(nib) = std.enc.hex_nibble(std.text.byte(t, i)) else { return .None }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "transport base64url round-trip and strict rejection" {
+    assert to_base64url([]) == ""
+    assert from_base64url("") == .Ok([])
+    let raw: [u8; 6] = [0xfbu8, 0xffu8, 0xfeu8, 0x00u8, 0x3eu8, 0x3fu8]
+    let enc = to_base64url(raw)
+    assert enc == "-__-AD4_"
+    let .Ok(dec) = from_base64url(enc) else { assert false; return }
+    assert dec.view_of() == raw
+
+    // Non-multiple-of-3 lengths produce no '=' padding.
+    assert to_base64url("f") == "Zg"
+    assert to_base64url("fo") == "Zm8"
+    assert to_base64url("foo") == "Zm9v"
+    assert from_base64url("Zg==") is .Err(_)
+    assert from_base64url("a") is .Err(_)
+    assert from_base64url("ab+c") is .Err(_)
+    assert from_base64url("ab/c") is .Err(_)
+    assert from_base64url("ab c") is .Err(_)
+}
+
+test "transport sha256_hex and ct_eq_str" {
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert ct_eq_str("", "")
+    assert ct_eq_str("bda_secret_token", "bda_secret_token")
+    assert !ct_eq_str("bda_secret_token", "bda_secret_tokeN")
+    assert !ct_eq_str("short", "shorter")
+}
+
+test "transport SDP offer/answer encode and decode round-trip" {
+    let offer_json = "{\"v\":1,\"t\":\"o\",\"s\":\"v=0\\r\\no=- 1 2 IN IP4 127.0.0.1\\r\\na=fingerprint:sha-256 AA:BB:CC\\r\\n\"}"
+    let offer_code = encode_sdp_code(true, offer_json)
+    assert std.text.starts_with(offer_code, "bdp1o_")
+    let .Ok((is_o, got_o)) = decode_sdp_code("  $offer_code\n") else { assert false; return }
+    assert is_o && got_o == offer_json
+
+    let ans_json = "{\"v\":1,\"t\":\"a\",\"s\":\"v=0\\r\\na=ice-ufrag:xyz\\r\\n\"}"
+    let ans_code = encode_sdp_code(false, ans_json)
+    assert std.text.starts_with(ans_code, "bdp1a_")
+    let .Ok((is_a, got_a)) = decode_sdp_code(ans_code) else { assert false; return }
+    assert !is_a && got_a == ans_json
+
+    assert decode_sdp_code("bdp1x_AAAA") is .Err(_)
+    assert decode_sdp_code("bdp1o_") is .Err(_)
+    assert decode_sdp_code("bdp1o_!!!") is .Err(_)
+    assert decode_sdp_code("bdp1o_AAAA") is .Err(_)
+
+    // Decompression bomb guard (> 32 KiB inflated).
+    let huge = std.text.repeat("A", 40_000u64)
+    let huge_code = encode_sdp_code(true, huge)
+    assert huge_code.len() < TR_SDP_MAX_CODE_LEN
+    assert decode_sdp_code(huge_code) is .Err(_)
+}
+
+test "transport compute_sas symmetry and DTLS fingerprint extraction" {
+    let sdp_a = "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd:01:02\r\na=ice-ufrag:one\r\n"
+    let sdp_b = "v=0\r\na=fingerprint:sha-256 11:22:33:44:55:66\r\na=ice-ufrag:two\r\n"
+    let sdp_a_upper = "v=0\na=fingerprint:sha-256   AA:BB:CC:DD:01:02  \na=ice-ufrag:different\n"
+
+    let s1 = compute_sas(sdp_a, sdp_b)
+    let s2 = compute_sas(sdp_b, sdp_a)
+    let s3 = compute_sas(sdp_a_upper, sdp_b)
+    assert s1.len() == 6u64
+    for i in 0u64..6u64 {
+        assert std.text.is_ascii_digit(std.text.byte(s1, i))
+    }
+    assert s1 == s2
+    assert s1 == s3
+
+    // M10: duplicate identical fingerprints (session + media, mixed case/space) pass;
+    // conflicting, malformed, or different-algorithm fingerprints are rejected.
+    let sdp_dup_ok = "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd:01:02\r\nm=application 9\r\nA=FINGERPRINT:SHA-256  AA:BB:CC:DD:01:02 \r\n"
+    assert extract_dtls_fingerprint(sdp_dup_ok) == .Some("sha-256 AA:BB:CC:DD:01:02")
+    assert compute_sas(sdp_dup_ok, sdp_b) == s1
+    let sdp_conflict = "v=0\r\na=fingerprint:sha-256 aa:bb:cc:dd:01:02\r\nm=application 9\r\na=fingerprint:sha-256 99:88:77:66:55:44\r\n"
+    assert extract_dtls_fingerprint(sdp_conflict) is .None
+    assert compute_sas(sdp_conflict, sdp_b) == ""
+    let sdp_alg_mix = "v=0\r\na=fingerprint:sha-256 aa:bb\r\na=fingerprint:sha-512 aa:bb\r\n"
+    assert extract_dtls_fingerprint(sdp_alg_mix) is .None
+    assert extract_dtls_fingerprint("v=0\r\na=fingerprint:sha-256 zz:00\r\n") is .None
+    assert extract_dtls_fingerprint("v=0\r\n") is .None
+    assert compute_sas(sdp_a, "v=0\r\n") == ""
+
+    // Fallback when no DTLS fingerprint line is present is also symmetric and 6 digits.
+    let f1 = compute_sas("alpha-sdp", "beta-sdp")
+    let f2 = compute_sas("beta-sdp", "alpha-sdp")
+    assert f1.len() == 6u64 && f1 == f2
+}
+
+test "transport room hash, credentials, and WS URL builders" {
+    let r_room = Vec.zeroed_u8(16u64)
+    let r_key = Vec.zeroed_u8(32u64)
+    for i in 0u64..16u64 {
+        std.bytes.set_byte(mut r_room, i, (i + 1u64).to_u8())
+    }
+    for i in 0u64..32u64 {
+        std.bytes.set_byte(mut r_key, i, (0xa0u64 + i).to_u8())
+    }
+    let (room_id, key_b64) = make_room_credentials(r_room.view_of(), r_key.view_of())
+    assert room_id.len() == 22u64
+    assert key_b64.len() == 43u64
+    assert room_id == "VG0ryw4WmeqrOQpn92hldQ"
+    let cap = derive_room_cap(r_key.view_of())
+    assert derive_room_id(cap) == room_id && verify_room_cap(room_id, cap)
+    let wrong = derive_room_id(derive_room_cap("different"))
+    assert !verify_room_cap(wrong, cap)
+    assert !verify_room_cap(room_id, "short") && !verify_room_cap(room_id, "${cap}!")
+    assert !verify_room_cap(room_id, "$cap$cap$cap")
+    assert parse_room_hash("#room=$wrong&key=$key_b64") is .None
+    let longer = r_key.clone()
+    longer.push_byte(1u8)
+    let (long_id, long_key) = make_room_credentials("", longer.view_of())
+    assert long_id == room_id && long_key == key_b64
+    assert format_room_auth("a\"b") == r#"{"type":"auth","cap":"a\"b"}"#
+    assert format_agent_register("abc", 9u64, "edit", "bot", "a\"b") == r#"{"type":"register","token_sha256":"abc","expires_ms":9,"scope":"edit","name":"bot","owner_token":"a\"b"}"#
+
+    let h1 = format_room_hash(room_id, key_b64, "")
+    let .Some(l1) = parse_room_hash("https://design.example/app$h1") else { assert false; return }
+    assert l1 == RoomLink { room_id: room_id.clone(), key_b64: key_b64.clone(), relay_url: "" }
+
+    let h2 = format_room_hash(room_id, key_b64, "https://relay.example.com/sub/")
+    let .Some(l2) = parse_room_hash(h2) else { assert false; return }
+    assert l2.relay_url == "https://relay.example.com/sub"
+
+    // Loopback ws:// allowed; remote insecure ws:// stripped.
+    let .Some(l3) = parse_room_hash(format_room_hash(room_id, key_b64, "ws://127.0.0.1:48995/")) else { assert false; return }
+    assert l3.relay_url == "ws://127.0.0.1:48995"
+    let .Some(l4) = parse_room_hash(format_room_hash(room_id, key_b64, "ws://evil.example.com")) else { assert false; return }
+    assert l4.relay_url == ""
+
+    // M8: cross-origin relay= and userinfo tricks are stripped for an app origin.
+    assert filter_room_relay_url("wss://bleed.build/ws/room", "https://bleed.build") == "wss://bleed.build/ws/room"
+    assert filter_room_relay_url("wss://bleed.build:443/ws/room", "https://bleed.build") == "wss://bleed.build:443/ws/room"
+    assert filter_room_relay_url("wss://evil.example/ws/room", "https://bleed.build") == ""
+    assert filter_room_relay_url("wss://bleed.build@evil.example/ws/room", "https://bleed.build") == ""
+    assert filter_room_relay_url("ws://127.0.0.1:48995", "https://bleed.build") == ""
+    assert filter_room_relay_url("ws://127.0.0.1:49000/ws/room", "http://localhost:48995") == "ws://127.0.0.1:49000/ws/room"
+    assert filter_room_relay_url("wss://evil.example", "http://127.0.0.1:48995") == ""
+    let .Some(l5) = parse_room_hash_for_origin(h2, "https://bleed.build") else { assert false; return }
+    assert l5.relay_url == ""
+    let .Some(l6) = parse_room_hash("https://bleed.build/app$h2") else { assert false; return }
+    assert l6.relay_url == ""
+
+    // M8: BDR2 envelope & per-(sender, kind) replay guard.
+    let wrapped = pack_relay_payload(10u64, 1u64, "hi")
+    let .Ok((ep, sq, inner)) = unpack_relay_payload(wrapped.view_of()) else { assert false; return }
+    assert ep == 10u64 && sq == 1u64 && std.bytes.eq(inner.view_of(), "hi")
+    assert unpack_relay_payload("raw-unwrapped") is .Err(_)
+    let rg = RelayReplayGuard.new()
+    assert rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 2u64)
+    assert !rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 2u64) // duplicate
+    assert rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 1u64)  // in-window out-of-order
+    assert !rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 1u64) // duplicate
+    assert rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 100u64)
+    assert !rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 30u64) // older than window
+    assert rg.accept(7u64, RELAY_KIND_SYNC, 11u64, 1u64)   // new epoch (reconnect)
+    assert !rg.accept(7u64, RELAY_KIND_SYNC, 10u64, 101u64) // retired epoch rejected
+    assert rg.accept(7u64, RELAY_KIND_CURSOR, 10u64, 1u64) // independent kind slot
+
+    // Invalid room IDs and short keys rejected.
+    assert parse_room_hash("") is .None
+    assert parse_room_hash("#room=ab&key=$key_b64") is .None
+    assert parse_room_hash("#room=bad!id&key=$key_b64") is .None
+    assert parse_room_hash("#room=$room_id&key=AAAA") is .None
+
+    // WS URL builders.
+    assert build_room_ws_url("https://app.example/", "r_1", "") == "wss://app.example/ws/room/r_1"
+    assert build_room_ws_url("http://127.0.0.1:48995", "r_1", "wss://relay.example/ws/room/") == "wss://relay.example/ws/room/r_1"
+    assert build_room_ws_url("ws://127.0.0.1:48995", "r_1", "wss://relay.example/ws/room/r_1") == "wss://relay.example/ws/room/r_1"
+    assert build_agent_ws_url("http://127.0.0.1:48995/", "sid_9", "") == "ws://127.0.0.1:48995/ws/agent/sid_9"
+    assert build_agent_ws_url("", "sid_9", "") == ""
+}
+
+test "transport BDER relay AAD and frame pack/unpack" {
+    let peer: u64 = 0x0102_0304_0506_0708u64
+    let aad = pack_relay_aad("room42", peer, RELAY_KIND_SYNC)
+    assert aad.len() == 19u64
+    assert aad[0u64] == 'B' && aad[1u64] == 'D' && aad[2u64] == 'E' && aad[3u64] == 'R'
+    assert std.bytes.load_u64_le(aad.view_of(), 4u64) == peer
+    assert aad[12u64] == RELAY_KIND_SYNC
+    assert std.bytes.eq(aad.view_of()[13u64..19u64], "room42")
+
+    let iv: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let ct = Vec.with_capacity_u8(20u64)
+    for i in 0u64..20u64 {
+        ct.push_byte((0x50u64 + i).to_u8())
+    }
+    let frame = pack_relay_frame(peer, RELAY_KIND_SIGNAL, iv, ct.view_of())
+    assert frame.len() == 45u64
+    let .Ok((gp, gk, giv, gct)) = unpack_relay_frame(frame.view_of()) else { assert false; return }
+    assert gp == peer && gk == RELAY_KIND_SIGNAL
+    assert giv.view_of() == iv
+    assert gct == ct
+
+    // Reject truncated, bad magic, and unknown kind.
+    assert unpack_relay_frame(frame.view_of()[0u64..40u64]) is .Err(_)
+    let bad_magic = frame.clone()
+    std.bytes.set_byte(mut bad_magic, 0u64, 'X')
+    assert unpack_relay_frame(bad_magic.view_of()) is .Err(_)
+    let bad_kind = frame.clone()
+    std.bytes.set_byte(mut bad_kind, 12u64, 9u8)
+    assert unpack_relay_frame(bad_kind.view_of()) is .Err(_)
+}
+
+test "transport agent JSON, reconnect backoff, and peer hex" {
+    let reg = format_agent_register("deadbeef", 1_700_000_000_000u64, "edit", "Bot \"1\"\n")
+    assert reg == "{\"type\":\"register\",\"token_sha256\":\"deadbeef\",\"expires_ms\":1700000000000,\"scope\":\"edit\",\"name\":\"Bot \\\"1\\\"\\n\"}"
+    assert format_agent_reply("\"req-1\"", "{\"ok\":true}") == "{\"id\":\"req-1\",\"body\":{\"ok\":true}}"
+    assert format_agent_reply("42", "") == "{\"id\":42,\"body\":null}"
+    assert format_agent_revoke() == "{\"type\":\"revoke\"}"
+
+    assert reconnect_delay_ms(0u32) == 500u32
+    assert reconnect_delay_ms(1u32) == 1000u32
+    assert reconnect_delay_ms(2u32) == 2000u32
+    assert reconnect_delay_ms(3u32) == 4000u32
+    assert reconnect_delay_ms(4u32) == 8000u32
+    assert reconnect_delay_ms(5u32) == 15_000u32
+    assert reconnect_delay_ms(std.u32.MAX) == 15_000u32
+
+    assert format_peer_hex(0u64) == "0"
+    assert format_peer_hex(0x00ff_a0b1u64) == "ffa0b1"
+    assert format_peer_hex(std.u64.MAX) == "ffffffffffffffff"
+    assert parse_peer_hex("0") == .Some(0u64)
+    assert parse_peer_hex("  0x00FFa0b1 ") == .Some(0xffa0b1u64)
+    assert parse_peer_hex("ffffffffffffffff") == .Some(std.u64.MAX)
+    assert parse_peer_hex("") is .None
+    assert parse_peer_hex("0x") is .None
+    assert parse_peer_hex("10000000000000000") is .None
+    assert parse_peer_hex("xyz") is .None
+}
+
+test "transport cursor relay kind, room cap, and blob URL" {
+    assert RELAY_KIND_CURSOR == 3u8
+    let iv: [u8; 12] = [1u8; 12]
+    let ct: [u8; 20] = [0x42u8; 20]
+    let frame = pack_relay_frame(77u64, RELAY_KIND_CURSOR, iv, ct)
+    let .Ok((gp, gk, giv, gct)) = unpack_relay_frame(frame.view_of()) else { assert false; return }
+    assert gp == 77u64 && gk == RELAY_KIND_CURSOR
+    assert giv.view_of() == iv && gct.view_of() == ct
+    let bad = frame.clone()
+    std.bytes.set_byte(mut bad, 12u64, 4u8)
+    assert unpack_relay_frame(bad.view_of()) is .Err(_)
+
+    let cap_a = derive_room_cap("key-a")
+    let cap_b = derive_room_cap("key-b")
+    assert cap_a.len() == 64u64
+    assert cap_a == sha256_hex("bleed-relay-cap-v1:key-a")
+    assert cap_a != cap_b
+
+    assert build_blob_url("https://bleed.build/", "rm_1", "0123456789abcdef", "") == "https://bleed.build/room/rm_1/blob/0123456789abcdef"
+    assert build_blob_url("https://bleed.build", "rm_1", "0123456789abcdef", "wss://relay.example/ws/room/") == "https://relay.example/room/rm_1/blob/0123456789abcdef"
+    assert build_blob_url("http://127.0.0.1:8080", "rm_1", "0123456789abcdef", "ws://127.0.0.1:9090/ws/room/rm_1") == "http://127.0.0.1:9090/room/rm_1/blob/0123456789abcdef"
+    assert build_blob_url("", "rm_1", "0123456789abcdef", "") == ""
+}
+
+test "agent codes and browser keys bind canonical secrets to distinct relay tokens" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let body = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+    let code = format_agent_code("test_sid", key)
+    assert code == "bdp_test_sid.$body"
+    let .Some(ac) = parse_agent_code(" $code\n") else { assert false; return }
+    assert ac.sid == "test_sid" && ac.secret_b64 == body
+    assert ac.relay_token == "bda_ULQETADQ_b5ZzT8O_Nyi38OySmX9uDjRNwQieUSwETk"
+    assert std.enc.hex_32(ac.e2ee_key) == "8ded20d9baeb0d5bf85a23e3bdaff505016d3b325963dcc9c09b7ed3723166e0"
+    assert parse_agent_code("bdp_abc.$body") is .None
+    assert parse_agent_code("bdp_test:sid.$body") is .None
+    assert parse_agent_code("bdp_test.sid.$body") is .None
+    assert parse_agent_code("bdp_test.AAAA") is .None
+    assert parse_agent_code(code.replace("ZWY", "ZWZ")) is .None
+    let owner_seed = "fedcba9876543210fedcba9876543210"
+    let (bid, token, owner_tok, browser_code) = make_browser_credentials("${key}extra", "${owner_seed}extra")
+    assert token == "bdt_sZuKqKh0xrY9nhkNleWoKgqS3FADdDUFWiFISPFUHpM"
+    assert verify_browser_id(bid, sha256_hex(token), sha256_hex(owner_tok)) && browser_code == "bdk_${bid}.$body"
+    assert !verify_browser_id(bid, sha256_hex(token), sha256_hex("attacker-owner"))
+    assert !verify_browser_id(bid, sha256_hex(token), sha256_hex(token))
+    assert make_browser_credentials(key, "short").0.is_empty()
+    let .Some(bk) = parse_browser_key(" $browser_code ") else { assert false; return }
+    assert bk.bid == bid && bk.pair_token == token
+    assert parse_agent_code(browser_code) is .None && parse_browser_key(code) is .None
+    assert parse_browser_key("bdk_wrong.$body") is .None
+    assert parse_browser_key(browser_code.replace("ZWY", "ZWZ")) is .None
+    assert build_browser_ws_url("https://bleed.build/", bid) == "wss://bleed.build/ws/browser/$bid"
+    assert format_browser_register("sha", "owner", "a\"b") == r#"{"type":"register_browser","token_sha256":"sha","owner_token":"owner","label":"a\"b"}"#
+}
+
+test "drop and pair fragments authenticate the ID and keep names bounded on UTF-8 boundaries" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let (drop_id, drop_cap, key_b64) = make_drop_credentials(key)
+    let (pair_id, pair_cap, secret) = make_pair_credentials(key)
+    assert drop_cap == "079a9c9ebf756c66c3784ad084cb096ff5bef327d591f755999fb78db34f5794"
+    assert pair_cap == "dc26b84257e9e814c29c1d20c2575b3137b080cf93e89c2c059b4cf622463b12"
+    assert drop_cap != derive_room_cap(key) && key_b64 == secret
+    let drop = format_drop_hash(drop_id, key_b64)
+    let .Some(dl) = parse_drop_hash("https://bleed.build/app$drop") else { assert false; return }
+    assert dl.drop_id == drop_id && dl.key_b64 == key_b64
+    assert parse_drop_hash("drop=$drop_id&key=$key_b64") is .Some(_)
+    assert parse_drop_hash(format_drop_hash(pair_id, key_b64)) is .None
+    assert parse_drop_hash(format_drop_hash(drop_id, "AQ")) is .None
+    let pair = format_pair_hash(pair_id, secret, "One\n & Café\u{7f}")
+    assert pair.contains("&name=One%20%26%20Caf")
+    let .Some(pl) = parse_pair_hash("https://bleed.build/$pair") else { assert false; return }
+    assert pl.pair_id == pair_id && pl.secret_b64 == secret && pl.name == "One & Café"
+    let .Some(plain) = parse_pair_hash("pair=${pair_id}.$secret") else { assert false; return }
+    assert plain.name == "Untitled"
+    let base = format_pair_hash(pair_id, secret, "  ")
+    assert base == "#pair=${pair_id}.$secret"
+    let long = "$key${key}012345678901234"
+    let .Some(bounded) = parse_pair_hash("$base&name=%01$long%E2%82%AC%7F") else { assert false; return }
+    assert bounded.name == long && bounded.name.len() == 79u64
+    assert format_pair_hash(pair_id, secret, "${long}€") == "$base&name=$long"
+    assert parse_pair_hash(format_pair_hash(drop_id, secret, "")) is .None
+    assert parse_pair_hash(base.replace("ZWY", "ZWZ")) is .None
+    assert has_any_remote_hash(drop) && has_any_remote_hash(pair)
+    assert has_any_remote_hash("#s=bdz1_abc")
+    let (room, room_key) = make_room_credentials("", key)
+    assert has_any_remote_hash(format_room_hash(room, room_key, ""))
+    assert !has_any_remote_hash("#pair=bad") && !has_any_remote_hash("#drop=bad&key=abc")
+}
+
+test "drop AES-GCM rejects tampering, wrong AAD, and truncated data" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let iv = "123456789012"
+    let (drop_id, _, _) = make_drop_credentials(key)
+    let data = "\u{0}Bleed\u{0}✓"
+    let .Ok(payload) = seal_drop_bytes(key, iv, drop_id, data) else { assert false; return }
+    assert payload.len() == 28u64 + data.len() && std.bytes.eq(payload.view_of()[0u64..12u64], iv)
+    let .Ok(opened) = open_drop_bytes(key, drop_id, payload.view_of()) else { assert false; return }
+    assert std.bytes.eq(opened.view_of(), data)
+    assert open_drop_bytes(key, "other", payload.view_of()) is .Err(_)
+    let changed = payload[12u64] ^ 1u8
+    std.bytes.set_byte(mut payload, 12u64, changed)
+    assert open_drop_bytes(key, drop_id, payload.view_of()) is .Err(_)
+    assert open_drop_bytes(key, drop_id, payload.view_of()[0u64..27u64]) is .Err(_)
+    assert seal_drop_bytes(key, "short", drop_id, data) is .Err(_)
+    assert seal_drop_bytes("short", iv, drop_id, data) is .Err(_)
+}
+
+test "agent AES-GCM interoperates with a fixed vector and authenticates direction, sid, nonce, and ciphertext" {
+    let key = "0123456789abcdef0123456789abcdef"
+    let nonce = "abcdefghijklmnop"
+    let sid = "test_sid"
+    let data = r#"{"cmd":"doc.info"}"#
+    let .Ok(req) = seal_agent_rpc(key, sid, "rpc", false, nonce, "abcdefghijkl", data) else { assert false; return }
+    assert req == r#"{"__bd_e2ee":1,"n":"abcdefghijklmnop","iv":"YWJjZGVmZ2hpamts","ct":"Eu6q0q_HV_EHc5E_Y_c-UH5M8uYKqMbbEwyzaFJZ8n0tjA"}"#
+    assert looks_like_e2ee_agent_json(req)
+    assert !looks_like_e2ee_agent_json(r#"{"body":{"__bd_e2ee":1}}"#)
+    let .Ok((n, text)) = open_agent_rpc(key, sid, "rpc", false, "", req) else { assert false; return }
+    assert n == nonce && text == data
+    assert open_agent_rpc(key, sid, "mcp", false, "", req) is .Err(_)
+    assert open_agent_rpc(key, sid, "bad", false, "", req) is .Err(_)
+    assert open_agent_rpc(key, "other", "rpc", false, "", req) is .Err(_)
+    assert open_agent_rpc(key, sid, "rpc", true, nonce, req) is .Err(_)
+    assert open_agent_rpc(key, sid, "rpc", false, "", req.replace("Eu6q", "Fu6q")) is .Err(_)
+    assert open_agent_rpc(key, sid, "rpc", false, "", req.replace(nonce, "otherNonce123456")) is .Err(_)
+    assert open_agent_rpc(key, sid, "rpc", false, "", req.replace(":1,", ":2,")) is .Err(_)
+    assert seal_agent_rpc(key, sid, "rpc", false, "bad+nonce1234567", "abcdefghijkl", data) is .Err(_)
+    assert seal_agent_rpc(key, sid, "other", false, nonce, "abcdefghijkl", data) is .Err(_)
+    let .Ok(res) = seal_agent_rpc(key, sid, "mcp", true, nonce, "mnopqrstuvwx", "✓") else { assert false; return }
+    assert open_agent_rpc(key, sid, "mcp", true, "otherNonce123456", res) is .Err(_)
+    assert open_agent_rpc(key, sid, "rpc", true, nonce, res) is .Err(_)
+    let .Ok((rn, rt)) = open_agent_rpc(key, sid, "mcp", true, nonce, res) else { assert false; return }
+    assert rn == nonce && rt == "✓"
+}

@@ -1,0 +1,2968 @@
+/// HTTP/1.1 server (`http.Exchange` + `http.BoundServer` + `BdAsyncAgentLane`), defaulting to
+/// `http.LOOPBACK` (`127.0.0.1`) locally and configurable via `--host` / `BLEED_HOST` for
+/// containerized deployments. Serves static files (with optional RAM cache and `.br`/`.gz`
+/// sidecars), `/healthz` and `/health`, inline RFC 6455 WebSocket upgrades
+/// (`/ws/room/{room_id}`, `/ws/agent/{sid}`), and asynchronous
+/// `/agent/{sid}/{rpc,mcp,render.png}` endpoints plus inline `/agent/{sid}/info`.
+namespace server
+
+/// Editor shell written by `site_build`, next to the homepage's `index.html`.
+priv const APP_SHELL_HTML: str = "app.html"
+
+priv const ROUTE_HEALTHZ: u32 = 1u32
+priv const ROUTE_WS_ROOM: u32 = 2u32
+priv const ROUTE_WS_AGENT: u32 = 3u32
+priv const ROUTE_AGENT_RPC: u32 = 4u32
+priv const ROUTE_AGENT_MCP: u32 = 5u32
+priv const ROUTE_AGENT_RENDER: u32 = 6u32
+priv const ROUTE_AGENT_INFO: u32 = 7u32
+priv const ROUTE_AGENT_OPTS: u32 = 8u32
+priv const ROUTE_ROOT: u32 = 9u32
+priv const ROUTE_STATIC: u32 = 10u32
+priv const ROUTE_BLOB_GET: u32 = 11u32
+priv const ROUTE_BLOB_HEAD: u32 = 12u32
+priv const ROUTE_BLOB_PUT: u32 = 13u32
+priv const ROUTE_BLOB_DELETE: u32 = 14u32
+priv const ROUTE_BLOB_CLAIM: u32 = 15u32
+priv const ROUTE_BLOB_OPTS: u32 = 16u32
+priv const ROUTE_HEALTH: u32 = 17u32
+
+priv const ROUTE_MCP_POST: u32 = 18u32
+priv const ROUTE_MCP_DELETE: u32 = 19u32
+priv const ROUTE_MCP_GET: u32 = 20u32
+priv const ROUTE_MCP_OPTS: u32 = 21u32
+priv const ROUTE_PAIR_CLAIM: u32 = 22u32
+priv const ROUTE_PAIR_OPTS: u32 = 23u32
+priv const ROUTE_WS_BROWSER: u32 = 24u32
+priv const ROUTE_DROP_GET: u32 = 25u32
+priv const ROUTE_DROP_PUT: u32 = 26u32
+priv const ROUTE_DROP_DELETE: u32 = 27u32
+priv const ROUTE_DROP_OPTS: u32 = 28u32
+priv const ROUTE_BROWSER_REVOKE: u32 = 29u32
+priv const ROUTE_BROWSER_OPTS: u32 = 30u32
+priv const ROUTE_FEEDBACK_POST: u32 = 31u32
+priv const ROUTE_FEEDBACK_OPTS: u32 = 32u32
+priv const ROUTE_FEEDBACK_GET: u32 = 33u32
+priv const MAX_FEEDBACK_BODY_BYTES: u64 = 16_384u64
+priv const MAX_BROWSER_REVOKE_BYTES: u64 = 4_096u64
+priv const MAX_PAIR_BODY_BYTES: u64 = 16_384u64
+
+priv const CORS_ALLOW_METHODS: str = "GET, POST, DELETE, OPTIONS"
+priv const CORS_ALLOW_HEADERS: str = "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version"
+priv const BLOB_CORS_ALLOW_METHODS: str = "GET, HEAD, PUT, POST, DELETE, OPTIONS"
+priv const BLOB_CORS_ALLOW_HEADERS: str = "Authorization, Content-Type, Accept, Range, X-Blob-Ttl, X-Burn-After-Read"
+priv const BLOB_CORS_EXPOSE_HEADERS: str = "Accept-Ranges, Content-Range, Content-Length, X-Expires-Ms, X-Uploading"
+
+/// Configuration for `blood-design serve`. Defaults strictly to `127.0.0.1` locally.
+@derive(Eq, Show)
+pub struct ServeConfig {
+    pub instance_id: str = ""
+    pub feedback_file: str = ""
+    pub host: str = DEFAULT_HOST
+    pub port: u16 = DEFAULT_PORT
+    pub dist: str = DEFAULT_DIST
+    pub blob_cache_mb: u64 = DEFAULT_BLOB_CACHE_MB
+    pub blob_ttl_secs: u64 = DEFAULT_BLOB_TTL_SECS
+    pub max_conns: u64 = DEFAULT_MAX_CONNS
+    pub max_rooms: u64 = DEFAULT_MAX_ROOMS
+    pub max_ws_per_ip: u64 = DEFAULT_MAX_WS_PER_IP
+    pub workers: u64 = 0u64
+    pub allowed_origins: Vec<str> = []
+    pub trust_proxy: bool = false
+    pub static_cache: bool = false
+    pub log_format: LogFormat = .Text
+}
+
+/// One preloaded static asset (raw file or `.br`/`.gz` sidecar) with its strong BLAKE3 ETag.
+priv struct CachedAsset {
+    pub bytes: Vec<u8>
+    pub etag: str
+}
+
+/// Immutable startup-preloaded RAM cache of `dist/` (bounded at `MAX_STATIC_CACHE_BYTES`).
+priv struct StaticCache {
+    pub enabled: bool = false
+    pub files: Map<str, CachedAsset> = Map.new()
+    pub total_bytes: u64 = 0u64
+}
+
+/// Result of looking up a static asset in `StaticCache` without cloning bytes on `304`/`HEAD`
+/// or cloning large (`> 1 MiB`) cached assets such as `editor.wasm` (streamed via `Outcome.Pull`).
+priv enum StaticHit {
+    NotModified { etag: str, has_variants: bool }
+    Head { len: u64, etag: str, encoding: ContentEnc, has_variants: bool }
+    Body { bytes: Vec<u8>, etag: str, encoding: ContentEnc, has_variants: bool }
+    Stream { cache_key: str, len: u64, etag: str, encoding: ContentEnc, has_variants: bool }
+}
+
+/// Backing source for an active `Outcome.Pull` static response stream.
+priv linear enum StaticStreamSource {
+    File { fd: std.os.Fd }
+    Cache { key: str }
+}
+
+/// One in-flight chunked static response (`> 1 MiB`) keyed by `RequestMeta.request_id`.
+priv linear struct StaticStream {
+    pub request_id: u64
+    pub source: StaticStreamSource
+    pub offset: u64
+    pub remaining: u64
+    pub deadline_ms: u64
+    pub is_large: bool
+    pub client_ip: str
+}
+
+/// Bounded table of active `Outcome.Pull` static streams owned by the HTTP reactor.
+priv linear struct StaticStreamTable {
+    pub items: Vec<StaticStream>
+    pub large_count: u64
+    pub large_per_ip: Map<str, u64>
+}
+
+priv fn static_stream_table_new() -> StaticStreamTable {
+    StaticStreamTable { items: [], large_count: 0u64, large_per_ip: Map.new() }
+}
+
+priv fn close_static_stream(move s: StaticStream) needs { std.sys.Fs } {
+    let StaticStream {
+        request_id: _, source, offset: _, remaining: _, deadline_ms: _, is_large: _, client_ip: _,
+    } = move s
+    match move source {
+        .File { fd } => std.sys.Fs.close_quiet(move fd),
+        .Cache { key: _ } => (),
+    }
+}
+
+priv fn close_static_stream_table(move tbl: StaticStreamTable) needs { std.sys.Fs } {
+    let StaticStreamTable { items, large_count: _, large_per_ip: _ } = move tbl
+    std.Vec.drain_with(move items) { move s => close_static_stream(move s) }
+}
+
+priv fn stream_can_admit(tbl: StaticStreamTable, is_large: bool, client_ip: str) -> bool {
+    if tbl.items.len() >= MAX_CONCURRENT_STATIC_STREAMS { return false }
+    if is_large {
+        if tbl.large_count >= MAX_CONCURRENT_LARGE_STATIC { return false }
+        if !client_ip.is_empty() {
+            let cur = tbl.large_per_ip.lookup_str(client_ip) ?? 0u64
+            if cur >= MAX_CONCURRENT_LARGE_STATIC_PER_IP { return false }
+        }
+    }
+    true
+}
+
+priv fn stream_reinsert(mut tbl: StaticStreamTable, move s: StaticStream) {
+    if s.is_large {
+        tbl.large_count = sat_add_u64(tbl.large_count, 1u64)
+        if !s.client_ip.is_empty() {
+            let cur = tbl.large_per_ip.lookup_str(s.client_ip) ?? 0u64
+            tbl.large_per_ip.insert(s.client_ip.clone(), sat_add_u64(cur, 1u64))
+        }
+    }
+    tbl.items.push_linear(move s)
+}
+
+/// Inserts `s` if concurrency caps permit; returns `.Some(s)` (for the caller to close) when full.
+priv fn stream_try_insert(mut tbl: StaticStreamTable, move s: StaticStream) -> Option<StaticStream> {
+    if !stream_can_admit(tbl, s.is_large, s.client_ip) {
+        return .Some(move s)
+    }
+    stream_reinsert(mut tbl, move s)
+    .None
+}
+
+priv fn stream_take(mut tbl: StaticStreamTable, request_id: u64) -> Option<StaticStream> {
+    let i: u64 = 0u64
+    while i < tbl.items.len() {
+        if tbl.items[i].request_id == request_id {
+            if (try std.Vec.swap_remove(mut tbl.items, i)) is .Ok(s) {
+                if s.is_large {
+                    tbl.large_count = br_sat_sub_u64(tbl.large_count, 1u64)
+                    if !s.client_ip.is_empty() {
+                        let cur = tbl.large_per_ip.lookup_str(s.client_ip) ?? 0u64
+                        if cur <= 1u64 {
+                            let _ = tbl.large_per_ip.remove(s.client_ip)
+                        } else {
+                            tbl.large_per_ip.insert(s.client_ip.clone(), cur - 1u64)
+                        }
+                    }
+                }
+                return .Some(move s)
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Immutable server-wide configuration and preloaded static cache shared across handlers.
+priv struct ServerMeta {
+    pub instance_id: str = ""
+    pub feedback_file: str = ""
+    pub dist_dir: str
+    pub allowed_origins: Vec<str>
+    pub html_csp: str
+    pub trust_proxy: bool
+    pub bind_is_loopback: bool
+    pub started_ms: u64
+    pub blob_cap_bytes: u64
+    pub log_format: LogFormat
+    pub static_cache: StaticCache
+}
+
+/// Preloads regular, non-hidden files (including `.br`/`.gz` sidecars) under `root` up to 64 MiB.
+/// Skips files larger than 16 MiB (e.g. lazy ML model weights, served from disk) so core assets
+/// like `editor.wasm` and `landing.js` stay in RAM. Skips symlinks so the cache cannot escape `root`.
+priv fn load_static_cache(root: str, enabled: bool) -> StaticCache needs { std.sys.Fs } {
+    let cache = StaticCache { enabled }
+    if !enabled { return cache }
+    let dirs: Vec<(str, str)> = [(root.clone(), "")]
+    let di: u64 = 0u64
+    while di < dirs.len() && di < 4_096u64 {
+        let dir_path = dirs[di].0.clone()
+        let prefix = dirs[di].1.clone()
+        di += 1u64
+        let .Ok(entries) = (try std.sys.Fs.list(dir_path)) else { continue }
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let name = entries[ei].name.clone()
+            let kind = entries[ei].kind
+            ei += 1u64
+            if name.is_empty() || name.starts_with(".") { continue }
+            let full = std.path.join(dir_path, name)
+            let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+            match kind {
+                .Dir => dirs.push((move full, move rel)),
+                .File => {
+                    if cache.total_bytes >= MAX_STATIC_CACHE_BYTES { continue }
+                    let rem = MAX_STATIC_CACHE_BYTES - cache.total_bytes
+                    let .Ok(st) = (try std.sys.Fs.stat(full)) else { continue }
+                    if st.len > MAX_STATIC_CACHE_ENTRY_BYTES || st.len > rem { continue }
+                    let .Ok(bytes) = (try std.sys.Fs.read(full)) else { continue }
+                    if bytes.len() > MAX_STATIC_CACHE_ENTRY_BYTES || bytes.len() > rem { continue }
+                    let etag = compute_etag(bytes.view_of())
+                    cache.total_bytes += bytes.len()
+                    cache.files.insert(move rel, CachedAsset { bytes: move bytes, etag: move etag })
+                }
+                .Symlink | .Other => (),
+            }
+        }
+    }
+    cache
+}
+
+priv fn static_cache_lookup(
+    cache: StaticCache,
+    rel: str,
+    want_br: bool,
+    want_gz: bool,
+    is_head: bool,
+    inm: str,
+) -> Option<StaticHit> {
+    if !cache.enabled { return .None }
+    // Never serve an orphan `.br`/`.gz` sidecar when the base file itself is absent.
+    if !cache.files.contains_str(rel) { return .None }
+    let br_key = "$rel.br"
+    let gz_key = "$rel.gz"
+    let has_br = cache.files.contains_str(br_key)
+    let has_gz = cache.files.contains_str(gz_key)
+    let has_variants = has_br || has_gz
+    let (chosen_key, encoding) = if want_br && has_br {
+        (br_key, ContentEnc.Br)
+    } else if want_gz && has_gz {
+        (gz_key, ContentEnc.Gzip)
+    } else {
+        (rel.clone(), ContentEnc.Identity)
+    }
+    let .Some(asset) = cache.files.get_view_str(chosen_key) else { return .None }
+    if !inm.is_empty() && etag_matches(inm, asset.etag) {
+        return .Some(.NotModified { etag: asset.etag.clone(), has_variants })
+    }
+    if is_head {
+        return .Some(.Head { len: asset.bytes.len(), etag: asset.etag.clone(), encoding, has_variants })
+    }
+    if asset.bytes.len() > STATIC_STREAM_THRESHOLD_BYTES {
+        return .Some(.Stream {
+            cache_key: chosen_key,
+            len: asset.bytes.len(),
+            etag: asset.etag.clone(),
+            encoding,
+            has_variants,
+        })
+    }
+    .Some(.Body { bytes: asset.bytes.clone(), etag: asset.etag.clone(), encoding, has_variants })
+}
+
+/// Shareable bridge connecting the HTTP `Exchange` reactor
+/// to the single-thread WebSocket reactor.
+priv shareable service RelayHub {
+    fn stats(now_ms: u64) -> HubStats
+    fn try_admit_upgrade(kind: WsKind, key: str, client_ip: str, now_ms: u64) -> WsAdmit
+    fn lookup_agent(sid: str, now_ms: u64) -> AgentLookup
+    fn attach_conn(flight_id: u64, move conn: http.DetachedConn) -> Option<http.DetachedConn>
+    fn send_rpc(move cmd: WsCmd, now_ms: u64)
+    fn mg_charge_sealed(req_id: u64, bytes: u64) -> Admission
+    fn mg_base(host: str) -> str
+    fn mg_check(auth: MgAuth, hash: str, ip: str, now_ms: u64) -> Result<Option<AgentRecord>, http.Response>
+    fn mg_request(msg: MgInput, auth: MgAuth, hash: str, ip: str, req_id: u64, now_ms: u64) -> (MgPlan, str, str)
+    fn mg_reply(move call: PendingRpc, move resp: http.Response, now_ms: u64)
+    fn mg_delete(hash: str, now_ms: u64) -> bool
+    fn mg_claim(pair_id: str, cap: str, raw: str, ip: str, now_ms: u64) -> http.Response
+    fn drop_check(id: str, cap: str, size: u64, chunked: bool, ip: str, now_ms: u64) -> u16
+    fn mg_revoke(bid: str, owner_sha: str, token_sha: str, ip: str, now_ms: u64) -> http.Response
+    fn drop_put(id: str, cap: str, data: [u8], ttl: u64, burn: bool, ip: str, now_ms: u64) -> (u16, u64)
+    fn drop_delete(id: str, cap: str, now_ms: u64) -> u16
+    fn close_agent(req_id: u64)
+    fn pull_agent(req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn blob_stats(now_ms: u64) -> (u64, u64)
+    fn blob_cap_bytes() -> u64
+    fn blob_check_put(room_id: str, hash: str, cap: str, content_length: u64, chunked: bool, now_ms: u64) -> BrPutCheck
+    fn blob_put(room_id: str, hash: str, cap: str, data: [u8], ttl_secs: Option<u64>, burn: bool, now_ms: u64, uploader_ip: str) -> BrPutResult
+    fn blob_head(room_id: str, hash: str, cap: str, now_ms: u64) -> BrHeadResult
+    fn blob_open(room_id: str, hash: str, cap: str, range_hdr: str, now_ms: u64, req_id: u64, ip: str, is_drop: bool) -> BrGetResult
+    fn blob_pull(req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn blob_close(req_id: u64)
+    fn blob_delete(room_id: str, hash: str, cap: str, now_ms: u64) -> BrDeleteResult
+    fn blob_claim(room_id: str, hash: str, cap: str, now_ms: u64) -> BrClaimResult
+    fn body_try_reserve(meta: http.RequestMeta, bytes: u64, now_ms: u64, client_ip: str, is_blob: bool, sid: str, pub_ip: str) -> Admission
+    fn body_enter(req_id: u64, actual_bytes: u64, now_ms: u64) -> bool
+    fn body_release(req_id: u64)
+    fn dist_root() -> str
+    fn started_ms() -> u64
+    fn html_csp() -> str
+    fn instance_id() -> str
+    fn feedback_file() -> str
+    fn feedback_allow(ip: str, now_ms: u64) -> bool
+    fn trust_proxy() -> bool
+    fn bind_is_loopback() -> bool
+    fn log_format() -> LogFormat
+    fn origin_allowed(origin: str, host: str, fwd_host: str) -> bool
+    fn static_lookup(rel: str, want_br: bool, want_gz: bool, is_head: bool, inm: str) -> Option<StaticHit>
+    fn static_read_chunk(key: str, offset: u64, max_len: u64) -> Option<Vec<u8>>
+}
+
+priv layer RelayHubLive(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    blobs: std.sync.Shared<std.sync.Mutex<BlobRelay>>,
+    meta: std.sync.Shared<std.sync.Mutex<ServerMeta>>,
+    ws_sink: std.sync.Sink<WsCmd>,
+    ws_waker: std.sys.Waker,
+): RelayHub needs { std.sys.Net } {
+    fn stats(now_ms: u64) -> HubStats {
+        std.sync.Shared.with_mutex(state) { st => hub_stats(st, now_ms) }
+    }
+    fn try_admit_upgrade(kind: WsKind, key: str, client_ip: str, now_ms: u64) -> WsAdmit {
+        std.sync.Shared.with_mutex(state) { mut st => hub_try_admit_upgrade(mut st, kind, key, client_ip, now_ms) }
+    }
+    fn lookup_agent(sid: str, now_ms: u64) -> AgentLookup {
+        let (res, expired_now) = std.sync.Shared.with_mutex(state) { mut st =>
+            hub_lookup_agent(mut st, sid, now_ms)
+        }
+        if expired_now {
+            ws_waker.wake()
+        }
+        res
+    }
+    fn attach_conn(flight_id: u64, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        let cmd = WsCmd.Attach { flight_id, conn: move conn }
+        match ws_sink.try_send(move cmd) {
+            .Ok(()) => {
+                ws_waker.wake()
+                .None
+            }
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                match move item {
+                    .Attach { conn: back, .. } => {
+                        std.sync.Shared.with_mutex(state) { mut st => let _ = st.pending_upgrades.remove(flight_id) }
+                        .Some(move back)
+                    }
+                    other => { drop_ws_cmd(move other); .None }
+                }
+            }
+        }
+    }
+    fn mg_charge_sealed(req_id: u64, bytes: u64) -> Admission {
+        // While the command is queued, charge the expanded ciphertext instead
+        // of its smaller plaintext. WS delivery transfers this charge to tx.
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let .Some(res) = st.http_reserves.get_view(req_id) else { return Admission.Global }
+            if bytes <= res.bytes { return .Allowed }
+            let extra = bytes - res.bytes
+            if hub_used_bytes(st) + extra > MAX_INFLIGHT_BYTES { return .Global }
+            let total = extra
+            let agent_bytes = extra
+            for v in st.http_reserves.values_view() {
+                if v.client_ip == res.client_ip {
+                    total += v.bytes
+                    if !v.is_blob { agent_bytes += v.bytes }
+                }
+            }
+            if total > MAX_INFLIGHT_BYTES_PER_IP || agent_bytes > MAX_INFLIGHT_AGENT_BYTES_PER_IP { return .PerIp }
+            let .Some(i) = st.http_reserves.index_of_opt(req_id) else { return .Global }
+            std.Map.with_value_mut(mut st.http_reserves, i) { mut v => v.bytes = bytes }
+            st.http_inflight_bytes += extra
+            .Allowed
+        }
+    }
+    fn mg_base(host: str) -> str {
+        std.sync.Shared.with_mutex(meta) { m => mg_public_base(m.allowed_origins.view_of(), m.trust_proxy, host) }
+    }
+    fn mg_check(auth: MgAuth, hash: str, ip: str, now_ms: u64) -> Result<Option<AgentRecord>, http.Response> {
+        std.sync.Shared.with_mutex(state) { mut st => mg_authorize(mut st, auth, hash, ip, now_ms) }
+    }
+    fn mg_request(msg: MgInput, auth: MgAuth, hash: str, ip: str, req_id: u64, now_ms: u64) -> (MgPlan, str, str) {
+        std.sync.Shared.with_mutex(state) { mut st => mg_plan(mut st, msg, auth, hash, ip, req_id, now_ms) }
+    }
+    fn mg_reply(move call: PendingRpc, move resp: http.Response, now_ms: u64) {
+        mg_complete(state, move call, move resp, now_ms)
+    }
+    fn mg_delete(hash: str, now_ms: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st => mg_remove_session(mut st.gateway, hash, now_ms) }
+    }
+    fn mg_claim(pair_id: str, cap: str, raw: str, ip: str, now_ms: u64) -> http.Response {
+        let resp = std.sync.Shared.with_mutex(state) { mut st => mg_pair_claim(mut st, pair_id, cap, raw, ip, now_ms) }
+        if resp.status == 200u16 {
+            match ws_sink.try_send(.WakePair { pair_id: pair_id.clone() }) {
+                .Ok(()) => (),
+                .Err(.Full { item }) | .Err(.Closed { item }) => drop_ws_cmd(move item),
+            }
+            ws_waker.wake()
+        }
+        resp
+    }
+    fn mg_revoke(bid: str, owner_sha: str, token_sha: str, ip: str, now_ms: u64) -> http.Response {
+        let result = std.sync.Shared.with_mutex(state) { mut st => mg_owner_revoke(mut st, bid, owner_sha, token_sha, ip, now_ms) }
+        let ids = match move result {
+            .Err(resp) => return move resp,
+            .Ok(cancelled) => move cancelled,
+        }
+        match ws_sink.try_send(.RevokeBrowser { bid: bid.clone(), pair_ids: move ids }) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                drop_ws_cmd(move item)
+                std.sync.Shared.with_mutex(state) { mut st => st.recheck_browser_revokes = true }
+            }
+        }
+        ws_waker.wake()
+        json_response(200u16, r#"{"ok":true,"revoked":true}"#)
+    }
+    fn drop_check(id: str, cap: str, size: u64, chunked: bool, ip: str, now_ms: u64) -> u16 {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_drop_check(mut br, id, cap, size, chunked, ip, now_ms) }
+    }
+    fn drop_put(id: str, cap: str, data: [u8], ttl: u64, burn: bool, ip: str, now_ms: u64) -> (u16, u64) {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_drop_put(mut br, id, cap, data, ttl, burn, ip, now_ms) }
+    }
+    fn drop_delete(id: str, cap: str, now_ms: u64) -> u16 {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_drop_delete(mut br, id, cap, now_ms) }
+    }
+    fn send_rpc(move cmd: WsCmd, now_ms: u64) {
+        match ws_sink.try_send(move cmd) {
+            .Ok(()) => ws_waker.wake(),
+            .Err(.Full { item }) | .Err(.Closed { item }) => {
+                match move item {
+                    .SendAgent { call: back, .. } | .SendBrowser { call: back, .. } | .WaitPair { call: back, .. } => finish_pending_rpc(state, move back, .Error { status: 503u16, msg: "relay queue full" }, now_ms),
+                    .Attach { conn, .. } => http.DetachedConn.close(move conn),
+                    .CancelRpc { .. } | .WakePair { .. } | .RevokeBrowser { .. } | .Stop => (),
+                }
+            }
+        }
+    }
+    fn close_agent(req_id: u64) {
+        let cancel = std.sync.Shared.with_mutex(state) { mut st =>
+            let active = st.http_reserves.get_view(req_id) is .Some(v) && v.in_handler
+            hub_release_http_body(mut st, req_id)
+            hub_close_agent_reply(mut st, req_id)
+            active
+        }
+        if cancel {
+            match ws_sink.try_send(.CancelRpc { req_id }) {
+                .Ok(()) => ws_waker.wake(),
+                .Err(.Full { item }) | .Err(.Closed { item }) => drop_ws_cmd(move item),
+            }
+        }
+    }
+    fn pull_agent(req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex(state) { mut st => hub_pull_agent_reply(mut st, req_id, now_ms, mut out) }
+    }
+    fn blob_stats(now_ms: u64) -> (u64, u64) {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_stats(mut br, now_ms) }
+    }
+    fn blob_check_put(room_id: str, hash: str, cap: str, content_length: u64, chunked: bool, now_ms: u64) -> BrPutCheck {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_check_put(mut br, room_id, hash, cap, content_length, chunked, now_ms) }
+    }
+    fn blob_put(room_id: str, hash: str, cap: str, data: [u8], ttl_secs: Option<u64>, burn: bool, now_ms: u64, uploader_ip: str) -> BrPutResult {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_put(mut br, room_id, hash, cap, data, ttl_secs, burn, now_ms, uploader_ip) }
+    }
+    fn body_try_reserve(meta: http.RequestMeta, bytes: u64, now_ms: u64, client_ip: str, is_blob: bool, sid: str, pub_ip: str) -> Admission {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            hub_try_reserve_http_body(mut st, meta.request_id, meta.conn_id.slot, meta.conn_id.gen != 0u32,
+                bytes, now_ms, client_ip, is_blob, sid, pub_ip)
+        }
+    }
+    fn body_enter(req_id: u64, actual_bytes: u64, now_ms: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st => hub_enter_http_body(mut st, req_id, actual_bytes, now_ms) }
+    }
+    fn body_release(req_id: u64) {
+        std.sync.Shared.with_mutex(state) { mut st => hub_release_http_body(mut st, req_id) }
+    }
+    fn blob_head(room_id: str, hash: str, cap: str, now_ms: u64) -> BrHeadResult {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_head(mut br, room_id, hash, cap, now_ms) }
+    }
+    fn blob_open(room_id: str, hash: str, cap: str, range_hdr: str, now_ms: u64, req_id: u64, ip: str, is_drop: bool) -> BrGetResult {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_open_read(mut br, room_id, hash, cap, range_hdr, now_ms, req_id, ip, is_drop) }
+    }
+    fn blob_pull(req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_read_chunk(mut br, req_id, now_ms, mut out) }
+    }
+    fn blob_close(req_id: u64) {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_close_read(mut br, req_id) }
+    }
+    fn blob_delete(room_id: str, hash: str, cap: str, now_ms: u64) -> BrDeleteResult {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_delete(mut br, room_id, hash, cap, now_ms) }
+    }
+    fn blob_claim(room_id: str, hash: str, cap: str, now_ms: u64) -> BrClaimResult {
+        std.sync.Shared.with_mutex(blobs) { mut br => br_claim(mut br, room_id, hash, cap, now_ms) }
+    }
+    fn blob_cap_bytes() -> u64 {
+        std.sync.Shared.with_mutex(meta) { m => m.blob_cap_bytes }
+    }
+    fn dist_root() -> str {
+        std.sync.Shared.with_mutex(meta) { m => m.dist_dir.clone() }
+    }
+    fn started_ms() -> u64 {
+        std.sync.Shared.with_mutex(meta) { m => m.started_ms }
+    }
+    fn instance_id() -> str {
+        std.sync.Shared.with_mutex(meta) { m => m.instance_id.clone() }
+    }
+    fn feedback_file() -> str {
+        std.sync.Shared.with_mutex(meta) { m => m.feedback_file.clone() }
+    }
+    fn feedback_allow(ip: str, now_ms: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let key = "fb:$ip"
+            if !mg_rate_allowed(st.gateway.rates, key, MAX_FEEDBACK_PER_IP_PER_MIN, now_ms)
+                || !mg_rate_allowed(st.gateway.rates, "fb", MAX_FEEDBACK_GLOBAL_PER_MIN, now_ms) {
+                return false
+            }
+            mg_rate_record(mut st.gateway.rates, key, now_ms)
+            mg_rate_record(mut st.gateway.rates, "fb", now_ms)
+            true
+        }
+    }
+    fn html_csp() -> str {
+        std.sync.Shared.with_mutex(meta) { m => m.html_csp.clone() }
+    }
+    fn trust_proxy() -> bool {
+        std.sync.Shared.with_mutex(meta) { m => m.trust_proxy }
+    }
+    fn bind_is_loopback() -> bool {
+        std.sync.Shared.with_mutex(meta) { m => m.bind_is_loopback }
+    }
+    fn log_format() -> LogFormat {
+        std.sync.Shared.with_mutex(meta) { m => m.log_format }
+    }
+    fn origin_allowed(origin: str, host: str, fwd_host: str) -> bool {
+        std.sync.Shared.with_mutex(meta) { m =>
+            let forwarded = if m.trust_proxy { fwd_host.clone() } else { "" }
+            is_allowed_origin_with(origin, host, forwarded, m.allowed_origins.view_of())
+        }
+    }
+    fn static_lookup(rel: str, want_br: bool, want_gz: bool, is_head: bool, inm: str) -> Option<StaticHit> {
+        std.sync.Shared.with_mutex(meta) { m => static_cache_lookup(m.static_cache, rel, want_br, want_gz, is_head, inm) }
+    }
+    fn static_read_chunk(key: str, offset: u64, max_len: u64) -> Option<Vec<u8>> {
+        std.sync.Shared.with_mutex(meta) { m =>
+            let .Some(asset) = m.static_cache.files.get_view_str(key) else { return .None }
+            let total = asset.bytes.len()
+            if offset >= total || max_len == 0u64 { return .None }
+            let avail = total - offset
+            let take = if avail < max_len { avail } else { max_len }
+            let slice = asset.bytes.view_of()[offset..offset + take]
+            .Some(br_copy_slice(slice))
+        }
+    }
+}
+
+/// Returns the last non-empty header line matching `name` (ASCII case-insensitive) so a client
+/// cannot spoof `X-Forwarded-For` by sending an earlier duplicate header line before the proxy's.
+/// A non-UTF-8 non-empty trailing value yields `"!"` so `clean_client_ip` rejects it rather than
+/// falling back to an earlier header line.
+priv fn last_nonempty_header(req: http.Request, name: str) -> str {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let start = lines.off.to_u64()
+    let len = lines.len.to_u64()
+    if start > rx.len() || len > rx.len() - start { return "" }
+    let headers = rx[start..start + len]
+    let cur: u64 = 0u64
+    let last = ""
+    while cur < len {
+        let rest = std.bytes.Span { off: cur.to_u32(), len: (len - cur).to_u32() }
+        let .Ok(val) = (try http.header_in(headers, rest, name)) else { break }
+        let v_off = val.off.to_u64()
+        let v_end = v_off + val.len.to_u64()
+        if v_end > len { break }
+        match try http.text(headers, v_off, v_end) {
+            .Ok(s) => {
+                let t = s.trim()
+                if !t.is_empty() {
+                    last = t.clone()
+                }
+            }
+            .Err(_) => {
+                if v_end > v_off {
+                    last = "!"
+                }
+            }
+        }
+        let next = http.line_end_of(headers, v_end, len) + 2u64
+        if next <= cur { break }
+        cur = next
+    }
+    last
+}
+
+/// Resolves the caller IP for rate limiting and per-IP quotas.
+/// - `trust_proxy == true`: ignores `X-Real-IP` and uses the rightmost non-empty `X-Forwarded-For`
+///   entry (failing closed to `"unknown"` when absent or malformed).
+/// - `trust_proxy == false`: ignores all proxy headers. Blood 0.0.25 `http.Request` and
+///   `std.sys.Net` do not expose `getpeername` without `.Ffi` (`std.os.Libc`), so loopback-bound
+///   servers record `"127.0.0.1"` and non-loopback direct servers fail closed to `"direct"`.
+priv fn request_client_ip(req: http.Request) -> str needs { RelayHub } {
+    if !RelayHub.trust_proxy() {
+        return if RelayHub.bind_is_loopback() { "127.0.0.1" } else { "direct" }
+    }
+    let xff = last_nonempty_header(req, "X-Forwarded-For")
+    let ip = rate_limit_ip_key(extract_client_ip(xff))
+    if ip.is_empty() { "unknown" } else { ip }
+}
+
+/// Applies CORS headers to `/agent/*` responses when the request carries an allowed `Origin`.
+priv fn apply_agent_cors(req: http.Request, move resp: http.Response) -> http.Response needs { RelayHub } {
+    let origin = (req.header("Origin") ?? "").trim()
+    if origin.is_empty() { return move resp }
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if !RelayHub.origin_allowed(origin, host, fwd) { return move resp }
+    let r = http.Response.with_header(move resp, "Access-Control-Allow-Origin", origin)
+    let r = http.Response.with_header(move r, "Access-Control-Expose-Headers", "Mcp-Session-Id")
+    http.Response.with_header(move r, "Vary", "Origin")
+}
+
+/// Handles `OPTIONS /agent/*` CORS preflight requests for local tools.
+priv fn handle_agent_options(req: http.Request) -> http.Response needs { RelayHub } {
+    let origin = (req.header("Origin") ?? "").trim()
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if !origin.is_empty() && !RelayHub.origin_allowed(origin, host, fwd) {
+        return json_error_response(403u16, "forbidden_origin", "Origin not allowed")
+    }
+    let r = http.Response.no_content()
+    let r = if !origin.is_empty() {
+        let r1 = http.Response.with_header(move r, "Access-Control-Allow-Origin", origin)
+        http.Response.with_header(move r1, "Vary", "Origin")
+    } else {
+        http.Response.with_header(move r, "Access-Control-Allow-Origin", "*")
+    }
+    let r = http.Response.with_header(move r, "Access-Control-Allow-Methods", CORS_ALLOW_METHODS)
+    let r = http.Response.with_header(move r, "Access-Control-Allow-Headers", CORS_ALLOW_HEADERS)
+    let r = http.Response.with_header(move r, "Access-Control-Expose-Headers", "Mcp-Session-Id")
+    http.Response.with_header(move r, "Access-Control-Max-Age", "600")
+}
+
+priv fn extract_agent_token(req: http.Request) -> str {
+    (req.bearer() ?? "").trim().clone()
+}
+
+priv fn mg_handle_revoke(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let bid = req.param(0u64) ?? ""
+    if !br_valid_room_id(bid) { return json_error_response(400u16, "bad_id", "Invalid browser ID") }
+    let owner = extract_agent_token(req)
+    let ip = request_client_ip(req)
+    let now_ms = wall_now_ms()
+    if !br_valid_cap(owner) { return RelayHub.mg_revoke(bid, "", "", ip, now_ms) }
+    let token_sha = ""
+    let .Ok(raw) = (try std.bytes.to_str(std.bytes.trim_ascii(req.body_bytes()))) else {
+        return json_error_response(400u16, "bad_json", "Expected a JSON object")
+    }
+    if !raw.is_empty() {
+        let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+            return json_error_response(400u16, "bad_json", "Expected a JSON object")
+        }
+        if !jd.root().is_object() { return json_error_response(400u16, "bad_json", "Expected a JSON object") }
+        token_sha = jdoc_str(jd.root(), "token_sha256") ?? ""
+    }
+    RelayHub.mg_revoke(bid, agent.hash_token_hex(owner), token_sha, ip, now_ms)
+}
+
+priv fn extract_room_cap(req: http.Request) -> str {
+    (req.bearer() ?? "").trim().clone()
+}
+
+/// Validates `{sid}`, checks existence (`404`) and expiry/revocation (`410`),
+/// and performs constant-time `agent.verify_token` (`401`).
+priv fn auth_agent_request(req: http.Request) -> Result<(AgentRecord, Option<[u8; 32]>), http.Response> needs { RelayHub, std.sys.Clock } {
+    let .Some(raw_sid) = req.param(0u64) else {
+        return .Err(json_error_response(400u16, "bad_sid", "Missing session ID"))
+    }
+    let .Some(sid) = decode_safe_id(raw_sid) else {
+        return .Err(json_error_response(400u16, "bad_sid", "Invalid session ID"))
+    }
+    let now_ms = wall_now_ms()
+    let rec = match RelayHub.lookup_agent(sid, now_ms) {
+        .Active(r) => move r,
+        .Gone => return .Err(json_error_response(410u16, "session_gone", "Agent session expired or revoked")),
+        .Missing => return .Err(json_error_response(404u16, "session_not_found", "Agent session not found")),
+    }
+    let token = extract_agent_token(req)
+    let e2ee_key: Option<[u8; 32]> = .None
+    let authorized = if token.starts_with("bdp_") {
+        if crdt.parse_agent_code(token) is .Some(ac) && ac.sid == sid && agent.verify_token(ac.relay_token, rec.token_sha256) {
+            e2ee_key = .Some(ac.e2ee_key)
+            true
+        } else { false }
+    } else {
+        agent.verify_token(token, rec.token_sha256)
+    }
+    if !authorized {
+        let r = json_error_response(401u16, "unauthorized", "Invalid or missing agent token")
+        let r = http.Response.with_header(move r, "WWW-Authenticate", "Bearer")
+        return .Err(move r)
+    }
+    .Ok((move rec, e2ee_key))
+}
+
+priv fn build_ws_forward_envelope(req_id: u64, kind: str, body_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(sat_add_u64(body_json.len(), 64u64))
+    out.push_str("{\"id\":")
+    out.push_u64(req_id)
+    out.push_str(",\"kind\":")
+    doc.push_json_str(mut out, kind)
+    out.push_str(",\"body\":")
+    out.push_str(body_json)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn handle_agent_info(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let (rec, _) = match auth_agent_request(req) {
+        .Ok(r) => move r,
+        .Err(resp) => return apply_agent_cors(req, move resp),
+    }
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"active\":true,\"sid\":")
+    doc.push_json_str(mut out, rec.sid)
+    out.push_str(",\"scope\":")
+    doc.push_json_str(mut out, rec.scope)
+    out.push_str(",\"name\":")
+    doc.push_json_str(mut out, rec.name)
+    out.push_str(",\"expires_ms\":")
+    out.push_u64(rec.expires_ms)
+    out.push_byte('}')
+    apply_agent_cors(req, json_response(200u16, std.bytes.Bytes.into_str_lossy(move out)))
+}
+
+/// Return the inner JSON, notification flag, and opaque-envelope flag. Seal
+/// the synthesized render RPC through the same path as caller-supplied JSON.
+priv fn prepare_agent_command(req: http.Request, route: u32) -> Result<(str, bool, bool), http.Response> {
+    if route == ROUTE_AGENT_RENDER {
+        let rpc = prepare_render(req)?
+        return .Ok((move rpc, false, false))
+    }
+    let is_mcp = route == ROUTE_AGENT_MCP
+    let raw = std.bytes.trim_ascii(req.body_bytes())
+    if raw.is_empty() {
+        return .Err(json_error_response(400u16, "bad_json", "Request body is empty"))
+    }
+    let .Ok(body_text) = (try std.bytes.to_str(raw)) else {
+        return .Err(json_error_response(400u16, "bad_json", "Request body is not valid UTF-8"))
+    }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(parsed) = (try std.json.Doc.parse_with(body_text, opts)) else {
+        return .Err(json_error_response(400u16, "bad_json", "Request body is not valid JSON"))
+    }
+    let is_notif = is_mcp && is_mcp_notification_doc(parsed.root())
+    let opaque = crdt.is_e2ee_agent_envelope(parsed.root())
+    .Ok((move body_text, is_notif, opaque))
+}
+
+priv fn prepare_render(req: http.Request) -> Result<str, http.Response> {
+    let pairs = parse_query_pairs(req.query())
+    let pv = pairs.view_of()
+    let node_opt = query_get(pv, "node") ?? query_get(pv, "node_id") ?? query_get(pv, "id") ?? ""
+    let page_opt = query_get(pv, "page") ?? query_get(pv, "page_id") ?? ""
+    let scale: f64 = 1.0f64
+    if query_get(pv, "scale") is .Some(sc_s) && !sc_s.trim().is_empty() {
+        let .Some(sc) = parse_f64_opt(sc_s) else {
+            return .Err(json_error_response(400u16, "bad_args", "Invalid 'scale' parameter"))
+        }
+        if sc <= 0.0 || sc > 16.0 {
+            return .Err(json_error_response(400u16, "bad_args", "'scale' must be in (0, 16]"))
+        }
+        scale = geom.clamp_f64(sc, 0.05, 8.0)
+    }
+    let som = false
+    if query_get(pv, "som") is .Some(som_s) {
+        let .Some(sv) = parse_query_bool(som_s) else {
+            return .Err(json_error_response(400u16, "bad_args", "Invalid 'som' parameter"))
+        }
+        som = sv
+    }
+
+    let rpc = std.bytes.Bytes.with_capacity(192u64)
+    rpc.push_str("{\"v\":1,\"id\":\"r\",\"cmd\":\"render.png\",\"params\":{\"scale\":")
+    doc.push_json_f64(mut rpc, scale)
+    rpc.push_str(",\"som\":")
+    rpc.push_str(if som { "true" } else { "false" })
+    rpc.push_str(",\"format\":\"image/png\"")
+    if !node_opt.trim().is_empty() {
+        rpc.push_str(",\"node_id\":")
+        doc.push_json_str(mut rpc, node_opt.trim())
+    }
+    if !page_opt.trim().is_empty() {
+        rpc.push_str(",\"page_id\":")
+        doc.push_json_str(mut rpc, page_opt.trim())
+    }
+    rpc.push_str("}}")
+    .Ok(std.bytes.Bytes.into_str_lossy(move rpc))
+}
+
+priv fn render_response(body: str) -> http.Response {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(body, opts)) else {
+        return json_error_response(502u16, "bad_gateway", "Invalid JSON from browser render.png")
+    }
+    let root = jd.root()
+    if root.get("ok") is .Some(ok_n) && ok_n.as_bool() == .Some(false) {
+        let code = if root.get("error") is .Some(en) { jdoc_str(en, "code") ?? "render_failed" } else { "render_failed" }
+        let msg = if root.get("error") is .Some(en) { jdoc_str(en, "message") ?? "render.png failed" } else { "render.png failed" }
+        let st: u16 = if code == "not_found" {
+            404u16
+        } else if code == "forbidden_scope" {
+            403u16
+        } else if code == "bad_args" {
+            400u16
+        } else {
+            502u16
+        }
+        return json_error_response(st, code, msg)
+    }
+    let .Some(res_node) = root.get("result") else {
+        return json_error_response(502u16, "bad_gateway", "render.png reply missing result")
+    }
+    let .Some(b64_raw) = jdoc_str(res_node, "png_base64") else {
+        return json_error_response(502u16, "bad_gateway", "render.png reply missing result.png_base64")
+    }
+    let b64 = strip_data_url_prefix(b64_raw)
+    if b64.is_empty() {
+        return json_error_response(502u16, "bad_gateway", "render.png returned empty png_base64")
+    }
+    let png_bytes = match try std.enc.base64_decode_vec(b64, .Standard) {
+        .Ok(bs) => move bs,
+        .Err(_) => match try std.enc.base64_decode_vec(b64, .StandardNoPad) {
+            .Ok(bs2) => move bs2,
+            .Err(_) => return json_error_response(502u16, "bad_gateway", "Invalid base64 in result.png_base64"),
+        }
+    }
+    let r = http.Response.bytes(200u16, move png_bytes)
+    let r = http.Response.with_content_type(move r, "image/png")
+    http.Response.with_header(move r, "Cache-Control", "no-store")
+}
+
+priv fn agent_response(route_id: u32, notification: bool, move reply: RpcReply) -> http.Response {
+    match move reply {
+        .Ok { body } => {
+            if route_id == ROUTE_AGENT_RENDER { return render_response(body) }
+            let trimmed = body.trim()
+            if (route_id == ROUTE_AGENT_MCP && (trimmed.is_empty() || (notification && trimmed == "{}")))
+                || (route_id == ROUTE_MCP_POST && notification && trimmed.is_empty()) {
+                http.Response.empty(202u16)
+            } else if trimmed.is_empty() {
+                json_response(200u16, "{}")
+            } else {
+                json_response(200u16, move body)
+            }
+        }
+        .Gone { reason } => json_error_response(410u16, "session_gone", reason),
+        .Error { status, msg } => {
+            if status == 503u16 { return admission_error(.Global) }
+            let code = if status == 504u16 { "gateway_timeout" } else { "relay_error" }
+            json_error_response(status, code, msg)
+        }
+    }
+}
+
+priv struct AgentReplyStream {
+    pub body: http.Body
+    pub client_ip: str
+    pub deadline_ms: u64
+    pub offset: u64 = 0u64
+}
+
+priv fn hub_close_agent_reply(mut st: HubState, req_id: u64) {
+    if st.agent_replies.remove(req_id) is .Some(stream) {
+        st.agent_reply_bytes -= stream.body.len()
+    }
+}
+
+priv fn hub_sweep_agent_replies(mut st: HubState, now_ms: u64) {
+    let expired: Vec<u64> = []
+    let keys = st.agent_replies.keys_view()
+    let vals = st.agent_replies.values_view()
+    for i in 0u64..keys.len() {
+        if now_ms >= vals[i].deadline_ms { expired.push(keys[i]) }
+    }
+    for id in expired { hub_close_agent_reply(mut st, id) }
+}
+
+priv fn hub_pull_agent_reply(mut st: HubState, req_id: u64, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    let .Some(stream) = st.agent_replies.remove(req_id) else { return .Abort }
+    let len = stream.body.len()
+    if now_ms >= stream.deadline_ms {
+        st.agent_reply_bytes -= len
+        return .Abort
+    }
+    let end = br_min_u64(len, stream.offset + STATIC_STREAM_CHUNK_BYTES)
+    out.push_bytes(stream.body.as_bytes()[stream.offset..end])
+    if end == len {
+        st.agent_reply_bytes -= len
+        return .Done
+    }
+    stream.offset = end
+    st.agent_replies.insert(req_id, move stream)
+    .More
+}
+
+priv fn agent_cors_reply(origin: str, move resp: http.Response) -> http.Outcome {
+    if origin.is_empty() { return .Reply(move resp) }
+    let r = http.Response.with_header(move resp, "Access-Control-Allow-Origin", origin)
+    let r = http.Response.with_header(move r, "Access-Control-Expose-Headers", "Mcp-Session-Id")
+    .Reply(http.Response.with_header(move r, "Vary", "Origin"))
+}
+
+/// Atomically exchange the active call for a charged stream, or discard a late
+/// completion if the HTTP reactor already closed the request.
+priv fn hub_finish_agent_reply(mut st: HubState, req_id: u64, origin: str, move resp: http.Response, now_ms: u64, sid_header: str = "") -> http.Outcome {
+    let .Some(res) = st.http_reserves.remove(req_id) else { return .Abort }
+    st.http_inflight_bytes -= res.bytes
+    let len = resp.body.len()
+    if len <= AGENT_STREAM_THRESHOLD {
+        if !sid_header.is_empty() { resp = http.Response.with_header(move resp, "Mcp-Session-Id", sid_header) }
+        return agent_cors_reply(origin, move resp)
+    }
+    let per_ip = len
+    for other in st.agent_replies.values_view() {
+        if other.client_ip == res.client_ip { per_ip += other.body.len() }
+    }
+    if per_ip > MAX_AGENT_REPLY_BYTES_PER_IP { return agent_cors_reply(origin, admission_error(.PerIp)) }
+    if st.agent_reply_bytes + len > MAX_AGENT_REPLY_BYTES || hub_used_bytes(st) + len > MAX_INFLIGHT_BYTES {
+        return agent_cors_reply(origin, admission_error(.Global))
+    }
+    let head = http.ResponseHead.new(resp.status)
+    let _ = try head.headers.set("Content-Type", resp.content_type)
+    let _ = try head.headers.set("Cache-Control", "no-store")
+    if !sid_header.is_empty() { let _ = try head.headers.set("Mcp-Session-Id", sid_header) }
+    cors_stream(mut head, origin, false)
+    st.agent_reply_bytes += len
+    st.agent_replies.insert(req_id, AgentReplyStream {
+        client_ip: move res.client_ip,
+        body: move resp.body,
+        deadline_ms: sat_add_u64(now_ms, BLOB_STREAM_MAX_MS),
+    })
+    .Pull { head: move head, flight: http.FlightId.new(req_id) }
+}
+
+/// Authenticate before applying JSON-RPC notification or render semantics.
+/// The relay has no key for opaque calls, including encrypted notifications.
+priv fn mg_agent_response(pr: PendingRpc, move reply: RpcReply) -> http.Response {
+    match move reply {
+        .Ok { body } => {
+            if pr.e2ee_key is .Some(k) {
+                let .Ok((_, plain)) = crdt.open_agent_rpc(k, pr.e2ee_sid, pr.e2ee_kind, true, pr.e2ee_nonce, body) else {
+                    return json_error_response(502u16, "bad_e2ee_reply", "Invalid encrypted reply from browser")
+                }
+                return agent_response(pr.route_id, pr.notification, .Ok { body: move plain })
+            }
+            if pr.e2ee_passthrough {
+                if body.trim().is_empty() || body.trim() == "null" {
+                    return json_error_response(502u16, "bad_e2ee_reply", "Empty encrypted reply from browser")
+                }
+                return json_response(200u16, move body)
+            }
+            agent_response(pr.route_id, pr.notification, .Ok { body: move body })
+        }
+        other => agent_response(pr.route_id, pr.notification, move other),
+    }
+}
+
+priv fn finish_pending_rpc(
+    state: std.sync.Shared<std.sync.Mutex<HubState>>,
+    move pr: PendingRpc,
+    move reply: RpcReply,
+    now_ms: u64,
+) {
+    // Decode outside the shared mutex, including malformed browser responses.
+    let resp = if pr.gw_mode != 0u8 {
+        mg_async_reply(state, pr, reply, now_ms)
+    } else if pr.route_id == ROUTE_MCP_POST && reply is .Gone { .. } {
+        mg_error(pr.gw_mcp_id_raw, MG_ENDED)
+    } else {
+        mg_agent_response(pr, move reply)
+    }
+    mg_complete(state, move pr, move resp, now_ms)
+}
+
+priv fn mg_complete(state: std.sync.Shared<std.sync.Mutex<HubState>>, move pr: PendingRpc, move resp: http.Response, now_ms: u64) {
+    let PendingRpc { req_id, origin, job, gw_mcp_sid_hdr, .. } = move pr
+    let outcome = std.sync.Shared.with_mutex(state) { mut st =>
+        hub_finish_agent_reply(mut st, req_id, origin, move resp, now_ms, gw_mcp_sid_hdr)
+    }
+    if job.complete(move outcome) is .Err(_) {
+        std.sync.Shared.with_mutex(state) { mut st => hub_close_agent_reply(mut st, req_id) }
+    }
+}
+
+/// A project code explicitly delegates encryption to this gateway. Preserve
+/// already sealed messages as opaque, even if a project code was supplied.
+priv fn mg_forward_agent(move call: PendingRpc, sid: str, kind: str, raw: str, key: Option<[u8; 32]>, now_ms: u64)
+    needs { RelayHub, std.sys.Random }
+{
+    let payload = if !call.e2ee_passthrough && key is .Some(k) {
+        let size = std.enc.base64_encoded_len(raw.len() + 16u64, .UrlNoPad) + 256u64 + call.gw_mcp_id_raw.len()
+        let limit = RelayHub.mg_charge_sealed(call.req_id, size)
+        if limit != .Allowed {
+            RelayHub.mg_reply(move call, admission_error(limit), now_ms)
+            return
+        }
+        // Disjoint CSPRNG bytes: 16-byte request nonce, 12-byte AES-GCM IV.
+        let .Ok(bytes) = (try std.sys.Random.bytes(28u64)) else {
+            RelayHub.mg_reply(move call, json_error_response(503u16, "e2ee_unavailable", "Cannot encrypt agent request"), now_ms)
+            return
+        }
+        let nonce = crdt.to_base64url(bytes.view_of()[0u64..16u64])
+        let .Ok(sealed) = crdt.seal_agent_rpc(k, sid, kind, false, nonce, bytes.view_of()[16u64..28u64], raw) else {
+            RelayHub.mg_reply(move call, json_error_response(503u16, "e2ee_unavailable", "Cannot encrypt agent request"), now_ms)
+            return
+        }
+        call.e2ee_key = .Some(k)
+        call.e2ee_sid = sid.clone()
+        call.e2ee_kind = kind.clone()
+        call.e2ee_nonce = move nonce
+        build_ws_forward_envelope(call.req_id, kind, sealed)
+    } else {
+        build_ws_forward_envelope(call.req_id, kind, raw)
+    }
+    RelayHub.send_rpc(.SendAgent { sid: sid.clone(), payload: move payload, call: move call }, now_ms)
+}
+
+priv fn submit_agent_call(meta: http.RequestMeta, req: http.Request, move job: http.OffloadJob<http.Outcome>) needs { RelayHub, std.sys.Clock, std.sys.Random } {
+    let now_ms = wall_now_ms()
+    let req_id = meta.request_id
+    if !RelayHub.body_enter(req_id, req.body_bytes().len(), now_ms) {
+        let _ = job.complete(.Reply(apply_agent_cors(req, admission_error(.Global))))
+        return
+    }
+    if meta.route_id == ROUTE_MCP_POST { mg_submit(meta, req, move job, now_ms); return }
+    let (rec, e2ee_key) = match auth_agent_request(req) {
+        .Ok(r) => move r,
+        .Err(resp) => {
+            RelayHub.body_release(req_id)
+            let _ = job.complete(.Reply(apply_agent_cors(req, move resp)))
+            return
+        }
+    }
+    let (raw, notification, e2ee_passthrough) = match prepare_agent_command(req, meta.route_id) {
+        .Ok(pair) => move pair,
+        .Err(resp) => {
+            RelayHub.body_release(req_id)
+            let _ = job.complete(.Reply(apply_agent_cors(req, move resp)))
+            return
+        }
+    }
+    let call = PendingRpc {
+        req_id, peer_token: rec.peer_token, deadline_ms: sat_add_u64(now_ms, RPC_TIMEOUT_MS),
+        route_id: meta.route_id, notification, e2ee_passthrough, origin: cors_origin(req), job: move job,
+    }
+    let kind = if meta.route_id == ROUTE_AGENT_MCP { "mcp" } else { "rpc" }
+    mg_forward_agent(move call, rec.sid, kind, raw, e2ee_key, now_ms)
+}
+
+/// Validates and initiates an inline RFC 6455 WebSocket upgrade (`101 Switching Protocols`).
+priv fn handle_ws_upgrade(req: http.Request, kind: WsKind) -> http.Outcome needs { RelayHub, std.sys.Clock, std.sys.Stdio } {
+    if !(req.method() is .Get) {
+        return .Reply(http.Response.wrong_method("GET"))
+    }
+    let .Some(raw_key) = req.param(0u64) else {
+        return .Reply(json_error_response(400u16, "bad_id", "Missing WebSocket target ID"))
+    }
+    let .Some(key) = decode_safe_id(raw_key) else {
+        return .Reply(json_error_response(400u16, "bad_id", "Invalid WebSocket target ID"))
+    }
+    if kind is .Browser && !br_valid_room_id(key) {
+        return .Reply(json_error_response(400u16, "bad_id", "Invalid browser ID"))
+    }
+    let upg = req.header("Upgrade") ?? ""
+    let conn_hdr = req.header("Connection") ?? ""
+    if !req.head().is_upgrade() || !header_has_token(upg, "websocket") || !header_has_token(conn_hdr, "upgrade") {
+        let r = json_error_response(426u16, "upgrade_required", "Expected WebSocket upgrade")
+        return .Reply(http.Response.with_header(move r, "Upgrade", "websocket"))
+    }
+    let ver = (req.header("Sec-WebSocket-Version") ?? "").trim()
+    if ver != "13" {
+        let r = json_error_response(426u16, "unsupported_ws_version", "Sec-WebSocket-Version must be 13")
+        return .Reply(http.Response.with_header(move r, "Sec-WebSocket-Version", "13"))
+    }
+    let origin = req.header("Origin") ?? ""
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if !RelayHub.origin_allowed(origin, host, fwd) {
+        return .Reply(json_error_response(403u16, "forbidden_origin", "WebSocket origin not allowed"))
+    }
+    let ws_key = req.header("Sec-WebSocket-Key") ?? ""
+    let accept = http.websocket_accept_key(ws_key)
+    if accept.is_empty() {
+        return .Reply(json_error_response(400u16, "bad_ws_key", "Invalid Sec-WebSocket-Key"))
+    }
+
+    let head_res: Result<http.ResponseHead, http.InvalidHeader> = try {
+        let h0 = http.ResponseHead.new(101u16)
+        let h1 = http.ResponseHead.with_header(move h0, "Upgrade", "websocket")?
+        let h2 = http.ResponseHead.with_header(move h1, "Connection", "Upgrade")?
+        http.ResponseHead.with_header(move h2, "Sec-WebSocket-Accept", accept)?
+    }
+    let .Ok(head) = head_res else {
+        return .Reply(json_error_response(500u16, "internal", "Failed to build upgrade headers"))
+    }
+
+    let client_ip = request_client_ip(req)
+    let req_id = req.header("X-Request-Id") ?? ""
+    let flight_id = match RelayHub.try_admit_upgrade(kind, key, client_ip, wall_now_ms()) {
+        .Ok { flight_id } => flight_id,
+        .TooManyPending => {
+            let r = json_error_response(503u16, "too_many_connections", "Too many pending WebSocket registrations")
+            return .Reply(http.Response.with_header(move r, "Retry-After", "2"))
+        }
+        .TooManyAgents => {
+            emit_log(RelayHub.log_format(), "warn", "ws upgrade rejected: too_many_agents", req_id)
+            let r = json_error_response(503u16, "too_many_sessions", "Server has reached maximum active agent session capacity")
+            return .Reply(http.Response.with_header(move r, "Retry-After", "5"))
+        }
+        .TooManyPerIp => {
+            emit_log(RelayHub.log_format(), "warn", "ws upgrade rejected: too_many_connections", req_id)
+            let r = json_error_response(429u16, "too_many_connections", "Too many concurrent WebSocket connections from this IP")
+            return .Reply(http.Response.with_header(move r, "Retry-After", "5"))
+        }
+    }
+    .Upgrade { head: move head, flight: http.FlightId.new(flight_id) }
+}
+
+/// ClientHeaders.set replaces case-insensitively, including headers supplied by
+/// the file server. WebSocket handshakes must retain their upgrade framing.
+priv fn secure_response_head(mut head: http.ResponseHead, trust_proxy: bool, html_csp: str, blob: bool) {
+    if head.status == 101u16 { return }
+    let _ = try head.headers.set("X-Content-Type-Options", "nosniff")
+    let _ = try head.headers.set("Referrer-Policy", "no-referrer")
+    let _ = try head.headers.set("X-Frame-Options", "DENY")
+    let _ = try head.headers.set("Cross-Origin-Opener-Policy", "same-origin")
+    let _ = try head.headers.set("Permissions-Policy", PERMISSIONS_POLICY)
+    if trust_proxy {
+        let _ = try head.headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    }
+    if blob {
+        let _ = try head.headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+    } else if !html_csp.is_empty() {
+        let _ = try head.headers.set("Content-Security-Policy", html_csp)
+    }
+}
+
+priv fn static_busy_response() -> http.Response {
+    let r = json_error_response(503u16, "service_unavailable", "Too many concurrent large asset downloads")
+    let r = http.Response.with_header(move r, "Retry-After", "2")
+    move r
+}
+
+priv fn build_static_stream_head(
+    status: u16,
+    content_type: str,
+    etag: str,
+    last_modified: str,
+    cache_control: str,
+    content_range: str,
+    encoding: ContentEnc,
+    has_variants: bool,
+) -> Result<http.ResponseHead, http.InvalidHeader> {
+    try {
+        let h = http.ResponseHead.new(status)
+        if !content_type.is_empty() {
+            h = http.ResponseHead.with_content_type(move h, content_type)?
+        }
+        if !etag.is_empty() {
+            h = http.ResponseHead.with_header(move h, "ETag", etag)?
+        }
+        if !last_modified.is_empty() {
+            h = http.ResponseHead.with_header(move h, "Last-Modified", last_modified)?
+        }
+        if !cache_control.is_empty() {
+            h = http.ResponseHead.with_header(move h, "Cache-Control", cache_control)?
+        }
+        if encoding is .Identity {
+            h = http.ResponseHead.with_header(move h, "Accept-Ranges", "bytes")?
+        }
+        if !content_range.is_empty() {
+            h = http.ResponseHead.with_header(move h, "Content-Range", content_range)?
+        }
+        if status == 200u16 {
+            match encoding {
+                .Br => { h = http.ResponseHead.with_header(move h, "Content-Encoding", "br")? }
+                .Gzip => { h = http.ResponseHead.with_header(move h, "Content-Encoding", "gzip")? }
+                .Identity => (),
+            }
+        }
+        if has_variants && (status == 200u16 || status == 304u16) {
+            h = http.ResponseHead.with_header(move h, "Vary", "Accept-Encoding")?
+        }
+        h
+    }
+}
+
+priv fn start_static_stream(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    request_id: u64,
+    client_ip: str,
+    move source: StaticStreamSource,
+    offset: u64,
+    len: u64,
+    move head: http.ResponseHead,
+    now_ms: u64,
+) -> http.Outcome needs { std.sys.Fs } {
+    let entry = StaticStream {
+        request_id,
+        source: move source,
+        offset,
+        remaining: len,
+        deadline_ms: sat_add_u64(now_ms, STATIC_STREAM_MAX_MS),
+        is_large: len > STATIC_LARGE_BYTES,
+        client_ip: client_ip.clone(),
+    }
+    let rejected = std.sync.Shared.with_mutex(streams) { mut tbl =>
+        stream_try_insert(mut tbl, move entry)
+    }
+    match move rejected {
+        .Some(back) => {
+            close_static_stream(move back)
+            .Reply(static_busy_response())
+        }
+        .None => .Pull { head: move head, flight: http.FlightId.new(request_id) },
+    }
+}
+
+priv fn apply_content_encoding(move resp: http.Response, encoding: ContentEnc, has_variants: bool) -> http.Response {
+    let r = move resp
+    if r.status == 200u16 {
+        match encoding {
+            .Br => { r = http.Response.with_header(move r, "Content-Encoding", "br") }
+            .Gzip => { r = http.Response.with_header(move r, "Content-Encoding", "gzip") }
+            .Identity => (),
+        }
+    }
+    if has_variants && (r.status == 200u16 || r.status == 304u16) {
+        r = http.Response.with_header(move r, "Vary", "Accept-Encoding")
+    }
+    r
+}
+
+priv fn finalize_static_response(
+    move resp: http.Response,
+    effective_path: str,
+    encoding: ContentEnc,
+    has_variants: bool,
+) -> http.Response needs { RelayHub } {
+    let r = move resp
+    if r.status == 200u16 || r.status == 206u16 {
+        if static_mime_override(effective_path) is .Some(ct) {
+            r = http.Response.with_content_type(move r, ct)
+        }
+    }
+    let r = apply_content_encoding(move r, encoding, has_variants)
+    if r.status == 304u16 && is_html_path(effective_path) {
+        http.Response.with_header(move r, "Content-Security-Policy", RelayHub.html_csp())
+    } else { move r }
+}
+
+priv fn build_cached_static_outcome(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    request_id: u64,
+    client_ip: str,
+    move hit: StaticHit,
+    rel: str,
+    cache_control: str,
+) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
+    let ct = static_mime_override(rel) ?? "application/octet-stream"
+    let is_html = is_html_path(rel)
+    match move hit {
+        .NotModified { etag, has_variants } => {
+            let r = http.Response.empty(304u16)
+            let r = http.Response.with_header(move r, "ETag", etag)
+            let r = http.Response.with_header(move r, "Cache-Control", cache_control)
+            let r = apply_content_encoding(move r, .Identity, has_variants)
+            if is_html { r = http.Response.with_header(move r, "Content-Security-Policy", RelayHub.html_csp()) }
+            .Reply(move r)
+        }
+        .Head { len, etag, encoding, has_variants } => {
+            let body = if len > 0u64 { http.Body.SizedEmpty(len) } else { http.Body.Empty }
+            let r = http.Response { status: 200u16, content_type: ct, headers: "", body }
+            let r = http.Response.with_header(move r, "ETag", etag)
+            let r = http.Response.with_header(move r, "Cache-Control", cache_control)
+            let r = if encoding is .Identity {
+                http.Response.with_header(move r, "Accept-Ranges", "bytes")
+            } else {
+                r
+            }
+            let r = apply_content_encoding(move r, encoding, has_variants)
+            .Reply(move r)
+        }
+        .Body { bytes, etag, encoding, has_variants } => {
+            let r = http.Response.bytes(200u16, move bytes)
+            let r = http.Response.with_content_type(move r, ct)
+            let r = http.Response.with_header(move r, "ETag", etag)
+            let r = http.Response.with_header(move r, "Cache-Control", cache_control)
+            let r = if encoding is .Identity {
+                http.Response.with_header(move r, "Accept-Ranges", "bytes")
+            } else {
+                r
+            }
+            let r = apply_content_encoding(move r, encoding, has_variants)
+            .Reply(move r)
+        }
+        .Stream { cache_key, len, etag, encoding, has_variants } => {
+            let .Ok(head) = build_static_stream_head(
+                200u16, ct, etag, "", cache_control, "", encoding, has_variants,
+            ) else {
+                return .Reply(http.Response.status(500u16))
+            }
+            start_static_stream(
+                streams, request_id, client_ip,
+                .Cache { key: move cache_key }, 0u64, len, move head, wall_now_ms(),
+            )
+        }
+    }
+}
+
+priv fn static_reply_into_outcome(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    request_id: u64,
+    client_ip: str,
+    move reply: http.StaticReply,
+    effective_path: str,
+    encoding: ContentEnc,
+    has_variants: bool,
+) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
+    match move reply {
+        .Reply(resp) => .Reply(finalize_static_response(move resp, effective_path, encoding, has_variants)),
+        .File { head, file, offset, len } => {
+            // Keep HEAD (exact Content-Length, 0 body bytes), <= 1 MiB (buffered keep-alive),
+            // and > MAX_STATIC_FILE_BYTES (413) on `StaticReply.into_response`.
+            if head.is_head || len <= STATIC_STREAM_THRESHOLD_BYTES || len > MAX_STATIC_FILE_BYTES {
+                let resp = http.StaticReply.into_response(
+                    http.StaticReply.File { head: move head, file: move file, offset, len },
+                    MAX_STATIC_FILE_BYTES,
+                )
+                return .Reply(finalize_static_response(move resp, effective_path, encoding, has_variants))
+            }
+            let ct = static_mime_override(effective_path) ?? (
+                if head.content_type.is_empty() { "application/octet-stream" } else { head.content_type.clone() }
+            )
+            let cc = head.cache_control ?? ""
+            let cr = match head.range {
+                .Some(rg) => if rg.end > rg.start { "bytes ${rg.start}-${rg.end - 1u64}/${head.total_len}" } else { "" },
+                .None => "",
+            }
+            let .Ok(rhead) = build_static_stream_head(
+                head.status, ct, head.etag, head.last_modified, cc, cr, encoding, has_variants,
+            ) else {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(http.Response.status(500u16))
+            }
+            start_static_stream(
+                streams, request_id, client_ip,
+                .File { fd: move file }, offset, len, move rhead, wall_now_ms(),
+            )
+        }
+    }
+}
+
+priv fn serve_static_from_disk(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    request_id: u64,
+    client_ip: str,
+    root: std.path.OsPath,
+    dist_root: str,
+    raw_path: str,
+    rel_opt: Option<str>,
+    req: http.Request,
+    cache_control: str,
+    want_br: bool,
+    want_gz: bool,
+    has_range: bool,
+    redirect_slash: bool,
+) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
+    if !has_range && rel_opt is .Some(rel) {
+        let base_full = std.path.join(dist_root, rel)
+        let base_is_file = match try std.sys.Fs.stat(base_full) {
+            .Ok(st) => st.kind is .File || st.kind is .Symlink,
+            .Err(_) => false,
+        }
+        if base_is_file {
+            let has_br = (try std.sys.Fs.exists("$base_full.br")).ok() ?? false
+            let has_gz = (try std.sys.Fs.exists("$base_full.gz")).ok() ?? false
+            let has_variants = has_br || has_gz
+            let (serve_rel, enc, sniff) = if want_br && has_br {
+                ("$rel.br", ContentEnc.Br, false)
+            } else if want_gz && has_gz {
+                ("$rel.gz", ContentEnc.Gzip, false)
+            } else {
+                (rel.clone(), ContentEnc.Identity, true)
+            }
+            let opts = http.FileOptions {
+                index: .Some("index.html"),
+                cache_control: .Some(cache_control.clone()),
+                symlinks: .WithinRoot,
+                redirect_trailing_slash: redirect_slash,
+                max_buffered_bytes: MAX_STATIC_FILE_BYTES,
+                nosniff: false,
+                sniff_content_type: sniff,
+            }
+            let reply = http.open_static_file(root, serve_rel, req, opts)
+            return static_reply_into_outcome(streams, request_id, client_ip, move reply, rel, enc, has_variants)
+        }
+    }
+    let eff = if raw_path.is_empty() || raw_path.ends_with("/") { "index.html" } else { raw_path }
+    let opts = http.FileOptions {
+        index: .Some("index.html"),
+        cache_control: .Some(cache_control.clone()),
+        symlinks: .WithinRoot,
+        redirect_trailing_slash: redirect_slash,
+        max_buffered_bytes: MAX_STATIC_FILE_BYTES,
+        nosniff: false,
+        sniff_content_type: true,
+    }
+    let reply = http.open_static_file(root, raw_path, req, opts)
+    static_reply_into_outcome(streams, request_id, client_ip, move reply, eff, .Identity, false)
+}
+
+/// Serves `dist/`. `/` is the public homepage (`index.html`); `/app`, `/app/*`, `/` with an editor
+/// query, and any other extensionless miss serve the editor shell (`app.html`).
+/// Files `> 1 MiB` (both disk-served and `StaticCache`) stream in 64 KiB chunks via `Outcome.Pull`.
+priv fn handle_static(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    request_id: u64,
+    req: http.Request,
+    url_path: str,
+) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
+    let raw_path = url_path.clone()
+    // Guard reserved API prefixes that fall through to `GET /*path`.
+    if raw_path == "agent" || raw_path.starts_with("agent/") {
+        if raw_path.ends_with("/rpc") || raw_path.ends_with("/mcp") {
+            return .Reply(apply_agent_cors(req, http.Response.wrong_method("POST, OPTIONS")))
+        }
+        return .Reply(apply_agent_cors(req, json_error_response(404u16, "not_found", "Unknown agent endpoint")))
+    }
+    if raw_path == "ws" || raw_path.starts_with("ws/") {
+        return .Reply(json_error_response(404u16, "not_found", "Unknown WebSocket endpoint"))
+    }
+    if raw_path.starts_with("room/") && raw_path.contains("/blob/") {
+        return .Reply(apply_blob_cors(req, json_error_response(404u16, "not_found", "Unknown blob endpoint")))
+    }
+
+    let rel_opt = normalize_static_rel_path(raw_path)
+    if rel_opt is .Some(want_rel) && is_app_shell_request(want_rel, req.query()) {
+        raw_path = APP_SHELL_HTML
+        rel_opt = .Some(APP_SHELL_HTML)
+    }
+    // Never serve pre-compressed `.br`/`.gz` sidecar files directly.
+    if rel_opt is .Some(ref_rel) && (ref_rel.ends_with(".br") || ref_rel.ends_with(".gz")) {
+        return .Reply(http.Response.status(404u16))
+    }
+
+    let has_range = !(req.header("Range") ?? "").trim().is_empty()
+    let ae = req.header("Accept-Encoding") ?? ""
+    let want_br = !has_range && accept_encoding_allows(ae, "br")
+    let want_gz = !has_range && accept_encoding_allows(ae, "gzip")
+    let is_head = req.method() is .Head
+    let inm = req.header("If-None-Match") ?? ""
+    let has_ver = query_has_version(req.query())
+    let eff = match rel_opt {
+        .Some(r) => r.clone(),
+        .None => if raw_path.is_empty() || raw_path.ends_with("/") { "index.html" } else { raw_path.clone() },
+    }
+    let cc = static_cache_control(eff, has_ver)
+    // Apply per-IP large-stream sub-cap only for proxied remote clients; direct loopback keeps the 24 global cap.
+    let client_ip = request_client_ip(req)
+
+    if !has_range && rel_opt is .Some(rel) {
+        if RelayHub.static_lookup(rel, want_br, want_gz, is_head, inm) is .Some(hit) {
+            return build_cached_static_outcome(streams, request_id, client_ip, move hit, rel, cc)
+        }
+    }
+
+    let dist_root = RelayHub.dist_root()
+    let root = std.path.OsPath.from_str(dist_root)
+    let out = serve_static_from_disk(streams, request_id, client_ip, root, dist_root, raw_path, rel_opt, req, cc, want_br, want_gz, has_range, true)
+    let is_404 = match out {
+        .Reply(r) => r.status == 404u16,
+        _ => false,
+    }
+    if is_404 && !raw_path.is_empty() && is_spa_fallback_path(raw_path) {
+        if !has_range {
+            if RelayHub.static_lookup(APP_SHELL_HTML, want_br, want_gz, is_head, inm) is .Some(hit) {
+                return build_cached_static_outcome(streams, request_id, client_ip, move hit, APP_SHELL_HTML, "no-cache")
+            }
+        }
+        return serve_static_from_disk(streams, request_id, client_ip, root, dist_root, APP_SHELL_HTML, .Some(APP_SHELL_HTML), req, "no-cache", want_br, want_gz, has_range, false)
+    }
+    out
+}
+
+/// Applies CORS headers to `/room/*/blob/*` responses when the request carries an allowed `Origin`.
+priv fn apply_blob_cors(req: http.Request, move resp: http.Response) -> http.Response needs { RelayHub } {
+    let origin = (req.header("Origin") ?? "").trim()
+    if origin.is_empty() { return move resp }
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if !RelayHub.origin_allowed(origin, host, fwd) { return move resp }
+    let r = http.Response.with_header(move resp, "Access-Control-Allow-Origin", origin)
+    let r = http.Response.with_header(move r, "Access-Control-Expose-Headers", BLOB_CORS_EXPOSE_HEADERS)
+    http.Response.with_header(move r, "Vary", "Origin")
+}
+
+/// Handles `OPTIONS /room/*` CORS preflight requests.
+priv fn handle_blob_options(req: http.Request) -> http.Response needs { RelayHub } {
+    let origin = (req.header("Origin") ?? "").trim()
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if !origin.is_empty() && !RelayHub.origin_allowed(origin, host, fwd) {
+        return json_error_response(403u16, "forbidden_origin", "Origin not allowed")
+    }
+    let r = http.Response.no_content()
+    let r = if !origin.is_empty() {
+        let r1 = http.Response.with_header(move r, "Access-Control-Allow-Origin", origin)
+        http.Response.with_header(move r1, "Vary", "Origin")
+    } else {
+        http.Response.with_header(move r, "Access-Control-Allow-Origin", "*")
+    }
+    let r = http.Response.with_header(move r, "Access-Control-Allow-Methods", BLOB_CORS_ALLOW_METHODS)
+    let r = http.Response.with_header(move r, "Access-Control-Allow-Headers", BLOB_CORS_ALLOW_HEADERS)
+    let r = http.Response.with_header(move r, "Access-Control-Expose-Headers", BLOB_CORS_EXPOSE_HEADERS)
+    http.Response.with_header(move r, "Access-Control-Max-Age", "600")
+}
+
+priv fn blob_not_found_response(uploading: bool) -> http.Response {
+    let r = json_error_response(404u16, "not_found", "Blob not found")
+    let r = http.Response.with_header(move r, "Cache-Control", "private, no-store")
+    if uploading {
+        http.Response.with_header(move r, "X-Uploading", "1")
+    } else {
+        r
+    }
+}
+
+priv fn mg_drop_response(status: u16) -> http.Response {
+    match status {
+        200u16 => json_response(200u16, r#"{"ok":true}"#),
+        400u16 => json_error_response(400u16, "bad_request", "Invalid drop ID or encrypted payload"),
+        401u16 => json_error_response(401u16, "unauthorized", "Invalid or missing drop capability"),
+        404u16 => blob_not_found_response(false),
+        409u16 => json_error_response(409u16, "already_exists", "Drop already exists"),
+        413u16 => json_error_response(413u16, "payload_too_large", "Drop exceeds 32 MiB"),
+        429u16 => mg_limited(),
+        _ => admission_error(.Global),
+    }
+}
+
+priv fn mg_drop_put(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let id = req.param(0u64) ?? ""
+    let ttl = BR_DROP_DEFAULT_TTL_SECS
+    if req.header("X-Blob-Ttl") is .Some(value) {
+        let .Some(n) = parse_u64_opt(value.trim()) else {
+            return json_error_response(400u16, "bad_ttl", "Invalid X-Blob-Ttl header")
+        }
+        ttl = n
+    }
+    let flag = (req.header("X-Burn-After-Read") ?? "").trim()
+    let burn = flag != "0" && flag != "false"
+    let data = req.body_bytes()
+    let (status, expires) = RelayHub.drop_put(id, extract_room_cap(req), data, ttl, burn, request_client_ip(req), wall_now_ms())
+    if status != 201u16 { return mg_drop_response(status) }
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_bool("ok", true)
+    w.field_str("drop_id", id)
+    w.field_u64("size", data.len())
+    w.field_u64("expires_ms", expires)
+    w.field_bool("burn_after_read", burn)
+    w.end_object()
+    json_response(status, w.finish())
+}
+
+priv fn handle_blob_put(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let room_id = req.param(0u64) ?? ""
+    let hash = req.param(1u64) ?? ""
+    let cap = extract_room_cap(req)
+    let ttl_opt: Option<u64> = if req.header("X-Blob-Ttl") is .Some(raw_ttl) && !raw_ttl.trim().is_empty() {
+        let .Some(v) = parse_u64_opt(raw_ttl) else {
+            return apply_blob_cors(req, json_error_response(400u16, "bad_ttl", "Invalid X-Blob-Ttl header"))
+        }
+        .Some(v)
+    } else {
+        .None
+    }
+    let burn = if req.header("X-Burn-After-Read") is .Some(raw_b) {
+        parse_query_bool(raw_b) ?? false
+    } else {
+        false
+    }
+    let uploader_ip = request_client_ip(req)
+    let res = RelayHub.blob_put(room_id, hash, cap, req.body_bytes(), ttl_opt, burn, wall_now_ms(), uploader_ip)
+    let resp = match res {
+        .Stored { dedup, size, expires_ms } => {
+            let status: u16 = if dedup { 200u16 } else { 201u16 }
+            let out = std.bytes.Bytes.with_capacity(96u64)
+            out.push_str("{\"ok\":true,\"dedup\":")
+            out.push_str(if dedup { "true" } else { "false" })
+            out.push_str(",\"size\":")
+            out.push_u64(size)
+            out.push_str(",\"expires_ms\":")
+            out.push_u64(expires_ms)
+            out.push_byte('}')
+            let r = json_response(status, std.bytes.Bytes.into_str_lossy(move out))
+            http.Response.with_header(move r, "Cache-Control", "private, no-store")
+        }
+        .BadRequest => json_error_response(400u16, "bad_request", "Invalid room_id or blob hash"),
+        .Unauthorized => json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability"),
+        .RoomInactive => json_error_response(403u16, "room_inactive", "Room has no active WebSocket peers"),
+        .TooLarge => json_error_response(413u16, "payload_too_large", "Blob exceeds maximum allowed size"),
+        .RateLimited => {
+            let r = json_error_response(429u16, "rate_limited", "Room blob upload rate limit exceeded")
+            http.Response.with_header(move r, "Retry-After", "60")
+        }
+        .Disabled => json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"),
+    }
+    apply_blob_cors(req, move resp)
+}
+
+priv fn handle_blob_head(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let room_id = req.param(0u64) ?? ""
+    let hash = req.param(1u64) ?? ""
+    let cap = extract_room_cap(req)
+    let res = RelayHub.blob_head(room_id, hash, cap, wall_now_ms())
+    let resp = match res {
+        .Found { size, expires_ms } => {
+            let body = if size > 0u64 { http.Body.SizedEmpty(size) } else { http.Body.Empty }
+            let r = http.Response {
+                status: 200u16,
+                content_type: "application/octet-stream",
+                headers: "",
+                body,
+            }
+            let r = http.Response.with_header(move r, "Accept-Ranges", "bytes")
+            let r = http.Response.with_header(move r, "X-Expires-Ms", "$expires_ms")
+            let r = http.Response.with_header(move r, "Cache-Control", "private, no-store")
+            http.Response.with_header(move r, "Content-Disposition", "attachment")
+        }
+        .NotFound { uploading } => blob_not_found_response(uploading),
+        .BadRequest => json_error_response(400u16, "bad_request", "Invalid room_id or blob hash"),
+        .Unauthorized => json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability"),
+        .Disabled => json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"),
+    }
+    apply_blob_cors(req, move resp)
+}
+
+priv fn cors_origin(req: http.Request) -> str needs { RelayHub } {
+    let origin = (req.header("Origin") ?? "").trim()
+    if origin.is_empty() { return "" }
+    let host = req.header("Host") ?? ""
+    let fwd = req.header("X-Forwarded-Host") ?? ""
+    if RelayHub.origin_allowed(origin, host, fwd) { origin.clone() } else { "" }
+}
+
+priv fn cors_stream(mut head: http.ResponseHead, origin: str, blob: bool) {
+    if origin.is_empty() { return }
+    let _ = try head.headers.set("Access-Control-Allow-Origin", origin)
+    let _ = try head.headers.set("Vary", "Origin")
+    let _ = try head.headers.set("Access-Control-Expose-Headers", if blob { BLOB_CORS_EXPOSE_HEADERS } else { "Mcp-Session-Id" })
+}
+
+priv fn blob_stream_head(status: u16, expires_ms: u64, content_range: str, origin: str) -> http.ResponseHead {
+    // Pull owns HTTP/1.1 chunk framing; only HEAD declares Content-Length.
+    let head = http.ResponseHead.new(status)
+    let _ = try head.headers.set("Content-Type", "application/octet-stream")
+    let _ = try head.headers.set("Content-Disposition", "attachment")
+    let _ = try head.headers.set("Accept-Ranges", "bytes")
+    let _ = try head.headers.set("X-Expires-Ms", "$expires_ms")
+    let _ = try head.headers.set("Cache-Control", "private, no-store")
+    if !content_range.is_empty() { let _ = try head.headers.set("Content-Range", content_range) }
+    cors_stream(mut head, origin, true)
+    head
+}
+
+priv fn handle_blob_get(req: http.Request, request_id: u64, is_drop: bool = false) -> http.Outcome needs { RelayHub, std.sys.Clock } {
+    if req.method() is .Head {
+        if !is_drop { return .Reply(handle_blob_head(req)) }
+        let id = req.param(0u64) ?? ""
+        let cap = extract_room_cap(req)
+        if !br_valid_cap(cap) || !crdt.verify_room_cap(id, cap) { return .Reply(apply_blob_cors(req, mg_drop_response(401u16))) }
+        return .Reply(apply_blob_cors(req, http.Response.wrong_method("GET, PUT, DELETE, OPTIONS")))
+    }
+    let room_id = req.param(0u64) ?? ""
+    let hash = req.param(1u64) ?? ""
+    let cap = extract_room_cap(req)
+    let range_hdr = req.header("Range") ?? ""
+    let res = RelayHub.blob_open(room_id, hash, cap, range_hdr, wall_now_ms(), request_id, request_client_ip(req), is_drop)
+    let resp = match move res {
+        .Full { expires_ms } => {
+            let head = blob_stream_head(200u16, expires_ms, "", cors_origin(req))
+            if is_drop { let _ = try head.headers.set("Accept-Ranges", "none") }
+            return .Pull { head: move head, flight: http.FlightId.new(request_id) }
+        }
+        .Partial { start, end_incl, total, expires_ms } => {
+            let head = blob_stream_head(206u16, expires_ms, "bytes $start-$end_incl/$total", cors_origin(req))
+            return .Pull { head: move head, flight: http.FlightId.new(request_id) }
+        }
+        .Busy { limit } => admission_error(limit, true),
+        .RangeNotSatisfiable { total } => {
+            let r = json_error_response(416u16, "range_not_satisfiable", "Requested byte range is not satisfiable")
+            let r = http.Response.with_header(move r, "Content-Range", "bytes */$total")
+            http.Response.with_header(move r, "Cache-Control", "private, no-store")
+        }
+        .NotFound { uploading } => blob_not_found_response(uploading),
+        .BadRequest => if is_drop { mg_drop_response(400u16) } else { json_error_response(400u16, "bad_request", "Invalid room_id or blob hash") },
+        .Unauthorized => if is_drop { mg_drop_response(401u16) } else { json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability") },
+        .Disabled => json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"),
+    }
+    .Reply(apply_blob_cors(req, move resp))
+}
+
+priv fn handle_blob_delete(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let room_id = req.param(0u64) ?? ""
+    let hash = req.param(1u64) ?? ""
+    let cap = extract_room_cap(req)
+    let res = RelayHub.blob_delete(room_id, hash, cap, wall_now_ms())
+    let resp = match res {
+        .Deleted => http.Response.no_content(),
+        .NotFound => blob_not_found_response(false),
+        .BadRequest => json_error_response(400u16, "bad_request", "Invalid room_id or blob hash"),
+        .Unauthorized => json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability"),
+        .Disabled => json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"),
+    }
+    apply_blob_cors(req, move resp)
+}
+
+priv fn handle_blob_claim(req: http.Request) -> http.Response needs { RelayHub, std.sys.Clock } {
+    let room_id = req.param(0u64) ?? ""
+    let hash = req.param(1u64) ?? ""
+    let cap = extract_room_cap(req)
+    let res = RelayHub.blob_claim(room_id, hash, cap, wall_now_ms())
+    let resp = match res {
+        .Claimed { expires_ms } => {
+            json_response(200u16, "{\"ok\":true,\"status\":\"claimed\",\"expires_ms\":$expires_ms}")
+        }
+        .AlreadyExists { size, expires_ms } => {
+            json_response(200u16, "{\"ok\":true,\"status\":\"exists\",\"size\":$size,\"expires_ms\":$expires_ms}")
+        }
+        .AlreadyUploading { expires_ms } => {
+            let r = json_response(409u16, "{\"ok\":false,\"status\":\"uploading\",\"expires_ms\":$expires_ms}")
+            http.Response.with_header(move r, "X-Uploading", "1")
+        }
+        .BadRequest => json_error_response(400u16, "bad_request", "Invalid room_id or blob hash"),
+        .Unauthorized => json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability"),
+        .RoomInactive => json_error_response(403u16, "room_inactive", "Room has no active WebSocket peers"),
+        .Disabled => json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"),
+    }
+    apply_blob_cors(req, move resp)
+}
+
+priv const MAX_FEEDBACK_MSG_BYTES: u64 = 4_000u64
+priv const MAX_FEEDBACK_CONTACT_BYTES: u64 = 200u64
+priv const MAX_FEEDBACK_FILE_BYTES: u64 = 33_554_432u64 // 32 MiB hard disk cap
+priv const MAX_FEEDBACK_PER_IP_PER_MIN: u32 = 5u32
+priv const MAX_FEEDBACK_GLOBAL_PER_MIN: u32 = 60u32
+
+/// Strips NUL and C0/C1 control characters; keeps `\n` and `\t` only when `multiline` is true.
+priv fn fb_clean_text(raw: str, multiline: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 0xc2u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) >= 0x80u8 && raw.byte(i + 1u64) <= 0x9fu8 {
+            i += 2u64
+            continue
+        }
+        if multiline && b == '\r' {
+            out.push_byte('\n')
+            i += if i + 1u64 < raw.len() && raw.byte(i + 1u64) == '\n' { 2u64 } else { 1u64 }
+            continue
+        }
+        if multiline && (b == '\n' || b == '\t') {
+            out.push_byte(b)
+        } else if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out).trim().clone()
+}
+
+/// Parses a `POST /feedback` JSON body into a single-line JSONL record (ending in `\n`).
+/// Returns `.Ok("")` when the `website` honeypot field is filled (caller drops silently).
+/// Never records IP addresses, cookies, URLs, or document contents.
+priv fn fb_parse_and_format(raw: str, id_hex: str, now_ms: u64) -> Result<str, (str, str)> {
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 8u64 })) else {
+        return .Err(("bad_json", "Expected a JSON object"))
+    }
+    let root = jd.root()
+    if !root.is_object() { return .Err(("bad_json", "Expected a JSON object")) }
+    let trap = (jdoc_str(root, "website") ?? "").trim()
+    if !trap.is_empty() { return .Ok("") }
+
+    let kind_raw = std.text.ascii_lower_str((jdoc_str(root, "kind") ?? "").trim())
+    let kind = if kind_raw.is_empty() { "bug" } else { kind_raw }
+    if kind != "bug" && kind != "idea" && kind != "other" {
+        return .Err(("bad_kind", "Kind must be bug, idea, or other"))
+    }
+    let msg = fb_clean_text(jdoc_str(root, "message") ?? "", true)
+    if msg.is_empty() {
+        return .Err(("empty_message", "Please enter a message"))
+    }
+    if msg.len() > MAX_FEEDBACK_MSG_BYTES {
+        return .Err(("message_too_long", "Message must be at most 4,000 bytes"))
+    }
+    let contact = truncate_utf8(fb_clean_text(jdoc_str(root, "contact") ?? "", false), MAX_FEEDBACK_CONTACT_BYTES).trim().clone()
+    let backend_raw = std.text.ascii_lower_str((jdoc_str(root, "backend") ?? "").trim())
+    let backend = match backend_raw { "webgpu" | "webgl2" | "canvas2d" => backend_raw, _ => "" }
+    let screen_raw = std.text.ascii_lower_str((jdoc_str(root, "screen") ?? "").trim())
+    let screen = match screen_raw { "editor" | "home" | "present" => screen_raw, _ => "" }
+    let desktop = root.get("desktop") is .Some(dv) && dv.as_bool() == .Some(true)
+
+    let w = std.json.Writer.with_capacity(192u64 + msg.len() + contact.len())
+    w.begin_object()
+    w.field_str("id", id_hex)
+    w.field_u64("ts_ms", now_ms)
+    w.field_str("kind", kind)
+    w.field_str("message", msg)
+    if !contact.is_empty() { w.field_str("contact", contact) }
+    if !backend.is_empty() { w.field_str("backend", backend) }
+    if !screen.is_empty() { w.field_str("screen", screen) }
+    w.field_bool("desktop", desktop)
+    w.field_str("version", VERSION)
+    w.end_object()
+    let line = w.finish()
+    line.push("\n")
+    .Ok(move line)
+}
+
+/// Appends one JSONL line to `path` using `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (mode `0o600`).
+/// Safe across overlapping rolling-deploy processes on POSIX filesystems; never reads or overwrites.
+priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16, str)>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let opened = cli_open_file_parent(path, false)
+    let (parent, leaf) = match move opened {
+        .Ok((p, l)) => (move p, move l),
+        .Err(e) => return .Err((503u16, e)),
+    }
+    defer std.os.DirFd.close_quiet(move parent)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.o_nofollow() | std.os.O_CLOEXEC
+    // 384 == 0o600 (owner read/write only).
+    let fd = match try parent.open_at_bytes(leaf, flags, 384u32) {
+        .Ok(f) => move f,
+        .Err(e) => return .Err((503u16, e.message())),
+    }
+    let meta = match try fd.fstat() {
+        .Ok(raw) => std.sys.stat_meta(raw),
+        .Err(e) => {
+            let _ = try std.os.close(move fd)
+            return .Err((503u16, e.message()))
+        }
+    }
+    if !(meta.kind is .File) {
+        let _ = try std.os.close(move fd)
+        return .Err((503u16, "feedback target is not a regular file"))
+    }
+    if meta.len > max_bytes || line.len() > max_bytes - meta.len {
+        let _ = try std.os.close(move fd)
+        return .Err((503u16, "feedback_full"))
+    }
+    let written = try std.os.write_all(fd, line)
+    let closed = try std.os.close(move fd)
+    if written is .Err(e) { return .Err((503u16, e.message())) }
+    if closed is .Err(e) { return .Err((503u16, e.message())) }
+    .Ok(())
+}
+
+priv fn handle_feedback_post(req: http.Request) -> http.Response
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let ct = std.text.ascii_lower_str((req.header("Content-Type") ?? "").trim())
+    if !ct.starts_with("application/json") {
+        return json_error_response(415u16, "unsupported_media_type", "Content-Type must be application/json")
+    }
+    let path = RelayHub.feedback_file()
+    if path.is_empty() {
+        return json_error_response(503u16, "feedback_disabled", "Feedback is not enabled on this server")
+    }
+    let now_ms = wall_now_ms()
+    let ip = request_client_ip(req)
+    if !RelayHub.feedback_allow(ip, now_ms) {
+        return mg_limited()
+    }
+    let .Ok(raw) = (try std.bytes.to_str(req.body_bytes())) else {
+        return json_error_response(400u16, "bad_json", "Body must be valid UTF-8 JSON")
+    }
+    let .Ok(rand8) = (try std.sys.Random.bytes(8u64)) else {
+        return json_error_response(503u16, "unavailable", "Could not record feedback")
+    }
+    let id_hex = std.enc.hex_str(rand8.view_of())
+    let line = match fb_parse_and_format(raw, id_hex, now_ms) {
+        .Ok(l) => move l,
+        .Err((code, msg)) => return json_error_response(400u16, code, msg),
+    }
+    if line.is_empty() {
+        // Honeypot tripped: accept silently without storing.
+        return json_response(201u16, r#"{"ok":true}"#)
+    }
+    let rid = req.header("X-Request-Id") ?? ""
+    if fb_append_line(path, line, MAX_FEEDBACK_FILE_BYTES) is .Err((status, why)) {
+        emit_log(RelayHub.log_format(), "warn", "feedback write failed: $why", rid)
+        let code = if why == "feedback_full" { "feedback_full" } else { "feedback_unavailable" }
+        return json_error_response(status, code, "Could not save feedback right now")
+    }
+    emit_log(RelayHub.log_format(), "info", "feedback received ($id_hex)", rid)
+    json_response(201u16, "{\"ok\":true,\"id\":\"$id_hex\"}")
+}
+
+/// Minimal unauthenticated liveness payload (intentionally omits live room, peer, and blob counts).
+priv fn handle_healthz(instance_id: str = "") -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{\"ok\":true,\"status\":\"ok\",\"version\":")
+    doc.push_json_str(mut out, VERSION)
+    out.push_byte('}')
+    let resp = json_response(200u16, std.bytes.Bytes.into_str_lossy(move out))
+    if instance_id.is_empty() || instance_id.len() > 128u64 { return move resp }
+    for i in 0u64..instance_id.len() {
+        if !br_is_token_byte(instance_id.byte(i)) { return move resp }
+    }
+    http.Response.with_header(move resp, "X-Bleed-Instance", instance_id)
+}
+
+priv fn admission_error(limit: Admission, blob_download: bool = false) -> http.Response {
+    let global = limit is .Global
+    let r = if global {
+        json_error_response(503u16, "service_unavailable", "Server is at capacity")
+    } else {
+        json_error_response(429u16, "too_many_requests", "Too many concurrent requests")
+    }
+    let retry = if limit is .Rpc || (global && !blob_download) { "1" } else { "2" }
+    http.Response.with_header(move r, "Retry-After", retry)
+}
+
+priv fn is_rpc_route(route: u32) -> bool {
+    route == ROUTE_AGENT_RPC || route == ROUTE_AGENT_MCP || route == ROUTE_AGENT_RENDER || route == ROUTE_MCP_POST
+}
+
+priv fn check_request_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict needs { RelayHub, std.sys.Clock } {
+    let head = req.head
+    let now_ms = wall_now_ms()
+    if meta.route_id == ROUTE_MCP_POST || meta.route_id == ROUTE_MCP_DELETE || meta.route_id == ROUTE_PAIR_CLAIM || meta.route_id == ROUTE_BROWSER_REVOKE || meta.route_id == ROUTE_FEEDBACK_POST {
+        let origin = (req.header("Origin") ?? "").trim()
+        if !origin.is_empty() && !RelayHub.origin_allowed(origin, req.header("Host") ?? "", req.header("X-Forwarded-Host") ?? "") {
+            return .Reply(json_error_response(403u16, "forbidden_origin", "Origin not allowed"))
+        }
+    }
+    if meta.route_id == ROUTE_FEEDBACK_POST && (head.chunked || head.content_length > MAX_FEEDBACK_BODY_BYTES) {
+        return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "Feedback exceeds 16 KiB")))
+    }
+    if meta.route_id == ROUTE_BROWSER_REVOKE && (head.chunked || head.content_length > MAX_BROWSER_REVOKE_BYTES) {
+        return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "Browser revoke requires a fixed body of at most 4 KiB")))
+    }
+    if meta.route_id == ROUTE_PAIR_CLAIM && !head.chunked && head.content_length > MAX_PAIR_BODY_BYTES {
+        return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "Pair claim exceeds 16 KiB")))
+    }
+    if meta.route_id == ROUTE_MCP_POST {
+        let ip = request_client_ip(req)
+        let rec = match RelayHub.mg_check(mg_auth(req), mg_session_hash(req), ip, now_ms) {
+            .Err(resp) => return .Reply(apply_agent_cors(req, move resp)),
+            .Ok(active) => move active,
+        }
+        if (rec is .None && (head.chunked || head.content_length > MAX_OTHER_BODY_BYTES))
+            || (!head.chunked && head.content_length > MAX_HTTP_BODY_BYTES) {
+            return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "Request body exceeds allowed size")))
+        }
+        let reserve = if head.chunked { MAX_HTTP_BODY_BYTES } else { head.content_length }
+        let limit = match rec {
+            .Some(r) => RelayHub.body_try_reserve(meta, reserve, now_ms, ip, false, r.sid, r.client_ip),
+            .None => RelayHub.body_try_reserve(meta, reserve, now_ms, ip, false, "", ""),
+        }
+        if !(limit is .Allowed) { return .Reply(apply_agent_cors(req, admission_error(limit))) }
+        return .Proceed
+    }
+    if meta.route_id == ROUTE_DROP_PUT {
+        let ip = request_client_ip(req)
+        let size = if head.chunked { 0u64 } else { head.content_length }
+        let status = RelayHub.drop_check(req.param(0u64) ?? "", extract_room_cap(req), size, head.chunked, ip, now_ms)
+        if status != 0u16 { return .Reply(apply_blob_cors(req, mg_drop_response(status))) }
+        let reserve = if head.chunked { BR_DEFAULT_MAX_BLOB_BYTES } else { size }
+        let limit = RelayHub.body_try_reserve(meta, reserve, now_ms, ip, true, "", "")
+        if !(limit is .Allowed) { return .Reply(apply_blob_cors(req, admission_error(limit))) }
+        return .Proceed
+    }
+    if meta.route_id == ROUTE_BLOB_PUT {
+        if !head.chunked && head.content_length > BR_DEFAULT_MAX_BLOB_BYTES {
+            return .Reply(apply_blob_cors(req, json_error_response(413u16, "payload_too_large", "Blob exceeds maximum allowed size")))
+        }
+        let room_id = req.param(0u64) ?? ""
+        let hash = req.param(1u64) ?? ""
+        let cap = extract_room_cap(req)
+        match RelayHub.blob_check_put(room_id, hash, cap, head.content_length, head.chunked, now_ms) {
+            .Ok => (),
+            .BadRequest => return .Reply(apply_blob_cors(req, json_error_response(400u16, "bad_request", "Invalid room_id, blob hash, or empty body"))),
+            .Unauthorized => return .Reply(apply_blob_cors(req, json_error_response(401u16, "unauthorized", "Invalid or missing Authorization: Bearer room capability"))),
+            .RoomInactive => return .Reply(apply_blob_cors(req, json_error_response(403u16, "room_inactive", "Room has no active WebSocket peers"))),
+            .TooLarge => return .Reply(apply_blob_cors(req, json_error_response(413u16, "payload_too_large", "Blob exceeds maximum allowed size"))),
+            .Disabled => return .Reply(apply_blob_cors(req, json_error_response(503u16, "blob_relay_disabled", "Ephemeral blob relay is disabled"))),
+        }
+        let reserve = if head.chunked { BR_DEFAULT_MAX_BLOB_BYTES } else { head.content_length }
+        let limit = RelayHub.body_try_reserve(meta, reserve, now_ms, request_client_ip(req), true, "", "")
+        if !(limit is .Allowed) { return .Reply(apply_blob_cors(req, admission_error(limit))) }
+        return .Proceed
+    }
+    if is_rpc_route(meta.route_id) {
+        if meta.route_id == ROUTE_AGENT_RENDER && (head.chunked || head.content_length > 0u64) {
+            return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "GET render.png does not accept a request body")))
+        }
+        if !head.chunked && head.content_length > MAX_HTTP_BODY_BYTES {
+            return .Reply(apply_agent_cors(req, json_error_response(413u16, "payload_too_large", "Request body exceeds maximum allowed size")))
+        }
+        let (rec, _) = match auth_agent_request(req) {
+            .Ok(r) => move r,
+            .Err(resp) => return .Reply(apply_agent_cors(req, move resp)),
+        }
+        let reserve = if head.chunked { MAX_HTTP_BODY_BYTES } else { head.content_length }
+        let limit = RelayHub.body_try_reserve(meta, reserve, now_ms, request_client_ip(req), false, rec.sid, rec.client_ip)
+        if !(limit is .Allowed) { return .Reply(apply_agent_cors(req, admission_error(limit))) }
+        return .Proceed
+    }
+    // Reject oversized or chunked bodies on every other route (including unmatched 404/405) before reading.
+    if (head.chunked && meta.route_id != ROUTE_PAIR_CLAIM) || head.content_length > MAX_OTHER_BODY_BYTES {
+        return .Reply(json_error_response(413u16, "payload_too_large", "Request body exceeds 64 KiB limit for this route"))
+    }
+    .Proceed
+}
+
+/// One HTTP reactor owns the queue and its wake handle for the lifetime of this
+/// server. The WS reactor owns each accepted job until reply, timeout or cancel.
+priv struct AgentLaneState {
+    pub reactor_id: Option<u64> = .None
+    pub queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    pub closed: bool = false
+}
+
+priv layer BdAsyncAgentLane(lane: std.sync.Shared<std.sync.Mutex<AgentLaneState>>): http.WorkerLane needs { RelayHub, std.sys.Clock, std.sys.Random } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        std.sync.Shared.with_mutex(lane) { st => st.closed }
+    }
+    fn max_response_bytes() -> u64 { MAX_WORKER_RESP_BYTES }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let pending: Option<http.OffloadWake> = .Some(move wake)
+        let (ok, old) = std.sync.Shared.with_mutex<AgentLaneState, (bool, Option<http.OffloadQueue<http.Outcome>>)>(lane) { mut st =>
+            if st.closed || st.reactor_id is .Some(_) {
+                return (!st.closed && st.reactor_id == .Some(reactor_id), Option.None)
+            }
+            let .Some(owned) = std.mem.replace<Option<http.OffloadWake>>(mut pending, .None) else {
+                return (false, Option.None)
+            }
+            let opts = http.OffloadOptions { max_in_flight: MAX_INFLIGHT_RPC, retry_after_secs: .Some(1u64) }
+            st.reactor_id = .Some(reactor_id)
+            let queue = http.OffloadQueue.with_wake<http.Outcome>(opts, move owned)
+            let prev = std.mem.replace<Option<http.OffloadQueue<http.Outcome>>>(mut st.queue, .Some(move queue))
+            (true, move prev)
+        }
+        if move pending is .Some(unused) { unused.release() }
+        if move old is .Some(q) { q.release() }
+        ok
+    }
+    fn release_reactor(reactor_id: u64) {
+        std.sync.Shared.with_mutex(lane) { mut st =>
+            if st.reactor_id == .Some(reactor_id) {
+                st.closed = true
+                if st.queue is .Some(q) { q.close() }
+            }
+        }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let result: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = std.sync.Shared.with_mutex<AgentLaneState, Result<http.OffloadJob<http.Outcome>, http.Overloaded>>(lane) { st =>
+            if !st.closed && st.reactor_id == .Some(reactor_id) && st.queue is .Some(q) {
+                return (try q.try_submit(conn))
+            }
+            .Err(http.Overloaded { in_flight: 0u64, max_in_flight: 0u64, retry_after_secs: .Some(1u64) })
+        }
+        match move result {
+            .Err(err) => {
+                RelayHub.body_release(meta.request_id)
+                .Err((err, move req))
+            }
+            .Ok(job) => {
+                submit_agent_call(meta, req, move job)
+                req.rx.zeroize()
+                .Ok(())
+            }
+        }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        std.sync.Shared.with_mutex(lane) { st =>
+            if st.reactor_id == .Some(reactor_id) && st.queue is .Some(q) {
+                q.drain_into(mut out)
+            } else { 0u64 }
+        }
+    }
+    fn in_flight() -> u64 {
+        std.sync.Shared.with_mutex(lane) { st =>
+            if st.queue is .Some(q) { q.in_flight() } else { 0u64 }
+        }
+    }
+}
+
+priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let upg_policy = http.RoutePolicy { route_kind: .Upgrade, body_plan: .Discard }
+    let worker_post = http.BodyPlan.Worker { max_bytes: .Some(MAX_HTTP_BODY_BYTES) }
+    let worker_get = http.BodyPlan.Worker { max_bytes: .Some(0u64) }
+
+    b.add_with_plan(.Get, "/healthz", ROUTE_HEALTHZ, .Discard)?
+    b.add_with_plan(.Get, "/health", ROUTE_HEALTH, .Discard)?
+    b.add(.Get, "/ws/room/{room_id}", ROUTE_WS_ROOM, upg_policy)?
+    b.add(.Get, "/ws/agent/{sid}", ROUTE_WS_AGENT, upg_policy)?
+    b.add_with_plan(.Post, "/agent/{sid}/rpc", ROUTE_AGENT_RPC, worker_post)?
+    b.add_with_plan(.Post, "/agent/{sid}/mcp", ROUTE_AGENT_MCP, worker_post)?
+    b.add_with_plan(.Get, "/agent/{sid}/render.png", ROUTE_AGENT_RENDER, worker_get)?
+    b.add_with_plan(.Get, "/agent/{sid}/info", ROUTE_AGENT_INFO, .Discard)?
+    b.add_with_plan(.Options, "/agent/*rest", ROUTE_AGENT_OPTS, .Discard)?
+    let blob_put_plan = http.BodyPlan.Buffer { max_bytes: .Some(BR_DEFAULT_MAX_BLOB_BYTES) }
+    b.add(.Get, "/ws/browser/{bid}", ROUTE_WS_BROWSER, upg_policy)?
+    b.add_with_plan(.Post, "/browser/{bid}/revoke", ROUTE_BROWSER_REVOKE, .Buffer { max_bytes: .Some(MAX_BROWSER_REVOKE_BYTES) })?
+    b.add_with_plan(.Options, "/browser/*rest", ROUTE_BROWSER_OPTS, .Discard)?
+    b.add_with_plan(.Post, "/feedback", ROUTE_FEEDBACK_POST, .Buffer { max_bytes: .Some(MAX_FEEDBACK_BODY_BYTES) })?
+    b.add_with_plan(.Get, "/feedback", ROUTE_FEEDBACK_GET, .Discard)?
+    b.add_with_plan(.Options, "/feedback", ROUTE_FEEDBACK_OPTS, .Discard)?
+    b.add_with_plan(.Post, "/mcp", ROUTE_MCP_POST, worker_post)?
+    b.add_with_plan(.Get, "/mcp", ROUTE_MCP_GET, .Discard)?
+    b.add_with_plan(.Delete, "/mcp", ROUTE_MCP_DELETE, .Discard)?
+    b.add_with_plan(.Options, "/mcp", ROUTE_MCP_OPTS, .Discard)?
+    b.add_with_plan(.Post, "/pair/{pair_id}/claim", ROUTE_PAIR_CLAIM, .Buffer { max_bytes: .Some(MAX_PAIR_BODY_BYTES) })?
+    b.add_with_plan(.Options, "/pair/*rest", ROUTE_PAIR_OPTS, .Discard)?
+    b.add_with_plan(.Put, "/drop/{drop_id}", ROUTE_DROP_PUT, blob_put_plan)?
+    b.add_with_plan(.Get, "/drop/{drop_id}", ROUTE_DROP_GET, .Discard)?
+    b.add_with_plan(.Delete, "/drop/{drop_id}", ROUTE_DROP_DELETE, .Discard)?
+    b.add_with_plan(.Options, "/drop/*rest", ROUTE_DROP_OPTS, .Discard)?
+    b.add_with_plan(.Get, "/room/{room_id}/blob/{hash}", ROUTE_BLOB_GET, .Discard)?
+    b.add_with_plan(.Head, "/room/{room_id}/blob/{hash}", ROUTE_BLOB_HEAD, .Discard)?
+    b.add_with_plan(.Put, "/room/{room_id}/blob/{hash}", ROUTE_BLOB_PUT, blob_put_plan)?
+    b.add_with_plan(.Delete, "/room/{room_id}/blob/{hash}", ROUTE_BLOB_DELETE, .Discard)?
+    b.add_with_plan(.Post, "/room/{room_id}/blob/{hash}/claim", ROUTE_BLOB_CLAIM, .Discard)?
+    b.add_with_plan(.Options, "/room/*rest", ROUTE_BLOB_OPTS, .Discard)?
+    b.add_with_plan(.Get, "/", ROUTE_ROOT, .Discard)?
+    b.add_with_plan(.Get, "/*path", ROUTE_STATIC, .Discard)?
+}
+
+priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>): http.Exchange needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_server_routes(mut b)?
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if head.status == 101u16 { return }
+        let blob = (meta.route_id >= ROUTE_BLOB_GET && meta.route_id <= ROUTE_BLOB_OPTS)
+            || (meta.route_id >= ROUTE_DROP_GET && meta.route_id <= ROUTE_DROP_OPTS)
+        let html = is_html_content_type(head.content_type() ?? "")
+        let csp = if html { RelayHub.html_csp() } else { "" }
+        secure_response_head(mut head, RelayHub.trust_proxy(), csp, blob)
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        check_request_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let tracked = meta.route_id == ROUTE_BLOB_PUT || meta.route_id == ROUTE_DROP_PUT
+        if tracked && !RelayHub.body_enter(meta.request_id, req.body_bytes().len(), wall_now_ms()) {
+            return .Reply(apply_blob_cors(req, admission_error(.Global)))
+        }
+        defer {
+            if tracked { RelayHub.body_release(meta.request_id) }
+        }
+        if req.method() is .Options && (std.bytes.starts_with(req.path(), "/agent/")
+            || std.bytes.starts_with(req.path(), "/pair/") || std.bytes.starts_with(req.path(), "/browser/") || meta.route_id == ROUTE_MCP_OPTS || meta.route_id == ROUTE_FEEDBACK_OPTS) {
+            return .Reply(handle_agent_options(req))
+        }
+        if req.method() is .Options && (std.bytes.starts_with(req.path(), "/room/") || std.bytes.starts_with(req.path(), "/drop/")) {
+            return .Reply(handle_blob_options(req))
+        }
+        if http.unmatched_response(req) is .Some(r) {
+            return .Reply(move r)
+        }
+        if meta.route_id == ROUTE_HEALTHZ || meta.route_id == ROUTE_HEALTH {
+            .Reply(handle_healthz(RelayHub.instance_id()))
+        } else if meta.route_id == ROUTE_WS_ROOM {
+            handle_ws_upgrade(req, .Room)
+        } else if meta.route_id == ROUTE_WS_AGENT {
+            handle_ws_upgrade(req, .Agent)
+        } else if meta.route_id == ROUTE_WS_BROWSER {
+            handle_ws_upgrade(req, .Browser)
+        } else if meta.route_id == ROUTE_MCP_GET {
+            .Reply(apply_agent_cors(req, http.Response.wrong_method("POST, DELETE, OPTIONS")))
+        } else if meta.route_id == ROUTE_MCP_DELETE {
+            let resp = if RelayHub.mg_delete(mg_session_hash(req), wall_now_ms()) { http.Response.no_content() } else { mg_missing() }
+            .Reply(apply_agent_cors(req, move resp))
+        } else if meta.route_id == ROUTE_FEEDBACK_POST {
+            .Reply(apply_agent_cors(req, handle_feedback_post(req)))
+        } else if meta.route_id == ROUTE_FEEDBACK_GET {
+            .Reply(apply_agent_cors(req, http.Response.wrong_method("POST, OPTIONS")))
+        } else if meta.route_id == ROUTE_BROWSER_REVOKE {
+            .Reply(apply_agent_cors(req, mg_handle_revoke(req)))
+        } else if meta.route_id == ROUTE_PAIR_CLAIM {
+            let raw = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
+            let resp = RelayHub.mg_claim(req.param(0u64) ?? "", extract_room_cap(req), raw, request_client_ip(req), wall_now_ms())
+            .Reply(apply_agent_cors(req, move resp))
+        } else if meta.route_id == ROUTE_DROP_PUT {
+            .Reply(apply_blob_cors(req, mg_drop_put(req)))
+        } else if meta.route_id == ROUTE_DROP_DELETE {
+            let status = RelayHub.drop_delete(req.param(0u64) ?? "", extract_room_cap(req), wall_now_ms())
+            .Reply(apply_blob_cors(req, mg_drop_response(status)))
+        } else if meta.route_id == ROUTE_DROP_GET {
+            handle_blob_get(req, meta.request_id, true)
+        } else if meta.route_id == ROUTE_AGENT_INFO {
+            .Reply(handle_agent_info(req))
+        } else if meta.route_id == ROUTE_AGENT_OPTS || meta.route_id == ROUTE_PAIR_OPTS || meta.route_id == ROUTE_BROWSER_OPTS || meta.route_id == ROUTE_MCP_OPTS || meta.route_id == ROUTE_FEEDBACK_OPTS {
+            .Reply(handle_agent_options(req))
+        } else if meta.route_id == ROUTE_BLOB_GET {
+            handle_blob_get(req, meta.request_id)
+        } else if meta.route_id == ROUTE_BLOB_HEAD {
+            .Reply(handle_blob_head(req))
+        } else if meta.route_id == ROUTE_BLOB_PUT {
+            .Reply(handle_blob_put(req))
+        } else if meta.route_id == ROUTE_BLOB_DELETE {
+            .Reply(handle_blob_delete(req))
+        } else if meta.route_id == ROUTE_BLOB_CLAIM {
+            .Reply(handle_blob_claim(req))
+        } else if meta.route_id == ROUTE_BLOB_OPTS || meta.route_id == ROUTE_DROP_OPTS {
+            .Reply(handle_blob_options(req))
+        } else if meta.route_id == ROUTE_ROOT {
+            handle_static(streams, meta.request_id, req, "")
+        } else if meta.route_id == ROUTE_STATIC {
+            let raw = req.param(0u64) ?? ""
+            handle_static(streams, meta.request_id, req, raw)
+        } else if is_rpc_route(meta.route_id) {
+            .Reply(apply_agent_cors(req, admission_error(.Global)))
+        } else {
+            .Reply(json_error_response(404u16, "not_found", "Not found"))
+        }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if meta.route_id == ROUTE_BLOB_GET || meta.route_id == ROUTE_DROP_GET { return RelayHub.blob_pull(flight.raw(), wall_now_ms(), mut out) }
+        if is_rpc_route(meta.route_id) { return RelayHub.pull_agent(flight.raw(), wall_now_ms(), mut out) }
+        let taken = std.sync.Shared.with_mutex(streams) { mut tbl => stream_take(mut tbl, flight.raw()) }
+        let .Some(s) = move taken else { return .Abort }
+        if wall_now_ms() >= s.deadline_ms {
+            close_static_stream(move s)
+            return .Abort
+        }
+        if s.remaining == 0u64 {
+            close_static_stream(move s)
+            return .Done
+        }
+        let want = if s.remaining < STATIC_STREAM_CHUNK_BYTES { s.remaining } else { STATIC_STREAM_CHUNK_BYTES }
+        let StaticStream { request_id, source, offset, remaining, deadline_ms, is_large, client_ip } = move s
+        let (n, next_source) = match move source {
+            .File { fd } => {
+                let got = match try std.sys.Fs.read_at(fd, offset, want, mut out) {
+                    .Ok(c) => c,
+                    .Err(_) => 0u64,
+                }
+                if got == 0u64 || got > want {
+                    std.sys.Fs.close_quiet(move fd)
+                    return .Abort
+                }
+                (got, StaticStreamSource.File { fd: move fd })
+            }
+            .Cache { key } => {
+                let .Some(chunk) = RelayHub.static_read_chunk(key, offset, want) else {
+                    return .Abort
+                }
+                let got = chunk.len()
+                if got == 0u64 || got > want {
+                    return .Abort
+                }
+                out.push_bytes(chunk.view_of())
+                (got, StaticStreamSource.Cache { key: move key })
+            }
+        }
+        let next_rem = remaining - n
+        if next_rem == 0u64 {
+            match move next_source {
+                .File { fd } => std.sys.Fs.close_quiet(move fd),
+                .Cache { key: _ } => (),
+            }
+            return .Done
+        }
+        let next_s = StaticStream {
+            request_id,
+            source: move next_source,
+            offset: offset + n,
+            remaining: next_rem,
+            deadline_ms,
+            is_large,
+            client_ip: move client_ip,
+        }
+        std.sync.Shared.with_mutex(streams) { mut tbl => stream_reinsert(mut tbl, move next_s) }
+        .More
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        RelayHub.attach_conn(flight.raw(), move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if is_rpc_route(meta.route_id) { RelayHub.close_agent(meta.request_id); return }
+        if meta.route_id == ROUTE_BLOB_GET || meta.route_id == ROUTE_DROP_GET { RelayHub.blob_close(meta.request_id); return }
+        RelayHub.body_release(meta.request_id)
+        let taken = std.sync.Shared.with_mutex(streams) { mut tbl => stream_take(mut tbl, meta.request_id) }
+        if move taken is .Some(s) {
+            close_static_stream(move s)
+        }
+    }
+}
+
+/// Starts the HTTP/WS/MCP server (defaulting to `127.0.0.1`) and runs until `SIGINT` or `SIGTERM`.
+pub fn run_server(cfg: ServeConfig) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let log_fmt = cfg.log_format
+    let bind_host = cfg.host.trim()
+    let .Some(bind_addr) = parse_ipv4_u32(bind_host) else {
+        emit_log(log_fmt, "error", "invalid bind host '$bind_host' (expected dotted IPv4)", "")
+        return 2u8
+    }
+    let max_conns = clamp_u64(cfg.max_conns, MIN_MAX_CONNS, MAX_MAX_CONNS)
+    let max_rooms = clamp_u64(cfg.max_rooms, MIN_MAX_ROOMS, MAX_MAX_ROOMS)
+    let max_ws_per_ip = clamp_u64(cfg.max_ws_per_ip, MIN_MAX_WS_PER_IP, MAX_MAX_WS_PER_IP)
+
+    let resolved_dist = match try std.sys.Fs.resolve(cfg.dist) {
+        .Ok(p) => move p,
+        .Err(_) => cfg.dist.clone(),
+    }
+
+    let ws_poller = match try std.sys.Poll.open() {
+        .Ok(p) => move p,
+        .Err(e) => {
+            emit_log(log_fmt, "error", "failed to open WS poller: $e", "")
+            return 1u8
+        }
+    }
+    let ws_waker = match try std.sys.Poller.waker(mut ws_poller, std.sys.Token { raw: WS_WAKE_TOKEN }) {
+        .Ok(w) => move w,
+        .Err(e) => {
+            let _ = try std.sys.Poll.close(mut ws_poller)
+            emit_log(log_fmt, "error", "failed to create WS waker: $e", "")
+            return 1u8
+        }
+    }
+    defer std.sys.Waker.release(move ws_waker)
+
+    let ws_ch = std.sync.Channel.new<WsCmd>(WS_CMD_QUEUE_CAP)
+    let ws_sink = ws_ch.sink()
+    let hub_state = std.sync.Shared.new_mutex<HubState>(hub_state_with_limits(max_rooms, max_ws_per_ip))
+    let blob_cfg = br_config_from_serve(cfg.blob_cache_mb, cfg.blob_ttl_secs)
+    let blob_cap_bytes = blob_cfg.global_cap_bytes
+    let blob_state = std.sync.Shared.new_mutex<BlobRelay>(br_new(blob_cfg))
+
+    let http_cfg = http.Config {
+        max_body: MAX_HTTP_BODY_BYTES,
+        max_headers: MAX_HTTP_HEADERS,
+        max_head: MAX_HTTP_HEAD_BYTES,
+        idle_ms: 60_000u64,
+        read_progress_ms: 10_000u64,
+        // Per-write-progress stall timeout for streamed `Outcome.Pull` responses (paired with
+        // `STATIC_STREAM_MAX_MS` = 300 s total so slow ~2 Mbit/s readers finish and stalled ones drop).
+        write_ms: 30_000u64,
+        linger_ms: 2_000u64,
+        linger_max_bytes: 65_536u64,
+    }
+    let srv_cfg = http.ServerConfig {
+        addr: bind_addr,
+        port: cfg.port,
+        config: http_cfg,
+        max_conns,
+        drain_ms: 1_500u64,
+    }
+    let bind_res = try http.BoundServer.bind(move srv_cfg)
+    let (srv, handle) = match move bind_res {
+        .Ok((s, h)) => (move s, move h),
+        .Err(e) => {
+            emit_log(log_fmt, "error", "failed to bind $bind_host:${cfg.port}: $e", "")
+            let _ = try std.sys.Poll.close(mut ws_poller)
+            std.sync.Sink.release(move ws_sink)
+            std.sync.Channel.close_drain(move ws_ch) { move cmd => drop_ws_cmd(move cmd) }
+            std.sync.Shared.release_mutex(move blob_state)
+            std.sync.Shared.release_mutex(move hub_state)
+            return 1u8
+        }
+    }
+
+    let sigs = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            emit_log(log_fmt, "error", "failed to install signal handlers: $e", "")
+            http.BoundServer.close(move srv)
+            http.ServerHandle.release(move handle)
+            let _ = try std.sys.Poll.close(mut ws_poller)
+            std.sync.Sink.release(move ws_sink)
+            std.sync.Channel.close_drain(move ws_ch) { move cmd => drop_ws_cmd(move cmd) }
+            std.sync.Shared.release_mutex(move blob_state)
+            std.sync.Shared.release_mutex(move hub_state)
+            return 1u8
+        }
+    }
+
+    let sc = load_static_cache(resolved_dist, cfg.static_cache)
+    let sc_files = sc.files.len()
+    let sc_bytes = sc.total_bytes
+    let started_ms = wall_now_ms()
+    let meta_val = ServerMeta {
+        instance_id: cfg.instance_id.clone(),
+        feedback_file: cfg.feedback_file.trim().clone(),
+        dist_dir: resolved_dist.clone(),
+        allowed_origins: cfg.allowed_origins.clone(),
+        html_csp: build_html_csp(cfg.allowed_origins.view_of()),
+        trust_proxy: cfg.trust_proxy,
+        bind_is_loopback: (bind_addr >> 24u32) == 127u32,
+        started_ms,
+        blob_cap_bytes,
+        log_format: log_fmt,
+        static_cache: move sc,
+    }
+    let meta = std.sync.Shared.new_mutex<ServerMeta>(move meta_val)
+
+    let actual_port = srv.port()
+    let cache_note = if cfg.static_cache { ", static_cache: $sc_files files / $sc_bytes B" } else { "" }
+    emit_log(
+        log_fmt,
+        "info",
+        "bleed $VERSION listening on http://$bind_host:$actual_port (dist: $resolved_dist, async RPC slots: $MAX_INFLIGHT_RPC, legacy --workers: ${cfg.workers}, max_conns: $max_conns, blob_cache_mb: ${cfg.blob_cache_mb}$cache_note)",
+        "",
+    )
+
+    let poller_ch = std.sync.Channel.new<std.sys.Poller>(1u64)
+    let p_send = poller_ch.try_send(move ws_poller)
+    match move p_send {
+        .Ok(()) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let p_back = move item
+            let _ = try std.sys.Poll.close(mut p_back)
+        }
+    }
+
+    let lane = std.sync.Shared.new_mutex<AgentLaneState>(AgentLaneState {})
+    let exit_code: u8 = provide {
+        http.SseHub.None,
+        RelayHubLive(hub_state, blob_state, meta, ws_sink, ws_waker),
+    } {
+        scope {
+            let t_ws = fork {
+                let p_recv = poller_ch.try_recv()
+                match move p_recv {
+                    .Ok(p) => run_ws_reactor(move p, ws_ch, hub_state, blob_state),
+                    .Err(_) => (),
+                }
+            }
+            let static_streams = std.sync.Shared.new_mutex<StaticStreamTable>(static_stream_table_new())
+            let run_code: u8 = provide {
+                BdAsyncAgentLane(lane),
+                http.Ticker.None,
+                http.PipeLane.None,
+                BdExchange(static_streams),
+            } {
+                try {
+                    http.BoundServer.run_on_signals(move srv, sigs)?
+                    0u8
+                } catch {
+                    std.sys.IoError { kind, path } => {
+                        emit_log(log_fmt, "error", "server I/O failure ($kind): $path", "")
+                        1u8
+                    }
+                    _ => {
+                        emit_log(log_fmt, "error", "server route conflict", "")
+                        1u8
+                    }
+                }
+            }
+            std.sync.Shared.release_mutex_with(move static_streams) { move tbl =>
+                close_static_stream_table(move tbl)
+            }
+            // Stop the WS reactor and release all outstanding job handles before dropping the queue.
+            emit_log(log_fmt, "info", "shutting down", "")
+            ws_ch.close()
+            ws_waker.wake()
+            std.tasks.Task.join_ok<()>(move t_ws)
+            run_code
+        }
+    }
+
+    let _ = try std.sys.Signals.close(move sigs)
+    http.ServerHandle.release(move handle)
+    std.sync.Sink.release(move ws_sink)
+    std.sync.Channel.close_drain(move ws_ch) { move cmd => drop_ws_cmd(move cmd) }
+    std.sync.Channel.close_drain(move poller_ch) { move p =>
+        let _ = try std.sys.Poll.close(mut p)
+    }
+    std.sync.Shared.release_mutex_with(move lane) { move st =>
+        if move st.queue is .Some(q) { q.release() }
+    }
+    std.sync.Shared.with_mutex(blob_state) { mut br =>
+        br_sweep_readers(mut br, std.u64.MAX)
+    }
+    std.sync.Shared.with_mutex(hub_state) { mut st =>
+        hub_sweep_agent_replies(mut st, std.u64.MAX)
+        hub_prune_http_reserves(mut st, std.u64.MAX, 0u32, false)
+    }
+    std.sync.Shared.release_mutex(move meta)
+    std.sync.Shared.release_mutex(move blob_state)
+    std.sync.Shared.release_mutex(move hub_state)
+    exit_code
+}
+
+test "server route table compiles cleanly without conflicts" {
+    let b = http.RouterBuilder.new()
+    register_server_routes(mut b)?
+    let _r = http.RouterBuilder.compile(move b)?
+
+    // /healthz omits live operational counts.
+    let hz = handle_healthz()
+    assert hz.status == 200u16
+    assert hz.header("X-Bleed-Instance") is .None
+    assert handle_healthz("build-1_Ab").header("X-Bleed-Instance") == .Some("build-1_Ab")
+    assert handle_healthz("bad\r\nValue: test").header("X-Bleed-Instance") is .None
+    assert handle_healthz(std.text.repeat("a", 129u64)).header("X-Bleed-Instance") is .None
+    let hz_body = std.text.from_utf8_lossy(hz.body.as_bytes())
+    assert hz_body == "{\"ok\":true,\"status\":\"ok\",\"version\":\"$VERSION\"}"
+    assert !hz_body.contains("rooms")
+    assert !hz_body.contains("peers")
+    assert !hz_body.contains("blob")
+
+    // Security headers and HTML-only CSP.
+    let html_r = http.ResponseHead.new(200u16)
+    secure_response_head(mut html_r, true, build_html_csp([]), false)
+    assert html_r.header("X-Content-Type-Options") == .Some("nosniff")
+    assert html_r.header("X-Frame-Options") == .Some("DENY")
+    assert html_r.header("Referrer-Policy") == .Some("no-referrer")
+    assert html_r.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
+    assert html_r.header("Permissions-Policy") == .Some(PERMISSIONS_POLICY)
+    assert html_r.header("Content-Security-Policy") == .Some(build_html_csp([]))
+    let err = http.ResponseHead.new(429u16)
+    secure_response_head(mut err, false, "", false)
+    assert err.header("Strict-Transport-Security") is .None
+    assert err.header("X-Content-Type-Options") == .Some("nosniff")
+    let up = http.ResponseHead.new(101u16)
+    secure_response_head(mut up, true, "", false)
+    assert up.header("X-Frame-Options") is .None
+
+    // Large static stream concurrency cap (24 global, 8 per IP) and clean release.
+    provide { std.sys.SystemFs } {
+        let tbl = static_stream_table_new()
+        let i: u64 = 0u64
+        while i < MAX_CONCURRENT_LARGE_STATIC_PER_IP {
+            let s = StaticStream { request_id: i + 1u64, source: .Cache { key: "k" }, offset: 0u64, remaining: 5_000_000u64, deadline_ms: 999u64, is_large: true, client_ip: "203.0.113.5" }
+            let rej = stream_try_insert(mut tbl, move s)
+            if move rej is .Some(back) {
+                close_static_stream(move back)
+                assert false
+            }
+            i += 1u64
+        }
+        assert !stream_can_admit(tbl, true, "203.0.113.5")
+        assert stream_can_admit(tbl, true, "203.0.113.6")
+        let popped = stream_take(mut tbl, 1u64)
+        match move popped {
+            .Some(back) => close_static_stream(move back),
+            .None => assert false,
+        }
+        assert stream_can_admit(tbl, true, "203.0.113.5")
+        // Fill remaining global large-stream slots (7 -> 24) and confirm 25th is refused.
+        let j: u64 = 0u64
+        while j < MAX_CONCURRENT_LARGE_STATIC - 7u64 {
+            let s = StaticStream { request_id: 100u64 + j, source: .Cache { key: "k" }, offset: 0u64, remaining: 5_000_000u64, deadline_ms: 999u64, is_large: true, client_ip: "" }
+            if stream_try_insert(mut tbl, move s) is .Some(back) {
+                close_static_stream(move back)
+                assert false
+            }
+            j += 1u64
+        }
+        assert !stream_can_admit(tbl, true, "198.51.100.9")
+        assert stream_can_admit(tbl, false, "198.51.100.9")
+        close_static_stream_table(move tbl)
+    }
+}
+
+test "blob range heads use chunked-safe headers and expose CORS metadata" {
+    let head = blob_stream_head(206u16, 1234u64, "bytes 2-5/10", "https://bleed.build")
+    assert head.status == 206u16 && head.header("Content-Length") is .None
+    assert head.header("Content-Range") == .Some("bytes 2-5/10")
+    assert head.header("Content-Disposition") == .Some("attachment")
+    assert head.header("X-Expires-Ms") == .Some("1234")
+    assert head.header("Access-Control-Allow-Origin") == .Some("https://bleed.build")
+    assert head.header("Access-Control-Expose-Headers") == .Some(BLOB_CORS_EXPOSE_HEADERS)
+}
+
+test "agent completions wake the queue and large downloads release on abort and done" {
+    let state = std.sync.Shared.new_mutex<HubState>(hub_state_new())
+    defer std.sync.Shared.release_mutex(move state)
+    let q = http.OffloadQueue.new<http.Outcome>(http.OffloadOptions { max_in_flight: 2u64 })
+    defer q.release()
+    let job = q.try_submit(http.ConnId { slot: 1u32, gen: 1u32 })?
+    let call = PendingRpc { req_id: 1u64, peer_token: 2u64, deadline_ms: 100u64, route_id: ROUTE_AGENT_RPC, notification: false, origin: "", job: move job }
+    let ok = std.sync.Shared.with_mutex(state) { mut st =>
+        hub_try_reserve_http_body(mut st, 1u64, 1u32, true, 0u64, 1u64, "ip", false, "sid", "pub")
+    }
+    assert ok == .Allowed
+    finish_pending_rpc(state, move call, .Gone { reason: "session revoked" }, 2u64)
+    let .Some(done) = q.try_recv() else { assert false; return }
+    assert done.value is .Reply(r) && r.status == 410u16
+    assert q.in_flight() == 0u64
+    let st = hub_state_new()
+    for id in 1u64..3u64 {
+        assert hub_try_reserve_http_body(mut st, id, 1u32, true, 0u64, 1u64, "ip", false, "sid", "pub") == .Allowed
+        let data = Vec.with_capacity_u8(AGENT_STREAM_THRESHOLD + 1u64)
+        for _ in 0u64..AGENT_STREAM_THRESHOLD + 1u64 { data.push_byte(7u8) }
+        assert hub_finish_agent_reply(mut st, id, "", http.Response.bytes(200u16, move data), 2u64) is .Pull { .. }
+        let out = std.bytes.Bytes.new()
+        assert hub_pull_agent_reply(mut st, id, 3u64, mut out) is .More
+        assert out.len() == STATIC_STREAM_CHUNK_BYTES
+        if id == 1u64 {
+            assert hub_pull_agent_reply(mut st, id, 2u64 + BLOB_STREAM_MAX_MS, mut out) is .Abort
+        } else {
+            for _ in 0u64..3u64 { assert hub_pull_agent_reply(mut st, id, 4u64, mut out) is .More }
+            assert hub_pull_agent_reply(mut st, id, 5u64, mut out) is .Done
+            assert out.len() == AGENT_STREAM_THRESHOLD + 1u64
+        }
+        assert hub_used_bytes(st) == 0u64
+    }
+}
+
+test "async agent lane returns before the browser answers and releases the job on completion" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SimFs, std.sim.SimDisk, std.sys.SystemStdio, std.os.Libc } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let waker = std.sys.Poller.waker(mut poller, std.sys.Token { raw: WS_WAKE_TOKEN })?
+        defer waker.release()
+        let commands = std.sync.Channel.new<WsCmd>(4u64)
+        defer { std.sync.Channel.close_drain(move commands) { move cmd => drop_ws_cmd(move cmd) } }
+        let sink = commands.sink()
+        defer std.sync.Sink.release(move sink)
+        let hub = hub_state_new()
+        let now = wall_now_ms()
+        assert hub_register_agent(mut hub, AgentRecord {
+            sid: "s1", owner_sha256: agent.hash_token_hex("owner"), token_sha256: agent.hash_token_hex("caller"),
+            scope: "read", name: "test", peer_token: 3u64, expires_ms: now + 60_000u64, client_ip: "pub",
+        }, now) is .Registered { .. }
+        let secret = "0123456789abcdef0123456789abcdef"
+        assert hub_register_agent(mut hub, AgentRecord {
+            sid: "sid2", owner_sha256: agent.hash_token_hex("owner"), token_sha256: agent.hash_token_hex(crdt.derive_agent_relay_token(secret)),
+            scope: "edit", name: "test", peer_token: 4u64, expires_ms: now + 60_000u64, client_ip: "pub",
+        }, now) is .Registered { .. }
+        let state = std.sync.Shared.new_mutex<HubState>(move hub)
+        defer std.sync.Shared.release_mutex(move state)
+        let blobs = std.sync.Shared.new_mutex<BlobRelay>(br_new(BrConfig {}))
+        defer std.sync.Shared.release_mutex(move blobs)
+        let config = std.sync.Shared.new_mutex<ServerMeta>(ServerMeta {
+            dist_dir: "", allowed_origins: [], html_csp: build_html_csp([]), trust_proxy: false,
+            bind_is_loopback: true, started_ms: now, blob_cap_bytes: 0u64, log_format: .Text, static_cache: StaticCache {},
+        })
+        defer std.sync.Shared.release_mutex(move config)
+        let lane = std.sync.Shared.new_mutex<AgentLaneState>(AgentLaneState {})
+        defer {
+            std.sync.Shared.release_mutex_with(move lane) { move st =>
+                if move st.queue is .Some(q) { q.release() }
+            }
+        }
+        let hdr = "POST /agent/s1/rpc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer caller\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 2\r\n\r\n"
+        let head = http.parse_head(hdr, hdr.len())?
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(hdr)
+        rx.push_str("{}")
+        let req = http.Request {
+            head, rx: move rx, route_id: ROUTE_AGENT_RPC, param_count: 1u8,
+            body_span: std.bytes.Span { off: hdr.len().to_u32(), len: 2u32 },
+        }
+        req.params[0u64] = std.bytes.Span { off: 12u32, len: 2u32 }
+        let conn = http.ConnId { slot: 4u32, gen: 1u32 }
+        let meta = http.RequestMeta { route_id: ROUTE_AGENT_RPC, conn_id: conn, request_id: 7u64 }
+        provide { RelayHubLive(state, blobs, config, sink, waker) } {
+            for sid in ["sid2", "sid3"] {
+                let code = crdt.format_agent_code(sid, secret)
+                let auth = "POST /agent/sid2/mcp HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $code\r\nContent-Length: 0\r\n\r\n"
+                let by_code = http.Request {
+                    head: http.parse_head(auth, auth.len())?, rx: std.bytes.Bytes.from_vec(std.bytes.of_str(auth)),
+                    param_count: 1u8, body_span: std.bytes.Span { off: auth.len().to_u32(), len: 0u32 },
+                }
+                by_code.params[0] = std.bytes.Span { off: 12u32, len: 4u32 }
+                assert (auth_agent_request(by_code) is .Ok(_)) == (sid == "sid2")
+            }
+            assert request_client_ip(req) == "127.0.0.1"
+            assert !RelayHub.origin_allowed("https://other.example", "localhost", "other.example")
+            let streams = std.sync.Shared.new_mutex<StaticStreamTable>(static_stream_table_new())
+            defer {
+                std.sync.Shared.release_mutex_with(move streams) { move tbl => close_static_stream_table(move tbl) }
+            }
+            provide { BdAsyncAgentLane(lane), BdExchange(streams) } {
+                assert http.Exchange.check_head(meta, req) is .Proceed
+                let incoming = http.ResponseHead.new(503u16)
+                http.Exchange.on_send(meta, mut incoming)
+                assert incoming.header("X-Frame-Options") == .Some("DENY")
+                assert http.WorkerLane.claim_reactor(1u64, http.OffloadWake.none())
+                assert !http.WorkerLane.claim_reactor(2u64, http.OffloadWake.none())
+                assert http.WorkerLane.try_submit(1u64, conn, meta, req.clone(), .Buffered) is .Ok(_)
+                let out: Vec<http.OffloadResult<http.Outcome>> = []
+                assert http.WorkerLane.in_flight() == 1u64
+                assert http.WorkerLane.drain_into(1u64, mut out) == 0u64
+                let .Ok(cmd) = commands.try_recv() else { assert false; return }
+                match move cmd {
+                    .SendAgent { payload, call, .. } => {
+                        assert payload == "{\"id\":7,\"kind\":\"rpc\",\"body\":{}}"
+                        finish_pending_rpc(state, move call, .Ok { body: "{\"ok\":true}" }, now)
+                    }
+                    other => { drop_ws_cmd(move other); assert false }
+                }
+                assert http.WorkerLane.drain_into(1u64, mut out) == 1u64
+                assert out[0].value is .Reply(r) && r.status == 200u16
+                assert http.WorkerLane.in_flight() == 0u64
+                // Use the actual queue to check both sides of the encryption boundary,
+                // including render synthesis and sealed requests sent with a code.
+                let key = crdt.derive_agent_e2ee_key(secret)
+                let code = crdt.format_agent_code("sid2", secret)
+                for route in [ROUTE_AGENT_RPC, ROUTE_AGENT_MCP, ROUTE_AGENT_RENDER, ROUTE_MCP_POST] {
+                    let render = route == ROUTE_AGENT_RENDER
+                    let kind = if route == ROUTE_AGENT_MCP || route == ROUTE_MCP_POST { "mcp" } else { "rpc" }
+                    let line = if render { "GET /agent/sid2/render.png?scale=2" }
+                        else if route == ROUTE_MCP_POST { "POST /mcp" } else { "POST /agent/sid2/$kind" }
+                    for opaque in [false, true] {
+                        if render && opaque { continue }
+                        let auth = if opaque && route == ROUTE_AGENT_MCP { crdt.derive_agent_relay_token(secret) } else { code.clone() }
+                        let plain = if render { "" } else if kind == "mcp" { r#"{"id":5,"method":"tools/call","params":{"name":"node_create"}}"# }
+                            else { r#"{"v":1,"id":"a","cmd":"ping"}"# }
+                        let raw = if opaque {
+                            crdt.seal_agent_rpc(key, "sid2", kind, false, "abcdefghijklmnopqrstuv", [route.to_u8(); 12], plain).ok() ?? ""
+                        } else { plain.clone() }
+                        let post = "$line HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer $auth\r\nContent-Length: ${raw.len()}\r\n\r\n"
+                        let buf = std.bytes.Bytes.new()
+                        buf.push_str(post)
+                        buf.push_str(raw)
+                        let request = http.Request {
+                            head: http.parse_head(post, post.len())?, rx: move buf, route_id: route, param_count: 1u8,
+                            body_span: std.bytes.Span { off: post.len().to_u32(), len: raw.len().to_u32() },
+                        }
+                        request.params[0] = std.bytes.Span { off: if render { 11u32 } else { 12u32 }, len: 4u32 }
+                        let rid = 100u64 + route.to_u64() * 2u64 + (if opaque { 1u64 } else { 0u64 })
+                        let info = http.RequestMeta { route_id: route, conn_id: conn, request_id: rid }
+                        assert http.Exchange.check_head(info, request) is .Proceed
+                        assert http.WorkerLane.try_submit(1u64, conn, info, move request, .Buffered) is .Ok(_)
+                        let .Ok(command) = commands.try_recv() else { assert false; return }
+                        let answer = if render { r#"{"result":{"png_base64":"UE5H"}}"# } else { r#"{"ok":true}"# }
+                        let expected = if render { "PNG" } else { answer.clone() }
+                        match move command {
+                            .SendAgent { payload, call, .. } => {
+                                assert !payload.contains(code) && !payload.contains(auth)
+                                assert call.e2ee_passthrough == opaque && payload.contains("__bd_e2ee")
+                                if opaque {
+                                    assert call.e2ee_key is .None && payload == build_ws_forward_envelope(rid, kind, raw)
+                                    assert mg_agent_response(call, .Ok { body: "" }).status == 502u16
+                                    assert mg_agent_response(call, .Ok { body: " null " }).status == 502u16
+                                } else {
+                                    assert call.e2ee_key == .Some(key) && call.e2ee_nonce.len() == 22u64
+                                    assert call.e2ee_sid == "sid2" && call.e2ee_kind == kind
+                                    assert (try std.json.Doc.parse(payload)) is .Ok(doc) && doc.root().get("body") is .Some(env)
+                                        && crdt.open_agent_rpc(key, "sid2", kind, false, "", env.encode()) is .Ok((n, inner))
+                                        && n == call.e2ee_nonce && (if render { inner.contains("render.png") } else { inner == plain })
+                                    assert mg_agent_response(call, .Ok { body: r#"{"error":"session_exhausted"}"# }).status == 502u16
+                                }
+                                let nonce = if opaque { "abcdefghijklmnopqrstuv" } else { call.e2ee_nonce.clone() }
+                                let iv = [rid.to_u8(); 12]
+                                let sealed = crdt.seal_agent_rpc(key, "sid2", kind, true, nonce, iv, answer).ok() ?? ""
+                                assert !sealed.is_empty()
+                                if opaque { expected = sealed.clone() }
+                                finish_pending_rpc(state, move call, .Ok { body: move sealed }, now)
+                            }
+                            other => { drop_ws_cmd(move other); assert false }
+                        }
+                        let responses: Vec<http.OffloadResult<http.Outcome>> = []
+                        assert http.WorkerLane.drain_into(1u64, mut responses) == 1u64
+                        assert responses[0].value is .Reply(r) && r.status == 200u16 && std.text.from_utf8_lossy(r.body.as_bytes()) == expected
+                    }
+                }
+                // Exercise the real head gate and worker queue for the universal endpoint.
+                let raw = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+                let post = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\nContent-Length: ${raw.len()}\r\n\r\n"
+                let buf = std.bytes.Bytes.new()
+                buf.push_str(post)
+                buf.push_str(raw)
+                let mreq = http.Request {
+                    head: http.parse_head(post, post.len())?, rx: move buf, route_id: ROUTE_MCP_POST,
+                    body_span: std.bytes.Span { off: post.len().to_u32(), len: raw.len().to_u32() },
+                }
+                let mmeta = http.RequestMeta { route_id: ROUTE_MCP_POST, conn_id: conn, request_id: 10u64 }
+                mreq.head.chunked = true
+                assert http.Exchange.check_head(mmeta, mreq) is .Reply(too_big) && too_big.status == 413u16
+                mreq.head.chunked = false
+                assert http.Exchange.check_head(mmeta, mreq) is .Proceed
+                assert http.WorkerLane.try_submit(1u64, conn, mmeta, move mreq, .Buffered) is .Ok(_)
+                let immediate: Vec<http.OffloadResult<http.Outcome>> = []
+                assert http.WorkerLane.drain_into(1u64, mut immediate) == 1u64
+                let .Reply(init) = immediate[0].value else { assert false; return }
+                let .Some(hdr_id) = init.header("Mcp-Session-Id") else { assert false; return }
+                assert init.status == 200u16 && hdr_id.len() == 43u64
+                assert init.header("Access-Control-Expose-Headers") == .Some("Mcp-Session-Id")
+                assert RelayHub.mg_delete(agent.hash_token_hex(hdr_id), now)
+                let drop_meta = http.RequestMeta { route_id: ROUTE_DROP_GET, conn_id: conn, request_id: 11u64 }
+                let failure = http.ResponseHead.new(401u16)
+                http.Exchange.on_send(drop_meta, mut failure)
+                assert failure.header("Content-Security-Policy") == .Some("default-src 'none'; frame-ancestors 'none'")
+                let (bid, pair_token, owner, _) = crdt.make_browser_credentials(secret, "abcdefghabcdefghabcdefghabcdefgh")
+                let digest = agent.hash_token_hex(pair_token)
+                let revoke_meta = http.RequestMeta { route_id: ROUTE_BROWSER_REVOKE, conn_id: conn, request_id: 21u64 }
+                for i in 0u64..5u64 {
+                    let origin = if i == 0u64 { "https://other.example" } else { "http://localhost" }
+                    let bearer = if i == 4u64 { pair_token.clone() } else { owner.clone() }
+                    let body = if i == 2u64 { "{\"token_sha256\":\"$digest\"}" } else { "" }
+                    let head = "POST /browser/$bid/revoke HTTP/1.1\r\nHost: localhost\r\nOrigin: $origin\r\nAuthorization: Bearer $bearer\r\nContent-Length: ${body.len()}\r\n\r\n"
+                    let bytes = std.bytes.Bytes.new()
+                    bytes.push_str(head)
+                    bytes.push_str(body)
+                    let revoke = http.Request {
+                        head: http.parse_head(head, head.len())?, rx: move bytes, route_id: ROUTE_BROWSER_REVOKE, param_count: 1u8,
+                        body_span: std.bytes.Span { off: head.len().to_u32(), len: body.len().to_u32() },
+                    }
+                    revoke.params[0] = std.bytes.Span { off: 14u32, len: 22u32 }
+                    if i == 0u64 {
+                        assert http.Exchange.check_head(revoke_meta, revoke) is .Reply(deny) && deny.status == 403u16
+                        continue
+                    }
+                    assert http.Exchange.check_head(revoke_meta, revoke) is .Proceed
+                    if i == 1u64 {
+                        revoke.head.chunked = true
+                        assert http.Exchange.check_head(revoke_meta, revoke) is .Reply(bad) && bad.status == 413u16
+                        revoke.head.chunked = false
+                        revoke.head.content_length = 4_097u64
+                        assert http.Exchange.check_head(revoke_meta, revoke) is .Reply(large) && large.status == 413u16
+                        revoke.head.content_length = 0u64
+                    }
+                    let .Reply(r) = http.Exchange.handle(revoke_meta, mut revoke, .Buffered) else { assert false; return }
+                    assert r.header("Access-Control-Allow-Origin") == .Some(origin)
+                    if i == 1u64 || i == 4u64 {
+                        assert r.status == 401u16
+                    } else {
+                        assert r.status == 200u16 && std.text.from_utf8_lossy(r.body.as_bytes()) == r#"{"ok":true,"revoked":true}"#
+                        let .Ok(event) = commands.try_recv() else { assert false; return }
+                        match move event {
+                            .RevokeBrowser { bid: id, pair_ids } => { assert id == bid && pair_ids.is_empty() }
+                            other => { drop_ws_cmd(move other); assert false }
+                        }
+                    }
+                }
+                // Disconnect between head admission and WS delivery: complete
+                // with 410, release the reservation, and leave no job queued.
+                let second = http.RequestMeta { route_id: ROUTE_AGENT_RPC, conn_id: conn, request_id: 8u64 }
+                assert http.Exchange.check_head(second, req) is .Proceed
+                assert http.WorkerLane.try_submit(1u64, conn, second, move req, .Buffered) is .Ok(_)
+                commands.close()
+                run_ws_reactor(std.sys.Poll.open()?, commands, state, blobs)
+                assert http.WorkerLane.drain_into(1u64, mut out) == 1u64
+                assert out[1].value is .Reply(gone) && gone.status == 410u16
+                assert http.WorkerLane.in_flight() == 0u64
+                let clean = std.sync.Shared.with_mutex(state) { st => hub_used_bytes(st) == 0u64 && st.http_reserves.is_empty() }
+                assert clean
+                http.WorkerLane.release_reactor(1u64)
+                assert http.WorkerLane.is_closed()
+            }
+        }
+    }
+}
+
+
+test "encrypted MCP envelopes retain the request body and a JSON 200 reply" {
+    let raw = r#"{"__bd_e2ee":1,"n":"nonce","iv":"iv","ct":"ciphertext"}"#
+    let hdr = "POST /agent/session/mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${raw.len()}\r\n\r\n"
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(hdr)
+    rx.push_str(raw)
+    let req = http.Request {
+        head: http.parse_head(hdr, hdr.len())?, rx: move rx,
+        body_span: std.bytes.Span { off: hdr.len().to_u32(), len: raw.len().to_u32() },
+    }
+    let .Ok((inner, note, opaque)) = prepare_agent_command(req, ROUTE_AGENT_MCP) else { assert false; return }
+    assert opaque && inner == raw
+    let payload = build_ws_forward_envelope(12u64, "mcp", inner)
+    assert !note && payload == "{\"id\":12,\"kind\":\"mcp\",\"body\":$raw}"
+    assert agent_response(ROUTE_MCP_POST, true, .Ok { body: "" }).status == 202u16
+    let resp = agent_response(ROUTE_AGENT_MCP, note, .Ok { body: raw.clone() })
+    assert resp.status == 200u16 && std.text.from_utf8_lossy(resp.body.as_bytes()) == raw
+    assert mg_meta(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).status == 202u16
+    let list = mg_meta(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#)
+    let jd = std.json.Doc.parse(std.text.from_utf8_lossy(list.body.as_bytes()))?
+    assert jd.root().get("result") is .Some(r) && r.get("tools") is .Some(items) && items.len() == 90u64
+}
+
+test "write-only feedback sanitizes input, drops honeypots, appends atomically, and enforces cap" {
+    let .Ok(line1) = fb_parse_and_format(
+        r#"{"kind":"bug","message":"  Line 1\r\nLine 2\u0000\t!  ","contact":"@ry\nan\u0007","backend":"webgpu","screen":"editor","desktop":false,"extra":"ignored"}"#,
+        "0123456789abcdef", 1_700_000_000_000u64,
+    ) else { assert false; return }
+    assert line1.ends_with("\n") && !line1[0u64..(line1.len() - 1u64)].contains("\n")
+    assert !line1.contains("ignored") && line1.contains(r#""contact":"@ryan""#)
+    let jd = std.json.Doc.parse(line1)?
+    assert jdoc_str(jd.root(), "message") == .Some("Line 1\nLine 2\t!")
+    assert jdoc_str(jd.root(), "backend") == .Some("webgpu")
+    assert jdoc_str(jd.root(), "screen") == .Some("editor")
+
+    // Unknown backend/screen are dropped; empty/bad kind/oversized rejected; honeypot returns empty.
+    let .Ok(line2) = fb_parse_and_format(r#"{"kind":"IDEA","message":"Add ruler snap","backend":"evil","screen":"evil"}"#, "fedcba9876543210", 2u64) else { assert false; return }
+    assert !line2.contains("evil") && line2.contains(r#""kind":"idea""#)
+    assert fb_parse_and_format(r#"{"message":"spam","website":"https://spam.example"}"#, "aa", 3u64) == .Ok("")
+    assert fb_parse_and_format(r#"{"message":"   "}"#, "aa", 3u64) is .Err(("empty_message", _))
+    assert fb_parse_and_format(r#"{"kind":"nope","message":"hi"}"#, "aa", 3u64) is .Err(("bad_kind", _))
+    let big = std.bytes.Bytes.with_capacity(4_010u64)
+    for _ in 0u64..4_005u64 { big.push_byte('a') }
+    let big_s = std.bytes.Bytes.into_str_lossy(move big)
+    assert fb_parse_and_format("{\"message\":\"$big_s\"}", "aa", 3u64) is .Err(("message_too_long", _))
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let r = std.sys.Random.bytes(8u64)?
+        let dir_name = "bleed-fb-test-${std.enc.hex_str(r.view_of())}"
+        let dir_path = std.path.join(base, dir_name)
+        let base_fd = std.os.DirFd.open_dir(base)?
+        defer std.os.DirFd.close_quiet(move base_fd)
+        base_fd.mkdir_at_bytes(dir_name, 448u32)?
+        defer { let _ = try base_fd.remove_tree_at_bytes(dir_name) }
+        let file_path = std.path.join(dir_path, "feedback.jsonl")
+        assert fb_append_line(file_path, line1, 1024u64) is .Ok(())
+        assert fb_append_line(file_path, line2, 1024u64) is .Ok(())
+        assert fb_append_line(file_path, line1, line1.len() + line2.len()) is .Err((503u16, "feedback_full"))
+        let box_fd = base_fd.open_dir_at_nofollow(dir_name)?
+        defer std.os.DirFd.close_quiet(move box_fd)
+        let .Ok(got) = cli_read_file_at(box_fd, "feedback.jsonl", 4096u64) else { assert false; return }
+        assert std.text.from_utf8_lossy(got.view_of()) == "$line1$line2"
+        // Symlink target is refused.
+        let link_path = std.path.join(dir_path, "link.jsonl")
+        std.os.symlinkat("feedback.jsonl", box_fd, "link.jsonl")?
+        assert fb_append_line(link_path, line1, 4096u64) is .Err((503u16, _))
+    }
+}

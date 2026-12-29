@@ -1,0 +1,3511 @@
+/// Deterministic, compact, default-omitting JSON codec for Bleed documents,
+/// nodes, paints, tokens, styles, comments, assets, snapshots, and `TextDraw` descriptors.
+namespace doc
+
+priv const J_HEX: str = "0123456789abcdef"
+
+// ============================================================================
+// Low-level JSON writers
+// ============================================================================
+
+/// Appends `s` as a quoted RFC 8259 JSON string literal (`"`, `\`, `\n`, `\r`, `\t`,
+/// and all other control bytes `< 0x20` as `\u00xx`; UTF-8 bytes `>= 0x20` verbatim).
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            if i > run_start {
+                out.push_str_range(s, run_start, i - run_start)
+            }
+            if b == '"' {
+                out.push_byte('\\')
+                out.push_byte('"')
+            } else if b == '\\' {
+                out.push_byte('\\')
+                out.push_byte('\\')
+            } else if b == '\n' {
+                out.push_byte('\\')
+                out.push_byte('n')
+            } else if b == '\r' {
+                out.push_byte('\\')
+                out.push_byte('r')
+            } else if b == '\t' {
+                out.push_byte('\\')
+                out.push_byte('t')
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(J_HEX.byte(((b >> 4u8) & 15u8).to_u64()))
+                out.push_byte(J_HEX.byte((b & 15u8).to_u64()))
+            }
+            run_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n > run_start {
+        out.push_str_range(s, run_start, n - run_start)
+    }
+    out.push_byte('"')
+}
+
+/// Returns `s` encoded as a quoted RFC 8259 JSON string literal (includes surrounding `"`).
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    push_json_str(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Appends a finite, compact JSON number with up to 6 fractional digits.
+/// Never emits `NaN`, `Infinity`, or `-0` (non-finite values emit `0`).
+pub fn push_json_f64(mut out: std.bytes.Bytes, v: f64) {
+    if !std.f64.is_finite(v) || v == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    let neg = v < 0.0
+    let mag = std.f64.abs(v)
+    if mag > 1.0e12 {
+        if mag <= 9.0e18 {
+            if neg { out.push_byte('-') }
+            out.push_u64(std.f64.round(mag).to_u64())
+        } else {
+            out.push_str(std.json.encode(v))
+        }
+        return
+    }
+    let scale: u64 = 1000000u64
+    let total = std.f64.round(mag * 1000000.0).to_u64()
+    if total == 0u64 {
+        out.push_byte('0')
+        return
+    }
+    let whole = total / scale
+    let frac = total % scale
+    if neg { out.push_byte('-') }
+    out.push_u64(whole)
+    if frac == 0u64 { return }
+    let f = frac
+    let digits: u64 = 6u64
+    while digits > 0u64 && f % 10u64 == 0u64 {
+        f = f / 10u64
+        digits -= 1u64
+    }
+    if digits == 0u64 { return }
+    out.push_byte('.')
+    let buf: [u8; 6] = ['0'; 6]
+    let k = digits
+    while k > 0u64 {
+        k -= 1u64
+        buf[k] = '0' + (f % 10u64).to_u8()
+        f = f / 10u64
+    }
+    for j in 0u64..digits {
+        out.push_byte(buf[j])
+    }
+}
+
+priv fn j_push_f32(mut out: std.bytes.Bytes, v: f32) {
+    push_json_f64(mut out, v.to_f64())
+}
+
+priv fn j_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn j_key(mut out: std.bytes.Bytes, mut first: bool, k: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_byte('"')
+    out.push_str(k)
+    out.push_str("\":")
+}
+
+priv fn j_kv_str(mut out: std.bytes.Bytes, mut first: bool, k: str, v: str) {
+    j_key(mut out, mut first, k)
+    push_json_str(mut out, v)
+}
+
+priv fn j_kv_bool(mut out: std.bytes.Bytes, mut first: bool, k: str, v: bool) {
+    j_key(mut out, mut first, k)
+    j_push_bool(mut out, v)
+}
+
+priv fn j_kv_u64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: u64) {
+    j_key(mut out, mut first, k)
+    out.push_u64(v)
+}
+
+priv fn j_kv_i64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: i64) {
+    j_key(mut out, mut first, k)
+    out.push_i64(v)
+}
+
+priv fn j_kv_f64(mut out: std.bytes.Bytes, mut first: bool, k: str, v: f64) {
+    j_key(mut out, mut first, k)
+    push_json_f64(mut out, v)
+}
+
+priv fn j_kv_f32(mut out: std.bytes.Bytes, mut first: bool, k: str, v: f32) {
+    j_key(mut out, mut first, k)
+    j_push_f32(mut out, v)
+}
+
+priv fn j_kv_id(mut out: std.bytes.Bytes, mut first: bool, k: str, id: geom.NodeId) {
+    j_key(mut out, mut first, k)
+    push_json_str(mut out, id.to_key())
+}
+
+priv fn j_push_color(mut out: std.bytes.Bytes, c: geom.Color) {
+    let q = geom.Color.from_u8(c.r8(), c.g8(), c.b8(), c.a8())
+    if c == q {
+        push_json_str(mut out, c.to_css_hex())
+    } else {
+        out.push_byte('[')
+        j_push_f32(mut out, c.r)
+        out.push_byte(',')
+        j_push_f32(mut out, c.g)
+        out.push_byte(',')
+        j_push_f32(mut out, c.b)
+        out.push_byte(',')
+        j_push_f32(mut out, c.a)
+        out.push_byte(']')
+    }
+}
+
+priv fn j_kv_color(mut out: std.bytes.Bytes, mut first: bool, k: str, c: geom.Color) {
+    j_key(mut out, mut first, k)
+    j_push_color(mut out, c)
+}
+
+priv fn j_push_pt(mut out: std.bytes.Bytes, p: geom.Pt) {
+    out.push_byte('[')
+    push_json_f64(mut out, p.x)
+    out.push_byte(',')
+    push_json_f64(mut out, p.y)
+    out.push_byte(']')
+}
+
+priv fn j_push_rect(mut out: std.bytes.Bytes, r: geom.Rect) {
+    out.push_byte('[')
+    push_json_f64(mut out, r.x)
+    out.push_byte(',')
+    push_json_f64(mut out, r.y)
+    out.push_byte(',')
+    push_json_f64(mut out, r.w)
+    out.push_byte(',')
+    push_json_f64(mut out, r.h)
+    out.push_byte(']')
+}
+
+priv fn j_push_insets(mut out: std.bytes.Bytes, ins: geom.Insets) {
+    out.push_byte('[')
+    push_json_f64(mut out, ins.top)
+    out.push_byte(',')
+    push_json_f64(mut out, ins.right)
+    out.push_byte(',')
+    push_json_f64(mut out, ins.bottom)
+    out.push_byte(',')
+    push_json_f64(mut out, ins.left)
+    out.push_byte(']')
+}
+
+priv fn j_push_radii(mut out: std.bytes.Bytes, r: geom.Radii) {
+    if r.smoothing == 0.0 && r.tl == r.tr && r.tl == r.br && r.tl == r.bl {
+        push_json_f64(mut out, r.tl)
+        return
+    }
+    out.push_byte('[')
+    push_json_f64(mut out, r.tl)
+    out.push_byte(',')
+    push_json_f64(mut out, r.tr)
+    out.push_byte(',')
+    push_json_f64(mut out, r.br)
+    out.push_byte(',')
+    push_json_f64(mut out, r.bl)
+    if r.smoothing != 0.0 {
+        out.push_byte(',')
+        push_json_f64(mut out, r.smoothing)
+    }
+    out.push_byte(']')
+}
+
+// ============================================================================
+// Low-level JSON readers (infallible with fallback; root is validated first)
+// ============================================================================
+
+priv fn j_str(c: std.json.Cursor, fallback: str) -> str {
+    c.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn j_bool(c: std.json.Cursor, fallback: bool) -> bool {
+    c.as_bool() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn j_u64(c: std.json.Cursor, fallback: u64) -> u64 {
+    c.as_u64() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn j_u32(c: std.json.Cursor, fallback: u32) -> u32 {
+    let v = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+    if v > 0xffffffffu64 { 0xffffffffu32 } else { v.to_u32() }
+}
+
+priv fn j_u16(c: std.json.Cursor, fallback: u16) -> u16 {
+    let v = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+    if v > 0xffffu64 { 0xffffu16 } else { v.to_u16() }
+}
+
+priv fn j_u8(c: std.json.Cursor, fallback: u8) -> u8 {
+    let v = c.as_u64() catch { std.json.Bad { .. } => return fallback }
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+priv fn j_i32(c: std.json.Cursor, fallback: i32) -> i32 {
+    let v = c.as_i64() catch { std.json.Bad { .. } => return fallback }
+    if v < -2147483648i64 { -2147483648i32 }
+    else if v > 2147483647i64 { 2147483647i32 }
+    else { v.to_i32() }
+}
+
+priv fn j_f64(c: std.json.Cursor, fallback: f64) -> f64 {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return fallback }
+    if std.f64.is_finite(v) { v } else { fallback }
+}
+
+priv fn j_f32(c: std.json.Cursor, fallback: f32) -> f32 {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return fallback }
+    if std.f64.is_finite(v) { v.to_f32() } else { fallback }
+}
+
+priv fn j_id(c: std.json.Cursor) -> geom.NodeId {
+    let s = c.as_str() catch { std.json.Bad { .. } => return geom.NodeId.none() }
+    let id = geom.NodeId.parse(s) ?? geom.NodeId.none()
+    if id.seq > MAX_SAFE_SEQ { return geom.NodeId.none() }
+    id
+}
+
+/// Returns true for local/non-tracking asset URLs: empty, single-slash relative `/...`
+/// (not `//` or `/\`), `blob:`, or `data:image/`. Rejects external `http(s)://` URLs.
+pub fn is_safe_asset_url(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return true }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    if s.byte(0u64) == '/' {
+        return s.len() == 1u64 || (s.byte(1u64) != '/' && s.byte(1u64) != '\\')
+    }
+    let lo = std.text.ascii_lower_str(s)
+    lo.starts_with("blob:") || lo.starts_with("data:image/")
+}
+
+priv fn j_dec_color(c: std.json.Cursor, fallback: geom.Color) -> geom.Color {
+    let k = c.kind() catch { std.json.Bad { .. } => return fallback }
+    match k {
+        .Str => {
+            let s = j_str(c, "")
+            geom.Color.parse_hex(s) ?? fallback
+        },
+        .Array => {
+            let it = c
+            let out = fallback
+            let idx: u64 = 0u64
+            loop {
+                let next = it.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = next else { break }
+                if idx == 0u64 { out.r = j_f32(el, out.r) }
+                else if idx == 1u64 { out.g = j_f32(el, out.g) }
+                else if idx == 2u64 { out.b = j_f32(el, out.b); out.a = 1.0 }
+                else if idx == 3u64 { out.a = j_f32(el, out.a) }
+                idx += 1u64
+            }
+            out
+        },
+        .Object => {
+            let it = c
+            let out = fallback
+            loop {
+                let next = it.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(f) = next else { break }
+                if f.key_eq("r") { out.r = j_f32(f.value, out.r) }
+                else if f.key_eq("g") { out.g = j_f32(f.value, out.g) }
+                else if f.key_eq("b") { out.b = j_f32(f.value, out.b) }
+                else if f.key_eq("a") { out.a = j_f32(f.value, out.a) }
+            }
+            out
+        },
+        _ => fallback,
+    }
+}
+
+priv fn j_dec_pt(c: std.json.Cursor, fallback: geom.Pt) -> geom.Pt {
+    let k = c.kind() catch { std.json.Bad { .. } => return fallback }
+    let out = fallback
+    if k is .Array {
+        let it = c
+        let idx: u64 = 0u64
+        loop {
+            let next = it.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            if idx == 0u64 { out.x = j_f64(el, out.x) }
+            else if idx == 1u64 { out.y = j_f64(el, out.y) }
+            idx += 1u64
+        }
+    } else if k is .Object {
+        let it = c
+        loop {
+            let next = it.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            if f.key_eq("x") { out.x = j_f64(f.value, out.x) }
+            else if f.key_eq("y") { out.y = j_f64(f.value, out.y) }
+        }
+    }
+    out
+}
+
+priv fn j_dec_rect(c: std.json.Cursor, fallback: geom.Rect) -> geom.Rect {
+    let k = c.kind() catch { std.json.Bad { .. } => return fallback }
+    let out = fallback
+    if k is .Array {
+        let it = c
+        let idx: u64 = 0u64
+        loop {
+            let next = it.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            if idx == 0u64 { out.x = j_f64(el, out.x) }
+            else if idx == 1u64 { out.y = j_f64(el, out.y) }
+            else if idx == 2u64 { out.w = j_f64(el, out.w) }
+            else if idx == 3u64 { out.h = j_f64(el, out.h) }
+            idx += 1u64
+        }
+    } else if k is .Object {
+        let it = c
+        loop {
+            let next = it.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            if f.key_eq("x") { out.x = j_f64(f.value, out.x) }
+            else if f.key_eq("y") { out.y = j_f64(f.value, out.y) }
+            else if f.key_eq("w") { out.w = j_f64(f.value, out.w) }
+            else if f.key_eq("h") { out.h = j_f64(f.value, out.h) }
+        }
+    }
+    out
+}
+
+priv fn j_dec_insets(c: std.json.Cursor, fallback: geom.Insets) -> geom.Insets {
+    let k = c.kind() catch { std.json.Bad { .. } => return fallback }
+    let out = fallback
+    if k is .Number {
+        return geom.Insets.all(j_f64(c, fallback.top))
+    }
+    if k is .Array {
+        let it = c
+        let idx: u64 = 0u64
+        loop {
+            let next = it.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            if idx == 0u64 { out.top = j_f64(el, out.top) }
+            else if idx == 1u64 { out.right = j_f64(el, out.right) }
+            else if idx == 2u64 { out.bottom = j_f64(el, out.bottom) }
+            else if idx == 3u64 { out.left = j_f64(el, out.left) }
+            idx += 1u64
+        }
+    } else if k is .Object {
+        let it = c
+        loop {
+            let next = it.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            if f.key_eq("top") { out.top = j_f64(f.value, out.top) }
+            else if f.key_eq("right") { out.right = j_f64(f.value, out.right) }
+            else if f.key_eq("bottom") { out.bottom = j_f64(f.value, out.bottom) }
+            else if f.key_eq("left") { out.left = j_f64(f.value, out.left) }
+        }
+    }
+    out
+}
+
+priv fn j_dec_radii(c: std.json.Cursor) -> geom.Radii {
+    let out = geom.Radii.zero()
+    let k = c.kind() catch { std.json.Bad { .. } => return out }
+    if k is .Number {
+        let v = j_f64(c, 0.0)
+        return geom.Radii { tl: v, tr: v, br: v, bl: v, smoothing: 0.0 }
+    }
+    if k is .Array {
+        let it = c
+        let idx: u64 = 0u64
+        loop {
+            let next = it.next_elem() catch { std.json.Bad { .. } => break }
+            let .Some(el) = next else { break }
+            if idx == 0u64 { out.tl = j_f64(el, 0.0) }
+            else if idx == 1u64 { out.tr = j_f64(el, 0.0) }
+            else if idx == 2u64 { out.br = j_f64(el, 0.0) }
+            else if idx == 3u64 { out.bl = j_f64(el, 0.0) }
+            else if idx == 4u64 { out.smoothing = j_f64(el, 0.0) }
+            idx += 1u64
+        }
+    } else if k is .Object {
+        let it = c
+        loop {
+            let next = it.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = next else { break }
+            if f.key_eq("tl") { out.tl = j_f64(f.value, 0.0) }
+            else if f.key_eq("tr") { out.tr = j_f64(f.value, 0.0) }
+            else if f.key_eq("br") { out.br = j_f64(f.value, 0.0) }
+            else if f.key_eq("bl") { out.bl = j_f64(f.value, 0.0) }
+            else if f.key_eq("smoothing") { out.smoothing = j_f64(f.value, 0.0) }
+        }
+    }
+    out
+}
+
+priv fn j_dec_str_vec(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let it = c
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        out.push(j_str(el, ""))
+    }
+    out
+}
+
+priv fn j_push_str_vec(mut out: std.bytes.Bytes, xs: Vec<str>) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        push_json_str(mut out, xs[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn j_validate_object(src: str) -> Result<(), str> {
+    let chk = std.json.Cursor.new(src)
+    let k = chk.kind() catch { e => return .Err(e.format()) }
+    if !(k is .Object) {
+        return .Err("expected JSON object")
+    }
+    chk.skip_value() catch { e => return .Err(e.format()) }
+    if !chk.at_end() {
+        return .Err("trailing data after JSON object")
+    }
+    .Ok(())
+}
+
+// ============================================================================
+// Enum tag helpers (for enums without `.tag()` / `.from_tag()` in types.blood)
+// ============================================================================
+
+priv fn j_shader_param_kind_tag(k: ShaderParamKind) -> str {
+    match k { .Float => "float", .Color => "color", .Vec2 => "vec2", .Bool => "bool", .Enum => "enum" }
+}
+priv fn j_shader_param_kind_parse(s: str) -> ShaderParamKind {
+    match s { "color" => .Color, "vec2" => .Vec2, "bool" => .Bool, "enum" => .Enum, _ => .Float }
+}
+
+priv fn j_align_main_tag(a: AlignMain) -> str {
+    match a {
+        .Start => "start", .Center => "center", .End => "end",
+        .SpaceBetween => "space-between", .SpaceAround => "space-around", .SpaceEvenly => "space-evenly",
+    }
+}
+priv fn j_align_main_parse(s: str) -> AlignMain {
+    match s {
+        "center" => .Center, "end" => .End,
+        "space-between" | "space_between" => .SpaceBetween,
+        "space-around" | "space_around" => .SpaceAround,
+        "space-evenly" | "space_evenly" => .SpaceEvenly,
+        _ => .Start,
+    }
+}
+
+priv fn j_align_cross_tag(a: AlignCross) -> str {
+    match a { .Start => "start", .Center => "center", .End => "end", .Stretch => "stretch", .Baseline => "baseline" }
+}
+priv fn j_align_cross_parse(s: str) -> AlignCross {
+    match s { "center" => .Center, "end" => .End, "stretch" => .Stretch, "baseline" => .Baseline, _ => .Start }
+}
+
+priv fn j_constraint_h_tag(c: ConstraintH) -> str {
+    match c { .Left => "left", .Right => "right", .LeftRight => "left-right", .Center => "center", .Scale => "scale" }
+}
+priv fn j_constraint_h_parse(s: str) -> ConstraintH {
+    match s { "right" => .Right, "left-right" | "left_right" => .LeftRight, "center" => .Center, "scale" => .Scale, _ => .Left }
+}
+
+priv fn j_constraint_v_tag(c: ConstraintV) -> str {
+    match c { .Top => "top", .Bottom => "bottom", .TopBottom => "top-bottom", .Center => "center", .Scale => "scale" }
+}
+priv fn j_constraint_v_parse(s: str) -> ConstraintV {
+    match s { "bottom" => .Bottom, "top-bottom" | "top_bottom" => .TopBottom, "center" => .Center, "scale" => .Scale, _ => .Top }
+}
+
+priv fn j_grid_track_kind_tag(k: GridTrackKind) -> str {
+    match k { .Fixed => "fixed", .Fr => "fr", .Auto => "auto", .MinMax => "minmax" }
+}
+priv fn j_grid_track_kind_parse(s: str) -> GridTrackKind {
+    match s { "fixed" => .Fixed, "auto" => .Auto, "minmax" => .MinMax, _ => .Fr }
+}
+
+priv fn j_lgrid_kind_tag(k: LayoutGridKind) -> str {
+    match k { .Grid => "grid", .Columns => "columns", .Rows => "rows" }
+}
+priv fn j_lgrid_kind_parse(s: str) -> LayoutGridKind {
+    match s { "grid" => .Grid, "rows" => .Rows, _ => .Columns }
+}
+
+priv fn j_lgrid_align_tag(a: LayoutGridAlign) -> str {
+    match a { .Stretch => "stretch", .Min => "min", .Center => "center", .Max => "max" }
+}
+priv fn j_lgrid_align_parse(s: str) -> LayoutGridAlign {
+    match s { "min" => .Min, "center" => .Center, "max" => .Max, _ => .Stretch }
+}
+
+priv fn j_text_align_h_tag(a: TextAlignH) -> str {
+    match a { .Left => "left", .Center => "center", .Right => "right", .Justify => "justify" }
+}
+priv fn j_text_align_h_parse(s: str) -> TextAlignH {
+    match s { "center" => .Center, "right" => .Right, "justify" => .Justify, _ => .Left }
+}
+
+priv fn j_text_align_v_tag(a: TextAlignV) -> str {
+    match a { .Top => "top", .Middle => "middle", .Bottom => "bottom" }
+}
+priv fn j_text_align_v_parse(s: str) -> TextAlignV {
+    match s { "middle" | "center" => .Middle, "bottom" => .Bottom, _ => .Top }
+}
+
+priv fn j_text_auto_resize_tag(a: TextAutoResize) -> str {
+    match a { .WidthAndHeight => "wh", .Height => "h", .Fixed => "fixed", .Truncate => "truncate" }
+}
+priv fn j_text_auto_resize_parse(s: str) -> TextAutoResize {
+    match s { "h" | "height" => .Height, "fixed" => .Fixed, "truncate" => .Truncate, _ => .WidthAndHeight }
+}
+
+priv fn j_text_case_tag(c: TextCase) -> str {
+    match c { .Original => "original", .Upper => "upper", .Lower => "lower", .Title => "title", .SmallCaps => "small-caps" }
+}
+priv fn j_text_case_parse(s: str) -> TextCase {
+    match s { "upper" => .Upper, "lower" => .Lower, "title" => .Title, "small-caps" | "small_caps" => .SmallCaps, _ => .Original }
+}
+
+priv fn j_text_decor_tag(d: TextDecor) -> str {
+    match d { .None => "none", .Underline => "underline", .Strikethrough => "strikethrough", .Both => "both" }
+}
+priv fn j_text_decor_parse(s: str) -> TextDecor {
+    match s { "underline" => .Underline, "strikethrough" | "strike" => .Strikethrough, "both" => .Both, _ => .None }
+}
+
+priv fn j_text_list_tag(l: TextList) -> str {
+    match l { .None => "none", .Bullet => "bullet", .Numbered => "numbered" }
+}
+priv fn j_text_list_parse(s: str) -> TextList {
+    match s { "bullet" => .Bullet, "numbered" => .Numbered, _ => .None }
+}
+
+priv fn j_mask_tag(m: MaskKind) -> str {
+    match m { .None => "none", .Vector => "vector", .Alpha => "alpha", .Luminance => "luminance" }
+}
+priv fn j_mask_parse(s: str) -> MaskKind {
+    match s { "vector" => .Vector, "alpha" => .Alpha, "luminance" => .Luminance, _ => .None }
+}
+
+priv fn j_comp_prop_kind_tag(k: ComponentPropKind) -> str {
+    match k { .Text => "text", .Bool => "bool", .InstanceSwap => "instance-swap", .Variant => "variant" }
+}
+priv fn j_comp_prop_kind_parse(s: str) -> ComponentPropKind {
+    match s { "bool" | "boolean" => .Bool, "instance-swap" | "instance_swap" => .InstanceSwap, "variant" => .Variant, _ => .Text }
+}
+
+priv fn j_trigger_tag(t: ProtoTrigger) -> str {
+    match t {
+        .Click => "click", .Hover => "hover", .Press => "press",
+        .Key => "key", .AfterDelay => "after-delay", .Drag => "drag",
+    }
+}
+priv fn j_trigger_parse(s: str) -> ProtoTrigger {
+    match s {
+        "hover" => .Hover, "press" => .Press, "key" => .Key,
+        "after-delay" | "after_delay" => .AfterDelay, "drag" => .Drag, _ => .Click,
+    }
+}
+
+priv fn j_action_tag(a: ProtoAction) -> str {
+    match a {
+        .Navigate => "navigate", .OpenOverlay => "open-overlay", .SwapOverlay => "swap-overlay",
+        .CloseOverlay => "close-overlay", .Back => "back", .ScrollTo => "scroll-to",
+        .ChangeVariant => "change-variant", .SetVar => "set-var", .OpenUrl => "open-url",
+    }
+}
+priv fn j_action_parse(s: str) -> ProtoAction {
+    match s {
+        "open-overlay" | "open_overlay" => .OpenOverlay,
+        "swap-overlay" | "swap_overlay" => .SwapOverlay,
+        "close-overlay" | "close_overlay" => .CloseOverlay,
+        "back" => .Back,
+        "scroll-to" | "scroll_to" => .ScrollTo,
+        "change-variant" | "change_variant" => .ChangeVariant,
+        "set-var" | "set_var" => .SetVar,
+        "open-url" | "open_url" => .OpenUrl,
+        _ => .Navigate,
+    }
+}
+
+priv fn j_transition_tag(t: ProtoTransition) -> str {
+    match t {
+        .Instant => "instant", .Dissolve => "dissolve", .SmartAnimate => "smart-animate",
+        .MoveIn => "move-in", .MoveOut => "move-out", .Push => "push",
+        .SlideIn => "slide-in", .SlideOut => "slide-out",
+    }
+}
+priv fn j_transition_parse(s: str) -> ProtoTransition {
+    match s {
+        "instant" => .Instant, "dissolve" => .Dissolve,
+        "move-in" | "move_in" => .MoveIn, "move-out" | "move_out" => .MoveOut,
+        "push" => .Push, "slide-in" | "slide_in" => .SlideIn, "slide-out" | "slide_out" => .SlideOut,
+        "morph" | "smart-animate" | "smart_animate" => .SmartAnimate,
+        _ => .SmartAnimate,
+    }
+}
+
+priv fn j_dir_tag(d: ProtoDir) -> str {
+    match d { .Left => "left", .Right => "right", .Up => "up", .Down => "down" }
+}
+priv fn j_dir_parse(s: str) -> ProtoDir {
+    match s { "right" => .Right, "up" => .Up, "down" => .Down, _ => .Left }
+}
+
+priv fn j_easing_tag(e: ProtoEasing) -> str {
+    match e {
+        .EaseOut => "ease-out", .EaseIn => "ease-in", .EaseInOut => "ease-in-out",
+        .Linear => "linear", .SpringGentle => "spring-gentle",
+        .SpringQuick => "spring-quick", .SpringBouncy => "spring-bouncy",
+    }
+}
+priv fn j_easing_parse(s: str) -> ProtoEasing {
+    match s {
+        "ease-in" | "ease_in" => .EaseIn,
+        "ease-in-out" | "ease_in_out" => .EaseInOut,
+        "linear" => .Linear,
+        "spring-gentle" | "spring_gentle" => .SpringGentle,
+        "spring-quick" | "spring_quick" => .SpringQuick,
+        "spring-bouncy" | "spring_bouncy" => .SpringBouncy,
+        _ => .EaseOut,
+    }
+}
+
+priv fn j_scroll_tag(s: ScrollBehavior) -> str {
+    match s { .None => "none", .Horizontal => "horizontal", .Vertical => "vertical", .Both => "both" }
+}
+priv fn j_scroll_parse(s: str) -> ScrollBehavior {
+    match s { "horizontal" => .Horizontal, "vertical" => .Vertical, "both" => .Both, _ => .None }
+}
+
+priv fn j_scroll_pos_tag(s: ScrollPosition) -> str {
+    match s { .Scroll => "scroll", .Fixed => "fixed", .Sticky => "sticky" }
+}
+priv fn j_scroll_pos_parse(s: str) -> ScrollPosition {
+    match s { "fixed" => .Fixed, "sticky" => .Sticky, _ => .Scroll }
+}
+
+priv fn j_export_scale_tag(k: ExportScaleKind) -> str {
+    match k { .Scale => "scale", .Width => "width", .Height => "height" }
+}
+priv fn j_export_scale_parse(s: str) -> ExportScaleKind {
+    match s { "width" | "w" => .Width, "height" | "h" => .Height, _ => .Scale }
+}
+
+// ============================================================================
+// Paint, Stroke, Effect, Adjustment
+// ============================================================================
+
+priv fn j_push_stops(mut out: std.bytes.Bytes, stops: Vec<GradStop>) {
+    out.push_byte('[')
+    for i in 0u64..stops.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let st = stops[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_f32(mut out, mut first, "pos", st.pos)
+        j_kv_color(mut out, mut first, "color", st.color)
+        if st.var_id.is_some() { j_kv_id(mut out, mut first, "var_id", st.var_id) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_stops(c: std.json.Cursor) -> Vec<GradStop> {
+    let out: Vec<GradStop> = []
+    let it = c
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let st = GradStop { pos: 0.0, color: geom.Color.black(), var_id: geom.NodeId.none() }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("pos") { st.pos = j_f32(f.value, 0.0) }
+            else if f.key_eq("color") { st.color = j_dec_color(f.value, st.color) }
+            else if f.key_eq("var_id") { st.var_id = j_id(f.value) }
+        }
+        out.push(st)
+    }
+    out
+}
+
+priv fn j_push_img_adjust(mut out: std.bytes.Bytes, a: ImageAdjust) {
+    out.push_byte('{')
+    let first = true
+    if a.exposure != 0.0 { j_kv_f32(mut out, mut first, "exposure", a.exposure) }
+    if a.contrast != 0.0 { j_kv_f32(mut out, mut first, "contrast", a.contrast) }
+    if a.saturation != 0.0 { j_kv_f32(mut out, mut first, "saturation", a.saturation) }
+    if a.temperature != 0.0 { j_kv_f32(mut out, mut first, "temperature", a.temperature) }
+    if a.tint != 0.0 { j_kv_f32(mut out, mut first, "tint", a.tint) }
+    if a.highlights != 0.0 { j_kv_f32(mut out, mut first, "highlights", a.highlights) }
+    if a.shadows != 0.0 { j_kv_f32(mut out, mut first, "shadows", a.shadows) }
+    if a.vibrance != 0.0 { j_kv_f32(mut out, mut first, "vibrance", a.vibrance) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_img_adjust(c: std.json.Cursor) -> ImageAdjust {
+    let a = ImageAdjust {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("exposure") { a.exposure = j_f32(f.value, 0.0) }
+        else if f.key_eq("contrast") { a.contrast = j_f32(f.value, 0.0) }
+        else if f.key_eq("saturation") { a.saturation = j_f32(f.value, 0.0) }
+        else if f.key_eq("temperature") { a.temperature = j_f32(f.value, 0.0) }
+        else if f.key_eq("tint") { a.tint = j_f32(f.value, 0.0) }
+        else if f.key_eq("highlights") { a.highlights = j_f32(f.value, 0.0) }
+        else if f.key_eq("shadows") { a.shadows = j_f32(f.value, 0.0) }
+        else if f.key_eq("vibrance") { a.vibrance = j_f32(f.value, 0.0) }
+    }
+    a
+}
+
+priv fn j_push_shader_params(mut out: std.bytes.Bytes, ps: Vec<ShaderParam>) {
+    out.push_byte('[')
+    for i in 0u64..ps.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let p = ps[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "name", p.name)
+        if !p.label.is_empty() { j_kv_str(mut out, mut first, "label", p.label) }
+        if !(p.kind is .Float) { j_kv_str(mut out, mut first, "kind", j_shader_param_kind_tag(p.kind)) }
+        if p.x != 0.0 { j_kv_f32(mut out, mut first, "x", p.x) }
+        if p.y != 0.0 { j_kv_f32(mut out, mut first, "y", p.y) }
+        if p.z != 0.0 { j_kv_f32(mut out, mut first, "z", p.z) }
+        if p.w != 1.0 { j_kv_f32(mut out, mut first, "w", p.w) }
+        if p.min != 0.0 { j_kv_f32(mut out, mut first, "min", p.min) }
+        if p.max != 1.0 { j_kv_f32(mut out, mut first, "max", p.max) }
+        if p.step != 0.01f32 { j_kv_f32(mut out, mut first, "step", p.step) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_shader_params(c: std.json.Cursor) -> Vec<ShaderParam> {
+    let out: Vec<ShaderParam> = []
+    let it = c
+    loop {
+        let next = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = next else { break }
+        let p = ShaderParam { name: "", label: "" }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("name") { p.name = j_str(f.value, "") }
+            else if f.key_eq("label") { p.label = j_str(f.value, "") }
+            else if f.key_eq("kind") { p.kind = j_shader_param_kind_parse(j_str(f.value, "float")) }
+            else if f.key_eq("x") { p.x = j_f32(f.value, 0.0) }
+            else if f.key_eq("y") { p.y = j_f32(f.value, 0.0) }
+            else if f.key_eq("z") { p.z = j_f32(f.value, 0.0) }
+            else if f.key_eq("w") { p.w = j_f32(f.value, 1.0) }
+            else if f.key_eq("min") { p.min = j_f32(f.value, 0.0) }
+            else if f.key_eq("max") { p.max = j_f32(f.value, 1.0) }
+            else if f.key_eq("step") { p.step = j_f32(f.value, 0.01f32) }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn j_push_paint(mut out: std.bytes.Bytes, p: Paint) {
+    let def_col = geom.Color { r: 0.85, g: 0.85, b: 0.85, a: 1.0 }
+    out.push_byte('{')
+    let first = true
+    if p.id != 0u32 { j_kv_u64(mut out, mut first, "id", p.id.to_u64()) }
+    j_kv_str(mut out, mut first, "kind", p.kind.tag())
+    if !p.visible { j_kv_bool(mut out, mut first, "visible", false) }
+    if p.opacity != 1.0 { j_kv_f32(mut out, mut first, "opacity", p.opacity) }
+    if !(p.blend is .Normal) { j_kv_str(mut out, mut first, "blend", p.blend.tag()) }
+    if p.kind is .Solid || p.color != def_col { j_kv_color(mut out, mut first, "color", p.color) }
+    if p.var_id.is_some() { j_kv_id(mut out, mut first, "var_id", p.var_id) }
+    if !p.stops.is_empty() {
+        j_key(mut out, mut first, "stops")
+        j_push_stops(mut out, p.stops)
+    }
+    if p.p0.x != 0.5 || p.p0.y != 0.0 {
+        j_key(mut out, mut first, "p0")
+        j_push_pt(mut out, p.p0)
+    }
+    if p.p1.x != 0.5 || p.p1.y != 1.0 {
+        j_key(mut out, mut first, "p1")
+        j_push_pt(mut out, p.p1)
+    }
+    if p.p2.x != 1.0 || p.p2.y != 0.5 {
+        j_key(mut out, mut first, "p2")
+        j_push_pt(mut out, p.p2)
+    }
+    if !p.asset_hash.is_empty() { j_kv_str(mut out, mut first, "asset_hash", p.asset_hash) }
+    if p.asset_w != 0u32 { j_kv_u64(mut out, mut first, "asset_w", p.asset_w.to_u64()) }
+    if p.asset_h != 0u32 { j_kv_u64(mut out, mut first, "asset_h", p.asset_h.to_u64()) }
+    if !(p.scale_mode is .Fill) { j_kv_str(mut out, mut first, "scale_mode", p.scale_mode.tag()) }
+    if p.crop.x != 0.0 || p.crop.y != 0.0 || p.crop.w != 1.0 || p.crop.h != 1.0 {
+        j_key(mut out, mut first, "crop")
+        j_push_rect(mut out, p.crop)
+    }
+    if p.img_rot_deg != 0.0 { j_kv_f32(mut out, mut first, "img_rot_deg", p.img_rot_deg) }
+    if p.tile_scale != 1.0 { j_kv_f32(mut out, mut first, "tile_scale", p.tile_scale) }
+    if !p.img_adjust.is_identity() {
+        j_key(mut out, mut first, "img_adjust")
+        j_push_img_adjust(mut out, p.img_adjust)
+    }
+    if !p.shader_id.is_empty() { j_kv_str(mut out, mut first, "shader_id", p.shader_id) }
+    if !p.shader_code.is_empty() { j_kv_str(mut out, mut first, "shader_code", p.shader_code) }
+    if !p.shader_params.is_empty() {
+        j_key(mut out, mut first, "shader_params")
+        j_push_shader_params(mut out, p.shader_params)
+    }
+    if p.noise_scale != 1.0 { j_kv_f32(mut out, mut first, "noise_scale", p.noise_scale) }
+    if !p.noise_mono { j_kv_bool(mut out, mut first, "noise_mono", false) }
+    out.push_byte('}')
+}
+
+pub fn encode_paint(p: Paint) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    j_push_paint(mut out, p)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_paint(c: std.json.Cursor) -> Paint {
+    let p = Paint {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { p.id = j_u32(f.value, 0u32) }
+        else if f.key_eq("kind") { p.kind = PaintKind.from_tag(j_str(f.value, "solid")) }
+        else if f.key_eq("visible") { p.visible = j_bool(f.value, true) }
+        else if f.key_eq("opacity") { p.opacity = j_f32(f.value, 1.0) }
+        else if f.key_eq("blend") { p.blend = BlendMode.from_tag(j_str(f.value, "normal")) }
+        else if f.key_eq("color") { p.color = j_dec_color(f.value, p.color) }
+        else if f.key_eq("var_id") { p.var_id = j_id(f.value) }
+        else if f.key_eq("stops") { p.stops = j_dec_stops(f.value) }
+        else if f.key_eq("p0") { p.p0 = j_dec_pt(f.value, p.p0) }
+        else if f.key_eq("p1") { p.p1 = j_dec_pt(f.value, p.p1) }
+        else if f.key_eq("p2") { p.p2 = j_dec_pt(f.value, p.p2) }
+        else if f.key_eq("asset_hash") { p.asset_hash = j_str(f.value, "") }
+        else if f.key_eq("asset_w") { p.asset_w = j_u32(f.value, 0u32) }
+        else if f.key_eq("asset_h") { p.asset_h = j_u32(f.value, 0u32) }
+        else if f.key_eq("scale_mode") { p.scale_mode = ImageScaleMode.from_tag(j_str(f.value, "fill")) }
+        else if f.key_eq("crop") { p.crop = j_dec_rect(f.value, p.crop) }
+        else if f.key_eq("img_rot_deg") { p.img_rot_deg = j_f32(f.value, 0.0) }
+        else if f.key_eq("tile_scale") { p.tile_scale = j_f32(f.value, 1.0) }
+        else if f.key_eq("img_adjust") { p.img_adjust = j_dec_img_adjust(f.value) }
+        else if f.key_eq("shader_id") { p.shader_id = j_str(f.value, "") }
+        else if f.key_eq("shader_code") { p.shader_code = j_str(f.value, "") }
+        else if f.key_eq("shader_params") { p.shader_params = j_dec_shader_params(f.value) }
+        else if f.key_eq("noise_scale") { p.noise_scale = j_f32(f.value, 1.0) }
+        else if f.key_eq("noise_mono") { p.noise_mono = j_bool(f.value, true) }
+    }
+    p
+}
+
+priv fn j_push_stroke(mut out: std.bytes.Bytes, s: Stroke) {
+    out.push_byte('{')
+    let first = true
+    j_key(mut out, mut first, "paint")
+    j_push_paint(mut out, s.paint)
+    if s.weight != 1.0 { j_kv_f64(mut out, mut first, "weight", s.weight) }
+    if s.sides.top != 1.0 || s.sides.right != 1.0 || s.sides.bottom != 1.0 || s.sides.left != 1.0 {
+        j_key(mut out, mut first, "sides")
+        j_push_insets(mut out, s.sides)
+    }
+    if s.per_side { j_kv_bool(mut out, mut first, "per_side", true) }
+    if !(s.align is .Inside) { j_kv_str(mut out, mut first, "align", s.align.tag()) }
+    if !(s.cap_start is .None) { j_kv_str(mut out, mut first, "cap_start", s.cap_start.tag()) }
+    if !(s.cap_end is .None) { j_kv_str(mut out, mut first, "cap_end", s.cap_end.tag()) }
+    if !(s.join is .Miter) { j_kv_str(mut out, mut first, "join", s.join.tag()) }
+    if s.miter_limit != 4.0 { j_kv_f64(mut out, mut first, "miter_limit", s.miter_limit) }
+    if !s.dash.is_empty() {
+        j_key(mut out, mut first, "dash")
+        out.push_byte('[')
+        for i in 0u64..s.dash.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_json_f64(mut out, s.dash[i])
+        }
+        out.push_byte(']')
+    }
+    if s.dash_offset != 0.0 { j_kv_f64(mut out, mut first, "dash_offset", s.dash_offset) }
+    out.push_byte('}')
+}
+
+pub fn encode_stroke(s: Stroke) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    j_push_stroke(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_stroke(c: std.json.Cursor) -> Stroke {
+    let s = Stroke {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("paint") { s.paint = decode_paint(f.value) }
+        else if f.key_eq("weight") { s.weight = j_f64(f.value, 1.0) }
+        else if f.key_eq("sides") { s.sides = j_dec_insets(f.value, s.sides) }
+        else if f.key_eq("per_side") { s.per_side = j_bool(f.value, false) }
+        else if f.key_eq("align") { s.align = StrokeAlign.from_tag(j_str(f.value, "inside")) }
+        else if f.key_eq("cap_start") { s.cap_start = StrokeCap.from_tag(j_str(f.value, "none")) }
+        else if f.key_eq("cap_end") { s.cap_end = StrokeCap.from_tag(j_str(f.value, "none")) }
+        else if f.key_eq("join") { s.join = StrokeJoin.from_tag(j_str(f.value, "miter")) }
+        else if f.key_eq("miter_limit") { s.miter_limit = j_f64(f.value, 4.0) }
+        else if f.key_eq("dash") {
+            let d: Vec<f64> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.push(j_f64(el, 0.0))
+            }
+            s.dash = move d
+        }
+        else if f.key_eq("dash_offset") { s.dash_offset = j_f64(f.value, 0.0) }
+    }
+    s
+}
+
+priv fn j_push_effect(mut out: std.bytes.Bytes, e: Effect) {
+    let def_col = geom.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 }
+    out.push_byte('{')
+    let first = true
+    if e.id != 0u32 { j_kv_u64(mut out, mut first, "id", e.id.to_u64()) }
+    j_kv_str(mut out, mut first, "kind", e.kind.tag())
+    if !e.visible { j_kv_bool(mut out, mut first, "visible", false) }
+    if e.color != def_col { j_kv_color(mut out, mut first, "color", e.color) }
+    if e.x != 0.0 { j_kv_f64(mut out, mut first, "x", e.x) }
+    if e.y != 4.0 { j_kv_f64(mut out, mut first, "y", e.y) }
+    if e.radius != 8.0 { j_kv_f64(mut out, mut first, "radius", e.radius) }
+    if e.spread != 0.0 { j_kv_f64(mut out, mut first, "spread", e.spread) }
+    if !(e.blend is .Normal) { j_kv_str(mut out, mut first, "blend", e.blend.tag()) }
+    if e.show_behind { j_kv_bool(mut out, mut first, "show_behind", true) }
+    if e.density != 0.15f32 { j_kv_f32(mut out, mut first, "density", e.density) }
+    out.push_byte('}')
+}
+
+priv fn j_push_u8_quad(mut out: std.bytes.Bytes, a: u8, b: u8, c: u8, d: u8) {
+    out.push_byte('[')
+    out.push_u64(a.to_u64()); out.push_byte(',')
+    out.push_u64(b.to_u64()); out.push_byte(',')
+    out.push_u64(c.to_u64()); out.push_byte(',')
+    out.push_u64(d.to_u64())
+    out.push_byte(']')
+}
+
+priv fn j_dec_u8_quad(c: std.json.Cursor, da: u8, db: u8, dc: u8, dd: u8) -> (u8, u8, u8, u8) {
+    let a = da; let b = db; let cc = dc; let d = dd
+    let it = c
+    let idx: u64 = 0u64
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        if idx == 0u64 { a = j_u8(el, da) }
+        else if idx == 1u64 { b = j_u8(el, db) }
+        else if idx == 2u64 { cc = j_u8(el, dc) }
+        else if idx == 3u64 { d = j_u8(el, dd) }
+        idx += 1u64
+    }
+    (a, b, cc, d)
+}
+
+priv fn j_push_blend_if(mut out: std.bytes.Bytes, b: BlendIf) {
+    out.push_byte('{')
+    let first = true
+    if b.channel != 0u8 { j_kv_str(mut out, mut first, "channel", b.channel_tag()) }
+    if b.this_lo_a > 0u8 || b.this_lo_b > 0u8 || b.this_hi_a < 255u8 || b.this_hi_b < 255u8 {
+        j_key(mut out, mut first, "this")
+        j_push_u8_quad(mut out, b.this_lo_a, b.this_lo_b, b.this_hi_a, b.this_hi_b)
+    }
+    if b.under_lo_a > 0u8 || b.under_lo_b > 0u8 || b.under_hi_a < 255u8 || b.under_hi_b < 255u8 {
+        j_key(mut out, mut first, "under")
+        j_push_u8_quad(mut out, b.under_lo_a, b.under_lo_b, b.under_hi_a, b.under_hi_b)
+    }
+    out.push_byte('}')
+}
+
+pub fn encode_blend_if(b: BlendIf) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    j_push_blend_if(mut out, b)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn j_dec_blend_if(c: std.json.Cursor) -> BlendIf {
+    let b = BlendIf {}
+    let k = c.kind() catch { std.json.Bad { .. } => return b }
+    if !(k is .Object) { return b }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("channel") {
+            let ck = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if ck is .Number {
+                let cv = j_u8(f.value, 0u8)
+                b.channel = if cv <= 3u8 { cv } else { 0u8 }
+            } else {
+                b.channel = BlendIf.channel_from_tag(j_str(f.value, "gray"))
+            }
+        } else if f.key_eq("this") {
+            let (la, lb, ha, hb) = j_dec_u8_quad(f.value, 0u8, 0u8, 255u8, 255u8)
+            b.this_lo_a = la; b.this_lo_b = lb; b.this_hi_a = ha; b.this_hi_b = hb
+        } else if f.key_eq("under") {
+            let (la, lb, ha, hb) = j_dec_u8_quad(f.value, 0u8, 0u8, 255u8, 255u8)
+            b.under_lo_a = la; b.under_lo_b = lb; b.under_hi_a = ha; b.under_hi_b = hb
+        }
+    }
+    b
+}
+
+pub fn encode_effect(e: Effect) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    j_push_effect(mut out, e)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_effect(c: std.json.Cursor) -> Effect {
+    let e = Effect {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { e.id = j_u32(f.value, 0u32) }
+        else if f.key_eq("kind") { e.kind = EffectKind.from_tag(j_str(f.value, "drop-shadow")) }
+        else if f.key_eq("visible") { e.visible = j_bool(f.value, true) }
+        else if f.key_eq("color") { e.color = j_dec_color(f.value, e.color) }
+        else if f.key_eq("x") { e.x = j_f64(f.value, 0.0) }
+        else if f.key_eq("y") { e.y = j_f64(f.value, 4.0) }
+        else if f.key_eq("radius") { e.radius = j_f64(f.value, 8.0) }
+        else if f.key_eq("spread") { e.spread = j_f64(f.value, 0.0) }
+        else if f.key_eq("blend") { e.blend = BlendMode.from_tag(j_str(f.value, "normal")) }
+        else if f.key_eq("show_behind") { e.show_behind = j_bool(f.value, false) }
+        else if f.key_eq("density") { e.density = j_f32(f.value, 0.15f32) }
+    }
+    e
+}
+
+priv fn j_push_curve(mut out: std.bytes.Bytes, pts: Vec<CurvePt>) {
+    out.push_byte('[')
+    for i in 0u64..pts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('[')
+        j_push_f32(mut out, pts[i].x)
+        out.push_byte(',')
+        j_push_f32(mut out, pts[i].y)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_curve(c: std.json.Cursor) -> Vec<CurvePt> {
+    let out: Vec<CurvePt> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let pt = j_dec_pt(el, geom.Pt.zero())
+        out.push(CurvePt { x: pt.x.to_f32(), y: pt.y.to_f32() })
+    }
+    out
+}
+
+priv fn j_push_adjustment(mut out: std.bytes.Bytes, a: Adjustment) {
+    out.push_byte('{')
+    let first = true
+    if a.id != 0u32 { j_kv_u64(mut out, mut first, "id", a.id.to_u64()) }
+    j_kv_str(mut out, mut first, "kind", a.kind.tag())
+    if !a.visible { j_kv_bool(mut out, mut first, "visible", false) }
+    if a.opacity != 1.0 { j_kv_f32(mut out, mut first, "opacity", a.opacity) }
+    if !(a.blend is .Normal) { j_kv_str(mut out, mut first, "blend", a.blend.tag()) }
+    let count: u32 = 12u32
+    while count > 0u32 && a.params.get(count - 1u32) == 0.0 {
+        count -= 1u32
+    }
+    // Preserve explicit Lut3d strength=0 so decode distinguishes it from legacy omitted params (1.0).
+    if count == 0u32 && a.kind is .Lut3d { count = 1u32 }
+    if count > 0u32 {
+        j_key(mut out, mut first, "params")
+        out.push_byte('[')
+        let i: u32 = 0u32
+        while i < count {
+            if i > 0u32 { out.push_byte(',') }
+            j_push_f32(mut out, a.params.get(i))
+            i += 1u32
+        }
+        out.push_byte(']')
+    }
+    if !a.curve_rgb.is_empty() { j_key(mut out, mut first, "curve_rgb"); j_push_curve(mut out, a.curve_rgb) }
+    if !a.curve_r.is_empty() { j_key(mut out, mut first, "curve_r"); j_push_curve(mut out, a.curve_r) }
+    if !a.curve_g.is_empty() { j_key(mut out, mut first, "curve_g"); j_push_curve(mut out, a.curve_g) }
+    if !a.curve_b.is_empty() { j_key(mut out, mut first, "curve_b"); j_push_curve(mut out, a.curve_b) }
+    if !a.stops.is_empty() { j_key(mut out, mut first, "stops"); j_push_stops(mut out, a.stops) }
+    if !a.lut_asset.is_empty() { j_kv_str(mut out, mut first, "lut_asset", a.lut_asset) }
+    out.push_byte('}')
+}
+
+pub fn encode_adjustment(a: Adjustment) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    j_push_adjustment(mut out, a)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_adjustment(c: std.json.Cursor) -> Adjustment {
+    let a = Adjustment {}
+    let has_p0 = false
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { a.id = j_u32(f.value, 0u32) }
+        else if f.key_eq("kind") { a.kind = AdjustKind.from_tag(j_str(f.value, "brightness-contrast")) }
+        else if f.key_eq("visible") { a.visible = j_bool(f.value, true) }
+        else if f.key_eq("opacity") { a.opacity = j_f32(f.value, 1.0) }
+        else if f.key_eq("blend") { a.blend = BlendMode.from_tag(j_str(f.value, "normal")) }
+        else if f.key_eq("params") {
+            let ai = f.value
+            let idx: u32 = 0u32
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                if idx < 12u32 { a.params.set(idx, j_f32(el, 0.0)) }
+                if idx == 0u32 { has_p0 = true }
+                idx += 1u32
+            }
+        }
+        else if f.key_eq("curve_rgb") { a.curve_rgb = j_dec_curve(f.value) }
+        else if f.key_eq("curve_r") { a.curve_r = j_dec_curve(f.value) }
+        else if f.key_eq("curve_g") { a.curve_g = j_dec_curve(f.value) }
+        else if f.key_eq("curve_b") { a.curve_b = j_dec_curve(f.value) }
+        else if f.key_eq("stops") { a.stops = j_dec_stops(f.value) }
+        else if f.key_eq("lut_asset") { a.lut_asset = j_str(f.value, "") }
+    }
+    if !has_p0 && a.kind is .Lut3d { a.params.p0 = 1.0f32 }
+    a
+}
+
+// ============================================================================
+// Layout, Grids, Guides, Shape, Text, Vector, Pixel, Components, Proto, Export
+// ============================================================================
+
+priv fn j_push_grid_tracks(mut out: std.bytes.Bytes, ts: Vec<GridTrack>) {
+    out.push_byte('[')
+    for i in 0u64..ts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let t = ts[i]
+        out.push_byte('{')
+        let first = true
+        if !(t.kind is .Fr) { j_kv_str(mut out, mut first, "kind", j_grid_track_kind_tag(t.kind)) }
+        if t.value != 1.0 { j_kv_f64(mut out, mut first, "value", t.value) }
+        if t.max_val != 1.0 { j_kv_f64(mut out, mut first, "max_val", t.max_val) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_grid_tracks(c: std.json.Cursor) -> Vec<GridTrack> {
+    let out: Vec<GridTrack> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let t = GridTrack {}
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("kind") { t.kind = j_grid_track_kind_parse(j_str(f.value, "fr")) }
+            else if f.key_eq("value") { t.value = j_f64(f.value, 1.0) }
+            else if f.key_eq("max_val") { t.max_val = j_f64(f.value, 1.0) }
+        }
+        out.push(t)
+    }
+    out
+}
+
+priv fn j_push_layout(mut out: std.bytes.Bytes, l: LayoutProps) {
+    out.push_byte('{')
+    let first = true
+    if !(l.mode is .Free) { j_kv_str(mut out, mut first, "mode", l.mode.tag()) }
+    if !(l.align_main is .Start) { j_kv_str(mut out, mut first, "align_main", j_align_main_tag(l.align_main)) }
+    if !(l.align_cross is .Start) { j_kv_str(mut out, mut first, "align_cross", j_align_cross_tag(l.align_cross)) }
+    if l.gap != 8.0 { j_kv_f64(mut out, mut first, "gap", l.gap) }
+    if l.cross_gap != 8.0 { j_kv_f64(mut out, mut first, "cross_gap", l.cross_gap) }
+    if l.gap_auto { j_kv_bool(mut out, mut first, "gap_auto", true) }
+    if l.pad.top != 0.0 || l.pad.right != 0.0 || l.pad.bottom != 0.0 || l.pad.left != 0.0 {
+        j_key(mut out, mut first, "pad")
+        j_push_insets(mut out, l.pad)
+    }
+    if !(l.sizing_w is .Fixed) { j_kv_str(mut out, mut first, "sizing_w", l.sizing_w.tag()) }
+    if !(l.sizing_h is .Fixed) { j_kv_str(mut out, mut first, "sizing_h", l.sizing_h.tag()) }
+    if l.min_w != 0.0 { j_kv_f64(mut out, mut first, "min_w", l.min_w) }
+    if l.max_w != 0.0 { j_kv_f64(mut out, mut first, "max_w", l.max_w) }
+    if l.min_h != 0.0 { j_kv_f64(mut out, mut first, "min_h", l.min_h) }
+    if l.max_h != 0.0 { j_kv_f64(mut out, mut first, "max_h", l.max_h) }
+    if l.has_min_w { j_kv_bool(mut out, mut first, "has_min_w", true) }
+    if l.has_max_w { j_kv_bool(mut out, mut first, "has_max_w", true) }
+    if l.has_min_h { j_kv_bool(mut out, mut first, "has_min_h", true) }
+    if l.has_max_h { j_kv_bool(mut out, mut first, "has_max_h", true) }
+    if l.abs_in_flow { j_kv_bool(mut out, mut first, "abs_in_flow", true) }
+    if l.first_on_top { j_kv_bool(mut out, mut first, "first_on_top", true) }
+    if l.strokes_included { j_kv_bool(mut out, mut first, "strokes_included", true) }
+    if !(l.constraint_h is .Left) { j_kv_str(mut out, mut first, "constraint_h", j_constraint_h_tag(l.constraint_h)) }
+    if !(l.constraint_v is .Top) { j_kv_str(mut out, mut first, "constraint_v", j_constraint_v_tag(l.constraint_v)) }
+    if !l.grid_cols.is_empty() { j_key(mut out, mut first, "grid_cols"); j_push_grid_tracks(mut out, l.grid_cols) }
+    if !l.grid_rows.is_empty() { j_key(mut out, mut first, "grid_rows"); j_push_grid_tracks(mut out, l.grid_rows) }
+    if l.grid_col_start != 0u16 { j_kv_u64(mut out, mut first, "grid_col_start", l.grid_col_start.to_u64()) }
+    if l.grid_col_span != 1u16 { j_kv_u64(mut out, mut first, "grid_col_span", l.grid_col_span.to_u64()) }
+    if l.grid_row_start != 0u16 { j_kv_u64(mut out, mut first, "grid_row_start", l.grid_row_start.to_u64()) }
+    if l.grid_row_span != 1u16 { j_kv_u64(mut out, mut first, "grid_row_span", l.grid_row_span.to_u64()) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_layout(c: std.json.Cursor) -> LayoutProps {
+    let l = LayoutProps {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("mode") { l.mode = LayoutMode.from_tag(j_str(f.value, "free")) }
+        else if f.key_eq("align_main") { l.align_main = j_align_main_parse(j_str(f.value, "start")) }
+        else if f.key_eq("align_cross") { l.align_cross = j_align_cross_parse(j_str(f.value, "start")) }
+        else if f.key_eq("gap") { l.gap = j_f64(f.value, 8.0) }
+        else if f.key_eq("cross_gap") { l.cross_gap = j_f64(f.value, 8.0) }
+        else if f.key_eq("gap_auto") { l.gap_auto = j_bool(f.value, false) }
+        else if f.key_eq("pad") { l.pad = j_dec_insets(f.value, l.pad) }
+        else if f.key_eq("sizing_w") { l.sizing_w = Sizing.from_tag(j_str(f.value, "fixed")) }
+        else if f.key_eq("sizing_h") { l.sizing_h = Sizing.from_tag(j_str(f.value, "fixed")) }
+        else if f.key_eq("min_w") { l.min_w = j_f64(f.value, 0.0) }
+        else if f.key_eq("max_w") { l.max_w = j_f64(f.value, 0.0) }
+        else if f.key_eq("min_h") { l.min_h = j_f64(f.value, 0.0) }
+        else if f.key_eq("max_h") { l.max_h = j_f64(f.value, 0.0) }
+        else if f.key_eq("has_min_w") { l.has_min_w = j_bool(f.value, false) }
+        else if f.key_eq("has_max_w") { l.has_max_w = j_bool(f.value, false) }
+        else if f.key_eq("has_min_h") { l.has_min_h = j_bool(f.value, false) }
+        else if f.key_eq("has_max_h") { l.has_max_h = j_bool(f.value, false) }
+        else if f.key_eq("abs_in_flow") { l.abs_in_flow = j_bool(f.value, false) }
+        else if f.key_eq("first_on_top") { l.first_on_top = j_bool(f.value, false) }
+        else if f.key_eq("strokes_included") { l.strokes_included = j_bool(f.value, false) }
+        else if f.key_eq("constraint_h") { l.constraint_h = j_constraint_h_parse(j_str(f.value, "left")) }
+        else if f.key_eq("constraint_v") { l.constraint_v = j_constraint_v_parse(j_str(f.value, "top")) }
+        else if f.key_eq("grid_cols") { l.grid_cols = j_dec_grid_tracks(f.value) }
+        else if f.key_eq("grid_rows") { l.grid_rows = j_dec_grid_tracks(f.value) }
+        else if f.key_eq("grid_col_start") { l.grid_col_start = j_u16(f.value, 0u16) }
+        else if f.key_eq("grid_col_span") { l.grid_col_span = j_u16(f.value, 1u16) }
+        else if f.key_eq("grid_row_start") { l.grid_row_start = j_u16(f.value, 0u16) }
+        else if f.key_eq("grid_row_span") { l.grid_row_span = j_u16(f.value, 1u16) }
+    }
+    l
+}
+
+priv fn j_push_grids(mut out: std.bytes.Bytes, gs: Vec<LayoutGrid>) {
+    let def_col = geom.Color { r: 0.88, g: 0.15, b: 0.19, a: 0.12 }
+    out.push_byte('[')
+    for i in 0u64..gs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let g = gs[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "kind", j_lgrid_kind_tag(g.kind))
+        if !g.visible { j_kv_bool(mut out, mut first, "visible", false) }
+        if g.color != def_col { j_kv_color(mut out, mut first, "color", g.color) }
+        if g.size != 8.0 { j_kv_f64(mut out, mut first, "size", g.size) }
+        if g.count != 12u32 { j_kv_u64(mut out, mut first, "count", g.count.to_u64()) }
+        if g.gutter != 16.0 { j_kv_f64(mut out, mut first, "gutter", g.gutter) }
+        if g.offset != 16.0 { j_kv_f64(mut out, mut first, "offset", g.offset) }
+        if !(g.align is .Stretch) { j_kv_str(mut out, mut first, "align", j_lgrid_align_tag(g.align)) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_grids(c: std.json.Cursor) -> Vec<LayoutGrid> {
+    let out: Vec<LayoutGrid> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let g = LayoutGrid {}
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("kind") { g.kind = j_lgrid_kind_parse(j_str(f.value, "columns")) }
+            else if f.key_eq("visible") { g.visible = j_bool(f.value, true) }
+            else if f.key_eq("color") { g.color = j_dec_color(f.value, g.color) }
+            else if f.key_eq("size") { g.size = j_f64(f.value, 8.0) }
+            else if f.key_eq("count") { g.count = j_u32(f.value, 12u32) }
+            else if f.key_eq("gutter") { g.gutter = j_f64(f.value, 16.0) }
+            else if f.key_eq("offset") { g.offset = j_f64(f.value, 16.0) }
+            else if f.key_eq("align") { g.align = j_lgrid_align_parse(j_str(f.value, "stretch")) }
+        }
+        out.push(g)
+    }
+    out
+}
+
+priv fn j_push_guides(mut out: std.bytes.Bytes, gs: Vec<Guide>) {
+    out.push_byte('[')
+    for i in 0u64..gs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let g = gs[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_u64(mut out, mut first, "id", g.id.to_u64())
+        j_kv_bool(mut out, mut first, "vertical", g.vertical)
+        j_kv_f64(mut out, mut first, "pos", g.pos)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_guides(c: std.json.Cursor) -> Vec<Guide> {
+    let out: Vec<Guide> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let g = Guide { id: 0u32, vertical: false, pos: 0.0 }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("id") { g.id = j_u32(f.value, 0u32) }
+            else if f.key_eq("vertical") { g.vertical = j_bool(f.value, false) }
+            else if f.key_eq("pos") { g.pos = j_f64(f.value, 0.0) }
+        }
+        out.push(g)
+    }
+    out
+}
+
+priv fn j_push_shape(mut out: std.bytes.Bytes, s: ShapeGeom) {
+    out.push_byte('{')
+    let first = true
+    if s.arc_start != 0.0 { j_kv_f64(mut out, mut first, "arc_start", s.arc_start) }
+    if s.arc_sweep != 360.0 { j_kv_f64(mut out, mut first, "arc_sweep", s.arc_sweep) }
+    if s.arc_inner != 0.0 { j_kv_f64(mut out, mut first, "arc_inner", s.arc_inner) }
+    if s.point_count != 5u32 { j_kv_u64(mut out, mut first, "point_count", s.point_count.to_u64()) }
+    if s.star_ratio != 0.382 { j_kv_f64(mut out, mut first, "star_ratio", s.star_ratio) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_shape(c: std.json.Cursor) -> ShapeGeom {
+    let s = ShapeGeom {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("arc_start") { s.arc_start = j_f64(f.value, 0.0) }
+        else if f.key_eq("arc_sweep") { s.arc_sweep = j_f64(f.value, 360.0) }
+        else if f.key_eq("arc_inner") { s.arc_inner = j_f64(f.value, 0.0) }
+        else if f.key_eq("point_count") { s.point_count = j_u32(f.value, 5u32) }
+        else if f.key_eq("star_ratio") { s.star_ratio = j_f64(f.value, 0.382) }
+    }
+    s
+}
+
+priv fn j_push_text_style(mut out: std.bytes.Bytes, s: TextStyle) {
+    let def_col = geom.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+    out.push_byte('{')
+    let first = true
+    if s.font_family != "Inter" { j_kv_str(mut out, mut first, "font_family", s.font_family) }
+    if s.font_weight != 400u16 { j_kv_u64(mut out, mut first, "font_weight", s.font_weight.to_u64()) }
+    if s.italic { j_kv_bool(mut out, mut first, "italic", true) }
+    if s.font_size != 14.0 { j_kv_f64(mut out, mut first, "font_size", s.font_size) }
+    if s.line_height != 0.0 { j_kv_f64(mut out, mut first, "line_height", s.line_height) }
+    if !s.line_height_auto { j_kv_bool(mut out, mut first, "line_height_auto", false) }
+    if s.line_height_pct { j_kv_bool(mut out, mut first, "line_height_pct", true) }
+    if s.letter_spacing != 0.0 { j_kv_f64(mut out, mut first, "letter_spacing", s.letter_spacing) }
+    if s.letter_spacing_pct { j_kv_bool(mut out, mut first, "letter_spacing_pct", true) }
+    if s.para_spacing != 0.0 { j_kv_f64(mut out, mut first, "para_spacing", s.para_spacing) }
+    if s.para_indent != 0.0 { j_kv_f64(mut out, mut first, "para_indent", s.para_indent) }
+    if !(s.decor is .None) { j_kv_str(mut out, mut first, "decor", j_text_decor_tag(s.decor)) }
+    if !(s.text_case is .Original) { j_kv_str(mut out, mut first, "text_case", j_text_case_tag(s.text_case)) }
+    if !(s.list is .None) { j_kv_str(mut out, mut first, "list", j_text_list_tag(s.list)) }
+    if s.color != def_col { j_kv_color(mut out, mut first, "color", s.color) }
+    if s.has_color { j_kv_bool(mut out, mut first, "has_color", true) }
+    if !s.open_type.is_empty() { j_kv_str(mut out, mut first, "open_type", s.open_type) }
+    if !s.var_axes.is_empty() { j_kv_str(mut out, mut first, "var_axes", s.var_axes) }
+    if !s.href.is_empty() { j_kv_str(mut out, mut first, "href", s.href) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_text_style(c: std.json.Cursor) -> TextStyle {
+    let s = TextStyle {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("font_family") { s.font_family = j_str(f.value, "Inter") }
+        else if f.key_eq("font_weight") { s.font_weight = j_u16(f.value, 400u16) }
+        else if f.key_eq("italic") { s.italic = j_bool(f.value, false) }
+        else if f.key_eq("font_size") { s.font_size = j_f64(f.value, 14.0) }
+        else if f.key_eq("line_height") { s.line_height = j_f64(f.value, 0.0) }
+        else if f.key_eq("line_height_auto") { s.line_height_auto = j_bool(f.value, true) }
+        else if f.key_eq("line_height_pct") { s.line_height_pct = j_bool(f.value, false) }
+        else if f.key_eq("letter_spacing") { s.letter_spacing = j_f64(f.value, 0.0) }
+        else if f.key_eq("letter_spacing_pct") { s.letter_spacing_pct = j_bool(f.value, false) }
+        else if f.key_eq("para_spacing") { s.para_spacing = j_f64(f.value, 0.0) }
+        else if f.key_eq("para_indent") { s.para_indent = j_f64(f.value, 0.0) }
+        else if f.key_eq("decor") { s.decor = j_text_decor_parse(j_str(f.value, "none")) }
+        else if f.key_eq("text_case") { s.text_case = j_text_case_parse(j_str(f.value, "original")) }
+        else if f.key_eq("list") { s.list = j_text_list_parse(j_str(f.value, "none")) }
+        else if f.key_eq("color") { s.color = j_dec_color(f.value, s.color) }
+        else if f.key_eq("has_color") { s.has_color = j_bool(f.value, false) }
+        else if f.key_eq("open_type") { s.open_type = j_str(f.value, "") }
+        else if f.key_eq("var_axes") { s.var_axes = j_str(f.value, "") }
+        else if f.key_eq("href") { s.href = j_str(f.value, "") }
+    }
+    s
+}
+
+priv fn j_push_text_data(mut out: std.bytes.Bytes, td: TextData) {
+    out.push_byte('{')
+    let first = true
+    if !td.content.is_empty() { j_kv_str(mut out, mut first, "content", td.content) }
+    if td.style != (TextStyle {}) {
+        j_key(mut out, mut first, "style")
+        j_push_text_style(mut out, td.style)
+    }
+    if !td.spans.is_empty() {
+        j_key(mut out, mut first, "spans")
+        out.push_byte('[')
+        for i in 0u64..td.spans.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let sp = td.spans[i]
+            out.push_byte('{')
+            let sf = true
+            j_kv_u64(mut out, mut sf, "start", sp.start.to_u64())
+            j_kv_u64(mut out, mut sf, "end", sp.end.to_u64())
+            if sp.style != (TextStyle {}) {
+                j_key(mut out, mut sf, "style")
+                j_push_text_style(mut out, sp.style)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if !(td.align_h is .Left) { j_kv_str(mut out, mut first, "align_h", j_text_align_h_tag(td.align_h)) }
+    if !(td.align_v is .Top) { j_kv_str(mut out, mut first, "align_v", j_text_align_v_tag(td.align_v)) }
+    if !(td.auto_resize is .WidthAndHeight) { j_kv_str(mut out, mut first, "auto_resize", j_text_auto_resize_tag(td.auto_resize)) }
+    if td.max_lines != 0u32 { j_kv_u64(mut out, mut first, "max_lines", td.max_lines.to_u64()) }
+    if td.trim_cap { j_kv_bool(mut out, mut first, "trim_cap", true) }
+    if td.measured_w != 0.0 { j_kv_f64(mut out, mut first, "measured_w", td.measured_w) }
+    if td.measured_h != 0.0 { j_kv_f64(mut out, mut first, "measured_h", td.measured_h) }
+    if td.baseline != 0.0 { j_kv_f64(mut out, mut first, "baseline", td.baseline) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_text_data(c: std.json.Cursor) -> TextData {
+    let td = TextData {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("content") { td.content = j_str(f.value, "") }
+        else if f.key_eq("style") { td.style = j_dec_text_style(f.value) }
+        else if f.key_eq("spans") {
+            let spans: Vec<TextSpan> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let sp = TextSpan { start: 0u32, end: 0u32, style: TextStyle {} }
+                let o = el
+                loop {
+                    let sf = o.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = sf else { break }
+                    if ff.key_eq("start") { sp.start = j_u32(ff.value, 0u32) }
+                    else if ff.key_eq("end") { sp.end = j_u32(ff.value, 0u32) }
+                    else if ff.key_eq("style") { sp.style = j_dec_text_style(ff.value) }
+                }
+                spans.push(move sp)
+            }
+            td.spans = move spans
+        }
+        else if f.key_eq("align_h") { td.align_h = j_text_align_h_parse(j_str(f.value, "left")) }
+        else if f.key_eq("align_v") { td.align_v = j_text_align_v_parse(j_str(f.value, "top")) }
+        else if f.key_eq("auto_resize") { td.auto_resize = j_text_auto_resize_parse(j_str(f.value, "wh")) }
+        else if f.key_eq("max_lines") { td.max_lines = j_u32(f.value, 0u32) }
+        else if f.key_eq("trim_cap") { td.trim_cap = j_bool(f.value, false) }
+        else if f.key_eq("measured_w") { td.measured_w = j_f64(f.value, 0.0) }
+        else if f.key_eq("measured_h") { td.measured_h = j_f64(f.value, 0.0) }
+        else if f.key_eq("baseline") { td.baseline = j_f64(f.value, 0.0) }
+    }
+    td
+}
+
+priv fn j_push_vector(mut out: std.bytes.Bytes, v: VectorData) {
+    out.push_byte('{')
+    let first = true
+    if !v.verbs.is_empty() {
+        j_key(mut out, mut first, "verbs")
+        out.push_byte('[')
+        for i in 0u64..v.verbs.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_u64(v.verbs[i].to_u64())
+        }
+        out.push_byte(']')
+    }
+    if !v.pts.is_empty() {
+        j_key(mut out, mut first, "pts")
+        out.push_byte('[')
+        for i in 0u64..v.pts.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_pt(mut out, v.pts[i])
+        }
+        out.push_byte(']')
+    }
+    if v.fill_rule is .EvenOdd { j_kv_str(mut out, mut first, "fill_rule", "evenodd") }
+    if v.closed { j_kv_bool(mut out, mut first, "closed", true) }
+    if !(v.bool_op is .Union) { j_kv_str(mut out, mut first, "bool_op", v.bool_op.tag()) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_vector(c: std.json.Cursor) -> VectorData {
+    let v = VectorData {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("verbs") {
+            let vs: Vec<u8> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                vs.push(j_u8(el, 0u8))
+            }
+            v.verbs = move vs
+        }
+        else if f.key_eq("pts") {
+            let ps: Vec<geom.Pt> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                ps.push(j_dec_pt(el, geom.Pt.zero()))
+            }
+            v.pts = move ps
+        }
+        else if f.key_eq("fill_rule") {
+            let s = j_str(f.value, "nonzero")
+            v.fill_rule = if s == "evenodd" || s == "even-odd" || s == "even_odd" { .EvenOdd } else { .NonZero }
+        }
+        else if f.key_eq("closed") { v.closed = j_bool(f.value, false) }
+        else if f.key_eq("bool_op") { v.bool_op = BoolOp.from_tag(j_str(f.value, "union")) }
+    }
+    v
+}
+
+priv fn j_push_pixel(mut out: std.bytes.Bytes, p: PixelRef) {
+    out.push_byte('{')
+    let first = true
+    if p.surface_id != 0u64 { j_kv_u64(mut out, mut first, "surface_id", p.surface_id) }
+    if p.width != 0u32 { j_kv_u64(mut out, mut first, "width", p.width.to_u64()) }
+    if p.height != 0u32 { j_kv_u64(mut out, mut first, "height", p.height.to_u64()) }
+    if !p.source_asset.is_empty() { j_kv_str(mut out, mut first, "source_asset", p.source_asset) }
+    if p.mask_surface_id != 0u64 { j_kv_u64(mut out, mut first, "mask_surface_id", p.mask_surface_id) }
+    if !p.mask_enabled { j_kv_bool(mut out, mut first, "mask_enabled", false) }
+    if p.mask_inverted { j_kv_bool(mut out, mut first, "mask_inverted", true) }
+    if p.mask_feather != 0.0 { j_kv_f32(mut out, mut first, "mask_feather", p.mask_feather) }
+    if p.mask_density != 1.0 { j_kv_f32(mut out, mut first, "mask_density", p.mask_density) }
+    if !p.mask_linked { j_kv_bool(mut out, mut first, "mask_linked", false) }
+    if !p.tile_hashes.is_empty() {
+        j_key(mut out, mut first, "tile_hashes")
+        out.push_byte('[')
+        for i in 0u64..p.tile_hashes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let th = p.tile_hashes[i]
+            out.push_byte('{')
+            let tf = true
+            j_kv_i64(mut out, mut tf, "tx", th.tx.to_i64())
+            j_kv_i64(mut out, mut tf, "ty", th.ty.to_i64())
+            j_kv_str(mut out, mut tf, "hash", th.hash)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn j_dec_pixel(c: std.json.Cursor) -> PixelRef {
+    let p = PixelRef {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("surface_id") { p.surface_id = j_u64(f.value, 0u64) }
+        else if f.key_eq("width") { p.width = j_u32(f.value, 0u32) }
+        else if f.key_eq("height") { p.height = j_u32(f.value, 0u32) }
+        else if f.key_eq("source_asset") { p.source_asset = j_str(f.value, "") }
+        else if f.key_eq("mask_surface_id") { p.mask_surface_id = j_u64(f.value, 0u64) }
+        else if f.key_eq("mask_enabled") { p.mask_enabled = j_bool(f.value, true) }
+        else if f.key_eq("mask_inverted") { p.mask_inverted = j_bool(f.value, false) }
+        else if f.key_eq("mask_feather") { p.mask_feather = j_f32(f.value, 0.0) }
+        else if f.key_eq("mask_density") { p.mask_density = j_f32(f.value, 1.0) }
+        else if f.key_eq("mask_linked") { p.mask_linked = j_bool(f.value, true) }
+        else if f.key_eq("tile_hashes") {
+            let ths: Vec<TileHashEntry> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let th = TileHashEntry { tx: 0i32, ty: 0i32, hash: "" }
+                let o = el
+                loop {
+                    let tf = o.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = tf else { break }
+                    if ff.key_eq("tx") { th.tx = j_i32(ff.value, 0i32) }
+                    else if ff.key_eq("ty") { th.ty = j_i32(ff.value, 0i32) }
+                    else if ff.key_eq("hash") { th.hash = j_str(ff.value, "") }
+                }
+                ths.push(move th)
+            }
+            p.tile_hashes = move ths
+        }
+    }
+    p
+}
+
+priv fn j_push_comp_props(mut out: std.bytes.Bytes, ps: Vec<ComponentProp>) {
+    out.push_byte('[')
+    for i in 0u64..ps.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let p = ps[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "id", p.id)
+        j_kv_str(mut out, mut first, "name", p.name)
+        if !(p.kind is .Text) { j_kv_str(mut out, mut first, "kind", j_comp_prop_kind_tag(p.kind)) }
+        if !p.default_val.is_empty() { j_kv_str(mut out, mut first, "default_val", p.default_val) }
+        if !p.options.is_empty() { j_key(mut out, mut first, "options"); j_push_str_vec(mut out, p.options) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_comp_props(c: std.json.Cursor) -> Vec<ComponentProp> {
+    let out: Vec<ComponentProp> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let p = ComponentProp { id: "", name: "" }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("id") { p.id = j_str(f.value, "") }
+            else if f.key_eq("name") { p.name = j_str(f.value, "") }
+            else if f.key_eq("kind") { p.kind = j_comp_prop_kind_parse(j_str(f.value, "text")) }
+            else if f.key_eq("default_val") { p.default_val = j_str(f.value, "") }
+            else if f.key_eq("options") { p.options = j_dec_str_vec(f.value) }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn j_push_overrides(mut out: std.bytes.Bytes, os: Vec<PropOverride>) {
+    out.push_byte('[')
+    for i in 0u64..os.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "key", os[i].key)
+        j_kv_str(mut out, mut first, "val", os[i].val)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_overrides(c: std.json.Cursor) -> Vec<PropOverride> {
+    let out: Vec<PropOverride> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let p = PropOverride { key: "", val: "" }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("key") { p.key = j_str(f.value, "") }
+            else if f.key_eq("val") { p.val = j_str(f.value, "") }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+priv fn j_push_bindings(mut out: std.bytes.Bytes, bs: Vec<VarBinding>) {
+    out.push_byte('[')
+    for i in 0u64..bs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "prop", bs[i].prop)
+        j_kv_id(mut out, mut first, "var_id", bs[i].var_id)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_bindings(c: std.json.Cursor) -> Vec<VarBinding> {
+    let out: Vec<VarBinding> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let b = VarBinding { prop: "", var_id: geom.NodeId.none() }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("prop") { b.prop = j_str(f.value, "") }
+            else if f.key_eq("var_id") { b.var_id = j_id(f.value) }
+        }
+        out.push(move b)
+    }
+    out
+}
+
+priv fn j_push_mode_overrides(mut out: std.bytes.Bytes, ms: Vec<ModeOverride>) {
+    out.push_byte('[')
+    for i in 0u64..ms.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_byte('{')
+        let first = true
+        j_kv_id(mut out, mut first, "collection_id", ms[i].collection_id)
+        j_kv_str(mut out, mut first, "mode_id", ms[i].mode_id)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_mode_overrides(c: std.json.Cursor) -> Vec<ModeOverride> {
+    let out: Vec<ModeOverride> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let m = ModeOverride { collection_id: geom.NodeId.none(), mode_id: "" }
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("collection_id") { m.collection_id = j_id(f.value) }
+            else if f.key_eq("mode_id") { m.mode_id = j_str(f.value, "") }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+priv fn j_push_interactions(mut out: std.bytes.Bytes, xs: Vec<Interaction>) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let x = xs[i]
+        out.push_byte('{')
+        let first = true
+        if x.id != 0u32 { j_kv_u64(mut out, mut first, "id", x.id.to_u64()) }
+        if !(x.trigger is .Click) { j_kv_str(mut out, mut first, "trigger", j_trigger_tag(x.trigger)) }
+        if !x.key_code.is_empty() { j_kv_str(mut out, mut first, "key_code", x.key_code) }
+        if x.delay_ms != 600u32 { j_kv_u64(mut out, mut first, "delay_ms", x.delay_ms.to_u64()) }
+        if !(x.action is .Navigate) { j_kv_str(mut out, mut first, "action", j_action_tag(x.action)) }
+        if x.target.is_some() { j_kv_id(mut out, mut first, "target", x.target) }
+        if !x.url.is_empty() { j_kv_str(mut out, mut first, "url", x.url) }
+        if x.var_id.is_some() { j_kv_id(mut out, mut first, "var_id", x.var_id) }
+        if !x.var_val.is_empty() { j_kv_str(mut out, mut first, "var_val", x.var_val) }
+        if !(x.transition is .SmartAnimate) { j_kv_str(mut out, mut first, "transition", j_transition_tag(x.transition)) }
+        if !(x.dir is .Left) { j_kv_str(mut out, mut first, "dir", j_dir_tag(x.dir)) }
+        if !(x.easing is .EaseOut) { j_kv_str(mut out, mut first, "easing", j_easing_tag(x.easing)) }
+        if x.duration_ms != 300u32 { j_kv_u64(mut out, mut first, "duration_ms", x.duration_ms.to_u64()) }
+        if x.preserve_scroll { j_kv_bool(mut out, mut first, "preserve_scroll", true) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_interactions(c: std.json.Cursor) -> Vec<Interaction> {
+    let out: Vec<Interaction> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let x = Interaction {}
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("id") { x.id = j_u32(f.value, 0u32) }
+            else if f.key_eq("trigger") { x.trigger = j_trigger_parse(j_str(f.value, "click")) }
+            else if f.key_eq("key_code") { x.key_code = j_str(f.value, "") }
+            else if f.key_eq("delay_ms") { x.delay_ms = j_u32(f.value, 600u32) }
+            else if f.key_eq("action") { x.action = j_action_parse(j_str(f.value, "navigate")) }
+            else if f.key_eq("target") { x.target = j_id(f.value) }
+            else if f.key_eq("url") { x.url = j_str(f.value, "") }
+            else if f.key_eq("var_id") { x.var_id = j_id(f.value) }
+            else if f.key_eq("var_val") { x.var_val = j_str(f.value, "") }
+            else if f.key_eq("transition") { x.transition = j_transition_parse(j_str(f.value, "smart-animate")) }
+            else if f.key_eq("dir") { x.dir = j_dir_parse(j_str(f.value, "left")) }
+            else if f.key_eq("easing") { x.easing = j_easing_parse(j_str(f.value, "ease-out")) }
+            else if f.key_eq("duration_ms") { x.duration_ms = j_u32(f.value, 300u32) }
+            else if f.key_eq("preserve_scroll") { x.preserve_scroll = j_bool(f.value, false) }
+        }
+        out.push(move x)
+    }
+    out
+}
+
+priv fn j_push_exports(mut out: std.bytes.Bytes, xs: Vec<ExportSetting>) {
+    out.push_byte('[')
+    for i in 0u64..xs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let x = xs[i]
+        out.push_byte('{')
+        let first = true
+        j_kv_str(mut out, mut first, "format", x.format.tag())
+        if !(x.scale_kind is .Scale) { j_kv_str(mut out, mut first, "scale_kind", j_export_scale_tag(x.scale_kind)) }
+        if x.value != 1.0 { j_kv_f64(mut out, mut first, "value", x.value) }
+        if !x.suffix.is_empty() { j_kv_str(mut out, mut first, "suffix", x.suffix) }
+        if x.quality != 92u8 { j_kv_u64(mut out, mut first, "quality", x.quality.to_u64()) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+priv fn j_dec_exports(c: std.json.Cursor) -> Vec<ExportSetting> {
+    let out: Vec<ExportSetting> = []
+    let it = c
+    loop {
+        let ne = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(el) = ne else { break }
+        let x = ExportSetting {}
+        let o = el
+        loop {
+            let nf = o.next_field() catch { std.json.Bad { .. } => break }
+            let .Some(f) = nf else { break }
+            if f.key_eq("format") { x.format = ExportFormat.from_tag(j_str(f.value, "PNG")) }
+            else if f.key_eq("scale_kind") { x.scale_kind = j_export_scale_parse(j_str(f.value, "scale")) }
+            else if f.key_eq("value") { x.value = j_f64(f.value, 1.0) }
+            else if f.key_eq("suffix") { x.suffix = j_str(f.value, "") }
+            else if f.key_eq("quality") { x.quality = j_u8(f.value, 92u8) }
+        }
+        out.push(move x)
+    }
+    out
+}
+
+// ============================================================================
+// Node
+// ============================================================================
+
+priv fn j_push_node(mut out: std.bytes.Bytes, n: Node) {
+    let def_page_bg = geom.Color { r: 0.1176, g: 0.1176, b: 0.1176, a: 1.0 }
+    out.push_byte('{')
+    let first = true
+    j_kv_id(mut out, mut first, "id", n.id)
+    j_kv_str(mut out, mut first, "kind", n.kind.tag())
+    if !n.name.is_empty() { j_kv_str(mut out, mut first, "name", n.name) }
+    if n.parent.is_some() { j_kv_id(mut out, mut first, "parent", n.parent) }
+    if n.order_key != "a0000" { j_kv_str(mut out, mut first, "order_key", n.order_key) }
+    if n.deleted { j_kv_bool(mut out, mut first, "deleted", true) }
+
+    if n.x != 0.0 { j_kv_f64(mut out, mut first, "x", n.x) }
+    if n.y != 0.0 { j_kv_f64(mut out, mut first, "y", n.y) }
+    if n.w != 100.0 { j_kv_f64(mut out, mut first, "w", n.w) }
+    if n.h != 100.0 { j_kv_f64(mut out, mut first, "h", n.h) }
+    if n.rotation != 0.0 { j_kv_f64(mut out, mut first, "rotation", n.rotation) }
+    if n.flip_x { j_kv_bool(mut out, mut first, "flip_x", true) }
+    if n.flip_y { j_kv_bool(mut out, mut first, "flip_y", true) }
+    if n.aspect_locked { j_kv_bool(mut out, mut first, "aspect_locked", true) }
+
+    if !n.visible { j_kv_bool(mut out, mut first, "visible", false) }
+    if n.locked { j_kv_bool(mut out, mut first, "locked", true) }
+    if n.expanded { j_kv_bool(mut out, mut first, "expanded", true) }
+    if n.opacity != 1.0 { j_kv_f32(mut out, mut first, "opacity", n.opacity) }
+    if n.fill_opacity != 1.0 { j_kv_f32(mut out, mut first, "fill_opacity", n.fill_opacity) }
+    if !(n.blend is .PassThrough) { j_kv_str(mut out, mut first, "blend", n.blend.tag()) }
+    if n.blend_if.is_active() { j_key(mut out, mut first, "blend_if"); j_push_blend_if(mut out, n.blend_if) }
+    if n.clip_content { j_kv_bool(mut out, mut first, "clip_content", true) }
+    if !(n.mask is .None) { j_kv_str(mut out, mut first, "mask", j_mask_tag(n.mask)) }
+    if n.clipped_to_below { j_kv_bool(mut out, mut first, "clipped_to_below", true) }
+    if n.radii.tl != 0.0 || n.radii.tr != 0.0 || n.radii.br != 0.0 || n.radii.bl != 0.0 || n.radii.smoothing != 0.0 {
+        j_key(mut out, mut first, "radii")
+        j_push_radii(mut out, n.radii)
+    }
+    if n.ready_for_dev { j_kv_bool(mut out, mut first, "ready_for_dev", true) }
+
+    if !n.fills.is_empty() {
+        j_key(mut out, mut first, "fills")
+        out.push_byte('[')
+        for i in 0u64..n.fills.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_paint(mut out, n.fills[i])
+        }
+        out.push_byte(']')
+    }
+    if !n.strokes.is_empty() {
+        j_key(mut out, mut first, "strokes")
+        out.push_byte('[')
+        for i in 0u64..n.strokes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_stroke(mut out, n.strokes[i])
+        }
+        out.push_byte(']')
+    }
+    if !n.effects.is_empty() {
+        j_key(mut out, mut first, "effects")
+        out.push_byte('[')
+        for i in 0u64..n.effects.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_effect(mut out, n.effects[i])
+        }
+        out.push_byte(']')
+    }
+    if !n.adjustments.is_empty() {
+        j_key(mut out, mut first, "adjustments")
+        out.push_byte('[')
+        for i in 0u64..n.adjustments.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_adjustment(mut out, n.adjustments[i])
+        }
+        out.push_byte(']')
+    }
+
+    if n.layout != (LayoutProps {}) {
+        j_key(mut out, mut first, "layout")
+        j_push_layout(mut out, n.layout)
+    }
+    if !n.grids.is_empty() { j_key(mut out, mut first, "grids"); j_push_grids(mut out, n.grids) }
+    if !n.guides.is_empty() { j_key(mut out, mut first, "guides"); j_push_guides(mut out, n.guides) }
+
+    if n.shape != (ShapeGeom {}) {
+        j_key(mut out, mut first, "shape")
+        j_push_shape(mut out, n.shape)
+    }
+    if n.text is .Some(td) {
+        j_key(mut out, mut first, "text")
+        j_push_text_data(mut out, td)
+    }
+    if n.vector is .Some(vd) {
+        j_key(mut out, mut first, "vector")
+        j_push_vector(mut out, vd)
+    }
+    if n.pixel is .Some(pr) {
+        j_key(mut out, mut first, "pixel")
+        j_push_pixel(mut out, pr)
+    }
+    if !n.code_html.is_empty() { j_kv_str(mut out, mut first, "code_html", n.code_html) }
+    if !n.alt_text.is_empty() { j_kv_str(mut out, mut first, "alt_text", n.alt_text) }
+    if !n.notes.is_empty() { j_kv_str(mut out, mut first, "notes", n.notes) }
+    if n.page_bg != def_page_bg { j_kv_color(mut out, mut first, "page_bg", n.page_bg) }
+    if !n.page_bg_visible { j_kv_bool(mut out, mut first, "page_bg_visible", false) }
+
+    if n.component_id.is_some() { j_kv_id(mut out, mut first, "component_id", n.component_id) }
+    if n.source_node_id.is_some() { j_kv_id(mut out, mut first, "source_node_id", n.source_node_id) }
+    if !n.component_props.is_empty() { j_key(mut out, mut first, "component_props"); j_push_comp_props(mut out, n.component_props) }
+    if !n.overrides.is_empty() { j_key(mut out, mut first, "overrides"); j_push_overrides(mut out, n.overrides) }
+    if !n.variant_key.is_empty() { j_kv_str(mut out, mut first, "variant_key", n.variant_key) }
+
+    if !n.bindings.is_empty() { j_key(mut out, mut first, "bindings"); j_push_bindings(mut out, n.bindings) }
+    if !n.mode_overrides.is_empty() { j_key(mut out, mut first, "mode_overrides"); j_push_mode_overrides(mut out, n.mode_overrides) }
+    if n.fill_style_id.is_some() { j_kv_id(mut out, mut first, "fill_style_id", n.fill_style_id) }
+    if n.stroke_style_id.is_some() { j_kv_id(mut out, mut first, "stroke_style_id", n.stroke_style_id) }
+    if n.text_style_id.is_some() { j_kv_id(mut out, mut first, "text_style_id", n.text_style_id) }
+    if n.effect_style_id.is_some() { j_kv_id(mut out, mut first, "effect_style_id", n.effect_style_id) }
+    if !n.interactions.is_empty() { j_key(mut out, mut first, "interactions"); j_push_interactions(mut out, n.interactions) }
+    if !n.flow_name.is_empty() { j_kv_str(mut out, mut first, "flow_name", n.flow_name) }
+    if !(n.scroll is .None) { j_kv_str(mut out, mut first, "scroll", j_scroll_tag(n.scroll)) }
+    if !(n.scroll_pos is .Scroll) { j_kv_str(mut out, mut first, "scroll_pos", j_scroll_pos_tag(n.scroll_pos)) }
+    if !n.exports.is_empty() { j_key(mut out, mut first, "exports"); j_push_exports(mut out, n.exports) }
+    out.push_byte('}')
+}
+
+priv fn j_dec_node_cursor(c: std.json.Cursor) -> Node {
+    let n = Node { id: geom.NodeId.none() }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { n.id = j_id(f.value) }
+        else if f.key_eq("kind") { n.kind = NodeKind.from_tag(j_str(f.value, "frame")) }
+        else if f.key_eq("name") { n.name = j_str(f.value, "") }
+        else if f.key_eq("parent") { n.parent = j_id(f.value) }
+        else if f.key_eq("order_key") { n.order_key = j_str(f.value, "a0000") }
+        else if f.key_eq("deleted") { n.deleted = j_bool(f.value, false) }
+        else if f.key_eq("x") { n.x = j_f64(f.value, 0.0) }
+        else if f.key_eq("y") { n.y = j_f64(f.value, 0.0) }
+        else if f.key_eq("w") { n.w = j_f64(f.value, 100.0) }
+        else if f.key_eq("h") { n.h = j_f64(f.value, 100.0) }
+        else if f.key_eq("rotation") { n.rotation = j_f64(f.value, 0.0) }
+        else if f.key_eq("flip_x") { n.flip_x = j_bool(f.value, false) }
+        else if f.key_eq("flip_y") { n.flip_y = j_bool(f.value, false) }
+        else if f.key_eq("aspect_locked") { n.aspect_locked = j_bool(f.value, false) }
+        else if f.key_eq("visible") { n.visible = j_bool(f.value, true) }
+        else if f.key_eq("locked") { n.locked = j_bool(f.value, false) }
+        else if f.key_eq("expanded") { n.expanded = j_bool(f.value, false) }
+        else if f.key_eq("opacity") { n.opacity = j_f32(f.value, 1.0) }
+        else if f.key_eq("fill_opacity") { n.fill_opacity = j_f32(f.value, 1.0) }
+        else if f.key_eq("blend") { n.blend = BlendMode.from_tag(j_str(f.value, "pass-through")) }
+        else if f.key_eq("blend_if") { n.blend_if = j_dec_blend_if(f.value) }
+        else if f.key_eq("clip_content") { n.clip_content = j_bool(f.value, false) }
+        else if f.key_eq("mask") { n.mask = j_mask_parse(j_str(f.value, "none")) }
+        else if f.key_eq("clipped_to_below") { n.clipped_to_below = j_bool(f.value, false) }
+        else if f.key_eq("radii") { n.radii = j_dec_radii(f.value) }
+        else if f.key_eq("ready_for_dev") { n.ready_for_dev = j_bool(f.value, false) }
+        else if f.key_eq("fills") {
+            let xs: Vec<Paint> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                xs.push(decode_paint(el))
+            }
+            n.fills = move xs
+        }
+        else if f.key_eq("strokes") {
+            let xs: Vec<Stroke> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                xs.push(decode_stroke(el))
+            }
+            n.strokes = move xs
+        }
+        else if f.key_eq("effects") {
+            let xs: Vec<Effect> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                xs.push(decode_effect(el))
+            }
+            n.effects = move xs
+        }
+        else if f.key_eq("adjustments") {
+            let xs: Vec<Adjustment> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                xs.push(decode_adjustment(el))
+            }
+            n.adjustments = move xs
+        }
+        else if f.key_eq("layout") { n.layout = j_dec_layout(f.value) }
+        else if f.key_eq("grids") { n.grids = j_dec_grids(f.value) }
+        else if f.key_eq("guides") { n.guides = j_dec_guides(f.value) }
+        else if f.key_eq("shape") { n.shape = j_dec_shape(f.value) }
+        else if f.key_eq("text") {
+            let k = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if k is .Object { n.text = .Some(j_dec_text_data(f.value)) }
+        }
+        else if f.key_eq("vector") {
+            let k = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if k is .Object { n.vector = .Some(j_dec_vector(f.value)) }
+        }
+        else if f.key_eq("pixel") {
+            let k = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if k is .Object { n.pixel = .Some(j_dec_pixel(f.value)) }
+        }
+        else if f.key_eq("code_html") { n.code_html = j_str(f.value, "") }
+        else if f.key_eq("alt_text") { n.alt_text = j_str(f.value, "") }
+        else if f.key_eq("notes") { n.notes = j_str(f.value, "") }
+        else if f.key_eq("page_bg") { n.page_bg = j_dec_color(f.value, n.page_bg) }
+        else if f.key_eq("page_bg_visible") { n.page_bg_visible = j_bool(f.value, true) }
+        else if f.key_eq("component_id") { n.component_id = j_id(f.value) }
+        else if f.key_eq("source_node_id") { n.source_node_id = j_id(f.value) }
+        else if f.key_eq("component_props") { n.component_props = j_dec_comp_props(f.value) }
+        else if f.key_eq("overrides") { n.overrides = j_dec_overrides(f.value) }
+        else if f.key_eq("variant_key") { n.variant_key = j_str(f.value, "") }
+        else if f.key_eq("bindings") { n.bindings = j_dec_bindings(f.value) }
+        else if f.key_eq("mode_overrides") { n.mode_overrides = j_dec_mode_overrides(f.value) }
+        else if f.key_eq("fill_style_id") { n.fill_style_id = j_id(f.value) }
+        else if f.key_eq("stroke_style_id") { n.stroke_style_id = j_id(f.value) }
+        else if f.key_eq("text_style_id") { n.text_style_id = j_id(f.value) }
+        else if f.key_eq("effect_style_id") { n.effect_style_id = j_id(f.value) }
+        else if f.key_eq("interactions") { n.interactions = j_dec_interactions(f.value) }
+        else if f.key_eq("flow_name") { n.flow_name = j_str(f.value, "") }
+        else if f.key_eq("scroll") { n.scroll = j_scroll_parse(j_str(f.value, "none")) }
+        else if f.key_eq("scroll_pos") { n.scroll_pos = j_scroll_pos_parse(j_str(f.value, "scroll")) }
+        else if f.key_eq("exports") { n.exports = j_dec_exports(f.value) }
+    }
+    n
+}
+
+/// Encodes a single `Node` as compact, deterministic, default-omitting JSON (single line, JSONL-ready).
+/// Skips cached `children`, `world_xf`, `world_bounds`, and `rev`.
+pub fn encode_node(n: Node) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    j_push_node(mut out, n)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Decodes a single `Node` from a JSON object string, ignoring unknown fields.
+pub fn decode_node(src: str) -> Result<Node, str> {
+    let t = src.trim()
+    j_validate_object(t)?
+    .Ok(j_dec_node_cursor(std.json.Cursor.new(t)))
+}
+
+// ============================================================================
+// Collections, Variables, Styles, Comments, Assets, Snapshots
+// ============================================================================
+
+priv fn j_push_collection(mut out: std.bytes.Bytes, col: VarCollection) {
+    out.push_byte('{')
+    let first = true
+    j_kv_id(mut out, mut first, "id", col.id)
+    j_kv_str(mut out, mut first, "name", col.name)
+    if !col.modes.is_empty() {
+        j_key(mut out, mut first, "modes")
+        out.push_byte('[')
+        for i in 0u64..col.modes.len() {
+            if i > 0u64 { out.push_byte(',') }
+            out.push_byte('{')
+            let mf = true
+            j_kv_str(mut out, mut mf, "id", col.modes[i].id)
+            j_kv_str(mut out, mut mf, "name", col.modes[i].name)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if col.default_mode != "m1" { j_kv_str(mut out, mut first, "default_mode", col.default_mode) }
+    if col.deleted { j_kv_bool(mut out, mut first, "deleted", true) }
+    out.push_byte('}')
+}
+
+pub fn encode_collection(col: VarCollection) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    j_push_collection(mut out, col)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_collection(c: std.json.Cursor) -> VarCollection {
+    let col = VarCollection { id: geom.NodeId.none(), name: "" }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { col.id = j_id(f.value) }
+        else if f.key_eq("name") { col.name = j_str(f.value, "") }
+        else if f.key_eq("modes") {
+            let ms: Vec<VarMode> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let m = VarMode { id: "", name: "" }
+                let o = el
+                loop {
+                    let mf = o.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = mf else { break }
+                    if ff.key_eq("id") { m.id = j_str(ff.value, "") }
+                    else if ff.key_eq("name") { m.name = j_str(ff.value, "") }
+                }
+                ms.push(move m)
+            }
+            col.modes = move ms
+        }
+        else if f.key_eq("default_mode") { col.default_mode = j_str(f.value, "m1") }
+        else if f.key_eq("deleted") { col.deleted = j_bool(f.value, false) }
+    }
+    col
+}
+
+priv fn j_push_variable(mut out: std.bytes.Bytes, v: Variable) {
+    out.push_byte('{')
+    let first = true
+    j_kv_id(mut out, mut first, "id", v.id)
+    j_kv_id(mut out, mut first, "collection_id", v.collection_id)
+    j_kv_str(mut out, mut first, "name", v.name)
+    if !(v.kind is .Color) { j_kv_str(mut out, mut first, "kind", v.kind.tag()) }
+    if !v.description.is_empty() { j_kv_str(mut out, mut first, "description", v.description) }
+    if !v.scopes.is_empty() { j_key(mut out, mut first, "scopes"); j_push_str_vec(mut out, v.scopes) }
+    if !v.values.is_empty() {
+        j_key(mut out, mut first, "values")
+        out.push_byte('[')
+        for i in 0u64..v.values.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let vv = v.values[i]
+            out.push_byte('{')
+            let vf = true
+            j_kv_str(mut out, mut vf, "mode_id", vv.mode_id)
+            if !vv.raw.is_empty() { j_kv_str(mut out, mut vf, "raw", vv.raw) }
+            if vv.alias_of.is_some() { j_kv_id(mut out, mut vf, "alias_of", vv.alias_of) }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if v.deleted { j_kv_bool(mut out, mut first, "deleted", true) }
+    out.push_byte('}')
+}
+
+pub fn encode_variable(v: Variable) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    j_push_variable(mut out, v)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_variable(c: std.json.Cursor) -> Variable {
+    let v = Variable { id: geom.NodeId.none(), collection_id: geom.NodeId.none(), name: "" }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { v.id = j_id(f.value) }
+        else if f.key_eq("collection_id") { v.collection_id = j_id(f.value) }
+        else if f.key_eq("name") { v.name = j_str(f.value, "") }
+        else if f.key_eq("kind") { v.kind = VarKind.from_tag(j_str(f.value, "color")) }
+        else if f.key_eq("description") { v.description = j_str(f.value, "") }
+        else if f.key_eq("scopes") { v.scopes = j_dec_str_vec(f.value) }
+        else if f.key_eq("values") {
+            let vs: Vec<VarValue> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let vv = VarValue { mode_id: "", raw: "" }
+                let o = el
+                loop {
+                    let vf = o.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = vf else { break }
+                    if ff.key_eq("mode_id") { vv.mode_id = j_str(ff.value, "") }
+                    else if ff.key_eq("raw") { vv.raw = j_str(ff.value, "") }
+                    else if ff.key_eq("alias_of") { vv.alias_of = j_id(ff.value) }
+                }
+                vs.push(move vv)
+            }
+            v.values = move vs
+        }
+        else if f.key_eq("deleted") { v.deleted = j_bool(f.value, false) }
+    }
+    v
+}
+
+priv fn j_push_style(mut out: std.bytes.Bytes, s: SharedStyle) {
+    out.push_byte('{')
+    let first = true
+    j_kv_id(mut out, mut first, "id", s.id)
+    j_kv_str(mut out, mut first, "name", s.name)
+    j_kv_str(mut out, mut first, "kind", s.kind.tag())
+    if !s.description.is_empty() { j_kv_str(mut out, mut first, "description", s.description) }
+    if !s.paints.is_empty() {
+        j_key(mut out, mut first, "paints")
+        out.push_byte('[')
+        for i in 0u64..s.paints.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_paint(mut out, s.paints[i])
+        }
+        out.push_byte(']')
+    }
+    if s.text_style is .Some(ts) {
+        j_key(mut out, mut first, "text_style")
+        j_push_text_style(mut out, ts)
+    }
+    if !s.effects.is_empty() {
+        j_key(mut out, mut first, "effects")
+        out.push_byte('[')
+        for i in 0u64..s.effects.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_effect(mut out, s.effects[i])
+        }
+        out.push_byte(']')
+    }
+    if !s.grids.is_empty() { j_key(mut out, mut first, "grids"); j_push_grids(mut out, s.grids) }
+    if s.deleted { j_kv_bool(mut out, mut first, "deleted", true) }
+    out.push_byte('}')
+}
+
+pub fn encode_style(s: SharedStyle) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    j_push_style(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_style(c: std.json.Cursor) -> SharedStyle {
+    let s = SharedStyle { id: geom.NodeId.none(), name: "" }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { s.id = j_id(f.value) }
+        else if f.key_eq("name") { s.name = j_str(f.value, "") }
+        else if f.key_eq("kind") { s.kind = StyleKind.from_tag(j_str(f.value, "paint")) }
+        else if f.key_eq("description") { s.description = j_str(f.value, "") }
+        else if f.key_eq("paints") {
+            let ps: Vec<Paint> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                ps.push(decode_paint(el))
+            }
+            s.paints = move ps
+        }
+        else if f.key_eq("text_style") {
+            let k = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if k is .Object { s.text_style = .Some(j_dec_text_style(f.value)) }
+        }
+        else if f.key_eq("effects") {
+            let es: Vec<Effect> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                es.push(decode_effect(el))
+            }
+            s.effects = move es
+        }
+        else if f.key_eq("grids") { s.grids = j_dec_grids(f.value) }
+        else if f.key_eq("deleted") { s.deleted = j_bool(f.value, false) }
+    }
+    s
+}
+
+priv fn j_push_comment(mut out: std.bytes.Bytes, cm: Comment) {
+    out.push_byte('{')
+    let first = true
+    j_kv_id(mut out, mut first, "id", cm.id)
+    j_kv_id(mut out, mut first, "page_id", cm.page_id)
+    if cm.node_id.is_some() { j_kv_id(mut out, mut first, "node_id", cm.node_id) }
+    if cm.num != 1u32 { j_kv_u64(mut out, mut first, "num", cm.num.to_u64()) }
+    if cm.x != 0.0 { j_kv_f64(mut out, mut first, "x", cm.x) }
+    if cm.y != 0.0 { j_kv_f64(mut out, mut first, "y", cm.y) }
+    if cm.w != 0.0 { j_kv_f64(mut out, mut first, "w", cm.w) }
+    if cm.h != 0.0 { j_kv_f64(mut out, mut first, "h", cm.h) }
+    if cm.author != "You" { j_kv_str(mut out, mut first, "author", cm.author) }
+    if cm.is_agent { j_kv_bool(mut out, mut first, "is_agent", true) }
+    if !cm.text.is_empty() { j_kv_str(mut out, mut first, "text", cm.text) }
+    if cm.created_ms != 0u64 { j_kv_u64(mut out, mut first, "created_ms", cm.created_ms) }
+    if cm.resolved { j_kv_bool(mut out, mut first, "resolved", true) }
+    if !cm.replies.is_empty() {
+        j_key(mut out, mut first, "replies")
+        out.push_byte('[')
+        for i in 0u64..cm.replies.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let r = cm.replies[i]
+            out.push_byte('{')
+            let rf = true
+            j_kv_id(mut out, mut rf, "id", r.id)
+            j_kv_str(mut out, mut rf, "author", r.author)
+            if r.is_agent { j_kv_bool(mut out, mut rf, "is_agent", true) }
+            j_kv_str(mut out, mut rf, "text", r.text)
+            if r.created_ms != 0u64 { j_kv_u64(mut out, mut rf, "created_ms", r.created_ms) }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    if cm.deleted { j_kv_bool(mut out, mut first, "deleted", true) }
+    out.push_byte('}')
+}
+
+pub fn encode_comment(cm: Comment) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    j_push_comment(mut out, cm)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_comment(c: std.json.Cursor) -> Comment {
+    let cm = Comment { id: geom.NodeId.none(), page_id: geom.NodeId.none() }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { cm.id = j_id(f.value) }
+        else if f.key_eq("page_id") { cm.page_id = j_id(f.value) }
+        else if f.key_eq("node_id") { cm.node_id = j_id(f.value) }
+        else if f.key_eq("num") { cm.num = j_u32(f.value, 1u32) }
+        else if f.key_eq("x") { cm.x = j_f64(f.value, 0.0) }
+        else if f.key_eq("y") { cm.y = j_f64(f.value, 0.0) }
+        else if f.key_eq("w") { cm.w = j_f64(f.value, 0.0) }
+        else if f.key_eq("h") { cm.h = j_f64(f.value, 0.0) }
+        else if f.key_eq("author") { cm.author = j_str(f.value, "You") }
+        else if f.key_eq("is_agent") { cm.is_agent = j_bool(f.value, false) }
+        else if f.key_eq("text") { cm.text = j_str(f.value, "") }
+        else if f.key_eq("created_ms") { cm.created_ms = j_u64(f.value, 0u64) }
+        else if f.key_eq("resolved") { cm.resolved = j_bool(f.value, false) }
+        else if f.key_eq("replies") {
+            let rs: Vec<CommentReply> = []
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let r = CommentReply { id: geom.NodeId.none(), author: "", text: "" }
+                let o = el
+                loop {
+                    let rf = o.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = rf else { break }
+                    if ff.key_eq("id") { r.id = j_id(ff.value) }
+                    else if ff.key_eq("author") { r.author = j_str(ff.value, "") }
+                    else if ff.key_eq("is_agent") { r.is_agent = j_bool(ff.value, false) }
+                    else if ff.key_eq("text") { r.text = j_str(ff.value, "") }
+                    else if ff.key_eq("created_ms") { r.created_ms = j_u64(ff.value, 0u64) }
+                }
+                rs.push(move r)
+            }
+            cm.replies = move rs
+        }
+        else if f.key_eq("deleted") { cm.deleted = j_bool(f.value, false) }
+    }
+    cm
+}
+
+priv fn j_push_asset(mut out: std.bytes.Bytes, a: AssetMeta) {
+    out.push_byte('{')
+    let first = true
+    j_kv_str(mut out, mut first, "hash", a.hash)
+    j_kv_str(mut out, mut first, "name", a.name)
+    if a.mime != "image/png" { j_kv_str(mut out, mut first, "mime", a.mime) }
+    if a.ext != "png" { j_kv_str(mut out, mut first, "ext", a.ext) }
+    if a.width != 0u32 { j_kv_u64(mut out, mut first, "width", a.width.to_u64()) }
+    if a.height != 0u32 { j_kv_u64(mut out, mut first, "height", a.height.to_u64()) }
+    if a.bytes_len != 0u64 { j_kv_u64(mut out, mut first, "bytes_len", a.bytes_len) }
+    if !a.url.is_empty() { j_kv_str(mut out, mut first, "url", a.url) }
+    out.push_byte('}')
+}
+
+pub fn encode_asset(a: AssetMeta) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    j_push_asset(mut out, a)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_asset(c: std.json.Cursor) -> AssetMeta {
+    let a = AssetMeta { hash: "", name: "" }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("hash") { a.hash = j_str(f.value, "") }
+        else if f.key_eq("name") { a.name = j_str(f.value, "") }
+        else if f.key_eq("mime") { a.mime = j_str(f.value, "image/png") }
+        else if f.key_eq("ext") { a.ext = j_str(f.value, "png") }
+        else if f.key_eq("width") { a.width = j_u32(f.value, 0u32) }
+        else if f.key_eq("height") { a.height = j_u32(f.value, 0u32) }
+        else if f.key_eq("bytes_len") { a.bytes_len = j_u64(f.value, 0u64) }
+        else if f.key_eq("url") {
+            let u = j_str(f.value, "")
+            a.url = if is_safe_asset_url(u) { u.trim() } else { "" }
+        }
+    }
+    a
+}
+
+priv fn j_push_snapshot(mut out: std.bytes.Bytes, s: SnapshotMeta) {
+    out.push_byte('{')
+    let first = true
+    j_kv_str(mut out, mut first, "id", s.id)
+    j_kv_str(mut out, mut first, "name", s.name)
+    if s.author != "You" { j_kv_str(mut out, mut first, "author", s.author) }
+    if s.created_ms != 0u64 { j_kv_u64(mut out, mut first, "created_ms", s.created_ms) }
+    if s.node_count != 0u64 { j_kv_u64(mut out, mut first, "node_count", s.node_count) }
+    if !s.note.is_empty() { j_kv_str(mut out, mut first, "note", s.note) }
+    out.push_byte('}')
+}
+
+pub fn encode_snapshot(s: SnapshotMeta) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    j_push_snapshot(mut out, s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn decode_snapshot(c: std.json.Cursor) -> SnapshotMeta {
+    let s = SnapshotMeta { id: "", name: "" }
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { s.id = j_str(f.value, "") }
+        else if f.key_eq("name") { s.name = j_str(f.value, "") }
+        else if f.key_eq("author") { s.author = j_str(f.value, "You") }
+        else if f.key_eq("created_ms") { s.created_ms = j_u64(f.value, 0u64) }
+        else if f.key_eq("node_count") { s.node_count = j_u64(f.value, 0u64) }
+        else if f.key_eq("note") { s.note = j_str(f.value, "") }
+    }
+    s
+}
+
+// ============================================================================
+// Doc
+// ============================================================================
+
+/// Encodes a full `Doc` as compact, deterministic JSON (assets sorted by hash key).
+/// Skips cached `index`, `pages`, `rev`, `layout_rev`, and per-node cached fields.
+pub fn encode_doc(d: Doc) -> str {
+    j_encode_doc(d, false, false)
+}
+
+/// Static shares omit deleted subtrees. Room snapshots retain just their deletion markers.
+pub fn encode_doc_share(d: Doc, keep_tombstones: bool = false) -> str {
+    j_encode_doc(d, true, keep_tombstones)
+}
+
+/// Use the flat records even when an exporter is called before rebuild_tree().
+/// Memoized iterative 3-color walk: O(N) with no fixed depth cutoff.
+pub fn Doc.share_live_ids(d: Doc) -> Set<geom.NodeId> {
+    let n = d.nodes.len()
+    let by_id: Map<geom.NodeId, u64> = Map.with_capacity(n)
+    let live: Set<geom.NodeId> = Set.new()
+    for i in 0u64..n {
+        let id = d.nodes[i].id
+        if id.is_none() { continue }
+        // Ambiguous raw records have no safe owner until the index is rebuilt.
+        let pos = if by_id.contains(id) { n } else { i }
+        by_id.insert(id, pos)
+    }
+    // 0 = unvisited, 1 = visiting, 2 = live, 3 = dead/cyclic/ambiguous
+    let state = Vec.zeroed_u8(n)
+    let chain: Vec<u64> = []
+    for i in 0u64..n {
+        if state[i] != 0u8 { continue }
+        chain.clear()
+        let cur = i
+        let verdict: u8 = 3u8
+        loop {
+            let st = state[cur]
+            if st == 2u8 || st == 3u8 { verdict = st; break }
+            if st == 1u8 { verdict = 3u8; break }
+            let id = d.nodes[cur].id
+            if id.is_none() || d.nodes[cur].deleted || by_id.lookup(id) != .Some(cur) {
+                state[cur] = 3u8
+                verdict = 3u8
+                break
+            }
+            state[cur] = 1u8
+            chain.push(cur)
+            let p = d.nodes[cur].parent
+            if p.is_none() { verdict = 2u8; break }
+            let .Some(pi) = by_id.lookup(p) else { verdict = 2u8; break }
+            if pi >= n { verdict = 3u8; break }
+            cur = pi
+        }
+        for j in 0u64..chain.len() {
+            let k = chain[j]
+            state[k] = verdict
+            if verdict == 2u8 { let _ = live.insert(d.nodes[k].id) }
+        }
+    }
+    live
+}
+
+priv fn j_add_asset(mut hashes: Set<str>, hash: str) {
+    if !hash.is_empty() { let _ = hashes.insert(hash.clone()) }
+}
+
+/// Shared by JSON, linked-folder and portable exports so their media sets agree.
+/// When `include_live_styles` is true, retains assets referenced by every non-deleted
+/// shared style (including unattached styles that are still serialized in `styles`).
+pub fn Doc.asset_hashes_for_nodes(d: Doc, ids: Set<geom.NodeId>, include_live_styles: bool = true) -> Set<str> {
+    let hashes: Set<str> = Set.new()
+    let styles: Set<geom.NodeId> = Set.new()
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        if !ids.contains(n.id) { continue }
+        for j in 0u64..n.fills.len() { j_add_asset(mut hashes, n.fills[j].asset_hash) }
+        for j in 0u64..n.strokes.len() { j_add_asset(mut hashes, n.strokes[j].paint.asset_hash) }
+        for j in 0u64..n.adjustments.len() { j_add_asset(mut hashes, n.adjustments[j].lut_asset.trim()) }
+        if n.pixel is .Some(pr) { j_add_asset(mut hashes, pr.source_asset) }
+        for j in 0u64..n.overrides.len() { j_add_asset(mut hashes, n.overrides[j].val) }
+        for j in 0u64..n.component_props.len() { j_add_asset(mut hashes, n.component_props[j].default_val) }
+        if n.fill_style_id.is_some() { let _ = styles.insert(n.fill_style_id) }
+        if n.stroke_style_id.is_some() { let _ = styles.insert(n.stroke_style_id) }
+        if n.effect_style_id.is_some() { let _ = styles.insert(n.effect_style_id) }
+        if n.text_style_id.is_some() { let _ = styles.insert(n.text_style_id) }
+    }
+    for i in 0u64..d.styles.len() {
+        if d.styles[i].deleted { continue }
+        if !include_live_styles && !styles.contains(d.styles[i].id) { continue }
+        for j in 0u64..d.styles[i].paints.len() { j_add_asset(mut hashes, d.styles[i].paints[j].asset_hash) }
+    }
+    hashes
+}
+
+priv fn j_encode_doc(d: Doc, share: bool, keep_tombstones: bool) -> str {
+    let live: Set<geom.NodeId> = if share { d.share_live_ids() } else { Set.new() }
+    let out = std.bytes.Bytes.with_capacity(512u64 + d.nodes.len() * 128u64)
+    out.push_byte('{')
+    let first = true
+    j_kv_u64(mut out, mut first, "version", DOC_FORMAT_VERSION.to_u64())
+    j_kv_str(mut out, mut first, "id", d.id)
+    j_kv_str(mut out, mut first, "name", d.name)
+    if d.folder_name != "Drafts" { j_kv_str(mut out, mut first, "folder_name", d.folder_name) }
+    if d.peer_id != 1u64 { j_kv_u64(mut out, mut first, "peer_id", d.peer_id) }
+    if d.next_seq != 1u64 { j_kv_u64(mut out, mut first, "next_seq", d.next_seq) }
+    if d.next_local_id != 1u32 { j_kv_u64(mut out, mut first, "next_local_id", d.next_local_id.to_u64()) }
+    if d.color_space is .DisplayP3 { j_kv_str(mut out, mut first, "color_space", "display-p3") }
+    if d.created_ms != 0u64 { j_kv_u64(mut out, mut first, "created_ms", d.created_ms) }
+    if d.updated_ms != 0u64 { j_kv_u64(mut out, mut first, "updated_ms", d.updated_ms) }
+
+    if !d.nodes.is_empty() {
+        j_key(mut out, mut first, "nodes")
+        out.push_byte('[')
+        let wrote_node = false
+        for i in 0u64..d.nodes.len() {
+            let tombstone = share && (d.nodes[i].deleted || !live.contains(d.nodes[i].id))
+            if tombstone && !keep_tombstones { continue }
+            if wrote_node { out.push_byte(',') }
+            wrote_node = true
+            if tombstone {
+                out.push_byte('{')
+                let start = true
+                j_kv_id(mut out, mut start, "id", d.nodes[i].id)
+                j_kv_str(mut out, mut start, "kind", "frame")
+                j_kv_bool(mut out, mut start, "deleted", true)
+                out.push_byte('}')
+            } else {
+                j_push_node(mut out, d.nodes[i])
+            }
+        }
+        out.push_byte(']')
+    }
+    let del_cols: Set<geom.NodeId> = Set.new()
+    if !d.collections.is_empty() {
+        j_key(mut out, mut first, "collections")
+        out.push_byte('[')
+        let wrote_col = false
+        for i in 0u64..d.collections.len() {
+            if share && d.collections[i].deleted {
+                let _ = del_cols.insert(d.collections[i].id)
+                continue
+            }
+            if wrote_col { out.push_byte(',') }
+            wrote_col = true
+            j_push_collection(mut out, d.collections[i])
+        }
+        out.push_byte(']')
+    }
+    if !d.variables.is_empty() {
+        j_key(mut out, mut first, "variables")
+        out.push_byte('[')
+        let wrote_var = false
+        for i in 0u64..d.variables.len() {
+            if share && (d.variables[i].deleted || del_cols.contains(d.variables[i].collection_id)) { continue }
+            if wrote_var { out.push_byte(',') }
+            wrote_var = true
+            j_push_variable(mut out, d.variables[i])
+        }
+        out.push_byte(']')
+    }
+    if !d.styles.is_empty() {
+        j_key(mut out, mut first, "styles")
+        out.push_byte('[')
+        let wrote_style = false
+        for i in 0u64..d.styles.len() {
+            if share && d.styles[i].deleted { continue }
+            if wrote_style { out.push_byte(',') }
+            wrote_style = true
+            j_push_style(mut out, d.styles[i])
+        }
+        out.push_byte(']')
+    }
+    if !d.comments.is_empty() {
+        j_key(mut out, mut first, "comments")
+        out.push_byte('[')
+        let wrote_comment = false
+        for i in 0u64..d.comments.len() {
+            let c = d.comments[i]
+            if share && (c.deleted || !live.contains(c.page_id) || (c.node_id.is_some() && !live.contains(c.node_id))) { continue }
+            if wrote_comment { out.push_byte(',') }
+            wrote_comment = true
+            j_push_comment(mut out, c)
+        }
+        out.push_byte(']')
+    }
+    if !d.assets.is_empty() {
+        let keys: Vec<str> = Vec.with_capacity(d.assets.len())
+        let refs: Set<str> = if share { d.asset_hashes_for_nodes(live) } else { Set.new() }
+        let kv = d.assets.keys_view()
+        for i in 0u64..kv.len() {
+            if !share || refs.contains(kv[i]) { keys.push(kv[i].clone()) }
+        }
+        keys.sort()
+        j_key(mut out, mut first, "assets")
+        out.push_byte('[')
+        let emitted: u64 = 0u64
+        for i in 0u64..keys.len() {
+            if d.assets.get_view(keys[i]) is .Some(meta) {
+                if emitted > 0u64 { out.push_byte(',') }
+                j_push_asset(mut out, meta)
+                emitted += 1u64
+            }
+        }
+        out.push_byte(']')
+    }
+    if !d.active_modes.is_empty() {
+        j_key(mut out, mut first, "active_modes")
+        j_push_mode_overrides(mut out, d.active_modes)
+    }
+    if !share && !d.snapshots.is_empty() {
+        j_key(mut out, mut first, "snapshots")
+        out.push_byte('[')
+        for i in 0u64..d.snapshots.len() {
+            if i > 0u64 { out.push_byte(',') }
+            j_push_snapshot(mut out, d.snapshots[i])
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Decodes a `Doc` from a JSON object string, ignoring unknown fields, and calls `rebuild_tree()`.
+pub fn decode_doc(src: str) -> Result<Doc, str> {
+    let t = src.trim()
+    j_validate_object(t)?
+    let d = Doc.empty("", "", 1u64)
+    let it = std.json.Cursor.new(t)
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("id") { d.id = j_str(f.value, "") }
+        else if f.key_eq("name") { d.name = j_str(f.value, "") }
+        else if f.key_eq("folder_name") { d.folder_name = j_str(f.value, "Drafts") }
+        else if f.key_eq("peer_id") {
+            let p = j_u64(f.value, 1u64)
+            d.peer_id = if p == 0u64 { 1u64 } else { p }
+        }
+        else if f.key_eq("next_seq") {
+            let ns = j_u64(f.value, 1u64)
+            d.next_seq = if ns == 0u64 { 1u64 } else if ns > MAX_SAFE_SEQ { MAX_SAFE_SEQ } else { ns }
+        }
+        else if f.key_eq("next_local_id") { d.next_local_id = j_u32(f.value, 1u32) }
+        else if f.key_eq("color_space") {
+            let cs = j_str(f.value, "srgb")
+            d.color_space = if cs == "display-p3" || cs == "display_p3" || cs == "p3" { .DisplayP3 } else { .Srgb }
+        }
+        else if f.key_eq("created_ms") { d.created_ms = j_u64(f.value, 0u64) }
+        else if f.key_eq("updated_ms") { d.updated_ms = j_u64(f.value, 0u64) }
+        else if f.key_eq("nodes") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                let nd = j_dec_node_cursor(el)
+                if nd.id.is_some() && nd.id.seq <= MAX_SAFE_SEQ {
+                    if d.index.contains(nd.id) { return .Err("duplicate node id") }
+                    d.index.insert(nd.id, d.nodes.len())
+                    d.nodes.push(move nd)
+                }
+            }
+        }
+        else if f.key_eq("collections") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.collections.push(decode_collection(el))
+            }
+        }
+        else if f.key_eq("variables") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.variables.push(decode_variable(el))
+            }
+        }
+        else if f.key_eq("styles") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.styles.push(decode_style(el))
+            }
+        }
+        else if f.key_eq("comments") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.comments.push(decode_comment(el))
+            }
+        }
+        else if f.key_eq("assets") {
+            let ak = f.value.kind() catch { std.json.Bad { .. } => .Null }
+            if ak is .Array {
+                let ai = f.value
+                loop {
+                    let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    let meta = decode_asset(el)
+                    let key = meta.hash.clone()
+                    d.assets.insert(move key, move meta)
+                }
+            } else if ak is .Object {
+                let oi = f.value
+                loop {
+                    let af = oi.next_field() catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = af else { break }
+                    let key = ff.key_str() catch { std.json.Bad { .. } => continue }
+                    let meta = decode_asset(ff.value)
+                    if meta.hash.is_empty() { meta.hash = key.clone() }
+                    d.assets.insert(move key, move meta)
+                }
+            }
+        }
+        else if f.key_eq("active_modes") { d.active_modes = j_dec_mode_overrides(f.value) }
+        else if f.key_eq("snapshots") {
+            let ai = f.value
+            loop {
+                let ne = ai.next_elem() catch { std.json.Bad { .. } => break }
+                let .Some(el) = ne else { break }
+                d.snapshots.push(decode_snapshot(el))
+            }
+        }
+    }
+    d.rebuild_tree()
+    .Ok(move d)
+}
+
+// ============================================================================
+// TextDraw JSON descriptor (CONTRACTS.md §5)
+// ============================================================================
+
+priv fn j_decor_code(d: TextDecor) -> u64 {
+    match d { .None => 0u64, .Underline => 1u64, .Strikethrough => 2u64, .Both => 3u64 }
+}
+priv fn j_case_code(c: TextCase) -> u64 {
+    match c { .Original => 0u64, .Upper => 1u64, .Lower => 2u64, .Title => 3u64, .SmallCaps => 4u64 }
+}
+priv fn j_list_code(l: TextList) -> u64 {
+    match l { .None => 0u64, .Bullet => 1u64, .Numbered => 2u64 }
+}
+priv fn j_ah_code(a: TextAlignH) -> u64 {
+    match a { .Left => 0u64, .Center => 1u64, .Right => 2u64, .Justify => 3u64 }
+}
+priv fn j_av_code(a: TextAlignV) -> u64 {
+    match a { .Top => 0u64, .Middle => 1u64, .Bottom => 2u64 }
+}
+priv fn j_ar_code(a: TextAutoResize) -> u64 {
+    match a { .WidthAndHeight => 0u64, .Height => 1u64, .Fixed => 2u64, .Truncate => 3u64 }
+}
+
+/// Encodes a `TextDraw` / `BdHost.measure_text` JSON descriptor matching `CONTRACTS.md` §5.
+pub fn encode_text_desc(td: TextData, fill_color: geom.Color) -> str {
+    let st = td.style
+    let base_col = if st.has_color { st.color } else { fill_color }
+    let base_hex = base_col.to_css_hex()
+    let out = std.bytes.Bytes.with_capacity(256u64 + td.content.len() + td.spans.len() * 96u64)
+    out.push_byte('{')
+    let first = true
+    j_kv_str(mut out, mut first, "t", td.content)
+    j_kv_str(mut out, mut first, "f", st.font_family)
+    j_kv_u64(mut out, mut first, "w", st.font_weight.to_u64())
+    j_kv_bool(mut out, mut first, "i", st.italic)
+    j_kv_f64(mut out, mut first, "s", st.font_size)
+    j_kv_f64(mut out, mut first, "lh", st.line_height)
+    j_kv_bool(mut out, mut first, "lha", st.line_height_auto)
+    j_kv_bool(mut out, mut first, "lhp", st.line_height_pct)
+    j_kv_f64(mut out, mut first, "ls", st.letter_spacing)
+    j_kv_bool(mut out, mut first, "lsp", st.letter_spacing_pct)
+    j_kv_f64(mut out, mut first, "ps", st.para_spacing)
+    j_kv_f64(mut out, mut first, "pi", st.para_indent)
+    j_kv_u64(mut out, mut first, "d", j_decor_code(st.decor))
+    j_kv_u64(mut out, mut first, "c", j_case_code(st.text_case))
+    j_kv_u64(mut out, mut first, "li", j_list_code(st.list))
+    j_kv_u64(mut out, mut first, "ah", j_ah_code(td.align_h))
+    j_kv_u64(mut out, mut first, "av", j_av_code(td.align_v))
+    j_kv_u64(mut out, mut first, "ar", j_ar_code(td.auto_resize))
+    j_kv_u64(mut out, mut first, "ml", td.max_lines.to_u64())
+    j_kv_bool(mut out, mut first, "tc", td.trim_cap)
+    j_kv_str(mut out, mut first, "ot", st.open_type)
+    j_kv_str(mut out, mut first, "va", st.var_axes)
+    j_kv_str(mut out, mut first, "col", base_hex)
+    j_key(mut out, mut first, "sp")
+    out.push_byte('[')
+    for i in 0u64..td.spans.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let sp = td.spans[i]
+        let ss = sp.style
+        out.push_byte('{')
+        let sf = true
+        j_kv_u64(mut out, mut sf, "a", sp.start.to_u64())
+        j_kv_u64(mut out, mut sf, "b", sp.end.to_u64())
+        j_kv_f64(mut out, mut sf, "s", ss.font_size)
+        j_kv_f64(mut out, mut sf, "lh", ss.line_height)
+        j_kv_bool(mut out, mut sf, "lha", ss.line_height_auto)
+        if ss.line_height_pct { j_kv_bool(mut out, mut sf, "lhp", true) }
+        if ss.letter_spacing != 0.0 { j_kv_f64(mut out, mut sf, "ls", ss.letter_spacing) }
+        if ss.letter_spacing_pct { j_kv_bool(mut out, mut sf, "lsp", true) }
+        j_kv_u64(mut out, mut sf, "d", j_decor_code(ss.decor))
+        if !(ss.text_case is .Original) { j_kv_u64(mut out, mut sf, "c", j_case_code(ss.text_case)) }
+        if !(ss.list is .None) { j_kv_u64(mut out, mut sf, "li", j_list_code(ss.list)) }
+        j_kv_str(mut out, mut sf, "f", ss.font_family)
+        j_kv_u64(mut out, mut sf, "w", ss.font_weight.to_u64())
+        j_kv_bool(mut out, mut sf, "i", ss.italic)
+        if !ss.open_type.is_empty() { j_kv_str(mut out, mut sf, "ot", ss.open_type) }
+        if !ss.var_axes.is_empty() { j_kv_str(mut out, mut sf, "va", ss.var_axes) }
+        if ss.has_color {
+            j_kv_str(mut out, mut sf, "col", ss.color.to_css_hex())
+        } else {
+            j_kv_str(mut out, mut sf, "col", base_hex)
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "share filters deleted subtrees, comments and assets; room tombstones decode" {
+    let .Err(dup) = decode_doc(r#"{"nodes":[{"id":"n_1:1"},{"id":"n_1:1"}]}"#) else { assert false; return }
+    assert dup == "duplicate node id"
+    let .Ok(d) = decode_doc(r#"{"nodes":[{"id":"n_1:1","kind":"page"},{"id":"n_1:2","parent":"n_1:1","deleted":true,"name":"secret"},{"id":"n_1:3","parent":"n_1:2","notes":"secret","fills":[{"asset_hash":"secret"}]},{"id":"n_1:4","parent":"n_1:1","fill_style_id":"n_1:5","strokes":[{"paint":{"asset_hash":"stroke"}}],"pixel":{"source_asset":"source"},"overrides":[{"key":"picture","val":"override"}]}],"styles":[{"id":"n_1:5","paints":[{"asset_hash":"style"}]}],"assets":[{"hash":"secret"},{"hash":"source"},{"hash":"stroke"},{"hash":"override"},{"hash":"style"}],"comments":[{"id":"n_1:6","page_id":"n_1:1","node_id":"n_1:3","text":"secret"},{"id":"n_1:7","page_id":"n_1:2","text":"secret"},{"id":"n_1:8","page_id":"n_1:1","text":"ok"}]}"#) else { assert false; return }
+    assert encode_doc(d).contains("secret")
+    let plain = encode_doc_share(d)
+    assert !plain.contains("secret")
+    let .Ok(shared) = decode_doc(plain) else { assert false; return }
+    assert shared.nodes.len() == 2u64 && shared.comments.len() == 1u64
+    assert shared.assets.len() == 4u64 && shared.assets.contains("style")
+    let room = encode_doc_share(d, true)
+    assert !room.contains("secret")
+    assert room.contains(r#"{"id":"n_1:3","kind":"frame","deleted":true}"#)
+    let .Ok(snapshot) = decode_doc(room) else { assert false; return }
+    let .Some(n) = snapshot.get_any_cloned(geom.NodeId.new(1u64, 3u64)) else { assert false; return }
+    assert n.deleted && n.parent.is_none() && n.fills.is_empty()
+
+    // Deep live chain (> 256) and unattached non-deleted image style must not lose data.
+    let deep = Doc.new("deep", "Deep", 1u64)
+    let cur = deep.pages[0u64]
+    for _k in 0u32..260u32 {
+        cur = deep.add_node(cur, Node.new(geom.NodeId.none(), .Frame, "F"))
+    }
+    let st_paint = Paint.solid(geom.Color.white())
+    st_paint.kind = .Image
+    st_paint.asset_hash = "style_img_hash"
+    deep.styles.push(SharedStyle { id: deep.alloc_id(), name: "Unattached", kind: .Paint, paints: [st_paint] })
+    deep.assets.insert("style_img_hash", AssetMeta { hash: "style_img_hash", name: "s.png", mime: "image/png", ext: "png" })
+    let deep_json = encode_doc_share(deep, false)
+    let .Ok(deep2) = decode_doc(deep_json) else { assert false; return }
+    assert deep2.live_count() == 261u64
+    assert deep2.assets.contains("style_img_hash")
+}
+
+test "json_escape and push_json_f64 edge cases" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("a\"b\\c\nd\re\tf")
+    raw.push_byte(0x00u8)
+    raw.push_byte(0x08u8)
+    raw.push_byte(0x1fu8)
+    raw.push_str("—日本語🎨")
+    let s = std.bytes.Bytes.into_str_lossy(move raw)
+    let esc = json_escape(s)
+    assert esc == "\"a\\\"b\\\\c\\nd\\re\\tf\\u0000\\u0008\\u001f—日本語🎨\""
+    let cur = std.json.Cursor.new(esc)
+    assert cur.as_str()? == s
+
+    let fb = std.bytes.Bytes.new()
+    let vals: [f64; 10] = [
+        0.0, -0.0, -0.0000001, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY,
+        42.0, -3.5, 0.1234564, 12.005,
+    ]
+    for i in 0u64..10u64 {
+        if i > 0u64 { fb.push_byte(',') }
+        push_json_f64(mut fb, vals[i])
+    }
+    assert std.bytes.Bytes.into_str_lossy(move fb) == "0,0,0,0,0,0,42,-3.5,0.123456,12.005"
+}
+
+test "encode_text_desc matches CONTRACTS.md section 5 exactly" {
+    let td = TextData {
+        content: "Hello\nWorld",
+        style: TextStyle {
+            font_family: "Inter",
+            font_weight: 700u16,
+            italic: false,
+            font_size: 50.0,
+        },
+        spans: [
+            TextSpan {
+                start: 6u32,
+                end: 11u32,
+                style: TextStyle {
+                    font_family: "Inter",
+                    font_weight: 700u16,
+                    italic: false,
+                    font_size: 30.0,
+                    line_height: 44.0,
+                    line_height_auto: false,
+                    decor: .Underline,
+                    color: geom.Color.white(),
+                    has_color: true,
+                },
+            },
+        ],
+    }
+    let got = encode_text_desc(td, geom.Color.white())
+    let want = r##"{"t":"Hello\nWorld","f":"Inter","w":700,"i":false,"s":50,"lh":0,"lha":true,"lhp":false,"ls":0,"lsp":false,"ps":0,"pi":0,"d":0,"c":0,"li":0,"ah":0,"av":0,"ar":0,"ml":0,"tc":false,"ot":"","va":"","col":"#FFFFFF","sp":[{"a":6,"b":11,"s":30,"lh":44,"lha":false,"d":1,"f":"Inter","w":700,"i":false,"col":"#FFFFFF"}]}"##
+    assert got == want
+}
+
+test "default node omits default fields, skips cached fields, ignores unknown fields" {
+    let n = Node { id: geom.NodeId.new(1u64, 7u64) }
+    n.children.push(geom.NodeId.new(1u64, 8u64))
+    n.rev = 99u64
+    let enc = encode_node(n)
+    assert enc == r#"{"id":"n_1:7","kind":"frame"}"#
+
+    let with_unknown = r#"{"id":"n_1:7","kind":"rect","future_field":{"a":[1,true,null,"x"]},"x":12.5}"#
+    let .Ok(dec) = decode_node(with_unknown) else { assert false; return }
+    assert dec.id == geom.NodeId.new(1u64, 7u64)
+    assert dec.kind is .Rect
+    assert dec.x == 12.5
+    assert dec.children.is_empty()
+
+    assert decode_node("not json") is .Err
+    assert decode_node("[1,2,3]") is .Err
+    assert decode_node("{} trailing") is .Err
+
+    // M5: oversized NodeId.seq (including u64::MAX) is skipped and next_seq saturates without trapping.
+    let .Ok(ov_doc) = decode_doc(r#"{"id":"ov","peer_id":1,"next_seq":18446744073709551615,"nodes":[{"id":"n_1:18446744073709551615","kind":"rect"},{"id":"n_1:9007199254740992","kind":"rect"},{"id":"n_1:9007199254740991","kind":"page"}],"assets":[{"hash":"h1","url":"https://evil.example/px.png"},{"hash":"h2","url":"//evil.example/px.png"},{"hash":"h3","url":"/samples/ok.png"},{"hash":"h4","url":"data:image/png;base64,AA=="},{"hash":"h5","url":"blob:https://bleed.build/1"}]}"#) else { assert false; return }
+    assert ov_doc.nodes.len() == 1u64
+    assert ov_doc.next_seq == MAX_SAFE_SEQ
+    let _ = ov_doc.upsert_node(Node { id: geom.NodeId.new(1u64, std.u64.MAX) })
+    assert ov_doc.next_seq == MAX_SAFE_SEQ
+    let fresh = ov_doc.alloc_id()
+    assert fresh.seq >= 1u64 && fresh.seq < MAX_SAFE_SEQ
+    // Low 4: external/protocol-relative asset URLs are stripped on decode.
+    assert (ov_doc.assets.lookup_str("h1") ?? AssetMeta { hash: "", name: "" }).url == ""
+    assert (ov_doc.assets.lookup_str("h2") ?? AssetMeta { hash: "", name: "" }).url == ""
+    assert (ov_doc.assets.lookup_str("h3") ?? AssetMeta { hash: "", name: "" }).url == "/samples/ok.png"
+    assert (ov_doc.assets.lookup_str("h4") ?? AssetMeta { hash: "", name: "" }).url == "data:image/png;base64,AA=="
+    assert (ov_doc.assets.lookup_str("h5") ?? AssetMeta { hash: "", name: "" }).url == "blob:https://bleed.build/1"
+
+    // BlendIf omitted when inactive, round-trips when active; all 52 AdjustKind & 9 EffectKind tags round-trip.
+    let bn = Node { id: geom.NodeId.new(1u64, 9u64), blend_if: BlendIf { channel: 2u8, this_lo_a: 12u8, this_lo_b: 48u8, this_hi_a: 210u8, this_hi_b: 250u8, under_lo_a: 5u8, under_lo_b: 20u8, under_hi_a: 200u8, under_hi_b: 240u8 } }
+    let .Ok(bdec) = decode_node(encode_node(bn)) else { assert false; return }
+    assert bdec.blend_if == bn.blend_if
+    let bi_off = Node { id: geom.NodeId.new(1u64, 10u64), blend_if: BlendIf { channel: 1u8 } }
+    assert !encode_node(bi_off).contains("blend_if")
+    let adj_cnt = 0u32; let flt_cnt = 0u32
+    for i in 0u32..ADJUST_KIND_COUNT {
+        let k = AdjustKind.from_u32(i)
+        assert k.to_u32() == i
+        assert AdjustKind.from_tag(k.tag()) == k
+        if k.is_filter() { flt_cnt += 1u32 } else { adj_cnt += 1u32 }
+    }
+    assert adj_cnt == 22u32 && flt_cnt == 30u32
+    let eks: [EffectKind; 9] = [.DropShadow, .InnerShadow, .LayerBlur, .BackgroundBlur, .Noise, .OuterGlow, .InnerGlow, .BevelEmboss, .ColorOverlay]
+    for i in 0u64..9u64 { assert EffectKind.from_tag(eks[i].tag()) == eks[i] }
+}
+
+test "lossless round-trip of rich Doc with all node kinds and features" {
+    let d = Doc.empty("doc_1", "Rich \"Doc\" — 日本語\n🎨", 0x2au64)
+    d.folder_name = "Brand"
+    d.next_local_id = 50u32
+    d.color_space = .DisplayP3
+    d.created_ms = 1700000000000u64
+    d.updated_ms = 1700000001234u64
+
+    let page_id = d.add_page("Main Page")
+    let .Some(pi) = d.idx_of(page_id) else { assert false; return }
+    d.nodes[pi].page_bg = geom.Color { r: 0.125, g: 0.25, b: 0.5, a: 0.75 }
+    d.nodes[pi].page_bg_visible = false
+    d.nodes[pi].guides = [
+        Guide { id: 1u32, vertical: true, pos: 120.5 },
+        Guide { id: 2u32, vertical: false, pos: -40.25 },
+    ]
+
+    let col_id = geom.NodeId.new(0x2au64, 900u64)
+    let var_id = geom.NodeId.new(0x2au64, 901u64)
+    let var_alias_id = geom.NodeId.new(0x2au64, 902u64)
+    let st_paint_id = geom.NodeId.new(0x2au64, 910u64)
+    let st_text_id = geom.NodeId.new(0x2au64, 911u64)
+    let st_eff_id = geom.NodeId.new(0x2au64, 912u64)
+    let st_grid_id = geom.NodeId.new(0x2au64, 913u64)
+
+    // Hero node exercising every non-default field of Node & all 8 PaintKinds.
+    let hero_id = d.alloc_id()
+    let hero = Node {
+        id: hero_id,
+        kind: .Frame,
+        name: "Hero \"Card\"\t\\/\r\n★",
+        parent: page_id,
+        order_key: "a0001",
+        x: -12.5,
+        y: 34.25,
+        w: 640.75,
+        h: 480.125,
+        rotation: 15.5,
+        flip_x: true,
+        flip_y: true,
+        aspect_locked: true,
+        visible: false,
+        locked: true,
+        expanded: true,
+        opacity: 0.75,
+        fill_opacity: 0.5,
+        blend: .Multiply,
+        clip_content: true,
+        mask: .Luminance,
+        clipped_to_below: true,
+        radii: geom.Radii { tl: 4.0, tr: 8.0, br: 12.0, bl: 16.0, smoothing: 0.6 },
+        ready_for_dev: true,
+        fills: [
+            Paint {
+                id: 1u32, kind: .Solid, visible: false, opacity: 0.8, blend: .Screen,
+                color: geom.Color.rgb_u32(0xe12631u32), var_id,
+            },
+            Paint {
+                id: 2u32, kind: .Linear,
+                color: geom.Color { r: 0.1, g: 0.2, b: 0.3, a: 0.4 },
+                stops: [
+                    GradStop { pos: 0.0, color: geom.Color.black(), var_id },
+                    GradStop { pos: 0.5, color: geom.Color { r: 0.25, g: 0.5, b: 0.75, a: 0.5 }, var_id: geom.NodeId.none() },
+                    GradStop { pos: 1.0, color: geom.Color.white(), var_id: geom.NodeId.none() },
+                ],
+                p0: geom.Pt.new(0.1, 0.2), p1: geom.Pt.new(0.9, 0.8), p2: geom.Pt.new(0.3, 0.7),
+            },
+            Paint.radial(geom.Color.rgb_u32(0xff0000u32), geom.Color.rgb_u32(0x0000ffu32)),
+            Paint { kind: .Angular, stops: [GradStop.new(0.0, geom.Color.white()), GradStop.new(1.0, geom.Color.black())] },
+            Paint { kind: .Diamond, stops: [GradStop.new(0.25, geom.Color.white())] },
+            Paint {
+                id: 6u32, kind: .Image, asset_hash: "sha256_abc", asset_w: 1920u32, asset_h: 1080u32,
+                scale_mode: .Crop, crop: geom.Rect.new(0.1, 0.2, 0.6, 0.5),
+                img_rot_deg: 90.0, tile_scale: 2.5,
+                img_adjust: ImageAdjust {
+                    exposure: 0.25, contrast: -0.5, saturation: 0.1, temperature: -0.2,
+                    tint: 0.3, highlights: -0.4, shadows: 0.5, vibrance: 0.6,
+                },
+            },
+            Paint { id: 7u32, kind: .Noise, noise_scale: 3.5, noise_mono: false },
+            Paint {
+                id: 8u32, kind: .Shader, shader_id: "aurora",
+                shader_code: "fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }",
+                shader_params: [
+                    ShaderParam { name: "speed", label: "Speed", kind: .Float, x: 0.6, min: 0.1, max: 5.0, step: 0.05 },
+                    ShaderParam { name: "tint", label: "Tint", kind: .Color, x: 1.0, y: 0.25, z: 0.5, w: 0.75 },
+                    ShaderParam { name: "off", label: "Offset", kind: .Vec2, x: -1.0, y: 2.0 },
+                    ShaderParam { name: "inv", label: "Invert", kind: .Bool, x: 1.0 },
+                    ShaderParam { name: "mode", label: "Mode", kind: .Enum, x: 2.0 },
+                ],
+            },
+        ],
+        strokes: [
+            Stroke {
+                paint: Paint.solid(geom.Color.rgb_u32(0x112233u32)),
+                weight: 2.5,
+                sides: geom.Insets { top: 1.0, right: 2.0, bottom: 3.0, left: 4.0 },
+                per_side: true,
+                align: .Outside,
+                cap_start: .Round,
+                cap_end: .Arrow,
+                join: .Bevel,
+                miter_limit: 8.0,
+                dash: [4.0, 2.0, 1.5],
+                dash_offset: 3.25,
+            },
+        ],
+        effects: [
+            Effect {
+                id: 11u32, kind: .InnerShadow, visible: false,
+                color: geom.Color { r: 0.2, g: 0.3, b: 0.4, a: 0.5 },
+                x: 2.0, y: -6.0, radius: 16.0, spread: 3.0,
+                blend: .Overlay, show_behind: true, density: 0.4,
+            },
+            Effect { id: 12u32, kind: .BackgroundBlur, radius: 24.0 },
+            Effect { id: 13u32, kind: .Noise, density: 0.35 },
+        ],
+        adjustments: [
+            Adjustment {
+                id: 21u32, kind: .Curves, visible: false, opacity: 0.85, blend: .SoftLight,
+                params: AdjParams {
+                    p0: 0.1, p1: -0.2, p2: 0.3, p3: -0.4, p4: 0.5, p5: -0.6,
+                    p6: 0.7, p7: -0.8, p8: 0.9, p9: 1.0, p10: -1.5, p11: 2.25,
+                },
+                curve_rgb: [CurvePt { x: 0.0, y: 0.0 }, CurvePt { x: 0.5, y: 0.65 }, CurvePt { x: 1.0, y: 1.0 }],
+                curve_r: [CurvePt { x: 0.25, y: 0.3 }],
+                curve_g: [CurvePt { x: 0.5, y: 0.45 }],
+                curve_b: [CurvePt { x: 0.75, y: 0.8 }],
+                stops: [GradStop.new(0.0, geom.Color.black()), GradStop.new(1.0, geom.Color.white())],
+                lut_asset: "lut_warm_print",
+            },
+        ],
+        layout: LayoutProps {
+            mode: .Grid,
+            align_main: .SpaceBetween,
+            align_cross: .Baseline,
+            gap: 12.0,
+            cross_gap: 20.0,
+            gap_auto: true,
+            pad: geom.Insets { top: 8.0, right: 16.0, bottom: 24.0, left: 32.0 },
+            sizing_w: .Fill,
+            sizing_h: .Hug,
+            min_w: 100.0, max_w: 1200.0, min_h: 50.0, max_h: 900.0,
+            has_min_w: true, has_max_w: true, has_min_h: true, has_max_h: true,
+            abs_in_flow: true, first_on_top: true, strokes_included: true,
+            constraint_h: .LeftRight, constraint_v: .TopBottom,
+            grid_cols: [
+                GridTrack { kind: .Fixed, value: 200.0, max_val: 200.0 },
+                GridTrack { kind: .Fr, value: 2.0, max_val: 1.0 },
+                GridTrack { kind: .Auto, value: 1.0, max_val: 1.0 },
+                GridTrack { kind: .MinMax, value: 120.0, max_val: 400.0 },
+            ],
+            grid_rows: [GridTrack { kind: .Fr, value: 1.0, max_val: 1.0 }],
+            grid_col_start: 2u16, grid_col_span: 3u16,
+            grid_row_start: 1u16, grid_row_span: 2u16,
+        },
+        grids: [
+            LayoutGrid {
+                kind: .Rows, visible: false, color: geom.Color.rgb_u32(0x00ff88u32),
+                size: 16.0, count: 6u32, gutter: 24.0, offset: 32.0, align: .Center,
+            },
+        ],
+        shape: ShapeGeom { arc_start: 30.0, arc_sweep: 270.0, arc_inner: 0.5, point_count: 7u32, star_ratio: 0.45 },
+        text: .Some(TextData {
+            content: "Hello, 世界!\nLine 2",
+            style: TextStyle {
+                font_family: "JetBrains Mono", font_weight: 600u16, italic: true,
+                font_size: 20.0, line_height: 140.0, line_height_auto: false, line_height_pct: true,
+                letter_spacing: 2.5, letter_spacing_pct: true, para_spacing: 10.0, para_indent: 4.0,
+                decor: .Both, text_case: .SmallCaps, list: .Numbered,
+                color: geom.Color.rgb_u32(0xabcdefu32), has_color: true,
+                open_type: "liga,tnum", var_axes: "wght=600", href: "https://example.com",
+            },
+            spans: [
+                TextSpan {
+                    start: 0u32, end: 5u32,
+                    style: TextStyle { font_weight: 800u16, decor: .Strikethrough, color: geom.Color.rgb_u32(0xe12631u32), has_color: true },
+                },
+            ],
+            align_h: .Justify, align_v: .Middle, auto_resize: .Truncate,
+            max_lines: 3u32, trim_cap: true,
+            measured_w: 210.5, measured_h: 64.25, baseline: 16.0,
+        }),
+        vector: .Some(VectorData {
+            verbs: [VERB_MOVE, VERB_LINE, VERB_QUAD, VERB_CUBIC, VERB_CLOSE],
+            pts: [
+                geom.Pt.new(0.0, 0.0), geom.Pt.new(10.0, 0.0),
+                geom.Pt.new(15.0, 5.0), geom.Pt.new(20.0, 10.0),
+                geom.Pt.new(18.0, 20.0), geom.Pt.new(5.0, 20.0), geom.Pt.new(0.0, 10.0),
+            ],
+            fill_rule: .EvenOdd, closed: true, bool_op: .Exclude,
+        }),
+        pixel: .Some(PixelRef {
+            surface_id: 777u64, width: 512u32, height: 256u32, source_asset: "sha256_abc",
+            mask_surface_id: 778u64, mask_enabled: false, mask_inverted: true,
+            mask_feather: 4.5, mask_density: 0.8, mask_linked: false,
+            tile_hashes: [
+                TileHashEntry { tx: -1i32, ty: 0i32, hash: "t_a" },
+                TileHashEntry { tx: 2i32, ty: -3i32, hash: "t_b" },
+            ],
+        }),
+        code_html: "<div class=\"x\">hi</div>",
+        alt_text: "Hero illustration",
+        notes: "Check contrast\nBefore launch",
+        component_id: geom.NodeId.new(0x2au64, 500u64),
+        source_node_id: geom.NodeId.new(0x2au64, 501u64),
+        component_props: [
+            ComponentProp { id: "p1", name: "Label", kind: .Text, default_val: "Go" },
+            ComponentProp { id: "p2", name: "Size", kind: .Variant, default_val: "md", options: ["sm", "md", "lg"] },
+            ComponentProp { id: "p3", name: "Icon", kind: .InstanceSwap, default_val: "n_2a:502" },
+            ComponentProp { id: "p4", name: "Disabled", kind: .Bool, default_val: "false" },
+        ],
+        overrides: [PropOverride { key: "p1", val: "Launch" }],
+        variant_key: "Size=md,State=Hover",
+        bindings: [VarBinding { prop: "opacity", var_id }],
+        mode_overrides: [ModeOverride { collection_id: col_id, mode_id: "dark" }],
+        fill_style_id: st_paint_id,
+        stroke_style_id: st_paint_id,
+        text_style_id: st_text_id,
+        effect_style_id: st_eff_id,
+        interactions: [
+            Interaction {
+                id: 31u32, trigger: .AfterDelay, key_code: "Enter", delay_ms: 1200u32,
+                action: .SetVar, target: page_id, url: "https://example.com",
+                var_id, var_val: "#000000", transition: .SlideIn, dir: .Up,
+                easing: .SpringBouncy, duration_ms: 450u32, preserve_scroll: true,
+            },
+        ],
+        flow_name: "Onboarding",
+        scroll: .Both,
+        scroll_pos: .Sticky,
+        exports: [
+            ExportSetting { format: .Webp, scale_kind: .Width, value: 1280.0, suffix: "@2x", quality: 85u8 },
+            ExportSetting { format: .Svg, scale_kind: .Scale, value: 1.0, suffix: "", quality: 92u8 },
+        ],
+    }
+    let _ = d.upsert_node(move hero)
+
+    // Add one node of every remaining NodeKind (plus a deleted tombstone & uniform radii).
+    let kinds: [NodeKind; 19] = [
+        .Section, .Group, .Rect, .Ellipse, .Polygon, .Star, .Line, .Arrow,
+        .Vector, .Boolean, .Text, .Slice, .Component, .ComponentSet, .Instance,
+        .Pixel, .Adjustment, .Shader, .Code,
+    ]
+    for i in 0u64..19u64 {
+        let kn = Node.new(d.alloc_id(), kinds[i], kinds[i].label())
+        if kinds[i] is .Rect { kn.radii = geom.Radii.all(10.0) }
+        if kinds[i] is .Slice { kn.deleted = true }
+        let _ = d.add_node(page_id, move kn)
+    }
+
+    d.collections = [
+        VarCollection {
+            id: col_id, name: "Theme",
+            modes: [VarMode { id: "light", name: "Light" }, VarMode { id: "dark", name: "Dark" }],
+            default_mode: "dark", deleted: false,
+        },
+    ]
+    d.variables = [
+        Variable {
+            id: var_id, collection_id: col_id, name: "bg/primary", kind: .Color,
+            description: "Main surface", scopes: ["ALL_FILLS", "FRAME_FILL"],
+            values: [
+                VarValue { mode_id: "light", raw: "#FFFFFF" },
+                VarValue { mode_id: "dark", raw: "#111111" },
+            ],
+        },
+        Variable {
+            id: var_alias_id, collection_id: col_id, name: "bg/card", kind: .Number,
+            values: [VarValue { mode_id: "dark", raw: "", alias_of: var_id }],
+            deleted: true,
+        },
+    ]
+    d.styles = [
+        SharedStyle { id: st_paint_id, name: "Brand/Red", kind: .Paint, description: "Primary", paints: [Paint.solid(geom.Color.rgb_u32(0xe12631u32))] },
+        SharedStyle { id: st_text_id, name: "Heading/L", kind: .Text, text_style: .Some(TextStyle { font_size: 32.0, font_weight: 700u16 }) },
+        SharedStyle { id: st_eff_id, name: "Shadow/Sm", kind: .Effect, effects: [Effect.drop_shadow(0.0, 2.0, 6.0, 0.0, geom.Color.black())] },
+        SharedStyle { id: st_grid_id, name: "Grid/12", kind: .Grid, grids: [LayoutGrid {}], deleted: true },
+    ]
+    d.comments = [
+        Comment {
+            id: geom.NodeId.new(0x2au64, 920u64), page_id, node_id: hero_id,
+            num: 3u32, x: 10.5, y: 20.5, w: 100.0, h: 50.0,
+            author: "Ryan", is_agent: true, text: "Looks crisp! 🔥",
+            created_ms: 1700000002000u64, resolved: true,
+            replies: [
+                CommentReply {
+                    id: geom.NodeId.new(0x2au64, 921u64), author: "Bot",
+                    is_agent: true, text: "Updated.", created_ms: 1700000003000u64,
+                },
+            ],
+        },
+    ]
+    d.put_asset(AssetMeta {
+        hash: "z_hash", name: "photo.webp", mime: "image/webp", ext: "webp",
+        width: 1920u32, height: 1080u32, bytes_len: 42000u64, url: "/samples/photo.webp",
+    })
+    d.put_asset(AssetMeta { hash: "a_hash", name: "icon.png", width: 64u32, height: 64u32 })
+    d.active_modes = [ModeOverride { collection_id: col_id, mode_id: "dark" }]
+    d.snapshots = [
+        SnapshotMeta {
+            id: "snap_1", name: "v1", author: "Ryan",
+            created_ms: 1700000004000u64, node_count: 21u64, note: "Initial",
+        },
+    ]
+    d.rebuild_tree()
+
+    let json1 = encode_doc(d)
+    let .Ok(d2) = decode_doc(json1) else { assert false; return }
+    let json2 = encode_doc(d2)
+    // Deterministic re-encoding.
+    assert json1 == json2
+
+    // Doc-level metadata & rebuilt tree.
+    assert d2.id == d.id
+    assert d2.name == d.name
+    assert d2.folder_name == d.folder_name
+    assert d2.peer_id == d.peer_id
+    assert d2.next_seq == d.next_seq
+    assert d2.next_local_id == d.next_local_id
+    assert d2.color_space == d.color_space
+    assert d2.created_ms == d.created_ms
+    assert d2.updated_ms == d.updated_ms
+    assert d2.pages == d.pages
+    assert d2.nodes.len() == d.nodes.len()
+    assert d2.collections == d.collections
+    assert d2.variables == d.variables
+    assert d2.styles == d.styles
+    assert d2.comments == d.comments
+    assert d2.active_modes == d.active_modes
+    assert d2.snapshots == d.snapshots
+    assert d2.assets.len() == 2u64
+    assert d2.assets.lookup("z_hash") == d.assets.lookup("z_hash")
+    assert d2.assets.lookup("a_hash") == d.assets.lookup("a_hash")
+
+    // Exact node-by-node equality (including rebuilt children & world transforms; ignoring rev).
+    for i in 0u64..d.nodes.len() {
+        let a = d.nodes[i].clone()
+        let b = d2.nodes[i].clone()
+        a.rev = 0u64
+        b.rev = 0u64
+        assert a == b
+    }
+
+    // Standalone encode/decode helpers.
+    let .Some(h2) = d2.get_cloned(hero_id) else { assert false; return }
+    let p_json = encode_paint(h2.fills[5u64])
+    assert decode_paint(std.json.Cursor.new(p_json)) == h2.fills[5u64]
+    let s_json = encode_stroke(h2.strokes[0u64])
+    assert decode_stroke(std.json.Cursor.new(s_json)) == h2.strokes[0u64]
+    let e_json = encode_effect(h2.effects[0u64])
+    assert decode_effect(std.json.Cursor.new(e_json)) == h2.effects[0u64]
+    let a_json = encode_adjustment(h2.adjustments[0u64])
+    assert decode_adjustment(std.json.Cursor.new(a_json)) == h2.adjustments[0u64]
+    // L031: Lut3d defaults to strength 1.0, preserves explicit 0.0, and defaults legacy omitted params to 1.0.
+    let lut_def = Adjustment.default_for(.Lut3d, 22u32)
+    assert lut_def.params.p0 == 1.0f32
+    let lut_zero = Adjustment.default_for(.Lut3d, 23u32)
+    lut_zero.params.p0 = 0.0f32
+    lut_zero.lut_asset = "lut_h"
+    let lz_json = encode_adjustment(lut_zero)
+    assert std.text.contains(lz_json, "\"params\":[0]")
+    assert decode_adjustment(std.json.Cursor.new(lz_json)).params.p0 == 0.0f32
+    assert decode_adjustment(std.json.Cursor.new("{\"kind\":\"lut-3d\",\"lut_asset\":\"lut_h\"}")).params.p0 == 1.0f32
+    assert decode_adjustment(std.json.Cursor.new("{\"kind\":\"lut-3d\",\"params\":[]}")).params.p0 == 1.0f32
+    assert decode_adjustment(std.json.Cursor.new("{\"params\":[0.25],\"kind\":\"lut-3d\"}")).params.p0 == 0.25f32
+    let c_json = encode_collection(d2.collections[0u64])
+    assert decode_collection(std.json.Cursor.new(c_json)) == d2.collections[0u64]
+    let v_json = encode_variable(d2.variables[0u64])
+    assert decode_variable(std.json.Cursor.new(v_json)) == d2.variables[0u64]
+    let st_json = encode_style(d2.styles[0u64])
+    assert decode_style(std.json.Cursor.new(st_json)) == d2.styles[0u64]
+    let cm_json = encode_comment(d2.comments[0u64])
+    assert decode_comment(std.json.Cursor.new(cm_json)) == d2.comments[0u64]
+    let .Some(am) = d2.assets.lookup("z_hash") else { assert false; return }
+    let am_json = encode_asset(am)
+    assert decode_asset(std.json.Cursor.new(am_json)) == am
+    let sn_json = encode_snapshot(d2.snapshots[0u64])
+    assert decode_snapshot(std.json.Cursor.new(sn_json)) == d2.snapshots[0u64]
+}

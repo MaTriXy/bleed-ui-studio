@@ -1,0 +1,537 @@
+/// Paint sampling: solid, linear/radial/angular/diamond gradients, bilinear image
+/// fills (Fill/Fit/Crop/Tile/Stretch + ImageAdjust), deterministic noise, and
+/// procedural shader preview colors for all 14 built-in shader IDs.
+namespace raster
+
+/// Evaluates a gradient stop list at `t` in `[0, 1]` in straight encoded-sRGB.
+/// Handles unsorted or empty stop lists gracefully.
+priv fn eval_grad_stops(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    stops: [doc.GradStop],
+    fallback: geom.Color,
+    t_in: f64,
+) -> geom.Color {
+    let n = stops.len()
+    if n == 0u64 { return fallback }
+    let t = geom.clamp_f32(t_in.to_f32(), 0.0f32, 1.0f32)
+    if n == 1u64 {
+        return resolve_stop_color(d, ctx_id, stops[0u64])
+    }
+    // Fast path for the common sorted case.
+    let sorted = true
+    let k: u64 = 1u64
+    while k < n {
+        if stops[k].pos < stops[k - 1u64].pos {
+            sorted = false
+            break
+        }
+        k += 1u64
+    }
+    if sorted {
+        if t <= stops[0u64].pos {
+            return resolve_stop_color(d, ctx_id, stops[0u64])
+        }
+        if t >= stops[n - 1u64].pos {
+            return resolve_stop_color(d, ctx_id, stops[n - 1u64])
+        }
+        let i: u64 = 0u64
+        while i + 1u64 < n {
+            let s0 = stops[i]
+            let s1 = stops[i + 1u64]
+            if t <= s1.pos {
+                let span = s1.pos - s0.pos
+                let u = if span <= 1.0e-6f32 { 0.0f32 } else { geom.clamp_f32((t - s0.pos) / span, 0.0f32, 1.0f32) }
+                let c0 = resolve_stop_color(d, ctx_id, s0)
+                let c1 = resolve_stop_color(d, ctx_id, s1)
+                return lerp_color_premul(c0, c1, u)
+            }
+            i += 1u64
+        }
+        return resolve_stop_color(d, ctx_id, stops[n - 1u64])
+    }
+
+    // Unsorted fallback: find tightest bracketing stops in O(n) with zero allocation.
+    let lo_idx: Option<u64> = .None
+    let hi_idx: Option<u64> = .None
+    let min_idx: u64 = 0u64
+    let max_idx: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let p = stops[i].pos
+        if p < stops[min_idx].pos { min_idx = i }
+        if p > stops[max_idx].pos { max_idx = i }
+        if p <= t {
+            if lo_idx is .Some(li) {
+                if p >= stops[li].pos { lo_idx = .Some(i) }
+            } else {
+                lo_idx = .Some(i)
+            }
+        }
+        if p >= t {
+            if hi_idx is .Some(hi) {
+                if p <= stops[hi].pos { hi_idx = .Some(i) }
+            } else {
+                hi_idx = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let .Some(li) = lo_idx else { return resolve_stop_color(d, ctx_id, stops[min_idx]) }
+    let .Some(hi) = hi_idx else { return resolve_stop_color(d, ctx_id, stops[max_idx]) }
+    if li == hi { return resolve_stop_color(d, ctx_id, stops[li]) }
+    let span = stops[hi].pos - stops[li].pos
+    let u = if span <= 1.0e-6f32 { 0.0f32 } else { geom.clamp_f32((t - stops[li].pos) / span, 0.0f32, 1.0f32) }
+    lerp_color_premul(resolve_stop_color(d, ctx_id, stops[li]), resolve_stop_color(d, ctx_id, stops[hi]), u)
+}
+
+@inline
+priv fn resolve_stop_color(d: doc.Doc, ctx_id: geom.NodeId, s: doc.GradStop) -> geom.Color {
+    if s.var_id.is_some() {
+        if d.resolve_var_color(s.var_id, ctx_id) is .Some(c) { return c }
+    }
+    s.color
+}
+
+/// Premultiplied-alpha interpolation in encoded sRGB (avoids dark fringes near transparent stops).
+@inline
+priv fn lerp_color_premul(c0: geom.Color, c1: geom.Color, u: f32) -> geom.Color {
+    let iu = 1.0f32 - u
+    let a = c0.a * iu + c1.a * u
+    if a <= 1.0e-6f32 { return geom.Color.clear() }
+    let pr = c0.r * c0.a * iu + c1.r * c1.a * u
+    let pg = c0.g * c0.a * iu + c1.g * c1.a * u
+    let pb = c0.b * c0.a * iu + c1.b * c1.a * u
+    let inv = 1.0f32 / a
+    geom.Color.new(pr * inv, pg * inv, pb * inv, a)
+}
+
+/// Projects normalized UV `(u, v)` into the gradient frame defined by `p0` (origin),
+/// `p1` (primary axis), `p2` (secondary axis).
+@inline
+priv fn grad_local_uv(u: f64, v: f64, p0: geom.Pt, p1: geom.Pt, p2: geom.Pt) -> (f64, f64) {
+    let ax = p1.x - p0.x
+    let ay = p1.y - p0.y
+    let bx = p2.x - p0.x
+    let by = p2.y - p0.y
+    let dx = u - p0.x
+    let dy = v - p0.y
+    let det = ax * by - ay * bx
+    if std.f64.abs(det) > 1.0e-9 {
+        let inv = 1.0 / det
+        return ((dx * by - dy * bx) * inv, (ax * dy - ay * dx) * inv)
+    }
+    // Degenerate p2: construct an orthogonal axis of equal length to p1 - p0.
+    let len_sq = ax * ax + ay * ay
+    if len_sq <= 1.0e-12 { return (0.0f64, 0.0f64) }
+    let inv = 1.0 / len_sq
+    ((dx * ax + dy * ay) * inv, (-dx * ay + dy * ax) * inv)
+}
+
+/// Premultiplied-safe bilinear sampling of a `DecodedImage` at normalized `[0, 1]` UV.
+priv fn sample_decoded_bilinear(img: view DecodedImage, u: f64, v: f64, wrap: bool) -> geom.Color {
+    if img.w == 0u32 || img.h == 0u32 { return geom.Color.clear() }
+    let expected = img.w.to_u64() * img.h.to_u64() * 4u64
+    if img.rgba.len() < expected { return geom.Color.clear() }
+    if !std.f64.is_finite(u) || !std.f64.is_finite(v) { return geom.Color.clear() }
+
+    let su = if wrap { u - std.f64.floor(u) } else { u }
+    let sv = if wrap { v - std.f64.floor(v) } else { v }
+    if !wrap && (su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0) {
+        return geom.Color.clear()
+    }
+
+    let fw = img.w.to_f64()
+    let fh = img.h.to_f64()
+    let gx = su * fw - 0.5
+    let gy = sv * fh - 0.5
+    let x0f = std.f64.floor(gx)
+    let y0f = std.f64.floor(gy)
+    let fx = geom.clamp_f32((gx - x0f).to_f32(), 0.0f32, 1.0f32)
+    let fy = geom.clamp_f32((gy - y0f).to_f32(), 0.0f32, 1.0f32)
+
+    let iw = img.w.to_i32()
+    let ih = img.h.to_i32()
+    let ix0 = wrap_or_clamp_i32(x0f.to_i32(), iw, wrap)
+    let iy0 = wrap_or_clamp_i32(y0f.to_i32(), ih, wrap)
+    let ix1 = wrap_or_clamp_i32(x0f.to_i32() + 1i32, iw, wrap)
+    let iy1 = wrap_or_clamp_i32(y0f.to_i32() + 1i32, ih, wrap)
+
+    let (r00, g00, b00, a00) = read_img_px(img, ix0, iy0)
+    let (r10, g10, b10, a10) = read_img_px(img, ix1, iy0)
+    let (r01, g01, b01, a01) = read_img_px(img, ix0, iy1)
+    let (r11, g11, b11, a11) = read_img_px(img, ix1, iy1)
+
+    let w00 = (1.0f32 - fx) * (1.0f32 - fy)
+    let w10 = fx * (1.0f32 - fy)
+    let w01 = (1.0f32 - fx) * fy
+    let w11 = fx * fy
+
+    let a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11
+    if a <= 1.0e-6f32 { return geom.Color.clear() }
+    let pr = r00 * a00 * w00 + r10 * a10 * w10 + r01 * a01 * w01 + r11 * a11 * w11
+    let pg = g00 * a00 * w00 + g10 * a10 * w10 + g01 * a01 * w01 + g11 * a11 * w11
+    let pb = b00 * a00 * w00 + b10 * a10 * w10 + b01 * a01 * w01 + b11 * a11 * w11
+    let inv = 1.0f32 / a
+    geom.Color.new(pr * inv, pg * inv, pb * inv, a)
+}
+
+@inline
+priv fn wrap_or_clamp_i32(v: i32, limit: i32, wrap: bool) -> u32 {
+    if limit <= 1i32 { return 0u32 }
+    if wrap {
+        let m = v % limit
+        if m < 0i32 { (m + limit).to_u32() } else { m.to_u32() }
+    } else if v < 0i32 {
+        0u32
+    } else if v >= limit {
+        (limit - 1i32).to_u32()
+    } else {
+        v.to_u32()
+    }
+}
+
+@inline
+priv fn read_img_px(img: view DecodedImage, x: u32, y: u32) -> (f32, f32, f32, f32) {
+    let o = (y.to_u64() * img.w.to_u64() + x.to_u64()) * 4u64
+    let inv = 1.0f32 / 255.0f32
+    (
+        img.rgba[o].to_f32() * inv,
+        img.rgba[o + 1u64].to_f32() * inv,
+        img.rgba[o + 2u64].to_f32() * inv,
+        img.rgba[o + 3u64].to_f32() * inv,
+    )
+}
+
+/// Applies `doc.ImageAdjust` (exposure, contrast, temperature, tint, highlights,
+/// shadows, saturation, vibrance) to a straight encoded-sRGB `Color`.
+priv fn apply_image_adjust(c: geom.Color, adj: doc.ImageAdjust) -> geom.Color {
+    if adj.is_identity() || c.a <= 0.0f32 { return c }
+    let r = c.r
+    let g = c.g
+    let b = c.b
+
+    // Exposure (stops)
+    if adj.exposure != 0.0f32 {
+        let gain = std.f32.exp2(geom.clamp_f32(adj.exposure, -5.0f32, 5.0f32))
+        r *= gain
+        g *= gain
+        b *= gain
+    }
+    // Temperature (warm/cool) & tint (green/magenta)
+    if adj.temperature != 0.0f32 || adj.tint != 0.0f32 {
+        let temp = geom.clamp_f32(adj.temperature, -1.0f32, 1.0f32) * 0.18f32
+        let tint = geom.clamp_f32(adj.tint, -1.0f32, 1.0f32) * 0.14f32
+        r += temp + tint * 0.5f32
+        g -= tint
+        b -= temp - tint * 0.5f32
+    }
+    // Highlights & shadows (smooth luminance-weighted lift/gain)
+    if adj.highlights != 0.0f32 || adj.shadows != 0.0f32 {
+        let lum = geom.clamp_f32(0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b, 0.0f32, 1.0f32)
+        let hi_w = lum * lum
+        let sh_w = (1.0f32 - lum) * (1.0f32 - lum)
+        let delta = geom.clamp_f32(adj.highlights, -1.0f32, 1.0f32) * 0.35f32 * hi_w
+            + geom.clamp_f32(adj.shadows, -1.0f32, 1.0f32) * 0.35f32 * sh_w
+        r += delta
+        g += delta
+        b += delta
+    }
+    // Contrast around 0.5
+    if adj.contrast != 0.0f32 {
+        let ct = geom.clamp_f32(adj.contrast, -1.0f32, 1.0f32)
+        let factor = if ct >= 0.0f32 { 1.0f32 / geom.clamp_f32(1.0f32 - ct * 0.85f32, 0.15f32, 1.0f32) } else { 1.0f32 + ct }
+        r = (r - 0.5f32) * factor + 0.5f32
+        g = (g - 0.5f32) * factor + 0.5f32
+        b = (b - 0.5f32) * factor + 0.5f32
+    }
+    // Saturation & vibrance
+    if adj.saturation != 0.0f32 || adj.vibrance != 0.0f32 {
+        let lum = 0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+        let sat = 1.0f32 + geom.clamp_f32(adj.saturation, -1.0f32, 1.0f32)
+        let vib = geom.clamp_f32(adj.vibrance, -1.0f32, 1.0f32)
+        let mx = std.f32.max(r, std.f32.max(g, b))
+        let mn = std.f32.min(r, std.f32.min(g, b))
+        let cur_sat = geom.clamp_f32(mx - mn, 0.0f32, 1.0f32)
+        let s = geom.clamp_f32(sat * (1.0f32 + vib * (1.0f32 - cur_sat)), 0.0f32, 3.0f32)
+        r = lum + (r - lum) * s
+        g = lum + (g - lum) * s
+        b = lum + (b - lum) * s
+    }
+    geom.Color.new(r, g, b, c.a)
+}
+
+/// Samples an `Image` paint at local box coordinates `(lx, ly)` within `(bw, bh)`.
+priv fn sample_image_paint(
+    p: doc.Paint,
+    images: Map<str, DecodedImage>,
+    lx: f64,
+    ly: f64,
+    bw: f64,
+    bh: f64,
+) -> geom.Color {
+    if bw <= 0.0 || bh <= 0.0 { return geom.Color.clear() }
+    let .Some(img) = images.get_view_str(p.asset_hash) else {
+        // Subtle neutral checkerboard when an image asset isn't supplied to the headless renderer.
+        let cx = std.f64.floor(lx / 8.0).to_i32()
+        let cy = std.f64.floor(ly / 8.0).to_i32()
+        let even = ((cx ^ cy) & 1i32) == 0i32
+        let v = if even { 0.78f32 } else { 0.66f32 }
+        return geom.Color.new(v, v, v, 1.0f32)
+    }
+    if img.w == 0u32 || img.h == 0u32 { return geom.Color.clear() }
+    let iw = img.w.to_f64()
+    let ih = img.h.to_f64()
+    let u0 = lx / bw
+    let v0 = ly / bh
+    let (u, v, wrap) = match p.scale_mode {
+        .Stretch => (u0, v0, false),
+        .Fill => {
+            let sc = geom.max_f64(bw / iw, bh / ih)
+            let dw = iw * sc
+            let dh = ih * sc
+            ((lx - (bw - dw) * 0.5) / dw, (ly - (bh - dh) * 0.5) / dh, false)
+        },
+        .Fit => {
+            let sc = geom.min_f64(bw / iw, bh / ih)
+            let dw = iw * sc
+            let dh = ih * sc
+            ((lx - (bw - dw) * 0.5) / dw, (ly - (bh - dh) * 0.5) / dh, false)
+        },
+        .Crop => {
+            let cw = if p.crop.w > 1.0e-6 { p.crop.w } else { 1.0 }
+            let ch = if p.crop.h > 1.0e-6 { p.crop.h } else { 1.0 }
+            (p.crop.x + u0 * cw, p.crop.y + v0 * ch, false)
+        },
+        .Tile => {
+            let ts = if std.f32.is_finite(p.tile_scale) && p.tile_scale > 1.0e-4f32 { p.tile_scale.to_f64() } else { 1.0 }
+            (lx / (iw * ts), ly / (ih * ts), true)
+        },
+    }
+    let ru = u
+    let rv = v
+    if std.f32.is_finite(p.img_rot_deg) && std.f32.abs(p.img_rot_deg) > 1.0e-4f32 {
+        let (sn, cs) = std.f64.sin_cos((-p.img_rot_deg).to_f64() * geom.DEG_TO_RAD)
+        let du = u - 0.5
+        let dv = v - 0.5
+        ru = 0.5 + du * cs - dv * sn
+        rv = 0.5 + du * sn + dv * cs
+    }
+    let sampled = sample_decoded_bilinear(img, ru, rv, wrap)
+    apply_image_adjust(sampled, p.img_adjust)
+}
+
+@inline
+priv fn shader_hash2(ix: i32, iy: i32, seed: u32) -> f64 {
+    let (h, _, _) = photo.pcg3d(ix.to_u32(), iy.to_u32(), seed)
+    photo.u32_to_unit_f32(h).to_f64()
+}
+
+priv fn value_noise2(x: f64, y: f64, seed: u32) -> f64 {
+    let fx = std.f64.floor(x)
+    let fy = std.f64.floor(y)
+    let ix = geom.clamp_f64(fx, -1000000.0, 1000000.0).to_i32()
+    let iy = geom.clamp_f64(fy, -1000000.0, 1000000.0).to_i32()
+    let tx = x - fx
+    let ty = y - fy
+    let ux = tx * tx * (3.0 - 2.0 * tx)
+    let uy = ty * ty * (3.0 - 2.0 * ty)
+    let a = shader_hash2(ix, iy, seed)
+    let b = shader_hash2(ix + 1i32, iy, seed)
+    let c = shader_hash2(ix, iy + 1i32, seed)
+    let d = shader_hash2(ix + 1i32, iy + 1i32, seed)
+    geom.lerp_f64(geom.lerp_f64(a, b, ux), geom.lerp_f64(c, d, ux), uy)
+}
+
+/// Fast deterministic CPU preview for the 14 built-in shader IDs (and custom shaders).
+priv fn sample_shader_preview(shader_id: str, params: [doc.ShaderParam], base: geom.Color, u: f64, v: f64) -> geom.Color {
+    // Extract up to 3 color params if provided.
+    let c0 = geom.Color.rgb_u32(0xe12631u32)
+    let c1 = geom.Color.rgb_u32(0x1e1b4bu32)
+    let c2 = geom.Color.rgb_u32(0xf59e0bu32)
+    let found = 0u32
+    let i: u64 = 0u64
+    while i < params.len() {
+        if params[i].kind is .Color {
+            let pc = geom.Color.new(params[i].x, params[i].y, params[i].z, params[i].w)
+            if found == 0u32 { c0 = pc }
+            else if found == 1u32 { c1 = pc }
+            else if found == 2u32 { c2 = pc }
+            found += 1u32
+        }
+        i += 1u64
+    }
+    if found == 0u32 && base.a > 0.0f32 {
+        c0 = base
+    }
+    let uu = geom.clamp_f64(u, 0.0, 1.0)
+    let vv = geom.clamp_f64(v, 0.0, 1.0)
+    match shader_id {
+        "aurora" => {
+            let wave = 0.5 + 0.25 * std.f64.sin(uu * 6.28 + 0.7) + 0.15 * std.f64.cos(uu * 11.0 - vv * 3.0)
+            let band = std.f64.exp(-((vv - wave) * (vv - wave)) * 18.0)
+            let a0 = if found > 0u32 { c0 } else { geom.Color.rgb_u32(0x10b981u32) }
+            let a1 = if found > 1u32 { c1 } else { geom.Color.rgb_u32(0x0b1020u32) }
+            let a2 = if found > 2u32 { c2 } else { geom.Color.rgb_u32(0x6366f1u32) }
+            let mid = a0.lerp(a2, uu.to_f32())
+            a1.lerp(mid, geom.clamp_f32(band.to_f32(), 0.0f32, 1.0f32))
+        },
+        "liquid_metal" => {
+            let n = value_noise2(uu * 5.0, vv * 5.0, 17u32)
+            let s = 0.5 + 0.5 * std.f64.sin((uu * 4.0 + vv * 3.0 + n * 3.5) * geom.PI)
+            let l = (0.18 + 0.78 * s * s).to_f32()
+            geom.Color.new(l * 0.96f32, l * 0.98f32, l, 1.0f32)
+        },
+        "grain_gradient" => {
+            let g = c0.lerp(c1, geom.clamp_f32((uu * 0.6 + vv * 0.4).to_f32(), 0.0f32, 1.0f32))
+            let n = (shader_hash2((uu * 256.0).to_i32(), (vv * 256.0).to_i32(), 31u32) - 0.5) * 0.14
+            let nf = n.to_f32()
+            geom.Color.new(g.r + nf, g.g + nf, g.b + nf, g.a)
+        },
+        "halftone" | "dot_matrix" => {
+            let freq = if shader_id == "dot_matrix" { 18.0 } else { 14.0 }
+            let gx = (uu * freq) - std.f64.floor(uu * freq) - 0.5
+            let gy = (vv * freq) - std.f64.floor(vv * freq) - 0.5
+            let dist = std.f64.sqrt(gx * gx + gy * gy)
+            let rad = if shader_id == "dot_matrix" { 0.22 } else { 0.1 + 0.34 * (1.0 - vv) }
+            let t = geom.clamp_f32(((rad - dist) * 12.0 + 0.5).to_f32(), 0.0f32, 1.0f32)
+            c1.lerp(c0, t)
+        },
+        "voronoi" => {
+            let sx = uu * 5.0
+            let sy = vv * 5.0
+            let ix = std.f64.floor(sx).to_i32()
+            let iy = std.f64.floor(sy).to_i32()
+            let best = 10.0f64
+            let dy = -1i32
+            while dy <= 1i32 {
+                let dx = -1i32
+                while dx <= 1i32 {
+                    let px = (ix + dx).to_f64() + shader_hash2(ix + dx, iy + dy, 41u32)
+                    let py = (iy + dy).to_f64() + shader_hash2(ix + dx, iy + dy, 43u32)
+                    let dd = (px - sx) * (px - sx) + (py - sy) * (py - sy)
+                    if dd < best { best = dd }
+                    dx += 1i32
+                }
+                dy += 1i32
+            }
+            c0.lerp(c1, geom.clamp_f32(std.f64.sqrt(best).to_f32(), 0.0f32, 1.0f32))
+        },
+        "ripple" => {
+            let d = std.f64.hypot(uu - 0.5, vv - 0.5)
+            let w = 0.5 + 0.5 * std.f64.sin(d * 28.0)
+            c1.lerp(c0, w.to_f32())
+        },
+        "god_rays" => {
+            let ang = std.f64.atan2(vv + 0.15, uu - 0.5)
+            let ray = 0.5 + 0.5 * std.f64.sin(ang * 14.0)
+            let fade = geom.clamp_f64(1.0 - vv * 0.85, 0.0, 1.0)
+            c1.lerp(c2, (ray * ray * fade).to_f32())
+        },
+        "chromatic_glass" => {
+            let r = (0.5 + 0.5 * std.f64.sin((uu + 0.04) * 9.0 + vv * 4.0)).to_f32()
+            let g = (0.5 + 0.5 * std.f64.sin(uu * 9.0 + vv * 4.0 + 1.0)).to_f32()
+            let b = (0.5 + 0.5 * std.f64.sin((uu - 0.04) * 9.0 + vv * 4.0 + 2.0)).to_f32()
+            geom.Color.new(0.25f32 + 0.7f32 * r, 0.25f32 + 0.7f32 * g, 0.35f32 + 0.65f32 * b, 1.0f32)
+        },
+        "warp_stripes" => {
+            let w = 0.5 + 0.5 * std.f64.sin((uu * 10.0 + std.f64.sin(vv * 6.0) * 1.6) * geom.PI)
+            c1.lerp(c0, w.to_f32())
+        },
+        "paper_texture" => {
+            let n = value_noise2(uu * 24.0, vv * 24.0, 71u32) * 0.06 + (shader_hash2((uu * 200.0).to_i32(), (vv * 200.0).to_i32(), 73u32) - 0.5) * 0.04
+            let base_p = if found > 0u32 { c0 } else { geom.Color.rgb_u32(0xf4f0e8u32) }
+            let nf = (n - 0.03).to_f32()
+            geom.Color.new(base_p.r + nf, base_p.g + nf, base_p.b + nf, 1.0f32)
+        },
+        "noise_field" | "neuro_noise" => {
+            let n1 = value_noise2(uu * 6.0, vv * 6.0, 53u32)
+            let n2 = value_noise2(uu * 12.0 + n1 * 2.0, vv * 12.0 - n1 * 2.0, 59u32)
+            let t = if shader_id == "neuro_noise" { 1.0 - std.f64.abs(n2 * 2.0 - 1.0) } else { n2 }
+            c1.lerp(c0, geom.clamp_f32(t.to_f32(), 0.0f32, 1.0f32))
+        },
+        _ => {
+            // `mesh_gradient` and custom shader fallback: smooth 3-corner blend.
+            let w0 = std.f64.exp(-((uu - 0.2) * (uu - 0.2) + (vv - 0.25) * (vv - 0.25)) * 4.5)
+            let w1 = std.f64.exp(-((uu - 0.85) * (uu - 0.85) + (vv - 0.8) * (vv - 0.8)) * 4.0)
+            let w2 = std.f64.exp(-((uu - 0.8) * (uu - 0.8) + (vv - 0.15) * (vv - 0.15)) * 4.5)
+            let sum = geom.max_f64(w0 + w1 + w2, 1.0e-6)
+            let f0 = (w0 / sum).to_f32()
+            let f1 = (w1 / sum).to_f32()
+            let f2 = (w2 / sum).to_f32()
+            geom.Color.new(
+                c0.r * f0 + c1.r * f1 + c2.r * f2,
+                c0.g * f0 + c1.g * f1 + c2.g * f2,
+                c0.b * f0 + c1.b * f1 + c2.b * f2,
+                1.0f32,
+            )
+        },
+    }
+}
+
+/// Evaluates any `doc.Paint` at local coordinates `(lx, ly)` inside box `(bw, bh)`.
+priv fn sample_paint(
+    d: doc.Doc,
+    ctx_id: geom.NodeId,
+    p: doc.Paint,
+    images: Map<str, DecodedImage>,
+    lx: f64,
+    ly: f64,
+    bw: f64,
+    bh: f64,
+) -> geom.Color {
+    let inv_w = if bw > 1.0e-9 { 1.0 / bw } else { 0.0 }
+    let inv_h = if bh > 1.0e-9 { 1.0 / bh } else { 0.0 }
+    let u = lx * inv_w
+    let v = ly * inv_h
+    match p.kind {
+        .Solid => d.resolve_paint_color(p, ctx_id),
+        .Linear => {
+            let dx = p.p1.x - p.p0.x
+            let dy = p.p1.y - p.p0.y
+            let len_sq = dx * dx + dy * dy
+            let t = if len_sq <= 1.0e-12 {
+                0.0f64
+            } else {
+                ((u - p.p0.x) * dx + (v - p.p0.y) * dy) / len_sq
+            }
+            eval_grad_stops(d, ctx_id, p.stops.view_of(), p.color, t)
+        },
+        .Radial => {
+            let (gx, gy) = grad_local_uv(u, v, p.p0, p.p1, p.p2)
+            let t = std.f64.sqrt(gx * gx + gy * gy)
+            eval_grad_stops(d, ctx_id, p.stops.view_of(), p.color, t)
+        },
+        .Angular => {
+            let (gx, gy) = grad_local_uv(u, v, p.p0, p.p1, p.p2)
+            let ang = std.f64.atan2(gy, gx)
+            let t = if ang < 0.0 { (ang + geom.TAU) / geom.TAU } else { ang / geom.TAU }
+            eval_grad_stops(d, ctx_id, p.stops.view_of(), p.color, t)
+        },
+        .Diamond => {
+            let (gx, gy) = grad_local_uv(u, v, p.p0, p.p1, p.p2)
+            let t = std.f64.abs(gx) + std.f64.abs(gy)
+            eval_grad_stops(d, ctx_id, p.stops.view_of(), p.color, t)
+        },
+        .Image => sample_image_paint(p, images, lx, ly, bw, bh),
+        .Noise => {
+            let sc = if std.f32.is_finite(p.noise_scale) && p.noise_scale > 1.0e-3f32 { p.noise_scale.to_f64() } else { 1.0 }
+            let ix = geom.clamp_f64(std.f64.floor(lx / sc), -1000000.0, 1000000.0).to_i32().to_u32()
+            let iy = geom.clamp_f64(std.f64.floor(ly / sc), -1000000.0, 1000000.0).to_i32().to_u32()
+            let (h0, h1, h2) = photo.pcg3d(ix, iy, p.id ^ 0x9e37_79b9u32)
+            let base = d.resolve_paint_color(p, ctx_id)
+            if p.noise_mono {
+                let n = photo.u32_to_unit_f32(h0)
+                geom.Color.new(base.r * n, base.g * n, base.b * n, base.a)
+            } else {
+                geom.Color.new(
+                    photo.u32_to_unit_f32(h0),
+                    photo.u32_to_unit_f32(h1),
+                    photo.u32_to_unit_f32(h2),
+                    base.a,
+                )
+            }
+        },
+        .Shader => sample_shader_preview(p.shader_id, p.shader_params.view_of(), p.color, u, v),
+    }
+}

@@ -1,0 +1,4442 @@
+/// Everything that floats over the editor: 20 menus, 17 popovers, 9 dialogs, toasts and the tooltip.
+/// `draw_overlays` renders inside `.bd-portal`. See `docs/specs/design-system.md` §14.
+///
+/// What each control sends, on top of the rules at the head of `view_shell.blood`:
+/// - Sliders send raw engine units (`0.5` for 50%). `CommitNum` always gets the unit on screen, so
+///   the corner smoothing slider sends `60`, as its number field does.
+/// - `PickerSetChannel(i)` sends typed text: channel `i` of `picker_format`, or alpha in % for `3`.
+/// - `PickerAddStop` comes from a press on the ramp (`x / width` of `web.PointerEvent` is the
+///   position) or from the plus button (a click). `PickerMoveStop` sends the typed position in %.
+/// - `PickerShaderParam(i)` is parameter `i`, plus 16 for the y of a `Vec2`. A color sends hex, a
+///   `Bool` sends "1" or "0", the rest a number.
+/// - `SetInteractionTarget(i)` sends the target's `NodeId.to_key()`, or "" for none.
+/// - `SetMissingFontTarget(i)` sends the family name.
+/// - `SetLayoutGridVal(i, f)`: `f` is 0 size, 1 count, 2 gutter, 3 offset, 4 alignment (an index).
+/// - Fonts are always named by their index in `FontCatalog.entries`.
+/// - `ApplyBatchRename` should name layers with `batch_rename_name`, which the preview uses.
+namespace editor
+
+pub fn draw_overlays(a: App, mut v: web.View<Msg>) {
+    let menu_open = !(a.menu is .None)
+    let pop_open = !(a.popover is .None)
+    if menu_open || pop_open {
+        let _ = v.open("div")
+        v.key("vo-hit")
+        v.class("bd-scrim-hit")
+        v.aria_hidden()
+        // Under a menu it covers popovers and dialogs as well, so any press outside closes the menu.
+        v.style_attr(if menu_open { "z-index:299" } else { "z-index:99" })
+        v.on_click(.CloseOverlays)
+        v.on_contextmenu(.CloseOverlays)
+        v.close()
+    }
+    if pop_open {
+        vo_layer(mut v, "vo-pop-${vo_popover_key(a.popover)}") { v => vo_popover(a, mut v) }
+    }
+    if !(a.modal is .None) {
+        vo_layer(mut v, "vo-modal-${vo_modal_key(a.modal)}") { v => vo_modal(a, mut v) }
+    }
+    if a.agent_prompt is .Some(ap) {
+        vo_layer(mut v, "vo-agent-prompt") { v => vo_agent_prompt(mut v, ap) }
+    }
+    if menu_open {
+        vo_layer(mut v, "vo-menu") { v => vo_draw_menu(a, mut v) }
+    }
+    vo_toasts(a, mut v)
+    if a.tooltip.open || !a.tooltip.text.is_empty() {
+        vo_layer(mut v, "vo-tip") { v =>
+            uikit.tooltip(mut v, a.tooltip.text, a.tooltip.x, a.tooltip.y,
+                shortcut: a.tooltip.kbd.clone(), side: a.tooltip.side, open: a.tooltip.open)
+        }
+    }
+}
+
+/// A keyed, boxless wrapper: each kind of overlay mounts fresh, so it plays its entrance and never
+/// inherits another one's text or scroll position.
+priv fn vo_layer(mut v: web.View<Msg>, key: str, body: (mut web.View<Msg>) -> ()) {
+    let _ = v.open("div")
+    v.key(key)
+    v.style_attr("display:contents")
+    body(mut v)
+    v.close()
+}
+
+priv fn vo_tf(on: bool) -> str { if on { "true" } else { "false" } }
+
+priv fn vo_n0(x: f64) -> str { geom.fmt_num(x, 0u32) }
+
+priv fn vo_pct(x: f32) -> str { geom.fmt_num(x.to_f64() * 100.0, 0u32) }
+
+/// "10,240"
+priv fn vo_group_digits(n: u64) -> str {
+    let raw = "$n"
+    let out: str = ""
+    let len = raw.len()
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 { out.push(",") }
+        out.push(raw[i..i + 1u64])
+    }
+    out
+}
+
+priv fn vo_plural(n: u64, one: str, many: str) -> str {
+    let digits = vo_group_digits(n)
+    if n == 1u64 { "$digits $one" } else { "$digits $many" }
+}
+
+priv fn vo_var_name(a: App, id: geom.NodeId) -> str {
+    for i in 0u64..a.d.variables.len() {
+        if a.d.variables[i].id == id { return a.d.variables[i].name.clone() }
+    }
+    ""
+}
+
+priv fn vo_page_bg(a: App) -> geom.Color {
+    match a.page_idx() { .Some(i) => a.d.nodes[i].page_bg, .None => geom.Color.rgb_u32(0x111112u32) }
+}
+
+// ── Menus ────────────────────────────────────────────────────────────────────
+
+/// `Col` starts the next column of a wide menu.
+@derive(Copy, Eq)
+priv enum VoRow { Item, Sep, Head, Col }
+
+priv struct VoItem {
+    row: VoRow = .Item
+    label: str = ""
+    msg: Msg = .Noop
+    icon: str = ""
+    keys: str = ""
+    mark: Option<bool> = .None
+    radio: bool = false
+    danger: bool = false
+    disabled: bool = false
+    /// A CSS image for a swatch where the icon would be.
+    swatch: str = ""
+    /// Opens this submenu, 1 to 11. See `vo_submenu`.
+    sub: u32 = 0u32
+}
+
+/// A menu as data, so its size is known before it is placed.
+priv struct VoMenu {
+    title: str
+    items: Vec<VoItem> = []
+    /// Adds a filter field on top, holding `query`.
+    has_filter: bool = false
+    query: str = ""
+}
+
+priv fn vo_menu_new(title: str) -> VoMenu { VoMenu { title: title.clone() } }
+
+priv fn VoMenu.item(mut m: VoMenu, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg })
+}
+
+priv fn VoMenu.item_if(mut m: VoMenu, on: bool, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, disabled: !on })
+}
+
+priv fn VoMenu.with_icon(mut m: VoMenu, icon: str, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, icon: icon.clone() })
+}
+
+priv fn VoMenu.tick(mut m: VoMenu, on: bool, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, mark: .Some(on) })
+}
+
+priv fn VoMenu.pick(mut m: VoMenu, on: bool, icon: str, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, icon: icon.clone(), mark: .Some(on), radio: true })
+}
+
+priv fn VoMenu.danger(mut m: VoMenu, on: bool, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, danger: true, disabled: !on })
+}
+
+priv fn VoMenu.tick_if(mut m: VoMenu, can: bool, on: bool, label: str, keys: str, msg: Msg) {
+    m.items.push(VoItem { label: label.clone(), keys: keys.clone(), msg, mark: .Some(on), disabled: !can })
+}
+
+priv fn VoMenu.sub(mut m: VoMenu, label: str, sub: u32) {
+    m.items.push(VoItem { label: label.clone(), msg: .SetMenuSub(sub), sub })
+}
+
+/// Never doubles up or leads the menu, so callers can drop whole groups.
+priv fn VoMenu.sep(mut m: VoMenu) {
+    let n = m.items.len()
+    if n > 0u64 && !(m.items[n - 1u64].row is .Sep) { m.items.push(VoItem { row: .Sep }) }
+}
+
+priv fn VoMenu.col(mut m: VoMenu) { m.items.push(VoItem { row: .Col }) }
+
+priv fn VoMenu.has_cols(m: VoMenu) -> bool {
+    for i in 0u64..m.items.len() { if m.items[i].row is .Col { return true } }
+    false
+}
+
+priv fn VoMenu.has_subs(m: VoMenu) -> bool {
+    for i in 0u64..m.items.len() { if m.items[i].sub != 0u32 { return true } }
+    false
+}
+
+/// A menu never ends on a line.
+priv fn VoMenu.trim(mut m: VoMenu) {
+    while !m.items.is_empty() && m.items[m.items.len() - 1u64].row is .Sep { m.items.truncate(m.items.len() - 1u64) }
+}
+
+priv fn VoMenu.head(mut m: VoMenu, label: str) {
+    m.items.push(VoItem { row: .Head, label: label.clone() })
+}
+
+/// Text width at the menu's 11px, a little generous.
+priv fn vo_text_w(s: str) -> f64 {
+    let w = 0.0
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 128u8 { w += 6.2 } else if b >= 192u8 { w += 11.0 }
+    }
+    w
+}
+
+priv fn VoMenu.size(m: VoMenu) -> (f64, f64) {
+    let edge: f64 = if m.has_filter { 48.0 } else { 16.0 }
+    let cols = m.has_cols()
+    let least: f64 = if cols { 144.0 } else { 176.0 }
+    let w = least
+    let h: f64 = 0.0
+    // Finished columns: their width without the menu's own padding, and the tallest one.
+    let past_w: f64 = 0.0
+    let past_h: f64 = 0.0
+    for i in 0u64..m.items.len() {
+        let it = m.items[i]
+        match it.row {
+            .Sep => { h += 17.0f64 }
+            .Col => {
+                past_w += w - 16.0
+                past_h = geom.max_f64(past_h, h)
+                w = least
+                h = 0.0f64
+            }
+            .Head => {
+                h += if cols && h > 0.0 { 32.0f64 } else { 24.0f64 }
+                w = geom.max_f64(w, 32.0 + vo_text_w(it.label))
+            }
+            .Item => {
+                h += 24.0f64
+                let keys = if it.keys.is_empty() { 0.0 } else { geom.max_f64(32.0, 24.0 + vo_text_w(it.keys)) }
+                let icon = if it.icon.is_empty() && it.swatch.is_empty() { 0.0 } else { 28.0 }
+                let more = if it.sub == 0u32 { 0.0 } else { 20.0 }
+                w = geom.max_f64(w, 54.0 + icon + vo_text_w(it.label) + keys + more)
+            }
+        }
+    }
+    (if cols { past_w + w } else { geom.min_f64(w, 320.0) }, edge + geom.max_f64(past_h, h))
+}
+
+/// How far down its menu the row that opens `sub` is.
+priv fn VoMenu.sub_top(m: VoMenu, sub: u32) -> f64 {
+    let y: f64 = if m.has_filter { 40.0 } else { 8.0 }
+    for i in 0u64..m.items.len() {
+        if m.items[i].sub == sub { return y }
+        y += if m.items[i].row is .Sep { 17.0 } else { 24.0 }
+    }
+    y
+}
+
+/// A row that keys can land on: its place in the menu, and its column and row in there.
+pub struct MenuStop {
+    pub at: u64
+    pub label: str
+    pub sub: u32
+    pub col: u32
+    pub row: u32
+}
+
+/// The usable rows of the open menu, or of its open submenu.
+pub fn menu_stops(a: App, in_sub: bool) -> Vec<MenuStop> {
+    let m = if in_sub { vo_submenu(a, a.menu_sub) } else { vo_menu_for(a) }
+    let out: Vec<MenuStop> = []
+    let col: u32 = 0u32
+    let row: u32 = 0u32
+    for i in 0u64..m.items.len() {
+        let it = m.items[i]
+        if it.row is .Col { col += 1u32; row = 0u32; continue }
+        if it.row is .Item && !it.disabled { out.push(MenuStop { at: i, label: it.label.clone(), sub: it.sub, col, row }) }
+        row += 1u32
+    }
+    out
+}
+
+/// True when the open menu, or its open submenu, has a row that sends this message.
+pub fn menu_offers(a: App, msg: Msg) -> bool {
+    let m = vo_menu_for(a)
+    for i in 0u64..m.items.len() { if m.items[i].row is .Item && m.items[i].msg == msg { return true } }
+    if a.menu_sub == 0u32 { return false }
+    let s = vo_submenu(a, a.menu_sub)
+    for i in 0u64..s.items.len() { if s.items[i].row is .Item && s.items[i].msg == msg { return true } }
+    false
+}
+
+/// Where the menu goes, 8px or more from every window edge. Toolbelt flyouts and Help sit above
+/// the toolbelt. The rest open down from the pointer and flip up when there is no room below.
+priv fn vo_menu_place(a: App, w: f64, h: f64) -> (f64, f64) {
+    let win_w = a.cam.win_w
+    let win_h = a.cam.win_h
+    let max_x = geom.max_f64(8.0, win_w - 8.0 - w)
+    let max_y = geom.max_f64(8.0, win_h - 8.0 - h)
+    match a.menu {
+        // Always under its button, which is in the rail, or in the small bar when the panels are away.
+        .Main => return if a.ui_chrome is .Full { (geom.min_f64(12.0, max_x), geom.min_f64(48.0, max_y)) } else { (geom.min_f64(12.0, max_x), geom.min_f64(68.0, max_y)) },
+        .ToolFlyout { .. } => {
+            return (geom.clamp_f64(a.menu_x - 24.0, 8.0, max_x), geom.clamp_f64(win_h - 68.0 - h, 8.0, max_y))
+        }
+        .Help => {
+            if a.menu_y > win_h * 0.5 {
+                return (geom.clamp_f64(a.menu_x + 16.0 - w, 8.0, max_x), geom.clamp_f64(win_h - 56.0 - h, 8.0, max_y))
+            }
+        }
+        _ => {}
+    }
+    let x = geom.clamp_f64(a.menu_x, 8.0, max_x)
+    let y = if a.menu_y <= max_y { a.menu_y } else if a.menu_y - h >= 8.0 { a.menu_y - h } else { max_y }
+    (x, geom.clamp_f64(y, 8.0, max_y))
+}
+
+priv fn vo_draw_menu(a: App, mut v: web.View<Msg>) {
+    let m = vo_menu_for(a)
+    if m.items.is_empty() && !m.has_filter { return }
+    m.trim()
+    let (w, h) = m.size()
+    let (x, y) = vo_menu_place(a, w, h)
+    let subs = m.has_subs()
+    vo_menu_panel(a, mut v, m, x, y, if subs { w } else { 0.0 }, false)
+    if !subs || a.menu_sub == 0u32 { return }
+    let s = vo_submenu(a, a.menu_sub)
+    s.trim()
+    let at = vo_sub_place(a, m, s)
+    vo_layer(mut v, "vo-sub-${a.menu_sub}") { v => vo_menu_panel(a, mut v, s, at.x, at.y, at.w, true) }
+}
+
+/// Where the submenu goes: beside its menu, the first row level with the row that opened it. On the
+/// other side when there is no room, and always inside the window.
+priv fn vo_sub_place(a: App, m: VoMenu, s: VoMenu) -> geom.Rect {
+    let (w, h) = m.size()
+    let (x, y) = vo_menu_place(a, w, h)
+    let (sw, sh) = s.size()
+    let right = x + w + 2.0
+    let sx = if right + sw <= a.cam.win_w - 8.0 { right } else { geom.max_f64(8.0, x - sw - 2.0) }
+    let sy = geom.clamp_f64(y + m.sub_top(a.menu_sub) - 8.0, 8.0, geom.max_f64(8.0, a.cam.win_h - 8.0 - sh))
+    geom.Rect.new(sx, sy, sw, sh)
+}
+
+/// True when a pointer that went from one point to another is on its way into the open submenu. The
+/// straight line there crosses other rows of the menu.
+pub fn menu_aims(a: App, from: geom.Pt, to: geom.Pt) -> bool {
+    if a.menu_sub == 0u32 { return false }
+    let m = vo_menu_for(a)
+    let s = vo_submenu(a, a.menu_sub)
+    m.trim()
+    s.trim()
+    let r = vo_sub_place(a, m, s)
+    let edge = if r.x > to.x { r.x } else { r.x + r.w }
+    let run = edge - to.x
+    let dx = to.x - from.x
+    if geom.abs_f64(dx) < 0.5 || (run > 0.0) != (dx > 0.0) { return false }
+    let y = to.y + (to.y - from.y) * run / dx
+    y >= r.y - 12.0 && y <= r.y + r.h + 12.0
+}
+
+/// One panel of rows. Rows are numbered for the keyboard, see `menu_stops`.
+priv fn vo_menu_panel(a: App, mut v: web.View<Msg>, m: VoMenu, x: f64, y: f64, w: f64, in_sub: bool) {
+    let subs = m.has_subs()
+    let cols = m.has_cols()
+    let id = if in_sub { "bd-ms" } else { "bd-mi" }
+    uikit.menu(mut v, m.title, x, y, max_h: geom.max_f64(96.0, a.cam.win_h - 16.0), w: w) { v =>
+        if m.has_filter {
+            v.div { v =>
+                v.class("bd-menu-search")
+                uikit.search_field(mut v, "menu-filter", m.query, "Search", .PhotoSetFilterSearch, .ClearSearch(7u32))
+            }
+        }
+        if cols {
+            let _ = v.open("div")
+            v.class("bd-menu-cols")
+            let _ = v.open("div")
+            v.class("bd-menu-col")
+        }
+        for i in 0u64..m.items.len() {
+            let it = m.items[i]
+            match it.row {
+                .Sep => uikit.menu_sep(mut v),
+                .Head => uikit.menu_label(mut v, it.label),
+                .Col => {
+                    v.close()
+                    let _ = v.open("div")
+                    v.class("bd-menu-col")
+                }
+                .Item if !it.swatch.is_empty() => vo_menu_swatch(mut v, it),
+                .Item => {
+                    // In a menu with submenus every row says which one the pointer is asking for.
+                    let hover: Option<Msg> = if subs { .Some(.SetMenuSub(it.sub)) } else { .None }
+                    uikit.menu_item(mut v, it.label, it.msg,
+                        icon: it.icon.clone(),
+                        shortcut: it.keys.clone(),
+                        checked: it.mark,
+                        radio: it.radio,
+                        disabled: it.disabled,
+                        danger: it.danger,
+                        has_sub: it.sub != 0u32,
+                        expanded: it.sub != 0u32 && it.sub == a.menu_sub,
+                        on_hover: hover,
+                        id: "$id-$i")
+                }
+            }
+        }
+        if cols {
+            v.close()
+            v.close()
+        }
+        if m.items.is_empty() { uikit.menu_label(mut v, "No matches") }
+    }
+}
+
+/// `uikit.menu_item` with a swatch in the icon's place, for one of a set of colors.
+priv fn vo_menu_swatch(mut v: web.View<Msg>, it: VoItem) {
+    let on = it.mark == Option<bool>.Some(true)
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-menu-item")
+        v.role("menuitemradio")
+        v.aria("checked", vo_tf(on))
+        v.on_click(it.msg)
+        v.span { v =>
+            v.class("bd-menu-mark")
+            if on { uikit.icon16(mut v, "check") }
+        }
+        uikit.swatch_image(mut v, it.swatch)
+        v.span { v =>
+            v.class("bd-menu-name")
+            v.text(it.label)
+        }
+    }
+}
+
+priv fn vo_menu_for(a: App) -> VoMenu {
+    match a.menu {
+        .None => vo_menu_new(""),
+        .Main => vo_menu_main(),
+        .File => vo_menu_file(a),
+        .Zoom => vo_menu_zoom(a),
+        .NodeType => vo_menu_node_type(a),
+        .NodeMore => vo_menu_node_more(a),
+        .Context => vo_menu_context(a),
+        .LayerContext { id } => vo_menu_layer(a, id),
+        .PageContext { id } => vo_menu_page(a, id),
+        .BlendMode => vo_menu_blend(a),
+        .AddEffect => vo_menu_add_effect(),
+        .AddAdjust => vo_menu_add_adjust(a),
+        .AddFilter => vo_menu_add_filter(a),
+        .AddStyle => vo_menu_styles(a),
+        .AddVar => vo_menu_add_var(),
+        .VarMode => vo_menu_var_mode(a),
+        .Boolean => vo_menu_boolean(a),
+        .Present => vo_menu_present(a),
+        .Peers => vo_menu_peers(a),
+        .ToolFlyout { slot } => vo_menu_flyout(a, slot),
+        .Help => vo_menu_help(a),
+    }
+}
+
+priv fn vo_menu_main() -> VoMenu {
+    let m = vo_menu_new("Main menu")
+    m.item("Back to files", "", .SetScreen(.Home))
+    m.item("Actions…", "⌘K", .OpenModal(.QuickActions))
+    m.sep()
+    m.sub("File", 1u32)
+    m.sub("Edit", 2u32)
+    m.sub("Select", 3u32)
+    m.sub("Image", 4u32)
+    m.sub("Layer", 5u32)
+    m.sub("Type", 6u32)
+    m.sub("Object", 7u32)
+    m.sub("Filter", 8u32)
+    m.sub("View", 9u32)
+    m.sep()
+    m.sub("Agents", 10u32)
+    m.sub("Preferences", 11u32)
+    m.item("Keyboard shortcuts", "⌃⇧?", .OpenModal(.Shortcuts))
+    m
+}
+
+/// The menu that opens beside a row, for the main menu and for the ones on layers.
+priv fn vo_submenu(a: App, sub: u32) -> VoMenu {
+    match sub {
+        1u32 => vo_sub_file(a),
+        2u32 => vo_sub_edit(a),
+        3u32 => vo_sub_select(a),
+        4u32 => vo_sub_image(a),
+        5u32 => vo_sub_layer(a),
+        6u32 => vo_sub_type(a),
+        7u32 => vo_sub_object(a),
+        8u32 => vo_sub_filter(a),
+        9u32 => vo_sub_view(a),
+        10u32 => vo_sub_agents(a),
+        11u32 => vo_sub_preferences(a),
+        12u32 => vo_sub_copy_as(),
+        _ => vo_menu_new(""),
+    }
+}
+
+/// True when photo commands have a layer to work on: the selection, else the page's first image.
+priv fn vo_has_photo(a: App) -> bool {
+    let .Some(ni) = a.d.idx_of(po_target_node(a)) else { return false }
+    let n = a.d.nodes[ni]
+    n.kind is .Pixel || n.pixel is .Some(_) || n.has_image_fill()
+}
+
+priv fn vo_sub_file(a: App) -> VoMenu {
+    let m = vo_menu_new("File")
+    m.item("New file…", "", .OpenModal(.NewProject))
+    m.item("Import…", "", .PickImportFile)
+    m.item("Import HTML…", "", .OpenModal(.ImportHtml))
+    m.item("Place image…", "⇧⌘K", .SetTool(.PlaceImage))
+    m.sep()
+    m.item("Save", "⌘S", .SaveNow)
+    m.item("Save version", "⌥⌘S", .SaveSnapshot)
+    m.item("Version history", "", .SetToolsSubTab(.History))
+    m.item("On this computer", "", .OpenPopover(.LocalFile))
+    if a.linked_dir_name.is_empty() {
+        m.item("Link a folder…", "", .PickLocalFolder)
+    } else {
+        m.item("Sync with ${a.linked_dir_name}", "", .SyncLocalFolder)
+        m.item("Unlink folder", "", .UnlinkLocalFolder)
+    }
+    m.sep()
+    m.item("Export…", "⇧⌘E", .OpenModal(.ExportModal))
+    m.item("Download as .bleed", "", .ExportProjectZip)
+    m.item("Download as .psd", "", .ExportPsd)
+    m.item("Download as JSON", "", .ExportProjectJson)
+    m.sep()
+    m.item("Import tokens…", "", .OpenModal(.ImportTokens))
+    m.item("Export tokens", "", .ExportTokensDtcg)
+    m
+}
+
+priv fn vo_sub_edit(a: App) -> VoMenu {
+    let m = vo_menu_new("Edit")
+    let any = !a.selection.is_empty()
+    m.item_if(!a.history.undo_stack.is_empty(), "Undo", "⌘Z", .Undo)
+    m.item_if(!a.history.redo_stack.is_empty(), "Redo", "⇧⌘Z", .Redo)
+    m.sep()
+    m.item_if(any, "Cut", "⌘X", .Cut)
+    m.item_if(any, "Copy", "⌘C", .Copy)
+    m.item("Paste", "⌘V", .Paste)
+    m.item_if(any, "Duplicate", "⌘D", .Duplicate)
+    m.sep()
+    m.item_if(any, "Copy as PNG", "⇧⌘C", .CopyAsPng)
+    m.item_if(any, "Copy as SVG", "", .CopyAsSvg)
+    m.item_if(any, "Copy as CSS", "", .CopyAsCss)
+    m.item_if(any, "Copy as HTML", "", .CopyAsHtml)
+    m.item_if(any, "Copy for agent", "", .CopyForAgent)
+    m.sep()
+    m.item_if(any, "Copy properties", "⌥⌘C", .CopyStyle)
+    m.item_if(any && a.style_clip is .Some(_), "Paste properties", "⌥⌘V", .PasteStyle)
+    m.sep()
+    m.item("Find and replace", "⌘F", .SetToolsSubTab(.Find))
+    m.item_if(any, "Rename layers…", "⌘R", .OpenModal(.BatchRename))
+    m.sep()
+    m.danger(any, "Delete", "⌫", .DeleteSelected)
+    m
+}
+
+priv fn vo_sub_select(a: App) -> VoMenu {
+    let m = vo_menu_new("Select")
+    let any = !a.selection.is_empty()
+    let photo = vo_has_photo(a)
+    let picked = a.has_pixel_selection()
+    m.item("Select all", "⌘A", if a.mode is .Photo { .PhotoSelectAll } else { .SelectAll })
+    if picked { m.item("Deselect", "⌘D", .PhotoDeselect) } else { m.item_if(any, "Deselect", "", .DeselectAll) }
+    m.item_if(picked, "Invert", "⇧⌘I", .PhotoInvertSel)
+    m.sep()
+    m.item_if(any, "Same fill", "", .SelectSameFill)
+    m.item_if(any, "Same stroke", "", .SelectSameStroke)
+    m.item_if(any, "Same font", "", .SelectSameFont)
+    m.item_if(any, "Same type", "", .SelectSameKind)
+    m.sep()
+    m.item_if(photo, "Select subject", "", .PhotoSelectSubject)
+    m.item_if(photo, "Select sky", "", .PhotoSelectSky)
+    m.item_if(photo, "Focus area", "", .PhotoSelectFocus)
+    m.item_if(photo, "Color range…", "", .OpenPopover(.ColorRange))
+    m.sep()
+    m.item_if(picked, "Refine edge", "", .PhotoOpenRefine)
+    m.tick_if(photo, a.quick_mask, "Quick mask", "Q", .PhotoToggleQuickMask)
+    m.sep()
+    m.item_if(picked, "Fill", "⌥⌫", .PhotoFillSel)
+    m.item_if(picked, "Stroke…", "", .OpenModal(.StrokeSelection))
+    m.item_if(picked, "Content-aware fill", "⇧⌫", .PhotoContentAwareFill)
+    m.sep()
+    m.item_if(picked, "Save selection", "", .PhotoSaveSel)
+    if !a.saved_sels.is_empty() {
+        m.sep()
+        m.head("Saved")
+        for i in 0u64..a.saved_sels.len() {
+            let (name, _) = a.saved_sels[i]
+            m.item(name, "", .PhotoLoadSel(i.to_u32()))
+        }
+    }
+    m
+}
+
+priv fn vo_sub_image(a: App) -> VoMenu {
+    let m = vo_menu_new("Image")
+    let on = vo_has_photo(a)
+    m.item_if(on, "Remove background", "", .PhotoRemoveBg)
+    if !(a.mode is .Photo) { m.item_if(on, "Edit in Photo", "", .EditImageInPhoto) }
+    m.sep()
+    m.item_if(on, "Auto tone", "⇧⌘L", .PhotoAutoTone)
+    m.item_if(on, "Auto contrast", "⌥⇧⌘L", .PhotoAutoContrast)
+    m.item_if(on, "Auto color", "⇧⌘B", .PhotoAutoColor)
+    m.item_if(on, "Auto white balance", "", .PhotoAutoWb)
+    m.item_if(on, "Equalize", "", .PhotoEqualize)
+    m.item_if(on, "Desaturate", "", .PhotoDesaturate)
+    m.sep()
+    m.item_if(on, "Looks and LUTs…", "", .OpenPopover(.LutPicker))
+    m.item_if(on, "Match color…", "", .OpenModal(.MatchColor))
+    m.item_if(on, "Color to alpha…", "", .OpenModal(.ColorToAlpha))
+    m.item_if(on, "Frequency separation", "", .PhotoApplyFreqSep)
+    m.sep()
+    m.item_if(on, "Image size…", "", .PhotoOpenImageSize)
+    m.item_if(on, "Canvas size…", "", .PhotoOpenCanvasSize)
+    m.item_if(on, "Trim transparent pixels", "", .PhotoTrim)
+    m.sep()
+    m.item_if(on, "Crop and straighten", "C", .SetTool(.Crop))
+    m.item_if(on, "Free transform", "⌘T", .SetTool(.FreeTransform))
+    m.item_if(on, "Warp…", "", .OpenModal(.PhotoWarp))
+    m.item_if(on, "Liquify", "⇧⌘X", .SetTool(.Liquify))
+    m.sep()
+    m.item_if(on, "Extract palette", "", .PhotoExtractPalette(false))
+    m
+}
+
+priv fn vo_sub_layer(a: App) -> VoMenu {
+    let m = vo_menu_new("Layer")
+    let s = vo_sel_info(a)
+    let any = s.count > 0u64
+    let photo = vo_has_photo(a)
+    let picked = a.has_pixel_selection()
+    m.item("New pixel layer", "", .NewPixelLayer)
+    m.item_if(any, "Rasterize", "", .RasterizeSelected)
+    m.item_if(photo, "Layer via copy", "⌘J", .PhotoLayerViaCopy)
+    m.item_if(picked, "Layer via cut", "⇧⌘J", .PhotoLayerViaCut)
+    m.sep()
+    m.item_if(photo, "Add layer mask", "", .PhotoAddMask)
+    m.item_if(picked, "Mask from selection", "", .PhotoMaskFromSel)
+    m.tick_if(any, s.clipped, "Clip to layer below", "⇧⌥⌘M", .ToggleClipToBelow)
+    m.tick_if(any, s.masked, "Use as mask", "⌃⌘M", .ToggleMask)
+    m.sep()
+    m.item_if(any, "Layer style…", "", .OpenMenu(.AddEffect))
+    m.item_if(any, "Blend mode…", "", .OpenMenu(.BlendMode))
+    m.item_if(any, "Blend If…", "", .OpenPopover(.BlendIf))
+    m.sep()
+    m.item_if(photo, "Merge down", "⌘E", .PhotoMergeDown)
+    m.item_if(photo, "Merge visible", "", .PhotoMergeVisible)
+    m.item_if(photo, "Stamp visible", "⇧⌥⌘E", .PhotoStampVisible)
+    m.item_if(photo, "Flatten image", "", .PhotoFlattenImage)
+    m
+}
+
+priv fn vo_sub_type(a: App) -> VoMenu {
+    let m = vo_menu_new("Type")
+    let style: Option<doc.TextStyle> = match a.first_selected() {
+        .Some(ni) => match a.d.nodes[ni].text { .Some(t) => .Some(t.style.clone()), .None => .None }
+        .None => .None,
+    }
+    let on = style is .Some(_)
+    m.item("Text tool", "T", .SetTool(.Text))
+    m.sep()
+    m.item("Font Studio", "", .ToggleFontStudio)
+    m.item_if(on, "Choose a font…", "", .OpenFontPicker)
+    m.item("Upload a font…", "", .UploadCustomFont)
+    m.item("Use fonts from this computer", "", .QueryLocalFonts)
+    m.item("Missing fonts…", "", .OpenModal(.MissingFonts))
+    m.sep()
+    let s = style ?? doc.TextStyle {}
+    m.tick_if(on, on && s.font_weight >= 600u16, "Bold", "⌘B", .ToggleBold)
+    m.tick_if(on, on && s.italic, "Italic", "⌘I", .ToggleItalic)
+    m.tick_if(on, on && (s.decor is .Underline || s.decor is .Both), "Underline", "⌘U", .ToggleUnderline)
+    m.tick_if(on, on && (s.decor is .Strikethrough || s.decor is .Both), "Strikethrough", "", .ToggleStrike)
+    m.sep()
+    m.item_if(on, "Align left", "", .SetTextAlignH(0u32))
+    m.item_if(on, "Align center", "", .SetTextAlignH(1u32))
+    m.item_if(on, "Align right", "", .SetTextAlignH(2u32))
+    m.item_if(on, "Justify", "", .SetTextAlignH(3u32))
+    m.sep()
+    m.item_if(on, "Convert to outlines", "⌘E", .FlattenSelected)
+    m
+}
+
+priv fn vo_sub_object(a: App) -> VoMenu {
+    let m = vo_menu_new("Object")
+    let s = vo_sel_info(a)
+    let any = s.count > 0u64
+    let two = s.count >= 2u64
+    let instance = s.kind is .Instance
+    m.item_if(any, "Group", "⌘G", .GroupSelected)
+    m.item_if(any, "Frame selection", "⌥⌘G", .FrameSelected)
+    m.item_if(any && s.kind.is_container(), "Ungroup", "⇧⌘G", .UngroupSelected)
+    if s.has_layout { m.item("Remove auto layout", "⌥⇧A", .RemoveAutoLayout) } else { m.item_if(any, "Add auto layout", "⇧A", .WrapAutoLayout) }
+    m.sep()
+    m.item_if(any, "Bring to front", "]", .BringToFront)
+    m.item_if(any, "Bring forward", "⌘]", .BringForward)
+    m.item_if(any, "Send backward", "⌘[", .SendBackward)
+    m.item_if(any, "Send to back", "[", .SendToBack)
+    m.sep()
+    m.item_if(two, "Union", "⌥⌘U", .BooleanOp(.Union))
+    m.item_if(two, "Subtract", "⌥⌘S", .BooleanOp(.Subtract))
+    m.item_if(two, "Intersect", "⌥⌘I", .BooleanOp(.Intersect))
+    m.item_if(two, "Exclude", "⌥⌘X", .BooleanOp(.Exclude))
+    m.item_if(any, "Flatten", "⌘E", .FlattenSelected)
+    m.item_if(any, "Outline stroke", "⇧⌘O", .OutlineStroke)
+    m.sep()
+    m.item_if(any, "Create component", "⌥⌘K", .CreateComponent)
+    m.item_if(s.comps >= 2u64, "Combine as variants", "", .CombineAsVariants)
+    m.item_if(instance, "Go to main component", "", .GoToMainComponent)
+    m.item_if(instance, "Reset overrides", "", .ResetOverrides)
+    m.item_if(instance, "Detach instance", "⌥⌘B", .DetachInstance)
+    m
+}
+
+/// Every adjustment and filter at once, in three columns under their headings.
+priv fn vo_sub_filter(a: App) -> VoMenu {
+    let m = vo_menu_new("Filter")
+    m.has_filter = true
+    m.query = a.filter_search.clone()
+    m.adjusts(all_adjustments(), "")
+    if a.filter_search.trim().is_empty() { m.col() }
+    m.adjusts(all_filters(), "Pattern")
+    m
+}
+
+/// Adjustments or filters under headings, or only the ones the filter text finds. A new column
+/// starts at the heading `break_at`.
+priv fn VoMenu.adjusts(mut m: VoMenu, kinds: [doc.AdjustKind], break_at: str) {
+    let all = m.query.trim().is_empty()
+    let last = ""
+    for i in 0u64..kinds.len() {
+        let k = kinds[i]
+        let grp = adjust_group(k)
+        let name = adjust_name(k)
+        if !words_match(name, grp, adjust_words(k), m.query) { continue }
+        if all && grp != last {
+            if grp == break_at { m.col() }
+            m.head(grp)
+            last = grp
+        }
+        let keys = match k { .Levels => "⌘L", .Curves => "⌘M", .HueSat => "⌘U", .Invert => "⌘I", _ => "" }
+        m.item(name, keys, .PhotoAddAdjust(k))
+    }
+}
+
+priv fn vo_sub_view(a: App) -> VoMenu {
+    let m = vo_menu_new("View")
+    m.pick(a.mode is .Draw, "", "Draw", "⌥⇧1", .SetMode(.Draw))
+    m.pick(a.mode is .Design, "", "Design", "⌥⇧2", .SetMode(.Design))
+    m.pick(a.mode is .Photo, "", "Photo", "⌥⇧3", .SetMode(.Photo))
+    m.pick(a.mode is .Dev, "", "Code", "⇧D", .SetMode(.Dev))
+    m.sep()
+    m.item("Zoom in", "⌘+", .ZoomIn)
+    m.item("Zoom out", "⌘-", .ZoomOut)
+    m.item("Zoom to 100%", "⇧0", .ZoomTo(100u32))
+    m.item("Zoom to fit", "⇧1", .ZoomFit)
+    m.item_if(!a.selection.is_empty(), "Zoom to selection", "⇧2", .ZoomSelection)
+    m.sep()
+    m.tick(a.show_rulers, "Rulers", "⇧R", .ToggleRulers)
+    m.tick(a.show_pixel_grid, "Pixel grid", "⌘'", .TogglePixelGrid)
+    m.tick(a.show_layout_grids, "Layout grids", "⌃G", .ToggleLayoutGrids)
+    m.tick(a.outline_mode, "Outlines", "⌘Y", .ToggleOutlineMode)
+    m.tick(a.pixel_preview, "Pixel preview", "⌃P", .TogglePixelPreview)
+    m.tick(a.show_checker, "Transparency checkerboard", "", .ToggleChecker)
+    if a.mode is .Photo { m.tick(a.photo_before_after, "Before / after", "\\", .PhotoToggleBeforeAfter) }
+    m.sep()
+    m.tick(a.show_ctx_bar, "Contextual bar", "", .ToggleCtxBar)
+    m.tick(a.ui_chrome is .Full, "Panels", "⌘\\", .ToggleMinimizeUi)
+    m.tick(a.floating_panels, "Floating panels", "", .ToggleFloatingPanels)
+    m.sep()
+    m.item("Present", "⌥⌘↩", .StartPresent)
+    m
+}
+
+priv fn vo_sub_agents(a: App) -> VoMenu {
+    let m = vo_menu_new("Agents")
+    let mins = a.agent_ttl_min
+    m.item("Open Agents", "", .SetRail(.Agents))
+    m.item(if mins >= 60u32 { "Connect for ${mins / 60u32} h" } else { "Connect for $mins min" }, "", .CreateAgentSession)
+    m.item_if(!a.selection.is_empty(), "Copy for agent", "", .CopyForAgent)
+    m.sep()
+    m.item("Share…", "", .OpenPopover(.Share))
+    m.item("Check this page", "", .RunLint)
+    m
+}
+
+priv fn vo_sub_preferences(a: App) -> VoMenu {
+    let m = vo_menu_new("Preferences")
+    m.tick(a.dark, "Dark theme", "", .ToggleTheme)
+    m.tick(a.belt_window_center, "Center toolbelt on window", "", .ToggleBeltCenter)
+    m.sep()
+    m.tick(a.snap_enabled, "Snap to objects", "", .ToggleSnap)
+    m.tick(a.snap_pixels, "Snap to pixel grid", "", .ToggleSnapPixels)
+    m.sep()
+    m.head("Color space")
+    m.pick(a.d.color_space is .Srgb, "", "sRGB", "", .SetColorSpace(.Srgb))
+    m.pick(a.d.color_space is .DisplayP3, "", "Display P3", "", .SetColorSpace(.DisplayP3))
+    m
+}
+
+priv fn vo_menu_file(a: App) -> VoMenu {
+    let m = vo_menu_new("File")
+    m.item("Rename", "", .StartRenameFile)
+    m.item("Duplicate", "", .DuplicateFile)
+    m.item("Version history", "", .SetToolsSubTab(.History))
+    m.item("Save now", "⌘S", .SaveNow)
+    m.sep()
+    if a.linked_dir_name.is_empty() {
+        m.item("Link a folder…", "", .PickLocalFolder)
+    } else {
+        let dir = a.linked_dir_name
+        m.item("Sync with $dir", "", .SyncLocalFolder)
+        m.item("Unlink folder", "", .UnlinkLocalFolder)
+    }
+    m.sep()
+    m.item("Import…", "", .PickImportFile)
+    m.item("Export…", "⇧⌘E", .OpenModal(.ExportModal))
+    m.item("Download as .bleed", "", .ExportProjectZip)
+    m.item("Download as .psd", "", .ExportPsd)
+    m.item("Download as JSON", "", .ExportProjectJson)
+    m.sep()
+    m.head("Color space")
+    m.pick(a.d.color_space is .Srgb, "", "sRGB", "", .SetColorSpace(.Srgb))
+    m.pick(a.d.color_space is .DisplayP3, "", "Display P3", "", .SetColorSpace(.DisplayP3))
+    m
+}
+
+priv fn vo_menu_zoom(a: App) -> VoMenu {
+    let m = vo_menu_new("Zoom and view")
+    let at = std.f64.round(a.cam.zoom * 100.0)
+    m.item("Zoom in", "⌘+", .ZoomIn)
+    m.item("Zoom out", "⌘-", .ZoomOut)
+    m.item("Zoom to fit", "⇧1", .ZoomFit)
+    m.item_if(!a.selection.is_empty(), "Zoom to selection", "⇧2", .ZoomSelection)
+    m.sep()
+    m.pick(at == 50.0, "", "50%", "", .ZoomTo(50u32))
+    m.pick(at == 100.0, "", "100%", "⇧0", .ZoomTo(100u32))
+    m.pick(at == 200.0, "", "200%", "", .ZoomTo(200u32))
+    m.sep()
+    m.tick(a.show_rulers, "Rulers", "⇧R", .ToggleRulers)
+    m.tick(a.show_pixel_grid, "Pixel grid", "⌘'", .TogglePixelGrid)
+    m.tick(a.show_layout_grids, "Layout grids", "⌃G", .ToggleLayoutGrids)
+    m.tick(a.outline_mode, "Outlines", "⌘Y", .ToggleOutlineMode)
+    m.tick(a.pixel_preview, "Pixel preview", "⌃P", .TogglePixelPreview)
+    m.tick(a.show_checker, "Transparency checkerboard", "", .ToggleChecker)
+    m.sep()
+    m.tick(a.floating_panels, "Floating panels", "", .ToggleFloatingPanels)
+    m.tick(!(a.ui_chrome is .Full), "Minimize panels", "⌘\\", .ToggleMinimizeUi)
+    m.sep()
+    m.head("Theme")
+    m.pick(!a.dark, "", "Light", "", .SetTheme(false))
+    m.pick(a.dark, "", "Dark", "", .SetTheme(true))
+    m
+}
+
+priv fn vo_menu_node_type(a: App) -> VoMenu {
+    let m = vo_menu_new("Layer type")
+    let .Some(ni) = a.first_selected() else { return m }
+    let kind = a.d.nodes[ni].kind
+    let boxed = kind is .Frame || kind is .Group || kind is .Section
+    if boxed {
+        m.pick(kind is .Frame, "layer-frame", "Frame", "", .ConvertNodeKind(.Frame))
+        m.pick(kind is .Group, "layer-group", "Group", "", .ConvertNodeKind(.Group))
+        m.pick(kind is .Section, "layer-section", "Section", "", .ConvertNodeKind(.Section))
+        let last = ""
+        for i in 0u64..a.frame_presets.len() {
+            let p = a.frame_presets[i]
+            if p.category != "Phone" && p.category != "Tablet" && p.category != "Desktop" { continue }
+            if p.category != last {
+                m.sep()
+                m.head(p.category)
+                last = p.category.clone()
+            }
+            m.item(p.name, "${vo_n0(p.w)} × ${vo_n0(p.h)}", .InsertFramePreset(i.to_u32()))
+        }
+        m.sep()
+        m.item("All sizes…", "", .OpenPopover(.FramePresets))
+        return m
+    }
+    match kind {
+        .Rect | .Ellipse | .Polygon | .Star => {
+            m.pick(kind is .Rect, "rect", "Rectangle", "", .ConvertNodeKind(.Rect))
+            m.pick(kind is .Ellipse, "ellipse", "Ellipse", "", .ConvertNodeKind(.Ellipse))
+            m.pick(kind is .Polygon, "polygon", "Polygon", "", .ConvertNodeKind(.Polygon))
+            m.pick(kind is .Star, "star", "Star", "", .ConvertNodeKind(.Star))
+            m.sep()
+        }
+        _ => {}
+    }
+    m.with_icon("pen", if kind is .Text { "Convert to outlines" } else { "Convert to vector" }, "⌘E", .FlattenSelected)
+    m.with_icon("rasterize", "Convert to pixels", "", .RasterizeSelected)
+    m
+}
+
+/// What the selection allows, read once per menu.
+@derive(Copy)
+priv struct VoSel {
+    count: u64 = 0u64
+    kind: doc.NodeKind = .Frame
+    image: bool = false
+    vector: bool = false
+    masked: bool = false
+    clipped: bool = false
+    ready: bool = false
+    has_layout: bool = false
+    locked: bool = false
+    visible: bool = true
+    /// How many of the selected layers are main components.
+    comps: u64 = 0u64
+    id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+}
+
+priv fn vo_sel_info(a: App) -> VoSel {
+    let .Some(ni) = a.first_selected() else { return VoSel {} }
+    let n = a.d.nodes[ni]
+    VoSel {
+        comps: vs_component_count(a),
+        count: a.selection.len(),
+        kind: n.kind,
+        image: n.kind is .Pixel || n.has_image_fill(),
+        vector: n.kind is .Vector || n.kind is .Line || n.kind is .Arrow,
+        masked: !(n.mask is .None),
+        clipped: n.clipped_to_below,
+        ready: n.ready_for_dev,
+        has_layout: !(n.layout.mode is .Free),
+        locked: n.locked,
+        visible: n.visible,
+        id: n.id,
+    }
+}
+
+priv fn vo_menu_node_more(a: App) -> VoMenu {
+    let m = vo_menu_new("More actions")
+    let s = vo_sel_info(a)
+    if a.mode is .Photo { vo_push_photo(mut m, a); return m }
+    if s.count == 0u64 { return m }
+    m.head("Select layers with the same")
+    m.item("Fill", "", .SelectSameFill)
+    m.item("Stroke", "", .SelectSameStroke)
+    if s.kind is .Text { m.item("Font", "", .SelectSameFont) }
+    m.item("Type", "", .SelectSameKind)
+    m.sep()
+    m.item("Rotate 90°", "", .Rotate90)
+    m.item("Flip horizontal", "⇧H", .FlipH)
+    m.item("Flip vertical", "⇧V", .FlipV)
+    m.item("Round to pixels", "", .RoundToPixels)
+    m.sep()
+    m.tick(s.masked, "Use as mask", "⌃⌘M", .ToggleMask)
+    m.tick(s.clipped, "Clip to layer below", "⇧⌥⌘M", .ToggleClipToBelow)
+    m.tick(s.ready, "Ready to build", "", .ToggleReadyForDev)
+    m.sep()
+    if s.vector { m.item("Edit points", "↩", .EnterVectorEdit) }
+    if s.image { m.item("Edit in Photo", "", .EditImageInPhoto) }
+    m.item("Outline stroke", "⇧⌘O", .OutlineStroke)
+    m.item("Flatten", "⌘E", .FlattenSelected)
+    m.item("Convert to pixels", "", .RasterizeSelected)
+    if s.comps >= 2u64 { m.item("Combine as variants", "", .CombineAsVariants) }
+    if s.kind is .Instance {
+        m.sep()
+        m.item("Go to main component", "", .GoToMainComponent)
+        m.item("Reset overrides", "", .ResetOverrides)
+        m.item("Detach instance", "⌥⌘B", .DetachInstance)
+    }
+    m
+}
+
+/// Whole-image edits that the Photo panel has no buttons for.
+priv fn vo_push_photo(mut m: VoMenu, a: App) {
+    let on = vo_has_photo(a)
+    m.item_if(on, "Match color…", "", .OpenModal(.MatchColor))
+    m.item_if(on, "Color to alpha…", "", .OpenModal(.ColorToAlpha))
+    m.item_if(on, "Frequency separation", "", .PhotoApplyFreqSep)
+    m.item_if(on, "Equalize", "", .PhotoEqualize)
+    m.item_if(on, "Desaturate", "", .PhotoDesaturate)
+    m.sep()
+    m.item_if(on, "Image size…", "", .PhotoOpenImageSize)
+    m.item_if(on, "Canvas size…", "", .PhotoOpenCanvasSize)
+    m.item_if(on, "Trim transparent pixels", "", .PhotoTrim)
+    m.item_if(on, "Warp…", "", .OpenModal(.PhotoWarp))
+    m.sep()
+    m.item_if(on, "Layer via copy", "⌘J", .PhotoLayerViaCopy)
+    m.item_if(a.has_pixel_selection(), "Layer via cut", "⇧⌘J", .PhotoLayerViaCut)
+    m.item_if(on, "Merge down", "⌘E", .PhotoMergeDown)
+    m.item_if(on, "Merge visible", "", .PhotoMergeVisible)
+    m.item_if(on, "Stamp visible", "⇧⌥⌘E", .PhotoStampVisible)
+    m.item_if(on, "Flatten image", "", .PhotoFlattenImage)
+    m.sep()
+    m.item_if(on, "Extract palette", "", .PhotoExtractPalette(false))
+    m.item("Download as .psd", "", .ExportPsd)
+}
+
+/// What an image or pixel layer gets on top of the usual rows. The rest is one submenu away.
+priv fn vo_push_image(mut m: VoMenu, a: App) {
+    m.item("Remove background", "", .PhotoRemoveBg)
+    m.item("Select subject", "", .PhotoSelectSubject)
+    if !(a.mode is .Photo) { m.item("Edit in Photo", "", .EditImageInPhoto) }
+    m.sub("Image", 4u32)
+    m.sub("Layer", 5u32)
+    m.item("Download as .psd", "", .ExportPsd)
+    m.sep()
+}
+
+priv fn vo_push_arrange(mut m: VoMenu) {
+    m.item("Bring to front", "]", .BringToFront)
+    m.item("Bring forward", "⌘]", .BringForward)
+    m.item("Send backward", "⌘[", .SendBackward)
+    m.item("Send to back", "[", .SendToBack)
+}
+
+priv fn vo_sub_copy_as() -> VoMenu {
+    let m = vo_menu_new("Copy as")
+    m.item("PNG", "⇧⌘C", .CopyAsPng)
+    m.item("SVG", "", .CopyAsSvg)
+    m.item("CSS", "", .CopyAsCss)
+    m.item("HTML", "", .CopyAsHtml)
+    m
+}
+
+priv fn vo_menu_context(a: App) -> VoMenu {
+    let s = vo_sel_info(a)
+    if s.count == 0u64 {
+        let m = vo_menu_new("Canvas")
+        m.item("Paste here", "⌘V", .Paste)
+        m.item("Select all", "⌘A", .SelectAll)
+        m.sep()
+        m.item("Zoom to fit", "⇧1", .ZoomFit)
+        m.tick(a.show_rulers, "Rulers", "⇧R", .ToggleRulers)
+        m.tick(a.show_pixel_grid, "Pixel grid", "⌘'", .TogglePixelGrid)
+        m.tick(a.show_layout_grids, "Layout grids", "⌃G", .ToggleLayoutGrids)
+        m.sep()
+        m.item("Place image…", "⇧⌘K", .SetTool(.PlaceImage))
+        m.item("Import HTML…", "", .OpenModal(.ImportHtml))
+        m.item("Actions…", "⌘K", .OpenModal(.QuickActions))
+        return m
+    }
+    let m = vo_menu_new("Selection")
+    m.item("Copy", "⌘C", .Copy)
+    m.item("Paste here", "⌘V", .Paste)
+    m.item("Duplicate", "⌘D", .Duplicate)
+    m.sep()
+    if s.image && s.count == 1u64 { vo_push_image(mut m, a) }
+    m.sub("Copy as", 12u32)
+    m.item("Copy for agent", "", .CopyForAgent)
+    m.sep()
+    m.item("Group selection", "⌘G", .GroupSelected)
+    m.item("Frame selection", "⌥⌘G", .FrameSelected)
+    if s.kind.is_container() { m.item("Ungroup", "⇧⌘G", .UngroupSelected) }
+    if s.has_layout {
+        m.item("Remove auto layout", "⌥⇧A", .RemoveAutoLayout)
+    } else {
+        m.item("Add auto layout", "⇧A", .WrapAutoLayout)
+    }
+    m.sep()
+    vo_push_arrange(mut m)
+    m.sep()
+    if s.count >= 2u64 {
+        m.item("Union", "⌥⌘U", .BooleanOp(.Union))
+        m.item("Subtract", "⌥⌘S", .BooleanOp(.Subtract))
+        m.item("Intersect", "⌥⌘I", .BooleanOp(.Intersect))
+        m.item("Exclude", "⌥⌘X", .BooleanOp(.Exclude))
+        m.sep()
+    }
+    m.tick(s.masked, "Use as mask", "⌃⌘M", .ToggleMask)
+    if s.kind is .Instance {
+        m.item("Go to main component", "", .GoToMainComponent)
+        m.item("Reset overrides", "", .ResetOverrides)
+        m.item("Detach instance", "⌥⌘B", .DetachInstance)
+    } else {
+        m.item("Create component", "⌥⌘K", .CreateComponent)
+        if s.comps >= 2u64 { m.item("Combine as variants", "", .CombineAsVariants) }
+    }
+    if s.image && s.count > 1u64 { m.item("Edit in Photo", "", .EditImageInPhoto) }
+    m.sep()
+    if s.count == 1u64 {
+        m.item(if s.visible { "Hide" } else { "Show" }, "⇧⌘H", .ToggleLayerVisible(s.id))
+        m.item(if s.locked { "Unlock" } else { "Lock" }, "", .ToggleLayerLock(s.id))
+    } else {
+        m.item("Rename layers…", "⌘R", .OpenModal(.BatchRename))
+    }
+    m.sep()
+    m.danger(true, "Delete", "⌫", .DeleteSelected)
+    m
+}
+
+priv fn vo_menu_layer(a: App, id: geom.NodeId) -> VoMenu {
+    let m = vo_menu_new("Layer")
+    let .Some(ni) = a.d.idx_of(id) else { return m }
+    let n = a.d.nodes[ni]
+    let many = a.selection.len() > 1u64
+    if many { m.item("Rename layers…", "⌘R", .OpenModal(.BatchRename)) } else { m.item("Rename", "⌘R", .StartRenameLayer(id)) }
+    m.item("Copy", "⌘C", .Copy)
+    m.item("Duplicate", "⌘D", .Duplicate)
+    m.sep()
+    if !many && (n.kind is .Pixel || n.has_image_fill()) { vo_push_image(mut m, a) }
+    m.item(if n.visible { "Hide" } else { "Show" }, "⇧⌘H", .ToggleLayerVisible(id))
+    m.item(if n.locked { "Unlock" } else { "Lock" }, "", .ToggleLayerLock(id))
+    m.item("Zoom to layer", "⇧2", .ZoomSelection)
+    m.sep()
+    m.item("Group selection", "⌘G", .GroupSelected)
+    m.item("Frame selection", "⌥⌘G", .FrameSelected)
+    if n.kind.is_container() { m.item("Ungroup", "⇧⌘G", .UngroupSelected) }
+    m.item("Create component", "⌥⌘K", .CreateComponent)
+    if vs_component_count(a) >= 2u64 { m.item("Combine as variants", "", .CombineAsVariants) }
+    if n.kind is .Instance && !many {
+        m.item("Go to main component", "", .GoToMainComponent)
+        m.item("Reset overrides", "", .ResetOverrides)
+        m.item("Detach instance", "⌥⌘B", .DetachInstance)
+    }
+    m.sep()
+    vo_push_arrange(mut m)
+    m.sep()
+    m.tick(!(n.mask is .None), "Use as mask", "⌃⌘M", .ToggleMask)
+    m.tick(n.clipped_to_below, "Clip to layer below", "⇧⌥⌘M", .ToggleClipToBelow)
+    m.item("Collapse all layers", "⌥L", .CollapseAllLayers)
+    m.sep()
+    m.danger(true, "Delete", "⌫", .DeleteSelected)
+    m
+}
+
+priv fn vo_menu_page(a: App, id: geom.NodeId) -> VoMenu {
+    let m = vo_menu_new("Page")
+    m.item("Rename page", "", .StartRenamePage(id))
+    m.item("Duplicate page", "", .DuplicatePage(id))
+    m.sep()
+    m.danger(a.d.pages.len() > 1u64, "Delete page", "", .DeletePage(id))
+    m
+}
+
+priv fn vo_menu_blend(a: App) -> VoMenu {
+    let m = vo_menu_new("Blend mode")
+    let now = match a.first_selected() { .Some(ni) => a.d.nodes[ni].blend, .None => doc.BlendMode.Normal }
+    let modes = all_blend_modes()
+    for i in 0u64..modes.len() {
+        // Darken, lighten, contrast, comparison and component groups.
+        if i == 3u64 || i == 8u64 || i == 13u64 || i == 20u64 || i == 24u64 { m.sep() }
+        m.pick(modes[i] == now, "", modes[i].label(), "", .SetBlendMode(modes[i]))
+    }
+    m
+}
+
+/// Shadows, glows, surface, blurs and noise.
+priv fn vo_menu_add_effect() -> VoMenu {
+    let m = vo_menu_new("Add effect")
+    let kinds = effect_kinds()
+    for i in 0u64..kinds.len() {
+        if i > 0u64 && i % 2u64 == 0u64 { m.sep() }
+        m.item(kinds[i].label(), "", .AddEffect(kinds[i]))
+    }
+    m
+}
+
+priv fn vo_menu_add_adjust(a: App) -> VoMenu {
+    let m = vo_menu_new("Add adjustment")
+    m.has_filter = true
+    m.query = a.filter_search.clone()
+    m.adjusts(all_adjustments(), "Creative")
+    m
+}
+
+priv fn vo_menu_add_filter(a: App) -> VoMenu {
+    let m = vo_menu_new("Add filter")
+    m.has_filter = true
+    m.query = a.filter_search.clone()
+    m.adjusts(all_filters(), "Pattern")
+    m
+}
+
+/// The file's styles of one kind under a heading, with the one in use ticked.
+priv fn VoMenu.styles(mut m: VoMenu, a: App, kind: doc.StyleKind, title: str, icon: str, now: geom.NodeId) {
+    let titled = false
+    for i in 0u64..a.d.styles.len() {
+        let s = a.d.styles[i]
+        if s.deleted || s.kind != kind { continue }
+        if !titled {
+            m.sep()
+            m.head(title)
+            titled = true
+        }
+        let art = ""
+        if kind is .Paint && !s.paints.is_empty() {
+            art = vr_paint_css(a, s.paints[0u64])
+            if art.is_empty() { art = "linear-gradient(${s.paints[0u64].color.to_css()} 0 0)" }
+        }
+        m.items.push(VoItem {
+            label: s.name.clone(),
+            msg: .ApplySharedStyle(s.id),
+            icon: if art.is_empty() { icon.clone() } else { "" },
+            swatch: art,
+            mark: .Some(s.id == now),
+            radio: true,
+        })
+    }
+}
+
+/// With a layer selected: the styles it can take, then the ones it can make. Without: only the last.
+priv fn vo_menu_styles(a: App) -> VoMenu {
+    let m = vo_menu_new("Styles")
+    let paints = true
+    let texts = true
+    let grids = true
+    if a.first_selected() is .Some(ni) {
+        let n = a.d.nodes[ni]
+        paints = !(n.kind is .Group) && !(n.kind is .Adjustment)
+        texts = n.kind is .Text
+        grids = n.kind.is_frame_like() && a.selection.len() == 1u64
+        if paints { m.styles(a, .Paint, "Color styles", "styles", n.fill_style_id) }
+        if texts { m.styles(a, .Text, "Text styles", "text", n.text_style_id) }
+        m.styles(a, .Effect, "Effect styles", "effect-settings", n.effect_style_id)
+        if grids { m.styles(a, .Grid, "Layout guide styles", "layout-grid", geom.NodeId.none()) }
+        m.sep()
+        m.head("Create style")
+    }
+    if paints { m.with_icon("styles", "Color", "", .AddSharedStyle(.Paint)) }
+    if texts { m.with_icon("text", "Text", "", .AddSharedStyle(.Text)) }
+    m.with_icon("effect-settings", "Effect", "", .AddSharedStyle(.Effect))
+    if grids { m.with_icon("layout-grid", "Layout guide", "", .AddSharedStyle(.Grid)) }
+    m
+}
+
+priv fn vo_menu_add_var() -> VoMenu {
+    let m = vo_menu_new("Create variable")
+    m.with_icon("var-color", "Color", "", .AddVariable(.Color))
+    m.with_icon("var-number", "Number", "", .AddVariable(.Number))
+    m.with_icon("var-string", "Text", "", .AddVariable(.String))
+    m.with_icon("var-bool", "Boolean", "", .AddVariable(.Bool))
+    m.sep()
+    m.with_icon("variables", "New collection", "", .AddCollection)
+    m
+}
+
+/// The mode each collection uses here: on the selected layer, or on the page.
+priv fn vo_menu_var_mode(a: App) -> VoMenu {
+    let m = vo_menu_new("Variable mode")
+    let at = if a.selection.is_empty() { a.page_id } else { a.selection[0u64] }
+    for c in 0u64..a.d.collections.len() {
+        let col = a.d.collections[c]
+        if col.deleted { continue }
+        let now = a.d.effective_mode(col.id, at)
+        m.sep()
+        m.head(col.name)
+        for i in 0u64..col.modes.len() {
+            m.pick(col.modes[i].id == now, "", col.modes[i].name, "", .SetActiveVarMode(col.id, i.to_u32()))
+        }
+    }
+    m.sep()
+    m.item("Open variables", "", .SetRail(.Variables))
+    m
+}
+
+priv fn vo_menu_boolean(a: App) -> VoMenu {
+    let m = vo_menu_new("Combine shapes")
+    let now: Option<doc.BoolOp> = match a.single_selected() {
+        .Some(ni) => if a.d.nodes[ni].kind is .Boolean {
+            match a.d.nodes[ni].vector { .Some(vd) => .Some(vd.bool_op), .None => .None }
+        } else { .None }
+        .None => .None,
+    }
+    m.pick(now == Option<doc.BoolOp>.Some(.Union), "bool-union", "Union", "⌥⌘U", .BooleanOp(.Union))
+    m.pick(now == Option<doc.BoolOp>.Some(.Subtract), "bool-subtract", "Subtract", "⌥⌘S", .BooleanOp(.Subtract))
+    m.pick(now == Option<doc.BoolOp>.Some(.Intersect), "bool-intersect", "Intersect", "⌥⌘I", .BooleanOp(.Intersect))
+    m.pick(now == Option<doc.BoolOp>.Some(.Exclude), "bool-exclude", "Exclude", "⌥⌘X", .BooleanOp(.Exclude))
+    m.sep()
+    m.with_icon("flatten", "Flatten", "⌘E", .FlattenSelected)
+    m.with_icon("stroke-weight", "Outline stroke", "⇧⌘O", .OutlineStroke)
+    m
+}
+
+priv fn vo_menu_present(a: App) -> VoMenu {
+    let m = vo_menu_new("Present")
+    m.item("Present", "⌥⌘↩", .StartPresent)
+    m.sep()
+    let flow_on = match a.first_selected() { .Some(ni) => !a.d.nodes[ni].flow_name.is_empty(), .None => false }
+    if !a.selection.is_empty() { m.tick(flow_on, "Flow starting point", "", .ToggleFlowStart) }
+    m.item("Check flows", "", .CheckFlows)
+    m.item("Prototype settings", "", .SetRightTab(.Prototype))
+    m
+}
+
+priv fn vo_menu_peers(a: App) -> VoMenu {
+    let m = vo_menu_new("People and agents")
+    for i in 0u64..a.peers.peers.len() {
+        let p = a.peers.peers[i].state
+        let on = p.peer == a.following_peer
+        let name = if p.name.is_empty() { "Someone" } else { p.name.clone() }
+        m.items.push(VoItem {
+            label: "Follow $name",
+            msg: if on { .StopFollowing } else { .FollowPeer(p.peer) },
+            icon: if p.is_agent { "agents" } else { "cursor" },
+            mark: .Some(on),
+        })
+    }
+    if m.items.is_empty() { m.head("Only you") }
+    m.sep()
+    m.with_icon("share", "Share…", "", .OpenPopover(.Share))
+    m.with_icon("agents", "Connect agent…", "", .SetRail(.Agents))
+    m
+}
+
+/// The tools behind each toolbelt caret, in `App.slot_*` order. 12 to 16 are Draw's own.
+pub fn tool_flyout_tools(slot: u32) -> Vec<Tool> {
+    match slot {
+        0u32 => [.Move, .Hand, .Scale],
+        1u32 => [.Frame, .Section, .Slice],
+        2u32 => [.Rect, .Line, .Arrow, .Ellipse, .Polygon, .Star, .PlaceImage],
+        3u32 => [.Pen, .Pencil, .Bend, .Knife],
+        4u32 => [.MarqueeRect, .MarqueeEllipse],
+        5u32 => [.Lasso, .LassoPoly, .LassoMagnetic],
+        6u32 => [.ObjectSelect, .QuickSelect, .MagicWand],
+        7u32 => [.Brush, .PixelPencil, .Eraser],
+        8u32 => [.Bucket, .GradientTool],
+        9u32 => [.SpotHeal, .Heal, .CloneStamp],
+        10u32 => [.Dodge, .Burn, .Sponge],
+        11u32 => [.Smudge, .BlurBrush, .SharpenBrush],
+        12u32 => [.Move, .Lasso, .Hand, .Scale],
+        13u32 => [.Pen, .Bend],
+        14u32 => [.Pencil, .Highlighter],
+        15u32 => [.Brush, .Eraser, .VarWidth],
+        16u32 => [.ShapeBuilder, .Bucket, .Knife],
+        _ => [],
+    }
+}
+
+priv fn vo_menu_flyout(a: App, slot: u32) -> VoMenu {
+    let m = vo_menu_new("Tools")
+    let tools = tool_flyout_tools(slot)
+    for i in 0u64..tools.len() {
+        let t = tools[i]
+        m.pick(a.tool == t, t.icon(), t.label(), tool_keys(a.mode, t), .SetTool(t))
+    }
+    m
+}
+
+priv fn vo_menu_help(a: App) -> VoMenu {
+    let m = vo_menu_new("Help")
+    m.item("Send feedback…", "", .OpenModal(.Feedback))
+    m.item("Keyboard shortcuts", "⌃⇧?", .OpenModal(.Shortcuts))
+    m.item("Actions…", "⌘K", .OpenModal(.QuickActions))
+    m.item("Design system", "", .SetScreen(.DesignSystem))
+    m.sep()
+    m.head("Sample files")
+    m.item("TeslaNav", "", .OpenSample(0u32))
+    m.item("Fieldnote", "", .OpenSample(1u32))
+    m.item("Photo Lab", "", .OpenSample(2u32))
+    m.item("10,000 layers", "", .OpenSample(3u32))
+    m.item("100,000 layers", "", .OpenSample(4u32))
+    m.sep()
+    m.head(if a.backend_tag == "webgpu" { "WebGPU" } else { "WebGL 2" })
+    m
+}
+
+// ── Popovers ─────────────────────────────────────────────────────────────────
+
+priv fn vo_popover_key(p: PopoverKind) -> str {
+    match p {
+        .None => "none",
+        .ColorPicker => "color",
+        .FontPicker => "font",
+        .EffectSettings { idx } => "effect-$idx",
+        .StrokeSettings { idx } => "stroke-$idx",
+        .CornerSmooth => "smooth",
+        .Constraints => "constraints",
+        .VarBind { target, idx } => "bind-$target-$idx",
+        .Share => "share",
+        .ShaderEditor { fill_idx } => "shader-$fill_idx",
+        .CommentThread { id } => "comment-${id.to_key()}",
+        .CommentNew => "comment-new",
+        .BrushTips => "brush",
+        .ColorRange => "range",
+        .GridSettings { idx } => "grid-$idx",
+        .InteractionEdit { idx } => "interaction-$idx",
+        .FramePresets => "presets",
+        .ImageAdjust { fill_idx } => "image-$fill_idx",
+        .LocalFile => "local-file",
+        .BlendIf => "blend-if",
+        .LutPicker => "lut-picker",
+    }
+}
+
+priv fn vo_popover(a: App, mut v: web.View<Msg>) {
+    match a.popover {
+        .None => {}
+        .ColorPicker => vo_color_picker(a, mut v),
+        .FontPicker => draw_font_picker(a, mut v),
+        .EffectSettings { idx } => vo_effect_settings(a, mut v, idx),
+        .StrokeSettings { idx } => vo_stroke_settings(a, mut v, idx),
+        .CornerSmooth => vo_corner_smooth(a, mut v),
+        .Constraints => vo_constraints(a, mut v),
+        .VarBind { target, .. } => vo_var_bind(a, mut v, target),
+        .Share => vo_share(a, mut v),
+        .ShaderEditor { fill_idx } => vo_shader_editor(a, mut v, fill_idx),
+        .CommentThread { id } => vo_comment_thread(a, mut v, id),
+        .CommentNew => vo_comment_new(a, mut v),
+        .BrushTips => vo_brush_tips(a, mut v),
+        .ColorRange => vo_color_range(a, mut v),
+        .GridSettings { idx } => vo_grid_settings(a, mut v, idx),
+        .InteractionEdit { idx } => vo_interaction(a, mut v, idx),
+        .FramePresets => vo_frame_presets(a, mut v),
+        .ImageAdjust { fill_idx } => vo_image_popover(a, mut v, fill_idx),
+        .LocalFile => vo_local_file(a, mut v),
+        .BlendIf => vo_blend_if(a, mut v),
+        .LutPicker => vo_looks(a, mut v),
+    }
+}
+
+priv struct VoPlace {
+    x: f64
+    y: f64
+    max_h: f64
+    origin: str
+}
+
+/// The left and right edges of the space between the docks. Only the editor has docks, and the
+/// variables table takes the place of the right one.
+priv fn vo_free_span(a: App) -> (f64, f64) {
+    let win_w = a.cam.win_w
+    if !(a.screen is .Editor) { return (0.0, win_w) }
+    let full = a.ui_chrome is .Full
+    let peek = a.ui_chrome is .Minimized && !a.selection.is_empty()
+    let inset = if a.floating_panels { 12.0 } else { 0.0 }
+    let left = if full { inset + 58.0 + a.left_w } else { 0.0 }
+    let docked = !(a.rail is .Variables) && (full || peek)
+    let right = if docked { win_w - a.right_w - (if peek { 12.0 } else { inset }) } else { win_w }
+    (left, right)
+}
+
+/// Where a `w` by `h` popover goes: between the docks and 8px clear of them, and above the toolbelt
+/// when the two would meet. One opened by a command has no trigger and goes to the top of the
+/// canvas. In a window too narrow for that, it keeps 8px from the window's own edges instead.
+priv fn vo_place(a: App, w: f64, h: f64) -> VoPlace {
+    let win_w = a.cam.win_w
+    let win_h = a.cam.win_h
+    let (left, right) = vo_free_span(a)
+    let loose = a.popover_x <= 0.0 && a.popover_y <= 0.0
+    let want = if loose { (left + right - w) * 0.5 } else { a.popover_x }
+    let lo = left + 8.0
+    let hi = right - 8.0 - w
+    let x = if hi >= lo { geom.clamp_f64(want, lo, hi) } else { geom.clamp_f64(hi, 8.0, geom.max_f64(8.0, win_w - 8.0 - w)) }
+
+    // The toolbelt is 586px wide, or 453px on a stage of 609px or less, and starts 60px up.
+    let has_belt = a.screen is .Editor && !(a.rail is .Variables) && !(a.ui_chrome is .CanvasOnly)
+    let half = if right - left <= 609.0 { 226.5 } else { 293.0 }
+    // Centered on the window it still stops 8px short of either dock, as in the stylesheet.
+    let mid = if a.belt_window_center { geom.max_f64(left + half + 8.0, geom.min_f64(win_w * 0.5, right - half - 8.0)) } else { (left + right) * 0.5 }
+    let over_belt = has_belt && x < mid + half + 8.0 && x + w > mid - half - 8.0
+    let bottom = if over_belt { win_h - 68.0 } else { win_h - 8.0 }
+    let ruler_h = if a.show_rulers && !(a.mode is .Dev) { 20.0 } else { 0.0 }
+    let clear_hud = a.cam.stage_y + 64.0 + ruler_h
+    let min_y = if (a.popover is .LutPicker | .LocalFile) && (a.screen is .Editor) && !(a.ui_chrome is .CanvasOnly) { clear_hud } else { 8.0 }
+    let y = geom.clamp_f64(if loose { clear_hud } else { a.popover_y }, min_y, geom.max_f64(min_y, bottom - h))
+    let origin = if loose { "top center" } else if a.popover_y > win_h - 72.0 { "bottom left" } else if want > hi { "top right" } else { "top left" }
+    // `h` is a close estimate, so a body a few pixels taller may use some of the gap.
+    VoPlace { x, y, max_h: bottom + 4.0 - y, origin }
+}
+
+/// A placed popover with a title and a close button. `h` is its full height, for placing it.
+priv fn vo_pop(a: App, mut v: web.View<Msg>, title: str, w: f64, h: f64, body: (mut web.View<Msg>) -> ()) {
+    let at = vo_place(a, w, h)
+    uikit.popover(mut v, title, "", at.x, at.y, w: w, max_h: at.max_h, origin: at.origin.clone(), on_close: .Some(.CloseOverlays)) { v => body(mut v) }
+}
+
+/// A 64px label and its control.
+priv fn vo_pair(mut v: web.View<Msg>, label: str, body: (mut web.View<Msg>) -> ()) {
+    uikit.row(mut v, .Pair, false) { v =>
+        v.span { v =>
+            v.class("bd-row-label")
+            v.text(label)
+        }
+        body(mut v)
+    }
+}
+
+/// Label, slider and a readout. The slider sends raw units; `shown` is what people read.
+priv fn vo_slide(mut v: web.View<Msg>, label: str, value: f64, min: f64, max: f64, step: f64, shown: str, msg: Msg) {
+    uikit.row(mut v, .Slide, false) { v =>
+        v.span { v =>
+            v.class("bd-row-label")
+            v.title_attr(label)
+            v.text(label)
+        }
+        uikit.slider(mut v, label, value, min, max, step: step, on_input: .Some(msg))
+        v.span { v =>
+            v.class("bd-num bd-muted")
+            v.style_attr("text-align:right")
+            v.text(shown)
+        }
+    }
+}
+
+/// A scrubbable number that goes through `CommitNum`, like the inspector's.
+priv fn vo_num(a: App, mut v: web.View<Msg>, id: str, label: str, icon: str, aria: str, value: f64, suffix: str, field: NumField) {
+    uikit.num_field(mut v, id, geom.fmt_num(value, 2u32), aria,
+        label: label.clone(),
+        icon: icon.clone(),
+        unit: suffix.clone(),
+        scrubbing: a.ui_drag.kind == 4u32 && a.ui_drag.field == field,
+        on_scrub: .Some(.StartScrub(field)),
+        on_change: .Some(.CommitNum(field)),
+        on_keydown: .Some(.KeyNum(field)))
+}
+
+priv fn vo_group_label(mut v: web.View<Msg>, text: str) {
+    v.div { v =>
+        v.class("bd-group-label")
+        v.text(text)
+    }
+}
+
+/// A flex line on the popover's 16px margins, for buttons.
+priv fn vo_line(mut v: web.View<Msg>, body: (mut web.View<Msg>) -> ()) {
+    v.div { v =>
+        v.class("bd-line")
+        body(mut v)
+    }
+}
+
+priv struct VoOpt {
+    label: str
+    msg: Msg
+    on: bool
+}
+
+/// A select whose options are whole messages. The browser opens it, and a new `value` mounts it
+/// again closed. `up` opens it upward, for the foot of a popover.
+priv fn vo_dropdown(mut v: web.View<Msg>, id: str, value: str, aria: str, up: bool, opts: [VoOpt]) {
+    v.details { v =>
+        v.key("$id-$value")
+        v.style_attr("position:relative;min-width:0")
+        v.summary { v =>
+            v.class("bd-select")
+            v.data("variant", "fill")
+            v.role("button")
+            v.aria("haspopup", "menu")
+            v.aria_label("$aria, $value")
+            v.style_attr("padding-right:20px;list-style:none")
+            v.span { v => v.text(value) }
+            uikit.icon_cls(mut v, "chevron-down", 24u32, "bd-select-caret")
+        }
+        v.div { v =>
+            v.class("bd-menu")
+            v.role("menu")
+            v.aria_label(aria)
+            v.data("theme", "dark")
+            let edge = if up { "top:auto;bottom:28px" } else { "top:28px" }
+            v.style_attr("position:absolute;left:0;$edge;min-width:128px;max-height:264px")
+            for i in 0u64..opts.len() {
+                uikit.menu_item(mut v, opts[i].label, opts[i].msg, checked: .Some(opts[i].on), radio: true)
+            }
+        }
+    }
+}
+
+// ── Color picker ─────────────────────────────────────────────────────────────
+
+priv const VO_CHECKER: str = "repeating-conic-gradient(var(--bd-cv-check-b) 0 25%, var(--bd-cv-check-a) 0 50%) 0 0 / 8px 8px"
+
+/// The fill or stroke being edited, if the target is one.
+priv fn vo_target_paint(a: App) -> Option<doc.Paint> {
+    let .Some(ni) = a.first_selected() else { return .None }
+    match a.paint_target {
+        .Fill { idx } => {
+            let i = idx.to_u64()
+            if i < a.d.nodes[ni].fills.len() { .Some(a.d.nodes[ni].fills[i].clone()) } else { .None }
+        }
+        .Stroke { idx } => {
+            let i = idx.to_u64()
+            if i < a.d.nodes[ni].strokes.len() { .Some(a.d.nodes[ni].strokes[i].paint.clone()) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+priv fn vo_target_title(t: PaintTarget) -> str {
+    match t {
+        .None => "Color",
+        .PageBg => "Page color",
+        .Fill { .. } => "Fill",
+        .Stroke { .. } => "Stroke",
+        .Effect { .. } => "Effect color",
+        .SelectionColor { .. } => "Selection color",
+        .PhotoFg => "Foreground color",
+        .PhotoBg => "Background color",
+        .Variable { .. } => "Variable color",
+        .ShaderParam { .. } => "Shader color",
+        .GradMapStop { .. } => "Gradient map stop",
+        .GridColor { .. } => "Layout grid color",
+    }
+}
+
+priv fn vo_color_picker(a: App, mut v: web.View<Msg>) {
+    let paint = vo_target_paint(a)
+    let kind = match paint { .Some(p) => p.kind, .None => doc.PaintKind.Solid }
+    let swatches = vo_doc_colors(a, 24u64)
+    let vars = vo_color_var_rows(a)
+    let grad = kind is .Linear || kind is .Radial || kind is .Angular || kind is .Diamond
+    let picks_color = grad || kind is .Solid || kind is .Noise
+    let h = if kind is .Image { 648.0 }
+        else if kind is .Shader { 284.0 + geom.min_f64((match paint { .Some(p) => p.shader_params.len().to_f64(), .None => 0.0 }) * 32.0, 320.0) }
+        else {
+            let rows = (swatches.len() + 8u64) / 9u64
+            let list = geom.min_f64(vars.len().to_f64() * 32.0, 128.0)
+            430.0 + (if paint.is_some() { 64.0 } else { 0.0 }) + (if grad { 64.0 } else { 0.0 })
+                + rows.to_f64() * 24.0 + (if vars.is_empty() { 0.0 } else { 40.0 + list })
+        }
+    vo_pop(a, mut v, vo_target_title(a.paint_target), 240.0, h) { v =>
+        if a.paint_target is .ShaderParam { fill_idx, .. } {
+            vo_line(mut v) { v => uikit.btn(mut v, "Back to shader", .OpenColorPicker(.Fill { idx: fill_idx }), kind: .Ghost, icon: "chevron-left") }
+        }
+        if paint is .Some(p) {
+            vo_paint_kinds(mut v, p.kind)
+            if grad { vo_stops(a, mut v, p) }
+            if p.kind is .Image {
+                vo_paint_blend(a, mut v, p)
+                vo_image_body(a, mut v, p)
+            }
+            if p.kind is .Shader {
+                vo_paint_blend(a, mut v, p)
+                vo_shader_body(a, mut v, p)
+            }
+        }
+        if picks_color {
+            vo_color_body(a, mut v)
+            if paint is .Some(p) { vo_paint_blend(a, mut v, p) }
+            vo_swatches(a, mut v, swatches)
+            vo_color_vars(a, mut v, vars, vo_bound_var(a, paint))
+        }
+    }
+}
+
+/// Solid, the four gradients, image and shader. Each button is a tiny drawing of its paint.
+priv fn vo_paint_kinds(mut v: web.View<Msg>, now: doc.PaintKind) {
+    let kinds: [doc.PaintKind; 7] = [.Solid, .Linear, .Radial, .Angular, .Diamond, .Image, .Shader]
+    let names = ["Solid", "Linear gradient", "Radial gradient", "Angular gradient", "Diamond gradient", "Image", "Shader"]
+    v.div { v =>
+        v.class("bd-picker-kinds")
+        v.role("group")
+        v.aria_label("Paint type")
+        for i in 0u64..7u64 {
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-iconbtn")
+                v.style_attr("margin-left:0")
+                v.aria("pressed", vo_tf(kinds[i] == now))
+                v.aria_label(names[i])
+                v.data("tip", names[i])
+                v.on_click(.SetFillKind(kinds[i]))
+                match kinds[i] {
+                    .Image => uikit.icon24(mut v, "image"),
+                    .Shader => uikit.icon24(mut v, "shader"),
+                    _ => {
+                        let art = match kinds[i] {
+                            .Linear => "linear-gradient(currentColor, transparent)",
+                            .Radial => "radial-gradient(circle, currentColor 10%, transparent 70%)",
+                            .Angular => "conic-gradient(from 90deg, transparent, currentColor)",
+                            .Diamond => "conic-gradient(from 45deg, transparent 0 25%, currentColor 0 50%, transparent 0 75%, currentColor 0) center / 8px 8px no-repeat",
+                            _ => "currentColor",
+                        }
+                        v.span { v =>
+                            v.aria_hidden()
+                            v.style_attr("width:14px;height:14px;border-radius:3px;box-shadow:inset 0 0 0 1px currentColor;background:$art")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Stops as CSS, sorted by position. The document keeps them in the order they were added.
+priv fn vo_stops_css(stops: [doc.GradStop]) -> str {
+    if stops.is_empty() { return "linear-gradient(to right, transparent, transparent)" }
+    let order: Vec<u64> = []
+    for i in 0u64..stops.len() {
+        let at = order.len()
+        while at > 0u64 && stops[order[at - 1u64]].pos > stops[i].pos { at -= 1u64 }
+        order.push(i)
+        let k = order.len() - 1u64
+        while k > at {
+            order[k] = order[k - 1u64]
+            k -= 1u64
+        }
+        order[at] = i
+    }
+    let css: str = "linear-gradient(to right"
+    for i in 0u64..order.len() {
+        let s = stops[order[i]]
+        css.push(", ${s.color.to_css()} ${geom.fmt_num(s.pos.to_f64() * 100.0, 2u32)}%")
+    }
+    css.push(")")
+    css
+}
+
+priv fn vo_stops(a: App, mut v: web.View<Msg>, p: doc.Paint) {
+    let n = p.stops.len()
+    let sel = a.picker_stop_idx.to_u64()
+    v.div { v =>
+        v.class("bd-stops")
+        v.role("group")
+        v.aria_label("Gradient stops")
+        v.style_attr("--track:${vo_stops_css(p.stops.view_of())}, $VO_CHECKER")
+        v.on_pointer_down(.PickerAddStop)
+        for i in 0u64..n {
+            let s = p.stops[i]
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-stop")
+                v.aria("selected", vo_tf(i == sel))
+                v.aria_label("Stop ${i + 1u64}, ${vo_pct(s.pos)}%")
+                v.style_attr("--p:${geom.fmt_num(s.pos.to_f64(), 4u32)};--c:${s.color.to_css()}")
+                v.on_pointer_down(.PickerSelectStop(i.to_u32()))
+            }
+        }
+    }
+    v.div { v =>
+        v.style_attr("display:flex;align-items:center;gap:4px;padding:0 12px 8px 16px")
+        let pos = if sel < n { vo_pct(p.stops[sel].pos) } else { "0" }
+        v.div { v =>
+            v.style_attr("width:72px;margin-right:auto")
+            uikit.num_field(mut v, "stop-pos", pos, "Stop position", unit: "%", disabled: sel >= n, on_change: .Some(.PickerMoveStop))
+        }
+        uikit.icon_btn(mut v, "plus", "Add stop", .PickerAddStop)
+        uikit.icon_btn(mut v, "minus", "Remove stop", .PickerRemoveStop(a.picker_stop_idx), disabled: n <= 2u64)
+        uikit.icon_btn(mut v, "swap", "Reverse gradient", .PickerReverseStops)
+    }
+}
+
+/// The square, the tracks, the values and the contrast readout.
+priv fn vo_color_body(a: App, mut v: web.View<Msg>) {
+    let c = a.picker_color
+    let hue = geom.Color.from_hsv(geom.Hsv { h: a.picker_h.to_f64(), s: 1.0, v: 1.0, a: 1.0 })
+    let opaque = c.with_alpha(1.0f32)
+    v.div { v =>
+        v.class("bd-picker-area")
+        v.role("img")
+        v.aria_label("Saturation ${vo_pct(a.picker_s)}%, brightness ${vo_pct(a.picker_v)}%")
+        v.style_attr("--px:${geom.fmt_num(a.picker_s.to_f64(), 4u32)};--py:${geom.fmt_num(1.0 - a.picker_v.to_f64(), 4u32)};background:linear-gradient(to top, #000000, transparent), linear-gradient(to right, #ffffff, transparent), ${hue.to_css()}")
+        v.on_pointer_down(.PickerSvDown)
+        v.span { v =>
+            v.class("bd-picker-dot")
+            v.style_attr("--c:${opaque.to_css()}")
+        }
+    }
+    v.div { v =>
+        v.class("bd-picker-tracks")
+        uikit.icon_btn(mut v, "eyedropper", "Pick a color from the screen", .PickerEyedropper, shortcut: "I")
+        uikit.slider(mut v, "Hue", a.picker_h.to_f64(), 0.0, 360.0,
+            step: 1.0,
+            track: "linear-gradient(to right, #ff0000, #ffff00, #00ff00, #00ffff, #0000ff, #ff00ff, #ff0000)",
+            knob: hue.to_css(),
+            on_input: .Some(.PickerHueInput))
+        uikit.slider(mut v, "Opacity", a.picker_a.to_f64(), 0.0, 1.0,
+            step: 0.01,
+            track: "linear-gradient(to right, transparent, ${opaque.to_css()}), $VO_CHECKER",
+            knob: opaque.to_css(),
+            on_input: .Some(.PickerAlphaInput))
+    }
+    vo_picker_values(a, mut v, c)
+    vo_contrast(a, mut v, c)
+}
+
+/// One value. Four of them fit the row only with the padding taken in.
+priv fn vo_channel(mut v: web.View<Msg>, aria: str, value: str, msg: Msg) {
+    v.input { v =>
+        v.style_attr("padding:0 2px")
+        v.attr("autocomplete", "off")
+        v.attr("spellcheck", "false")
+        v.aria_label(aria)
+        v.value_prop(value)
+        v.on_change(msg)
+    }
+}
+
+priv fn vo_picker_values(a: App, mut v: web.View<Msg>, c: geom.Color) {
+    let formats: [ColorFormat; 5] = [.Hex, .Rgb, .Hsb, .Hsl, .Oklch]
+    let opts: Vec<VoOpt> = []
+    for i in 0u64..5u64 {
+        opts.push(VoOpt { label: formats[i].label(), msg: .PickerSetFormat(formats[i]), on: formats[i] == a.picker_format })
+    }
+    let alpha = "${vo_pct(a.picker_a)}%"
+    v.div { v =>
+        v.class("bd-picker-values")
+        v.style_attr("grid-template-columns:68px minmax(0, 1fr)")
+        vo_dropdown(mut v, "color-format", a.picker_format.label(), "Color format", true, opts.view_of())
+        v.div { v =>
+            v.class("bd-picker-channels")
+            match a.picker_format {
+                .Hex => {
+                    v.style_attr("grid-template-columns:2fr 1fr")
+                    vo_channel(mut v, "Hex", c.to_hex6(), .PickerSetHex)
+                }
+                .Rgb => {
+                    vo_channel(mut v, "Red", "${c.r8()}", .PickerSetChannel(0u32))
+                    vo_channel(mut v, "Green", "${c.g8()}", .PickerSetChannel(1u32))
+                    vo_channel(mut v, "Blue", "${c.b8()}", .PickerSetChannel(2u32))
+                }
+                .Hsb => {
+                    vo_channel(mut v, "Hue", vo_n0(a.picker_h.to_f64()), .PickerSetChannel(0u32))
+                    vo_channel(mut v, "Saturation", vo_pct(a.picker_s), .PickerSetChannel(1u32))
+                    vo_channel(mut v, "Brightness", vo_pct(a.picker_v), .PickerSetChannel(2u32))
+                }
+                .Hsl => {
+                    let x = c.to_hsl()
+                    vo_channel(mut v, "Hue", vo_n0(x.h), .PickerSetChannel(0u32))
+                    vo_channel(mut v, "Saturation", vo_n0(x.s * 100.0), .PickerSetChannel(1u32))
+                    vo_channel(mut v, "Lightness", vo_n0(x.l * 100.0), .PickerSetChannel(2u32))
+                }
+                .Oklch => {
+                    let x = c.to_oklch()
+                    v.style_attr("grid-template-columns:8fr 10fr 7fr 10fr")
+                    vo_channel(mut v, "Lightness", geom.fmt_num(x.l * 100.0, 1u32), .PickerSetChannel(0u32))
+                    vo_channel(mut v, "Chroma", geom.fmt_num(x.c, 3u32), .PickerSetChannel(1u32))
+                    vo_channel(mut v, "Hue", vo_n0(x.h), .PickerSetChannel(2u32))
+                }
+            }
+            vo_channel(mut v, "Opacity", alpha, .PickerSetChannel(3u32))
+        }
+    }
+}
+
+/// The color as text on white, on dark and on this page, with its WCAG grade.
+priv fn vo_contrast(a: App, mut v: web.View<Msg>, c: geom.Color) {
+    let names = ["White", "Dark", "Page"]
+    let bgs = [geom.Color.white(), geom.Color.rgb_u32(0x111112u32), vo_page_bg(a).with_alpha(1.0f32)]
+    v.div { v =>
+        v.class("bd-contrast")
+        v.role("group")
+        v.aria_label("Contrast")
+        v.style_attr("display:grid;grid-template-columns:repeat(3, minmax(0, 1fr));gap:8px;height:auto;padding:8px 16px")
+        for i in 0u64..3u64 {
+            let ratio = geom.wcag_contrast(c, bgs[i])
+            let grade = if ratio >= 7.0 { "AAA" } else if ratio >= 4.5 { "AA" } else if ratio >= 3.0 { "Large" } else { "Fail" }
+            let tone: uikit.Tone = if ratio >= 4.5 { .Success } else if ratio >= 3.0 { .Warning } else { .Danger }
+            v.div { v =>
+                v.style_attr("display:grid;gap:4px;min-width:0")
+                v.title_attr("${geom.fmt_num(ratio, 2u32)} to 1 on ${ascii_lower(names[i])}${if grade == "Large" { ", passes AA for large text only" } else { "" }}")
+                v.span { v =>
+                    v.class("bd-muted")
+                    v.style_attr("display:flex;align-items:center;gap:4px")
+                    uikit.swatch(mut v, bgs[i].to_css())
+                    v.text(names[i])
+                }
+                v.span { v =>
+                    v.style_attr("display:flex;align-items:center;gap:4px")
+                    v.span { v =>
+                        v.class("bd-num bd-strong")
+                        v.text(geom.fmt_num(std.f64.floor(ratio * 10.0) / 10.0, 1u32))
+                    }
+                    uikit.badge(mut v, grade, tone)
+                }
+            }
+        }
+    }
+}
+
+priv fn vo_paint_blend(a: App, mut v: web.View<Msg>, p: doc.Paint) {
+    // Only fills carry their own blend mode message.
+    let .Fill { idx } = a.paint_target else { return }
+    let modes = all_blend_modes()
+    let names: Vec<str> = []
+    for i in 0u64..modes.len() { names.push(modes[i].label()) }
+    vo_pair(mut v, "Blend") { v => uikit.native_select(mut v, "Fill blend mode", names.view_of(), p.blend.to_u32(), .SetFillBlend(idx)) }
+}
+
+/// Distinct solid colors in the file, newest layers last. Reads at most 4,000 layers.
+priv fn vo_doc_colors(a: App, limit: u64) -> Vec<geom.Color> {
+    let out: Vec<geom.Color> = []
+    let n = std.num.min(a.d.nodes.len(), 4000u64)
+    for i in 0u64..n {
+        if out.len() >= limit { break }
+        if a.d.nodes[i].deleted { continue }
+        for k in 0u64..a.d.nodes[i].fills.len() {
+            let p = a.d.nodes[i].fills[k]
+            if p.kind is .Solid && p.visible { vo_push_color(mut out, p.color, limit) }
+        }
+        for k in 0u64..a.d.nodes[i].strokes.len() {
+            let p = a.d.nodes[i].strokes[k].paint
+            if p.kind is .Solid && p.visible { vo_push_color(mut out, p.color, limit) }
+        }
+    }
+    out
+}
+
+priv fn vo_push_color(mut out: Vec<geom.Color>, c: geom.Color, limit: u64) {
+    if out.len() >= limit { return }
+    let key = c.to_rgba_u32()
+    for i in 0u64..out.len() {
+        if out[i].to_rgba_u32() == key { return }
+    }
+    out.push(c)
+}
+
+priv fn vo_swatches(a: App, mut v: web.View<Msg>, colors: [geom.Color]) {
+    if colors.is_empty() { return }
+    let now = a.picker_color.to_rgba_u32()
+    uikit.divider(mut v)
+    v.div { v =>
+        v.class("bd-swatches")
+        v.role("group")
+        v.aria_label("Colors in this file")
+        for i in 0u64..colors.len() {
+            let c = colors[i]
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-swatch")
+                v.data("size", "16")
+                v.aria("selected", vo_tf(c.to_rgba_u32() == now))
+                v.aria_label(c.to_css_hex())
+                v.data("tip", c.to_css_hex())
+                v.style_attr("--c:${c.to_css()}")
+                v.on_click(.PickerChooseSwatch(c.to_rgba_u32()))
+            }
+        }
+    }
+}
+
+/// Indexes of the file's color variables. None while a variable itself is being edited.
+priv fn vo_color_var_rows(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if a.paint_target is .Variable { .. } || a.paint_target is .PhotoFg || a.paint_target is .PhotoBg { return out }
+    for i in 0u64..a.d.variables.len() {
+        if !a.d.variables[i].deleted && a.d.variables[i].kind is .Color { out.push(i) }
+    }
+    out
+}
+
+priv fn vo_bound_var(a: App, paint: Option<doc.Paint>) -> geom.NodeId {
+    match paint {
+        .Some(p) => {
+            if p.kind is .Solid { return p.var_id }
+            let i = a.picker_stop_idx.to_u64()
+            if i < p.stops.len() { p.stops[i].var_id } else { geom.NodeId.none() }
+        }
+        .None => geom.NodeId.none(),
+    }
+}
+
+priv fn vo_color_vars(a: App, mut v: web.View<Msg>, rows: [u64], bound: geom.NodeId) {
+    if rows.is_empty() { return }
+    let ctx = if a.selection.is_empty() { a.page_id } else { a.selection[0u64] }
+    uikit.divider(mut v)
+    v.div { v =>
+        v.class("bd-group-label")
+        v.style_attr("padding-right:8px")
+        v.span { v =>
+            v.class("bd-grow")
+            v.text("Variables")
+        }
+        if bound.is_some() { uikit.icon_btn(mut v, "detach", "Detach ${vo_var_name(a, bound)}", .PickerUnbindVar) }
+    }
+    v.div { v =>
+        v.class("bd-scroll")
+        v.data("bar", "none")
+        v.style_attr("max-height:128px")
+        for i in 0u64..rows.len() {
+            let va = a.d.variables[rows[i]]
+            let css = match a.d.resolve_var_color(va.id, ctx) { .Some(c) => c.to_css(), .None => "transparent" }
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-item")
+                v.aria("selected", vo_tf(va.id == bound))
+                v.on_click(.PickerBindVar(va.id))
+                uikit.swatch(mut v, css)
+                v.span { v =>
+                    v.class("bd-item-name")
+                    v.text(va.name)
+                }
+            }
+        }
+    }
+}
+
+// ── Image fills ──────────────────────────────────────────────────────────────
+
+priv fn vo_fill_idx(a: App) -> u32 {
+    match a.paint_target { .Fill { idx } => idx, _ => 0u32 }
+}
+
+priv fn vo_asset_url(a: App, hash: str) -> str {
+    match a.d.assets.get_view(hash) { .Some(m) => m.url.clone(), .None => "" }
+}
+
+priv fn vo_image_body(a: App, mut v: web.View<Msg>, p: doc.Paint) {
+    let idx = vo_fill_idx(a)
+    let url = vo_asset_url(a, p.asset_hash)
+    v.div { v =>
+        v.class("bd-thumb")
+        if !url.is_empty() { v.data("checker", "true") }
+        v.style_attr("height:128px;margin:0 16px 8px;color:var(--bd-icon-3)")
+        if url.is_empty() { uikit.icon24(mut v, "image") } else { v.img(url, "") { _ => {} } }
+    }
+    vo_line(mut v) { v =>
+        uikit.btn(mut v, "Replace…", .ReplaceFillImage(idx))
+        uikit.btn(mut v, "Edit in Photo", .EditImageInPhoto)
+    }
+    let modes: [doc.ImageScaleMode; 5] = [.Fill, .Fit, .Crop, .Tile, .Stretch]
+    let names = ["Fill", "Fit", "Crop", "Tile", "Stretch"]
+    let opts: Vec<VoOpt> = []
+    for i in 0u64..5u64 { opts.push(VoOpt { label: names[i].clone(), msg: .SetImageScaleMode(modes[i]), on: modes[i] == p.scale_mode }) }
+    vo_pair(mut v, "Scale") { v =>
+        vo_dropdown(mut v, "image-scale", names[p.scale_mode.to_u32().to_u64()], "Image scale", false, opts.view_of())
+    }
+    vo_image_sliders(mut v, p.img_adjust)
+}
+
+/// `SetImageAdjust(i)` follows the order of the fields in `doc.ImageAdjust`.
+priv fn vo_image_sliders(mut v: web.View<Msg>, adj: doc.ImageAdjust) {
+    let names = ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows", "Vibrance"]
+    let vals = [adj.exposure, adj.contrast, adj.saturation, adj.temperature, adj.tint, adj.highlights, adj.shadows, adj.vibrance]
+    uikit.divider(mut v)
+    for i in 0u64..names.len() {
+        vo_slide(mut v, names[i], vals[i].to_f64(), -1.0, 1.0, 0.01, vo_pct(vals[i]), .SetImageAdjust(i.to_u32()))
+    }
+    vo_line(mut v) { v => uikit.btn(mut v, "Reset", .ResetImageAdjust, disabled: adj.is_identity()) }
+}
+
+priv fn vo_image_popover(a: App, mut v: web.View<Msg>, idx: u32) {
+    let adj = match a.first_selected() {
+        .Some(ni) => if idx.to_u64() < a.d.nodes[ni].fills.len() { a.d.nodes[ni].fills[idx.to_u64()].img_adjust } else { doc.ImageAdjust {} }
+        .None => doc.ImageAdjust {},
+    }
+    vo_pop(a, mut v, "Image adjustments", 280.0, 372.0) { v =>
+        vo_line(mut v) { v => uikit.btn(mut v, "Edit in Photo", .EditImageInPhoto, block: true) }
+        vo_image_sliders(mut v, adj)
+    }
+}
+
+// ── Shader fills ─────────────────────────────────────────────────────────────
+
+/// A still, in CSS, of what each built-in shader looks like.
+priv fn vo_shader_art(id: str, ca: geom.Color, cb: geom.Color, cc: geom.Color) -> str {
+    let x = ca.to_css()
+    let y = cb.to_css()
+    let z = cc.to_css()
+    match id {
+        "aurora" => "radial-gradient(120% 60% at 30% 40%, $y, transparent), radial-gradient(100% 50% at 80% 60%, $z, transparent), $x",
+        "liquid_metal" => "linear-gradient(115deg, $x, $y 30%, $z 48%, $y 60%, $x 85%)",
+        "grain_gradient" => "linear-gradient(160deg, $x, $y 55%, $z)",
+        "halftone" => "radial-gradient(circle, $x 34%, transparent 38%) 0 0 / 7px 7px, $y",
+        "dot_matrix" => "radial-gradient(circle, $x 22%, transparent 26%) 0 0 / 5px 5px, $y",
+        "voronoi" => "conic-gradient(from 20deg at 35% 40%, $x 0 22%, $y 0 48%, $z 0 70%, $y 0)",
+        "ripple" => "repeating-radial-gradient(circle at 50% 50%, $x 0 3px, $y 5px 8px)",
+        "noise_field" => "radial-gradient(60% 60% at 25% 70%, $x, transparent), radial-gradient(60% 60% at 75% 25%, $y, transparent), $z",
+        "god_rays" => "repeating-conic-gradient(from 150deg at 50% -10%, $x 0 5deg, $y 9deg 14deg)",
+        "chromatic_glass" => "linear-gradient(100deg, $x, $y 40%, $z 60%, $x)",
+        "warp_stripes" => "repeating-linear-gradient(120deg, $x 0 4px, $y 4px 8px)",
+        "neuro_noise" => "radial-gradient(40% 80% at 40% 50%, $x, transparent 70%), radial-gradient(70% 30% at 60% 40%, $y, transparent), $z",
+        "paper_texture" => "linear-gradient(135deg, $x, $y)",
+        _ => "radial-gradient(70% 70% at 20% 20%, $x, transparent), radial-gradient(70% 70% at 80% 30%, $y, transparent), $z",
+    }
+}
+
+priv fn vo_shader_name(a: App, p: doc.Paint) -> str {
+    if !p.shader_code.is_empty() { return "Custom shader" }
+    for i in 0u64..a.shader_presets.len() {
+        if a.shader_presets[i].id == p.shader_id { return a.shader_presets[i].name.clone() }
+    }
+    "Shader"
+}
+
+priv fn vo_shader_body(a: App, mut v: web.View<Msg>, p: doc.Paint) {
+    let idx = vo_fill_idx(a)
+    v.div { v =>
+        v.role("group")
+        v.aria_label("Shader presets")
+        v.style_attr("display:grid;grid-template-columns:repeat(5, minmax(0, 1fr));gap:8px;padding:0 16px 8px")
+        for i in 0u64..a.shader_presets.len() {
+            let s = a.shader_presets[i]
+            let on = p.shader_code.is_empty() && s.id == p.shader_id
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-filter")
+                v.aria("pressed", vo_tf(on))
+                v.aria_label(s.name)
+                v.data("tip", s.name)
+                v.on_click(.PickerChooseShader(i.to_u32()))
+                v.span { v =>
+                    v.class("bd-thumb")
+                    v.style_attr("margin:0;background:${vo_shader_art(s.id, s.preview_a, s.preview_b, s.preview_c)}")
+                }
+            }
+        }
+    }
+    v.div { v =>
+        v.class("bd-line")
+        v.span { v =>
+            v.class("bd-grow bd-truncate bd-strong")
+            v.text(vo_shader_name(a, p))
+        }
+        uikit.btn(mut v, "Edit WGSL", .OpenPopover(.ShaderEditor { fill_idx: idx }))
+    }
+    v.div { v =>
+        v.class("bd-scroll")
+        v.data("bar", "none")
+        v.style_attr("max-height:320px")
+        vo_shader_params(a, mut v, p.shader_params.view_of(), a.paint_target is .Fill { .. }, idx)
+    }
+}
+
+/// One control per parameter. `linked` lets a color open in the picker, which only fills support.
+priv fn vo_shader_params(a: App, mut v: web.View<Msg>, params: [doc.ShaderParam], linked: bool, fill_idx: u32) {
+    for i in 0u64..params.len() {
+        let p = params[i]
+        let at = i.to_u32()
+        match p.kind {
+            .Float | .Enum => {
+                let step = if p.kind is .Enum { 1.0 } else { geom.max_f64(p.step.to_f64(), 0.001) }
+                vo_slide(mut v, p.label, p.x.to_f64(), p.min.to_f64(), p.max.to_f64(), step, geom.fmt_num(p.x.to_f64(), 2u32), .PickerShaderParam(at))
+            }
+            .Vec2 => {
+                vo_slide(mut v, "${p.label} X", p.x.to_f64(), p.min.to_f64(), p.max.to_f64(), 0.01, geom.fmt_num(p.x.to_f64(), 2u32), .PickerShaderParam(at))
+                vo_slide(mut v, "${p.label} Y", p.y.to_f64(), p.min.to_f64(), p.max.to_f64(), 0.01, geom.fmt_num(p.y.to_f64(), 2u32), .PickerShaderParam(at + 16u32))
+            }
+            .Bool => vo_pair(mut v, p.label) { v =>
+                // A real checkbox, because its change event carries "1" or "0".
+                v.input { v =>
+                    v.type_attr("checkbox")
+                    v.aria_label(p.label)
+                    v.checked_prop(p.x > 0.5)
+                    v.style_attr("appearance:auto;width:16px;height:16px;accent-color:var(--bd-brand)")
+                    v.on_change(.PickerShaderParam(at))
+                }
+            }
+            .Color => {
+                let c = geom.Color.new(p.x, p.y, p.z, p.w)
+                vo_pair(mut v, p.label) { v =>
+                    v.div { v =>
+                        v.class("bd-paint")
+                        if linked {
+                            v.button { v =>
+                                v.type_attr("button")
+                                v.class("bd-paint-swatch")
+                                v.aria_label("Edit ${p.label}")
+                                v.on_click(.OpenColorPicker(.ShaderParam { fill_idx, param_idx: at }))
+                                uikit.swatch(mut v, c.to_css())
+                            }
+                        } else {
+                            v.span { v =>
+                                v.class("bd-paint-swatch")
+                                uikit.swatch(mut v, c.to_css())
+                            }
+                        }
+                        v.input { v =>
+                            v.class("bd-paint-value")
+                            v.attr("autocomplete", "off")
+                            v.attr("spellcheck", "false")
+                            v.aria_label("${p.label} hex")
+                            v.value_prop(c.to_hex6())
+                            v.on_change(.PickerShaderParam(at))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if params.is_empty() {
+        v.div { v =>
+            v.class("bd-note")
+            v.text("No parameters")
+        }
+    }
+}
+
+/// Splits WGSL into comment, string-free code runs for coloring. Kinds match `.bd-code [data-t]`.
+priv fn vo_wgsl_kind(word: str) -> str {
+    match word {
+        "fn" | "let" | "var" | "const" | "return" | "if" | "else" | "for" | "while" | "loop" | "break" | "continue" | "struct" | "switch" | "case" | "default" | "discard" => "key",
+        "f32" | "i32" | "u32" | "bool" | "vec2f" | "vec3f" | "vec4f" | "vec2i" | "vec2u" | "mat2x2f" | "mat3x3f" | "mat4x4f" | "array" | "u_params" => "name",
+        _ => "",
+    }
+}
+
+priv fn vo_is_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.'
+}
+
+priv fn vo_code_span(mut v: web.View<Msg>, kind: str, text: str) {
+    if text.is_empty() { return }
+    v.span { v =>
+        if !kind.is_empty() { v.data("t", kind) }
+        v.text(text)
+    }
+}
+
+/// Colored code that sits exactly under the transparent textarea. Past 24 KB it stays plain, so
+/// typing never waits for it.
+priv fn vo_wgsl(mut v: web.View<Msg>, code: str) {
+    let n = code.len()
+    if n > 24576u64 {
+        v.text(code)
+        return
+    }
+    let i: u64 = 0u64
+    let plain: u64 = 0u64
+    while i < n {
+        let b = code.byte(i)
+        if b == '/' && i + 1u64 < n && code.byte(i + 1u64) == '/' {
+            vo_code_span(mut v, "", code[plain..i].clone())
+            let end = i
+            while end < n && code.byte(end) != '\n' { end += 1u64 }
+            vo_code_span(mut v, "com", code[i..end].clone())
+            i = end
+            plain = i
+            continue
+        }
+        if vo_is_word(b) && b != '.' {
+            let end = i
+            while end < n && vo_is_word(code.byte(end)) && !(code.byte(end) == '.' && !(b >= '0' && b <= '9')) { end += 1u64 }
+            let word = code[i..end].clone()
+            let kind = if b >= '0' && b <= '9' { "num" } else { vo_wgsl_kind(word) }
+            if !kind.is_empty() {
+                vo_code_span(mut v, "", code[plain..i].clone())
+                vo_code_span(mut v, kind, word)
+                plain = end
+            }
+            i = end
+            continue
+        }
+        i += 1u64
+    }
+    vo_code_span(mut v, "", code[plain..n].clone())
+    // A last empty line still needs a line box, or the caret drops out of view.
+    v.text("\n")
+}
+
+/// The line a compiler message starts with, as in "14:22: ...", or 0.
+priv fn vo_error_line(text: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..std.num.min(text.len(), 6u64) {
+        let b = text.byte(i)
+        if i == 0u64 && b == ':' { continue }
+        if b < '0' || b > '9' { break }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    n
+}
+
+priv fn vo_shader_editor(a: App, mut v: web.View<Msg>, idx: u32) {
+    let code = a.shader_code_draft
+    let lines: u64 = 1u64
+    for i in 0u64..code.len() { if code.byte(i) == '\n' { lines += 1u64 } }
+    let bad = vo_error_line(a.shader_error)
+    let above: str = ""
+    let below: str = ""
+    for i in 1u64..lines + 1u64 {
+        if i < bad || bad == 0u64 { above.push("$i\n") } else if i > bad { below.push("$i\n") }
+    }
+    let paint: Option<doc.Paint> = match a.first_selected() {
+        .Some(ni) => if idx.to_u64() < a.d.nodes[ni].fills.len() { .Some(a.d.nodes[ni].fills[idx.to_u64()].clone()) } else { .None }
+        .None => .None,
+    }
+    let params = match paint {
+        .Some(p) => if p.shader_params.is_empty() { shaders.parse_custom_params(code) } else { p.shader_params.clone() }
+        .None => shaders.parse_custom_params(code),
+    }
+    vo_pop(a, mut v, "Shader", 640.0, 412.0) { v =>
+        v.div { v =>
+            v.class("bd-shader")
+            v.style_attr("margin-top:-8px")
+            v.div { v =>
+                v.class("bd-shader-code")
+                v.div { v =>
+                    v.class("bd-shader-lines")
+                    v.aria_hidden()
+                    v.text(above)
+                    if bad > 0u64 && bad <= lines {
+                        v.span { v =>
+                            v.data("error", "true")
+                            v.text("$bad\n")
+                        }
+                    }
+                    v.text(below)
+                }
+                v.div { v =>
+                    v.class("bd-shader-edit")
+                    // As wide as the longest line, so the code and the textarea scroll as one.
+                    v.style_attr("min-width:max-content")
+                    v.pre { v =>
+                        v.class("bd-code")
+                        v.style_attr("overflow:visible")
+                        v.aria_hidden()
+                        vo_wgsl(mut v, code)
+                    }
+                    v.textarea { v =>
+                        v.id("bd-shader-code")
+                        v.aria_label("WGSL")
+                        v.attr("spellcheck", "false")
+                        v.attr("autocomplete", "off")
+                        v.attr("wrap", "off")
+                        v.value_prop(code)
+                        v.on_input(.PickerShaderCodeInput)
+                        v.text(code)
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("bd-shader-side bd-scroll")
+                v.data("bar", "none")
+                v.style_attr("padding:8px 0")
+                vo_shader_params(a, mut v, params.view_of(), paint.is_some(), idx)
+            }
+            v.div { v =>
+                v.class("bd-shader-error")
+                v.role("status")
+                v.title_attr(a.shader_error)
+                v.text(a.shader_error)
+            }
+        }
+        v.div { v =>
+            v.class("bd-popover-foot")
+            v.style_attr("margin-bottom:-12px")
+            uikit.btn(mut v, "Back to fill", .OpenColorPicker(.Fill { idx }), kind: .Ghost)
+            uikit.btn(mut v, "Apply", .PickerShaderCodeApply, kind: .Primary)
+        }
+    }
+}
+
+// ── Font picker ──────────────────────────────────────────────────────────────
+
+/// A family name as a CSS string. Catalog and local names are not trusted to be clean.
+priv fn vo_css_family(name: str) -> str {
+    let out: str = "\""
+    for i in 0u64..name.len() {
+        if !name.is_char_boundary(i) { continue }
+        let end = i + 1u64
+        while end < name.len() && !name.is_char_boundary(end) { end += 1u64 }
+        let b = name.byte(i)
+        if b == '"' || b == '\\' || b == ';' || b < 32u8 { continue }
+        out.push(name[i..end])
+    }
+    out.push("\", var(--bd-font-ui)")
+    out
+}
+
+priv fn vo_current_family(a: App) -> str {
+    match a.first_selected() {
+        .Some(ni) => match a.d.nodes[ni].text { .Some(t) => t.style.font_family.clone(), .None => "" }
+        .None => "",
+    }
+}
+
+/// `SetFontSource(0)` is every source, `n` is the `n`th `fonts.FontSource`.
+priv fn vo_font_sources(a: App, mut v: web.View<Msg>) {
+    let sources: [fonts.FontSource; 13] = [
+        .Bundled, .Google, .Bunny, .Fontsource, .Fontshare, .Velvetyne, .Collletttivo,
+        .League, .Uncut, .Indie, .FontLibrary, .Local, .Custom,
+    ]
+    let counts = a.fonts.source_counts()
+    let opts: Vec<VoOpt> = [VoOpt { label: "All sources", msg: .SetFontSource(0u32), on: a.font_source_idx == 0u32 }]
+    let shown = "All sources"
+    for i in 0u64..13u64 {
+        let have: u32 = 0u32
+        for k in 0u64..counts.len() {
+            if counts[k].0 == sources[i] { have = counts[k].1 }
+        }
+        let on = a.font_source_idx == i.to_u32() + 1u32
+        if have == 0u32 && !on { continue }
+        if on { shown = sources[i].label() }
+        opts.push(VoOpt { label: "${sources[i].label()}  ${vo_group_digits(have.to_u64())}", msg: .SetFontSource(i.to_u32() + 1u32), on })
+    }
+    vo_dropdown(mut v, "font-source", shown, "Font source", false, opts.view_of())
+}
+
+// ── Layer settings ───────────────────────────────────────────────────────────
+
+/// A native select whose options carry their own values, such as a number or a layer id.
+priv fn vo_value_select(mut v: web.View<Msg>, aria: str, values: [str], labels: [str], now: str, msg: Msg) {
+    v.div { v =>
+        v.class("bd-select")
+        v.select { v =>
+            v.aria_label(aria)
+            v.on_change(msg)
+            for i in 0u64..values.len() {
+                v.option { v =>
+                    v.attr("value", values[i])
+                    v.prop_bool("selected", values[i] == now)
+                    v.text(labels[i])
+                }
+            }
+        }
+        uikit.icon_cls(mut v, "chevron-down", 24u32, "bd-select-caret")
+    }
+}
+
+/// `SetEffectKind` and the select both go by the order of `doc.EffectKind`.
+priv fn vo_effect_settings(a: App, mut v: web.View<Msg>, idx: u32) {
+    let .Some(ni) = a.first_selected() else { return }
+    let i = idx.to_u64()
+    if i >= a.d.nodes[ni].effects.len() { return }
+    let e = a.d.nodes[ni].effects[i]
+    let kinds: [doc.EffectKind; 9] = [.DropShadow, .InnerShadow, .LayerBlur, .BackgroundBlur, .Noise, .OuterGlow, .InnerGlow, .BevelEmboss, .ColorOverlay]
+    let names: Vec<str> = []
+    let at: u32 = 0u32
+    for k in 0u64..9u64 {
+        names.push(kinds[k].label())
+        if kinds[k] == e.kind { at = k.to_u32() }
+    }
+    let shadow = e.kind is .DropShadow || e.kind is .InnerShadow
+    let glow = e.kind is .OuterGlow || e.kind is .InnerGlow
+    let bevel = e.kind is .BevelEmboss
+    let colored = shadow || glow || bevel || e.kind is .ColorOverlay
+    let h = 100.0 + (if shadow || bevel { 64.0 } else if e.kind is .ColorOverlay { 0.0 } else { 32.0 }) + (if colored { 64.0 } else { 0.0 }) + (if e.kind is .DropShadow { 32.0 } else { 0.0 })
+    vo_pop(a, mut v, e.kind.label(), 240.0, h) { v =>
+        uikit.row_full(mut v) { v => uikit.native_select(mut v, "Effect type", names.view_of(), at, .SetEffectKind(idx)) }
+        if shadow {
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-x", "X", "", "Horizontal offset", e.x, "", .EffectX { idx })
+                vo_num(a, mut v, "effect-blur", "", "blur-tool", "Blur", e.radius, "", .EffectRadius { idx })
+            }
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-y", "Y", "", "Vertical offset", e.y, "", .EffectY { idx })
+                vo_num(a, mut v, "effect-spread", "", "expand", "Spread", e.spread, "", .EffectSpread { idx })
+            }
+        } else if glow {
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-blur", "", "blur-tool", "Blur", e.radius, "", .EffectRadius { idx })
+                vo_num(a, mut v, "effect-spread", "", "expand", "Spread", e.spread, "", .EffectSpread { idx })
+            }
+        } else if bevel {
+            // The light comes from this point, seen from the middle of the layer.
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-x", "X", "", "Light from the side", e.x, "", .EffectX { idx })
+                vo_num(a, mut v, "effect-y", "Y", "", "Light from above", e.y, "", .EffectY { idx })
+            }
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-blur", "", "stroke-weight", "Size", e.radius, "", .EffectRadius { idx })
+                vo_num(a, mut v, "effect-spread", "", "layer-boolean", "Depth", e.spread, "%", .EffectSpread { idx })
+            }
+        } else if !(e.kind is .ColorOverlay) {
+            uikit.row_2(mut v) { v =>
+                vo_num(a, mut v, "effect-blur", "", if e.kind is .Noise { "grid" } else { "blur-tool" }, if e.kind is .Noise { "Noise size" } else { "Blur" }, e.radius, "", .EffectRadius { idx })
+            }
+        }
+        if colored {
+            uikit.row_full(mut v) { v =>
+                uikit.color_field(mut v, e.color,
+                    id: "effect-color",
+                    on_swatch: .Some(.OpenColorPicker(.Effect { idx })),
+                    on_hex: .Some(.SetEffectHex(idx)),
+                    on_alpha: .Some(.SetEffectAlpha(idx)))
+            }
+            let modes = all_blend_modes()
+            let blends: Vec<str> = []
+            for k in 0u64..modes.len() { blends.push(modes[k].label()) }
+            vo_pair(mut v, "Blend") { v => uikit.native_select(mut v, "Effect blend mode", blends.view_of(), e.blend.to_u32(), .SetEffectBlend(idx)) }
+        }
+        if e.kind is .DropShadow {
+            uikit.row_full(mut v) { v => uikit.check(mut v, "Show behind transparent areas", uikit.checked(e.show_behind), .ToggleEffectShowBehind(idx)) }
+        }
+    }
+}
+
+priv fn vo_cap_at(c: doc.StrokeCap) -> u32 {
+    match c { .None => 0u32, .Round => 1u32, .Square => 2u32, .Arrow => 3u32, .Triangle => 4u32, .Circle => 5u32, .Diamond => 6u32 }
+}
+
+priv fn vo_stroke_settings(a: App, mut v: web.View<Msg>, idx: u32) {
+    let .Some(ni) = a.first_selected() else { return }
+    let i = idx.to_u64()
+    if i >= a.d.nodes[ni].strokes.len() { return }
+    let s = a.d.nodes[ni].strokes[i].clone()
+    let kind = a.d.nodes[ni].kind
+    let open_path = kind is .Line || kind is .Arrow || kind is .Vector
+    let boxed = kind is .Rect || kind.is_frame_like()
+    let caps = ["None", "Round", "Square", "Line arrow", "Triangle arrow", "Circle", "Diamond"]
+    let join = match s.join { .Miter => 0u32, .Round => 1u32, .Bevel => 2u32 }
+    let dash = if s.dash.is_empty() { 0.0 } else { s.dash[0u64] }
+    let gap = if s.dash.len() > 1u64 { s.dash[1u64] } else { dash }
+    let h = 164.0 + (if open_path { 64.0 } else { 0.0 }) + (if boxed { 40.0 } else { 0.0 }) + (if s.per_side { 64.0 } else { 0.0 })
+        + (if a.d.nodes[ni].layout.mode is .Free { 0.0 } else { 32.0 })
+    vo_pop(a, mut v, "Stroke settings", 240.0, h) { v =>
+        vo_pair(mut v, "Position") { v =>
+            uikit.native_select(mut v, "Stroke position", ["Inside", "Center", "Outside"], s.align.to_u32(), .SetStrokeAlign(idx))
+        }
+        vo_pair(mut v, "Join") { v => uikit.native_select(mut v, "Stroke join", ["Miter", "Round", "Bevel"], join, .SetStrokeJoin(idx)) }
+        if open_path {
+            vo_pair(mut v, "Start") { v => uikit.native_select(mut v, "Start cap", caps, vo_cap_at(s.cap_start), .SetStrokeCapStart(idx)) }
+            vo_pair(mut v, "End") { v => uikit.native_select(mut v, "End cap", caps, vo_cap_at(s.cap_end), .SetStrokeCapEnd(idx)) }
+        }
+        uikit.row_2(mut v, labeled: true) { v =>
+            uikit.cell(mut v, "Dash") { v => vo_num(a, mut v, "stroke-dash", "", "stroke-dash", "Dash", dash, "", .StrokeDash { idx }) }
+            uikit.cell(mut v, "Gap") { v => vo_num(a, mut v, "stroke-gap", "", "gap-h", "Gap", gap, "", .StrokeGap { idx }) }
+        }
+        if boxed {
+            uikit.divider(mut v)
+            uikit.row_full(mut v) { v => uikit.check(mut v, "Set each side", uikit.checked(s.per_side), .TogglePerSideStroke(idx)) }
+            if s.per_side {
+                uikit.row_2(mut v) { v =>
+                    vo_num(a, mut v, "stroke-top", "", "pad-top", "Top stroke", s.sides.top, "", .StrokeTop { idx })
+                    vo_num(a, mut v, "stroke-right", "", "pad-right", "Right stroke", s.sides.right, "", .StrokeRight { idx })
+                }
+                uikit.row_2(mut v) { v =>
+                    vo_num(a, mut v, "stroke-bottom", "", "pad-bottom", "Bottom stroke", s.sides.bottom, "", .StrokeBottom { idx })
+                    vo_num(a, mut v, "stroke-left", "", "pad-left", "Left stroke", s.sides.left, "", .StrokeLeft { idx })
+                }
+            }
+        }
+        if !(a.d.nodes[ni].layout.mode is .Free) {
+            uikit.row_full(mut v) { v => uikit.check(mut v, "Include in auto layout", uikit.checked(a.d.nodes[ni].layout.strokes_included), .ToggleStrokesIncluded) }
+        }
+    }
+}
+
+priv fn vo_corner_smooth(a: App, mut v: web.View<Msg>) {
+    let .Some(ni) = a.first_selected() else { return }
+    let pct = std.f64.round(a.d.nodes[ni].radii.smoothing * 100.0)
+    let now = vo_n0(pct)
+    let values: Vec<str> = ["0", "60", "100"]
+    let labels: Vec<str> = ["None", "iOS, 60%", "Full"]
+    if pct != 0.0 && pct != 60.0 && pct != 100.0 {
+        values.push(now.clone())
+        labels.push("Custom, $now%")
+    }
+    vo_pop(a, mut v, "Corner smoothing", 240.0, 124.0) { v =>
+        uikit.row(mut v, .Slide, false) { v =>
+            v.span { v =>
+                v.class("bd-row-label")
+                v.text("Smoothing")
+            }
+            uikit.slider(mut v, "Corner smoothing", pct, 0.0, 100.0, step: 1.0, on_input: .Some(.CommitNum(.CornerSmooth)))
+            uikit.num_field(mut v, "corner-smooth", now, "Corner smoothing value", align_right: true, on_change: .Some(.CommitNum(.CornerSmooth)), on_keydown: .Some(.KeyNum(.CornerSmooth)))
+        }
+        vo_pair(mut v, "Preset") { v => vo_value_select(mut v, "Smoothing preset", values.view_of(), labels.view_of(), now, .CommitNum(.CornerSmooth)) }
+    }
+}
+
+/// "0" for a stop in one piece, "0 / 30" for a split one.
+priv fn vo_split_text(x: u8, y: u8) -> str { if x == y { "$x" } else { "$x / $y" } }
+
+/// One Blend If range: a black to white ramp with the kept part outlined, and four handles on it.
+/// The two halves of a handle move as one until they are pulled apart, which fades the edge.
+/// `first` is the `SetBlendIf` code of the leftmost handle.
+priv fn vo_blend_range(mut v: web.View<Msg>, label: str, ramp: str, stops: [u8], first: u32) {
+    let names = ["Black starts", "Black ends", "White starts", "White ends"]
+    v.div { v =>
+        v.class("bd-blendif")
+        v.role("group")
+        v.aria_label(label)
+        v.div { v =>
+            v.class("bd-blendif-head")
+            v.span { v => v.text(label) }
+            v.span { v =>
+                v.class("bd-num bd-muted")
+                v.text("${vo_split_text(stops[0u64], stops[1u64])} – ${vo_split_text(stops[2u64], stops[3u64])}")
+            }
+        }
+        v.div { v =>
+            v.class("bd-blendif-track")
+            v.style_attr("--track:$ramp")
+            v.svg("0 0 255 16") { v =>
+                v.attr("preserveAspectRatio", "none")
+                v.aria_hidden()
+                // Hidden parts are covered, and the edge follows the fade.
+                v.svg_path_with("M0 0H255V16H${stops[3u64]}L${stops[2u64]} 0H${stops[1u64]}L${stops[0u64]} 16H0Z") { v => v.data("part", "off") }
+                v.svg_path_with("M${stops[0u64]} 16L${stops[1u64]} 0H${stops[2u64]}L${stops[3u64]} 16") { v => v.data("part", "edge") }
+            }
+            for i in 0u64..4u64 {
+                v.input { v =>
+                    v.type_attr("range")
+                    v.attr("min", "0")
+                    v.attr("max", "255")
+                    v.attr("step", "1")
+                    v.data("half", if i % 2u64 == 0u64 { "left" } else { "right" })
+                    v.data("tone", if i < 2u64 { "black" } else { "white" })
+                    v.aria_label("$label, ${ascii_lower(names[i])}")
+                    v.value_prop("${stops[i]}")
+                    v.on_input(.SetBlendIf(first + i.to_u32()))
+                }
+            }
+        }
+    }
+}
+
+priv fn vo_blend_if(a: App, mut v: web.View<Msg>) {
+    let .Some(ni) = a.first_selected() else {
+        vo_pop(a, mut v, "Blend If", 280.0, 120.0) { v => uikit.empty_state(mut v, "Select a layer", "", false) { _ => {} } }
+        return
+    }
+    let n = a.d.nodes[ni]
+    let b = n.blend_if
+    let ramp = match b.channel { 1u8 => "#000000, #ff0000", 2u8 => "#000000, #00ff00", 3u8 => "#000000, #0000ff", _ => "#000000, #ffffff" }
+    let track = "linear-gradient(90deg, $ramp)"
+    vo_pop(a, mut v, "Blend If", 280.0, 272.0) { v =>
+        uikit.row_full(mut v) { v =>
+            uikit.value_seg(mut v, "blend-if-channel", "Channel", [
+                uikit.Item { label: "Gray" },
+                uikit.Item { label: "Red" },
+                uikit.Item { label: "Green" },
+                uikit.Item { label: "Blue" },
+            ], ["gray", "r", "g", "b"], b.channel.to_u32(), .SetBlendIf(0u32))
+        }
+        vo_blend_range(mut v, "This layer", track, [b.this_lo_a, b.this_lo_b, b.this_hi_a, b.this_hi_b], 1u32)
+        vo_blend_range(mut v, "Underlying layer", track, [b.under_lo_a, b.under_lo_b, b.under_hi_a, b.under_hi_b], 5u32)
+        uikit.divider(mut v)
+        vo_slide(mut v, "Fill opacity", n.fill_opacity.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(n.fill_opacity)}%", .SetFillOpacity)
+        vo_line(mut v) { v => uikit.btn(mut v, "Reset", .SetBlendIf(9u32), disabled: !b.is_active()) }
+    }
+}
+
+priv fn vo_pin(mut v: web.View<Msg>, at: str, label: str, on: bool, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.data("pin", at)
+        v.aria("pressed", vo_tf(on))
+        v.aria_label(label)
+        v.data("tip", label)
+        v.on_click(msg)
+    }
+}
+
+priv fn vo_radio(mut v: web.View<Msg>, label: str, on: bool, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-check")
+        v.role("radio")
+        v.aria("checked", vo_tf(on))
+        v.on_click(msg)
+        v.span { v => v.class("bd-check-box") }
+        v.text(label)
+    }
+}
+
+priv fn vo_constraints(a: App, mut v: web.View<Msg>) {
+    let .Some(ni) = a.first_selected() else { return }
+    let h = a.d.nodes[ni].layout.constraint_h
+    let vt = a.d.nodes[ni].layout.constraint_v
+    let hs: [doc.ConstraintH; 5] = [.Left, .Right, .LeftRight, .Center, .Scale]
+    let vs: [doc.ConstraintV; 5] = [.Top, .Bottom, .TopBottom, .Center, .Scale]
+    let hn = ["Left", "Right", "Left and right", "Center", "Scale"]
+    let vn = ["Top", "Bottom", "Top and bottom", "Center", "Scale"]
+    // Each pin toggles its own edge. Two opposite pins stretch the layer, and dropping one keeps the other.
+    let left: doc.ConstraintH = match h { .LeftRight => .Right, .Right => .LeftRight, _ => .Left }
+    let right: doc.ConstraintH = match h { .LeftRight => .Left, .Left => .LeftRight, _ => .Right }
+    let top: doc.ConstraintV = match vt { .TopBottom => .Bottom, .Bottom => .TopBottom, _ => .Top }
+    let bottom: doc.ConstraintV = match vt { .TopBottom => .Top, .Top => .TopBottom, _ => .Bottom }
+    vo_pop(a, mut v, "Constraints", 256.0, 316.0) { v =>
+        v.div { v =>
+            v.style_attr("display:grid;place-items:center;padding:8px 16px 12px")
+            v.div { v =>
+                v.class("bd-constraints")
+                v.role("group")
+                v.aria_label("Pinned edges")
+                vo_pin(mut v, "top", "Pin top", vt is .Top || vt is .TopBottom, .SetConstraintV(top))
+                vo_pin(mut v, "right", "Pin right", h is .Right || h is .LeftRight, .SetConstraintH(right))
+                vo_pin(mut v, "bottom", "Pin bottom", vt is .Bottom || vt is .TopBottom, .SetConstraintV(bottom))
+                vo_pin(mut v, "left", "Pin left", h is .Left || h is .LeftRight, .SetConstraintH(left))
+                vo_pin(mut v, "center-x", "Center horizontally", h is .Center, .SetConstraintH(if h is .Center { .Left } else { .Center }))
+                vo_pin(mut v, "center-y", "Center vertically", vt is .Center, .SetConstraintV(if vt is .Center { .Top } else { .Center }))
+            }
+        }
+        v.div { v =>
+            v.style_attr("display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:0 16px")
+            v.div { v =>
+                v.role("radiogroup")
+                v.aria_label("Horizontal constraint")
+                uikit.sublabel(mut v, "Horizontal")
+                for i in 0u64..5u64 { vo_radio(mut v, hn[i], hs[i] == h, .SetConstraintH(hs[i])) }
+            }
+            v.div { v =>
+                v.role("radiogroup")
+                v.aria_label("Vertical constraint")
+                uikit.sublabel(mut v, "Vertical")
+                for i in 0u64..5u64 { vo_radio(mut v, vn[i], vs[i] == vt, .SetConstraintV(vs[i])) }
+            }
+        }
+    }
+}
+
+/// `target` 0 fill, 1 stroke and 2 effect take colors. Any other target takes the other types.
+priv fn vo_var_bind(a: App, mut v: web.View<Msg>, target: u32) {
+    let wants_color = target <= 2u32
+    let q = ascii_lower(a.var_search.trim())
+    let ctx = if a.selection.is_empty() { a.page_id } else { a.selection[0u64] }
+    let any = false
+    for i in 0u64..a.d.variables.len() {
+        if !a.d.variables[i].deleted && (a.d.variables[i].kind is .Color) == wants_color { any = true }
+    }
+    vo_pop(a, mut v, "Variables", 240.0, 384.0) { v =>
+        v.div { v =>
+            v.style_attr("padding:0 16px 8px")
+            uikit.text_field(mut v, "var-bind-search", a.var_search, "Search variables", icon: "search", placeholder: "Search", on_input: .Some(.SetVariableSearch))
+        }
+        v.div { v =>
+            v.class("bd-scroll")
+            v.data("bar", "none")
+            v.style_attr("max-height:256px")
+            for c in 0u64..a.d.collections.len() {
+                let col = a.d.collections[c]
+                if col.deleted { continue }
+                let titled = false
+                for i in 0u64..a.d.variables.len() {
+                    let va = a.d.variables[i]
+                    if va.deleted || va.collection_id != col.id || (va.kind is .Color) != wants_color { continue }
+                    if !q.is_empty() && !ascii_lower(va.name).contains(q) { continue }
+                    if !titled {
+                        vo_group_label(mut v, col.name)
+                        titled = true
+                    }
+                    let raw = a.d.resolve_var_raw(va.id, ctx) ?? ""
+                    let swatch_css = match a.d.resolve_var_color(va.id, ctx) { .Some(c) => c.to_css(), .None => "transparent" }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("bd-item")
+                        v.on_click(.PickerBindVar(va.id))
+                        if wants_color { uikit.swatch(mut v, swatch_css) } else { uikit.icon16(mut v, va.kind.icon()) }
+                        v.span { v =>
+                            v.class("bd-item-name")
+                            v.text(va.name)
+                        }
+                        v.span { v =>
+                            v.class("bd-item-meta")
+                            v.text(raw)
+                        }
+                    }
+                }
+            }
+            if !any {
+                uikit.empty_state(mut v, if wants_color { "No color variables" } else { "No variables" }, "", false) { v =>
+                    uikit.btn(mut v, "Open variables", .SetRail(.Variables))
+                }
+            }
+        }
+        if any { vo_line(mut v) { v => uikit.btn(mut v, "Detach variable", .PickerUnbindVar, icon: "detach") } }
+    }
+}
+
+priv fn vo_grid_settings(a: App, mut v: web.View<Msg>, idx: u32) {
+    let ni = match a.first_selected() {
+        .Some(i) => i,
+        .None => match a.page_idx() { .Some(i) => i, .None => return },
+    }
+    let i = idx.to_u64()
+    if i >= a.d.nodes[ni].grids.len() { return }
+    let g = a.d.nodes[ni].grids[i]
+    let kind = match g.kind { .Grid => 0u32, .Columns => 1u32, .Rows => 2u32 }
+    let align = match g.align { .Stretch => 0u32, .Min => 1u32, .Center => 2u32, .Max => 3u32 }
+    let tracks = kind != 0u32
+    vo_pop(a, mut v, "Layout grid", 240.0, if tracks { 260.0 } else { 160.0 }) { v =>
+        vo_pair(mut v, "Type") { v => uikit.native_select(mut v, "Grid type", ["Grid", "Columns", "Rows"], kind, .SetLayoutGridKind(idx)) }
+        if tracks {
+            vo_grid_num(mut v, "Count", "grid-count", g.count.to_f64(), .SetLayoutGridVal(idx, 1u32))
+            vo_pair(mut v, "Align") { v =>
+                let names = if kind == 1u32 { ["Stretch", "Left", "Center", "Right"] } else { ["Stretch", "Top", "Center", "Bottom"] }
+                uikit.native_select(mut v, "Grid alignment", names, align, .SetLayoutGridVal(idx, 4u32))
+            }
+            if align != 0u32 { vo_grid_num(mut v, if kind == 1u32 { "Width" } else { "Height" }, "grid-size", g.size, .SetLayoutGridVal(idx, 0u32)) }
+            vo_grid_num(mut v, "Gutter", "grid-gutter", g.gutter, .SetLayoutGridVal(idx, 2u32))
+            if align != 2u32 { vo_grid_num(mut v, if align == 0u32 { "Margin" } else { "Offset" }, "grid-offset", g.offset, .SetLayoutGridVal(idx, 3u32)) }
+        } else {
+            vo_grid_num(mut v, "Size", "grid-size", g.size, .SetLayoutGridVal(idx, 0u32))
+        }
+        vo_pair(mut v, "Color") { v =>
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-paint")
+                v.aria_label("Edit grid color")
+                v.on_click(.OpenColorPicker(.GridColor { idx }))
+                v.span { v =>
+                    v.class("bd-paint-swatch")
+                    uikit.swatch(mut v, g.color.to_css())
+                }
+                v.span { v =>
+                    v.class("bd-grow bd-num")
+                    v.text(g.color.to_hex6())
+                }
+                v.span { v =>
+                    v.class("bd-muted bd-num")
+                    v.style_attr("padding-right:8px")
+                    v.text("${vo_pct(g.color.a)}%")
+                }
+            }
+        }
+    }
+}
+
+priv fn vo_grid_num(mut v: web.View<Msg>, label: str, id: str, value: f64, msg: Msg) {
+    vo_pair(mut v, label) { v => uikit.num_field(mut v, id, geom.fmt_num(value, 2u32), label, on_change: .Some(msg)) }
+}
+
+// ── Prototype ────────────────────────────────────────────────────────────────
+
+priv fn vo_easing_path(e: doc.ProtoEasing) -> str {
+    let d: str = "M0 80"
+    for i in 1u64..41u64 {
+        let t = i.to_f64() / 40.0
+        d.push("L${geom.fmt_num(t * 100.0, 1u32)} ${geom.fmt_num(80.0 - flow.eval_easing(e, t) * 60.0, 1u32)}")
+    }
+    d
+}
+
+priv fn vo_interaction(a: App, mut v: web.View<Msg>, idx: u32) {
+    let .Some(ni) = a.first_selected() else { return }
+    let i = idx.to_u64()
+    if i >= a.d.nodes[ni].interactions.len() { return }
+    let it = a.d.nodes[ni].interactions[i].clone()
+    let trigger = match it.trigger { .Click => 0u32, .Hover => 1u32, .Press => 2u32, .Key => 3u32, .AfterDelay => 4u32, .Drag => 5u32 }
+    let action = match it.action {
+        .Navigate => 0u32, .OpenOverlay => 1u32, .SwapOverlay => 2u32, .CloseOverlay => 3u32, .Back => 4u32,
+        .ScrollTo => 5u32, .ChangeVariant => 6u32, .SetVar => 7u32, .OpenUrl => 8u32,
+    }
+    let transition = match it.transition {
+        .Instant => 0u32, .Dissolve => 1u32, .SmartAnimate => 2u32, .MoveIn => 3u32,
+        .MoveOut => 4u32, .Push => 5u32, .SlideIn => 6u32, .SlideOut => 7u32,
+    }
+    let dir = match it.dir { .Left => 0u32, .Right => 1u32, .Up => 2u32, .Down => 3u32 }
+    let easing = match it.easing {
+        .EaseOut => 0u32, .EaseIn => 1u32, .EaseInOut => 2u32, .Linear => 3u32,
+        .SpringGentle => 4u32, .SpringQuick => 5u32, .SpringBouncy => 6u32,
+    }
+    let aims = action <= 2u32 || action == 5u32
+    let moves = action <= 4u32
+    let timed = moves && transition != 0u32
+    let sided = moves && transition >= 3u32
+
+    let values: Vec<str> = [""]
+    let labels: Vec<str> = ["None"]
+    let known = it.target.is_none()
+    if a.d.idx_of(a.d.page_of(a.d.nodes[ni].id)) is .Some(pi) {
+        for k in 0u64..a.d.nodes[pi].children.len() {
+            let id = a.d.nodes[pi].children[k]
+            let .Some(ci) = a.d.idx_of(id) else { continue }
+            if !a.d.nodes[ci].kind.is_frame_like() { continue }
+            if id == it.target { known = true }
+            values.push(id.to_key())
+            labels.push(a.d.nodes[ci].name.clone())
+        }
+    }
+    if !known {
+        values.push(it.target.to_key())
+        labels.push(match a.d.idx_of(it.target) { .Some(ti) => a.d.nodes[ti].name.clone(), .None => "Deleted frame" })
+    }
+    let curve = vo_easing_path(it.easing)
+    let sets = action == 7u32
+    let h = 124.0 + (if trigger == 3u32 || trigger == 4u32 { 32.0 } else { 0.0 }) + (if sets { 64.0 } else if action == 8u32 { 32.0 } else { 0.0 }) + (if aims { 32.0 } else { 0.0 }) + (if moves { 49.0 } else { 0.0 }) + (if sided { 32.0 } else { 0.0 }) + (if timed { 172.0 } else { 0.0 })
+    vo_pop(a, mut v, "Interaction", 256.0, h) { v =>
+        vo_pair(mut v, "Trigger") { v =>
+            uikit.native_select(mut v, "Trigger", ["On click", "While hovering", "While pressing", "Key", "After delay", "On drag"], trigger, .SetInteractionTrigger(idx))
+        }
+        if trigger == 3u32 {
+            vo_pair(mut v, "Key") { v => uikit.text_field(mut v, "interaction-key", it.key_code, "Key", placeholder: "Enter", on_change: .Some(.SetInteractionKey(idx))) }
+        }
+        if trigger == 4u32 {
+            vo_pair(mut v, "Delay") { v =>
+                uikit.num_field(mut v, "interaction-delay", "${it.delay_ms}", "Delay", icon: "clock", suffix: "ms", on_change: .Some(.SetInteractionDelay(idx)))
+            }
+        }
+        vo_pair(mut v, "Action") { v =>
+            uikit.native_select(mut v, "Action", ["Navigate to", "Open overlay", "Swap overlay", "Close overlay", "Back", "Scroll to", "Change to variant", "Set variable", "Open link"], action, .SetInteractionAction(idx))
+        }
+        if sets { vo_interaction_var(a, mut v, it, idx) }
+        if action == 8u32 {
+            // Links go by the same message as frames: the action says which one the text is.
+            vo_pair(mut v, "Link") { v => uikit.text_field(mut v, "interaction-url", it.url, "Link", placeholder: "https://", on_change: .Some(.SetInteractionTarget(idx))) }
+        }
+        if aims {
+            vo_pair(mut v, "Target") { v => vo_value_select(mut v, "Target frame", values.view_of(), labels.view_of(), if it.target.is_none() { "" } else { it.target.to_key() }, .SetInteractionTarget(idx)) }
+        }
+        if moves {
+            uikit.divider(mut v)
+            vo_pair(mut v, "Animation") { v =>
+                uikit.native_select(mut v, "Animation", ["Instant", "Dissolve", "Morph", "Move in", "Move out", "Push", "Slide in", "Slide out"], transition, .SetInteractionTransition(idx))
+            }
+        }
+        if sided {
+            vo_pair(mut v, "Direction") { v => uikit.native_select(mut v, "Direction", ["Left", "Right", "Up", "Down"], dir, .SetInteractionDir(idx)) }
+        }
+        if timed {
+            vo_pair(mut v, "Curve") { v =>
+                uikit.native_select(mut v, "Curve", ["Ease out", "Ease in", "Ease in and out", "Linear", "Gentle spring", "Quick spring", "Bouncy spring"], easing, .SetInteractionEasing(idx))
+            }
+            vo_pair(mut v, "Duration") { v =>
+                uikit.num_field(mut v, "interaction-ms", "${it.duration_ms}", "Duration", icon: "clock", suffix: "ms", on_change: .Some(.SetInteractionDuration(idx)))
+            }
+            v.div { v =>
+                v.class("bd-curve-preview")
+                v.style_attr("margin:4px 16px 0;padding:0 16px")
+                v.svg("0 0 100 100") { v =>
+                    v.attr("preserveAspectRatio", "none")
+                    v.aria_hidden()
+                    v.style_attr("width:100%;height:100%;overflow:visible")
+                    v.svg_path_with(curve) { _ => {} }
+                }
+            }
+        }
+        vo_line(mut v) { v => uikit.btn(mut v, "Remove interaction", .RemoveInteraction(idx), kind: .Ghost, icon: "minus") }
+    }
+}
+
+/// The variable an interaction sets, and the value it gives it.
+priv fn vo_interaction_var(a: App, mut v: web.View<Msg>, it: doc.Interaction, idx: u32) {
+    let keys: Vec<str> = [""]
+    let names: Vec<str> = ["None"]
+    let kind: Option<doc.VarKind> = .None
+    for i in 0u64..a.d.variables.len() {
+        let va = a.d.variables[i]
+        if va.deleted { continue }
+        keys.push(va.id.to_key())
+        names.push(va.name.clone())
+        if va.id == it.var_id { kind = .Some(va.kind) }
+    }
+    vo_pair(mut v, "Variable") { v => vo_value_select(mut v, "Variable", keys.view_of(), names.view_of(), if it.var_id.is_none() { "" } else { it.var_id.to_key() }, .SetInteractionVar(idx)) }
+    vo_pair(mut v, "Value") { v =>
+        if kind is .Some(.Bool) {
+            vo_value_select(mut v, "Value", ["true", "false"], ["True", "False"], if it.var_val == "true" { "true" } else { "false" }, .SetInteractionVarVal(idx))
+        } else {
+            uikit.text_field(mut v, "interaction-value", it.var_val, "Value", placeholder: if kind is .Some(.Color) { "#E12631" } else { "" }, on_change: .Some(.SetInteractionVarVal(idx)))
+        }
+    }
+}
+
+priv fn vo_frame_presets(a: App, mut v: web.View<Msg>) {
+    vo_pop(a, mut v, "Frame sizes", 240.0, geom.min_f64(557.0, a.cam.win_h - 16.0)) { v =>
+        v.div { v =>
+            v.class("bd-scroll")
+            v.data("bar", "none")
+            // Half a row shows at the cut, so the list reads as longer than its box.
+            v.style_attr("max-height:min(496px, calc(100vh - 80px))")
+            let last = ""
+            for i in 0u64..a.frame_presets.len() {
+                let p = a.frame_presets[i]
+                if p.category != last {
+                    vo_group_label(mut v, p.category)
+                    last = p.category.clone()
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("bd-item")
+                    v.on_click(.InsertFramePreset(i.to_u32()))
+                    v.span { v =>
+                        v.class("bd-item-name")
+                        v.text(p.name)
+                    }
+                    v.span { v =>
+                        v.class("bd-item-meta")
+                        v.text("${vo_n0(p.w)} × ${vo_n0(p.h)}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Photo ────────────────────────────────────────────────────────────────────
+
+priv fn vo_brush_tips(a: App, mut v: web.View<Msg>) {
+    let b = a.brush
+    // The trigger is in the contextual bar, so the popover hangs under it.
+    let full = 312.0 + ((a.brush_presets.len() + 3u64) / 4u64).to_f64() * 63.0
+    let at = vo_place(a, 280.0, full)
+    let y = geom.max_f64(at.y, geom.min_f64(a.cam.stage_y + 60.0, a.cam.win_h - full - 8.0))
+    uikit.popover(mut v, "Brush", "", at.x, geom.max_f64(y, 8.0), w: 280.0, origin: at.origin.clone(), on_close: .Some(.CloseOverlays)) { v =>
+        v.div { v =>
+            v.class("bd-brushes")
+            v.role("radiogroup")
+            v.aria_label("Brush presets")
+            v.style_attr("grid-template-columns:repeat(4, minmax(0, 1fr))")
+            for i in 0u64..a.brush_presets.len() {
+                let p = a.brush_presets[i]
+                let s = p.settings
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("bd-brush")
+                    v.role("radio")
+                    v.aria("checked", vo_tf(i.to_u32() == a.brush_preset_idx))
+                    v.aria_label(p.name)
+                    v.data("tip", "${p.name}, ${vo_n0(s.size.to_f64())}px")
+                    v.on_click(.PhotoSetBrushPreset(i.to_u32()))
+                    v.span { v =>
+                        v.aria_hidden()
+                        let d = geom.clamp_f64(s.size.to_f64() * 0.6, 6.0, 32.0)
+                        let edge = vo_pct(s.hardness * 0.68f32)
+                        let shape = match s.tip {
+                            .Pixel => "background:currentColor",
+                            .Chalk => "border-radius:50%;background:radial-gradient(circle, currentColor 40%, transparent 46%) 0 0 / 4px 4px",
+                            .Ink => "border-radius:50%;background:currentColor;transform:rotate(${vo_n0(s.angle_deg.to_f64())}deg) scaleY(${geom.fmt_num(geom.max_f64(s.roundness.to_f64(), 0.3), 2u32)})",
+                            _ => "border-radius:50%;background:radial-gradient(circle, currentColor $edge%, transparent 70%)",
+                        }
+                        v.style_attr("width:${vo_n0(d)}px;height:${vo_n0(d)}px;$shape")
+                    }
+                }
+            }
+        }
+        // Raw engine units: size in px, spacing and scatter as a share of the brush size, the rest 0 to 1.
+        vo_slide(mut v, "Size", b.size.to_f64(), 1.0, 500.0, 1.0, "${vo_n0(b.size.to_f64())}px", .PhotoSetBrushParam(0u32))
+        vo_slide(mut v, "Hardness", b.hardness.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(b.hardness)}%", .PhotoSetBrushParam(1u32))
+        vo_slide(mut v, "Opacity", b.opacity.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(b.opacity)}%", .PhotoSetBrushParam(2u32))
+        vo_slide(mut v, "Flow", b.flow.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(b.flow)}%", .PhotoSetBrushParam(3u32))
+        vo_slide(mut v, "Smoothing", b.smoothing.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(b.smoothing)}%", .PhotoSetBrushParam(4u32))
+        vo_slide(mut v, "Spacing", b.spacing.to_f64(), 0.01, 2.0, 0.01, "${vo_pct(b.spacing)}%", .PhotoSetBrushParam(5u32))
+        vo_slide(mut v, "Scatter", b.scatter.to_f64(), 0.0, 3.0, 0.01, "${vo_pct(b.scatter)}%", .PhotoSetBrushParam(6u32))
+        uikit.divider(mut v)
+        uikit.row_full(mut v) { v => uikit.check(mut v, "Pressure changes size", uikit.checked(b.pressure_size), .PhotoTogglePressure) }
+    }
+}
+
+priv fn vo_range_at(p: photo.ColorRangePreset) -> u32 {
+    match p {
+        .Sampled => 0u32, .Highlights => 1u32, .Midtones => 2u32, .Shadows => 3u32, .Reds => 4u32, .Yellows => 5u32,
+        .Greens => 6u32, .Cyans => 7u32, .Blues => 8u32, .Magentas => 9u32, .SkinTones => 10u32,
+    }
+}
+
+/// Shared by the popover and the dialog. Presets are chips, so each is one press away.
+priv fn vo_range_body(a: App, mut v: web.View<Msg>) {
+    let names = ["Sampled color", "Highlights", "Midtones", "Shadows", "Reds", "Yellows", "Greens", "Cyans", "Blues", "Magentas", "Skin tones"]
+    let tints = ["", "", "", "", "#e5484d", "#e5c100", "#30a46c", "#00a2c7", "#3e63dd", "#c2188f", "#d9a07a"]
+    let now = vo_range_at(a.color_range_preset)
+    v.div { v =>
+        v.role("radiogroup")
+        v.aria_label("Range")
+        v.style_attr("display:flex;flex-wrap:wrap;gap:4px;padding:4px 16px 8px")
+        for i in 0u64..names.len() {
+            v.button { v =>
+                v.type_attr("button")
+                v.class("bd-chip")
+                v.role("radio")
+                v.aria("checked", vo_tf(i.to_u32() == now))
+                v.on_click(.PhotoSetColorRangePreset(i.to_u32()))
+                if i == 0u64 { uikit.swatch(mut v, a.eyedrop_color.to_css()) }
+                if !tints[i].is_empty() { uikit.swatch(mut v, tints[i]) }
+                v.text(names[i])
+            }
+        }
+    }
+    vo_slide(mut v, "Fuzziness", a.color_range_fuzz.to_f64(), 0.0, 200.0, 1.0, vo_n0(a.color_range_fuzz.to_f64()), .PhotoSetColorRangeFuzz)
+}
+
+priv fn vo_color_range(a: App, mut v: web.View<Msg>) {
+    vo_pop(a, mut v, "Color range", 280.0, 264.0) { v =>
+        vo_range_body(a, mut v)
+        vo_line(mut v) { v => uikit.btn(mut v, "Select", .PhotoApplyColorRange, kind: .Primary, block: true) }
+    }
+}
+
+/// The layer photo commands work on, as an index.
+priv fn vo_photo_at(a: App) -> Option<u64> { a.d.idx_of(po_target_node(a)) }
+
+/// The first adjustment of a kind on a layer. The one that is open wins.
+priv fn vo_adjust_at(a: App, ni: u64, kind: doc.AdjustKind) -> Option<u64> {
+    let n = a.d.nodes[ni].adjustments.len()
+    if a.active_adj_idx >= 0i32 && a.active_adj_idx.to_u64() < n && a.d.nodes[ni].adjustments[a.active_adj_idx.to_u64()].kind == kind {
+        return .Some(a.active_adj_idx.to_u64())
+    }
+    for i in 0u64..n { if a.d.nodes[ni].adjustments[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+/// Flat blocks of color, side by side.
+priv fn vo_blocks(colors: [geom.Color]) -> str {
+    let css = "linear-gradient(90deg"
+    let n = colors.len()
+    for i in 0u64..n {
+        let end = geom.fmt_num((i + 1u64).to_f64() * 100.0 / n.to_f64(), 2u32)
+        css.push(", ${colors[i].to_css()} 0 $end%")
+    }
+    css.push(")")
+    css
+}
+
+/// The name of the look a LUT adjustment uses: a built-in one, or the file it came from.
+priv fn vo_lut_name(a: App, j: doc.Adjustment) -> str {
+    let .Some(m) = a.d.assets.get_view(j.lut_asset) else { return "" }
+    let luts = photo.builtin_luts()
+    for i in 0u64..luts.len() { if m.name == "${luts[i].id}.cube" { return luts[i].name.clone() } }
+    m.name.clone()
+}
+
+/// The built-in looks of one category, or all of them for "". `bare` leaves the names to tooltips.
+priv fn vo_look_grid(a: App, mut v: web.View<Msg>, category: str, bare: bool, now: str) {
+    let luts = photo.builtin_luts()
+    v.div { v =>
+        v.class("bd-looks")
+        v.role("radiogroup")
+        v.aria_label(if category.is_empty() { "Looks" } else { category })
+        if bare { v.data("bare", "true") }
+        for i in 0u64..luts.len() {
+            let l = luts[i]
+            if !category.is_empty() && l.category != category { continue }
+            let art = vo_blocks([geom.Color.rgb_u32(l.swatch_a), geom.Color.rgb_u32(l.swatch_b), geom.Color.rgb_u32(l.swatch_c)])
+            vo_look(mut v, l.name, art, l.name == now, bare, .PhotoApplyBuiltinLut(i.to_u32()))
+        }
+    }
+}
+
+priv fn vo_look(mut v: web.View<Msg>, name: str, art: str, on: bool, bare: bool, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-look")
+        v.role("radio")
+        v.aria("checked", vo_tf(on))
+        if bare {
+            v.aria_label(name)
+            v.data("tip", name)
+        }
+        v.on_click(msg)
+        v.span { v =>
+            v.class("bd-look-art")
+            v.aria_hidden()
+            v.style_attr("background:$art")
+        }
+        if !bare {
+            v.span { v =>
+                v.class("bd-look-name")
+                v.text(name)
+            }
+        }
+    }
+}
+
+priv fn vo_same_stops(x: [doc.GradStop], y: [doc.GradStop]) -> bool {
+    if x.len() != y.len() { return false }
+    for i in 0u64..x.len() {
+        if x[i].color.to_rgba_u32() != y[i].color.to_rgba_u32() || !geom.approx_eq(x[i].pos.to_f64(), y[i].pos.to_f64(), 0.004) { return false }
+    }
+    true
+}
+
+/// The ten duotones, each drawn as the gradient it maps tones to. `now` is the gradient in use.
+priv fn vo_duotones(mut v: web.View<Msg>, bare: bool, now: [doc.GradStop]) {
+    let duos = photo.duotone_presets()
+    v.div { v =>
+        v.class("bd-looks")
+        v.role("radiogroup")
+        v.aria_label("Duotones")
+        if bare { v.data("bare", "true") }
+        for i in 0u64..duos.len() {
+            vo_look(mut v, duos[i].name, vo_stops_css(duos[i].stops.view_of()), vo_same_stops(duos[i].stops.view_of(), now), bare, .PhotoApplyDuotone(i.to_u32()))
+        }
+    }
+}
+
+/// Looks for the selected image. Each press applies one, so they can be tried in a row.
+priv fn vo_looks(a: App, mut v: web.View<Msg>) {
+    let .Some(ni) = vo_photo_at(a) else {
+        vo_pop(a, mut v, "Looks", 296.0, 120.0) { v => uikit.empty_state(mut v, "Select an image", "", false) { _ => {} } }
+        return
+    }
+    let lut = vo_adjust_at(a, ni, .Lut3d)
+    let map = vo_adjust_at(a, ni, .GradientMap)
+    let now = match lut { .Some(i) => vo_lut_name(a, a.d.nodes[ni].adjustments[i]), .None => "" }
+    let stops: Vec<doc.GradStop> = match map { .Some(i) => a.d.nodes[ni].adjustments[i].stops.clone(), .None => [] }
+    vo_pop(a, mut v, "Looks", 296.0, 610.0 + (if lut is .Some(_) { 32.0 } else { 0.0 })) { v =>
+        let groups = ["Film", "Mono", "Cinema", "Mood"]
+        for g in 0u64..4u64 {
+            vo_group_label(mut v, groups[g])
+            vo_look_grid(a, mut v, groups[g], false, now)
+        }
+        if lut is .Some(i) {
+            let k = a.d.nodes[ni].adjustments[i].params.p0
+            vo_slide(mut v, "Strength", k.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(k)}%", .PhotoSetAdjustParam(i.to_u32(), 0u32))
+        }
+        vo_group_label(mut v, "Duotone")
+        vo_duotones(mut v, false, stops.view_of())
+        vo_line(mut v) { v => uikit.btn(mut v, "Import .cube…", .PhotoImportLut, block: true) }
+    }
+}
+
+// ── Photo dialogs ────────────────────────────────────────────────────────────
+
+/// A small dialog with Cancel and Apply. Its fields are a form, so Return keeps what was typed and
+/// applies it. With the focus elsewhere `handle_key` does that.
+priv fn vo_photo_dialog(a: App, mut v: web.View<Msg>, title: str, apply: Msg, ready: bool, body: (mut web.View<Msg>) -> ()) {
+    uikit.dialog(mut v, title, .CloseOverlays, { v =>
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Apply", apply, kind: .Primary, disabled: !ready)
+        // Apply was pressed while the image was still an image. It is pixels now, so go on: this takes
+        // the focus as it appears, and that sends the message again.
+        if a.photo_apply_wait && !(a.modal is .MatchColor) && ready && po_node_surface(a, po_target_node(a)) is .Some(_) {
+            v.span { v =>
+                v.class("bd-sr")
+                v.tabindex("-1")
+                v.bool_attr("autofocus", true)
+                v.on_focus(apply)
+            }
+        }
+    }, w: 352.0, flush: true) { v =>
+        let _ = v.open("form")
+        v.style_attr("padding:8px 0")
+        v.on_submit(if ready { apply } else { .Noop })
+        body(mut v)
+        // Without a submit button a form with two fields ignores Return.
+        v.button { v =>
+            v.type_attr("submit")
+            v.class("bd-sr")
+            v.attr("tabindex", "-1")
+            v.aria_hidden()
+        }
+        v.close()
+    }
+}
+
+priv fn vo_size_fields(a: App, mut v: web.View<Msg>, lock: bool) {
+    uikit.row_2_1(mut v) { v =>
+        uikit.num_field(mut v, "size-w", "${a.img_size_w}", "Width", label: "W", unit: " px", autofocus: true, on_change: .Some(.PhotoSetSizeParam(0u32)))
+        uikit.num_field(mut v, "size-h", "${a.img_size_h}", "Height", label: "H", unit: " px", on_change: .Some(.PhotoSetSizeParam(1u32)))
+        if lock { uikit.icon_btn(mut v, if a.img_size_lock { "aspect-lock" } else { "aspect-unlock" }, "Lock aspect ratio", .PhotoSetSizeParam(2u32), pressed: .Some(a.img_size_lock)) }
+    }
+}
+
+priv fn vo_image_size(a: App, mut v: web.View<Msg>) {
+    vo_photo_dialog(a, mut v, "Image size", .PhotoApplyImageSize, true) { v =>
+        vo_size_fields(a, mut v, true)
+        vo_pair(mut v, "Resample") { v =>
+            vo_value_select(mut v, "Resample", ["bicubic", "bilinear"], ["Bicubic", "Bilinear"], if a.img_size_bicubic { "bicubic" } else { "bilinear" }, .PhotoSetSizeParam(3u32))
+        }
+    }
+}
+
+priv fn vo_canvas_size(a: App, mut v: web.View<Msg>) {
+    let rows = ["Top", "Middle", "Bottom"]
+    let cols = ["left", "center", "right"]
+    vo_photo_dialog(a, mut v, "Canvas size", .PhotoApplyCanvasSize, true) { v =>
+        vo_size_fields(a, mut v, false)
+        v.div { v =>
+            v.class("bd-anchor-row")
+            v.span { v =>
+                v.class("bd-row-label")
+                v.text("Anchor")
+            }
+            v.div { v =>
+                v.class("bd-anchor")
+                v.role("radiogroup")
+                v.aria_label("Anchor")
+                for i in 0u32..9u32 {
+                    let at = i.to_u64()
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.role("radio")
+                        v.aria("checked", vo_tf(i == a.canvas_anchor))
+                        v.aria_label("${rows[at / 3u64]} ${cols[at % 3u64]}")
+                        v.on_click(.PhotoSetSizeParam(10u32 + i))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn vo_warp(a: App, mut v: web.View<Msg>) {
+    let kinds: [photo.WarpPreset; 11] = [.Arc, .Arch, .Bulge, .ShellLower, .ShellUpper, .Flag, .Wave, .Fish, .Rise, .Squeeze, .Twist]
+    let names: Vec<str> = []
+    for i in 0u64..11u64 { names.push(kinds[i].label()) }
+    vo_photo_dialog(a, mut v, "Warp", .PhotoApplyWarp, true) { v =>
+        vo_pair(mut v, "Shape") { v => uikit.native_select(mut v, "Shape", names.view_of(), a.warp_preset, .PhotoSetWarpParam(0u32)) }
+        vo_slide(mut v, "Bend", a.warp_bend.to_f64(), -1.0, 1.0, 0.01, "${vo_pct(a.warp_bend)}%", .PhotoSetWarpParam(1u32))
+        vo_slide(mut v, "Horizontal", a.warp_h.to_f64(), -1.0, 1.0, 0.01, "${vo_pct(a.warp_h)}%", .PhotoSetWarpParam(2u32))
+        vo_slide(mut v, "Vertical", a.warp_v.to_f64(), -1.0, 1.0, 0.01, "${vo_pct(a.warp_v)}%", .PhotoSetWarpParam(3u32))
+    }
+}
+
+/// Offers other pixel and image-fill layers; image-fill sources rasterize on Apply.
+priv fn vo_match_color(a: App, mut v: web.View<Msg>) {
+    let target = po_target_node(a)
+    let keys: Vec<str> = [""]
+    let names: Vec<str> = ["Choose a layer"]
+    let known = false
+    for i in 0u64..a.d.nodes.len() {
+        let n = a.d.nodes[i]
+        if n.deleted || n.id == target { continue }
+        let has = (match n.pixel { .Some(p) => p.surface_id != 0u64, .None => false }) || n.has_image_fill()
+        if !has { continue }
+        if n.id == a.match_src_id { known = true }
+        keys.push(n.id.to_key())
+        names.push(n.name.clone())
+    }
+    let none = keys.len() == 1u64
+    vo_photo_dialog(a, mut v, "Match color", .PhotoApplyMatchColor, known) { v =>
+        if none {
+            uikit.empty_state(mut v, "No other image layer", "Add another image or pixel layer first", false) { _ => {} }
+            return
+        }
+        vo_pair(mut v, "Source") { v => vo_value_select(mut v, "Source layer", keys.view_of(), names.view_of(), if known { a.match_src_id.to_key() } else { "" }, .PhotoSetMatchParam(0u32)) }
+        vo_slide(mut v, "Luminance", a.match_lum.to_f64(), 0.0, 2.0, 0.01, "${vo_pct(a.match_lum)}%", .PhotoSetMatchParam(1u32))
+        vo_slide(mut v, "Color", a.match_col.to_f64(), 0.0, 2.0, 0.01, "${vo_pct(a.match_col)}%", .PhotoSetMatchParam(2u32))
+        vo_slide(mut v, "Fade", a.match_fade.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(a.match_fade)}%", .PhotoSetMatchParam(3u32))
+    }
+}
+
+/// A chip that sends its own value, for messages that read one.
+priv fn vo_value_chip(mut v: web.View<Msg>, group: str, label: str, value: str, on: bool, msg: Msg) {
+    v.label { v =>
+        v.class("bd-chip")
+        v.input { v =>
+            v.type_attr("radio")
+            v.name_attr(group)
+            v.attr("value", value)
+            v.checked_prop(on)
+            v.on_change(msg)
+        }
+        uikit.swatch(mut v, value)
+        v.text(label)
+    }
+}
+
+priv fn vo_color_to_alpha(a: App, mut v: web.View<Msg>) {
+    let hex = a.c2a_color.to_hex6()
+    let ink = a.photo_fg.to_hex6()
+    vo_photo_dialog(a, mut v, "Color to alpha", .PhotoApplyColorToAlpha, true) { v =>
+        vo_pair(mut v, "Color") { v =>
+            v.div { v =>
+                v.class("bd-paint")
+                v.data("field", "key-color")
+                v.span { v =>
+                    v.class("bd-paint-swatch")
+                    uikit.swatch(mut v, a.c2a_color.to_css())
+                }
+                v.input { v =>
+                    v.class("bd-paint-value")
+                    v.bool_attr("autofocus", true)
+                    v.attr("autocomplete", "off")
+                    v.attr("spellcheck", "false")
+                    v.aria_label("Color, hex")
+                    v.value_prop(hex)
+                    v.on_change(.PhotoSetC2aParam(0u32))
+                }
+            }
+        }
+        v.div { v =>
+            v.class("bd-key-colors")
+            v.role("radiogroup")
+            v.aria_label("Color")
+            vo_value_chip(mut v, "key-color", "White", "#FFFFFF", hex == "FFFFFF", .PhotoSetC2aParam(0u32))
+            vo_value_chip(mut v, "key-color", "Black", "#000000", hex == "000000", .PhotoSetC2aParam(0u32))
+            if ink != "FFFFFF" && ink != "000000" { vo_value_chip(mut v, "key-color", "Foreground", "#$ink", hex == ink, .PhotoSetC2aParam(0u32)) }
+        }
+        vo_slide(mut v, "Threshold", a.c2a_thresh.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(a.c2a_thresh)}%", .PhotoSetC2aParam(1u32))
+        vo_slide(mut v, "Softness", a.c2a_soft.to_f64(), 0.0, 1.0, 0.01, "${vo_pct(a.c2a_soft)}%", .PhotoSetC2aParam(2u32))
+    }
+}
+
+/// In the order of the Stroke section. The engine counts the center first.
+priv fn vo_stroke_selection(a: App, mut v: web.View<Msg>) {
+    let at = match a.stroke_sel_loc { 1u32 => 0u32, 2u32 => 2u32, _ => 1u32 }
+    vo_photo_dialog(a, mut v, "Stroke selection", .PhotoApplyStrokeSel, a.has_pixel_selection()) { v =>
+        if !a.has_pixel_selection() {
+            uikit.empty_state(mut v, "Nothing selected", "Make a pixel selection first", false) { _ => {} }
+            return
+        }
+        vo_pair(mut v, "Width") { v =>
+            uikit.num_field(mut v, "stroke-sel-w", geom.fmt_num(a.stroke_sel_w.to_f64(), 1u32), "Width", unit: " px", autofocus: true, on_change: .Some(.PhotoSetStrokeSelParam(0u32)))
+        }
+        vo_pair(mut v, "Position") { v =>
+            uikit.seg_control(mut v, "Position", [
+                uikit.Item { label: "Inside" },
+                uikit.Item { label: "Center" },
+                uikit.Item { label: "Outside" },
+            ], at, { i => .PhotoSetStrokeSelParam(match i { 0u32 => 11u32, 2u32 => 12u32, _ => 10u32 }) })
+        }
+        vo_pair(mut v, "Color") { v =>
+            v.div { v =>
+                v.class("bd-key-ink")
+                uikit.swatch(mut v, a.photo_fg.to_css())
+                v.span { v =>
+                    v.class("bd-num")
+                    v.text(a.photo_fg.to_hex6())
+                }
+            }
+        }
+    }
+}
+
+// ── This file on disk ────────────────────────────────────────────────────────
+
+priv fn vo_disk_row(mut v: web.View<Msg>, depth: u32, folder: bool, name: str, note: str) {
+    v.div { v =>
+        v.class("bd-disk-row")
+        v.role("listitem")
+        v.style_attr("--d:$depth")
+        uikit.icon16(mut v, if folder { "folder" } else { "file" })
+        v.span { v =>
+            v.class("bd-truncate")
+            v.title_attr(name)
+            v.text(name)
+        }
+        if !note.is_empty() {
+            v.span { v =>
+                v.class("bd-num bd-muted")
+                v.text(note)
+            }
+        }
+    }
+}
+
+/// What this file is made of: a linked folder's own files, or the same ones inside the `.bleed`.
+priv fn vo_local_file(a: App, mut v: web.View<Msg>) {
+    let linked = !a.linked_dir_name.is_empty()
+    let pages = std.num.min(a.d.pages.len(), 8u64)
+    let more = a.d.pages.len() - pages
+    // A folder has the readable files. The .bleed file has the images and fonts as well.
+    let assets = !linked && a.d.assets.len() > 0u64
+    let rows = 6u64 + pages + (if more > 0u64 { 1u64 } else { 0u64 }) + (if assets { 1u64 } else { 0u64 })
+    vo_pop(a, mut v, "On this computer", 256.0, 160.0 + rows.to_f64() * 24.0) { v =>
+        v.div { v =>
+            v.class("bd-disk")
+            v.role("list")
+            v.aria_label("Files")
+            v.div { v =>
+                v.class("bd-disk-name")
+                uikit.icon24(mut v, if linked { "folder-open" } else { "file" })
+                v.span { v =>
+                    v.class("bd-truncate")
+                    v.text(if linked { a.linked_dir_name } else { "${codec.slugify(a.d.name)}.bleed" })
+                }
+            }
+            vo_disk_row(mut v, 0u32, false, if linked { "project.bd.json" } else { "project.bleed.json" }, "")
+            vo_disk_row(mut v, 0u32, true, "pages", if a.d.pages.len() > 1u64 { "${a.d.pages.len()}" } else { "" })
+            for i in 0u64..pages {
+                let name = match a.d.idx_of(a.d.pages[i]) { .Some(pi) => a.d.nodes[pi].name.clone(), .None => "page" }
+                let no = i + 1u64
+                vo_disk_row(mut v, 1u32, false, "${if no < 10u64 { "0" } else { "" }}$no-${codec.slugify(name)}.jsonl", "")
+            }
+            if more > 0u64 { vo_disk_row(mut v, 1u32, false, "${vo_plural(more, "more page", "more pages")}", "") }
+            if assets { vo_disk_row(mut v, 0u32, true, "assets", "") }
+            vo_disk_row(mut v, 0u32, false, "tokens.json", "")
+            vo_disk_row(mut v, 0u32, false, "styles.json", "")
+            vo_disk_row(mut v, 0u32, false, "comments.jsonl", "")
+            vo_disk_row(mut v, 0u32, false, "rules.json", "")
+        }
+        uikit.divider(mut v)
+        v.div { v =>
+            v.class("bd-disk-acts")
+            if linked {
+                uikit.btn(mut v, "Sync", .SyncLocalFolder)
+                uikit.btn(mut v, "Unlink", .UnlinkLocalFolder)
+            } else {
+                uikit.btn(mut v, "Link a folder…", .PickLocalFolder, block: true)
+            }
+            uikit.btn(mut v, "Download .bleed", .ExportProjectZip)
+            uikit.btn(mut v, "Download .psd", .ExportPsd)
+        }
+    }
+}
+
+// ── Comments ─────────────────────────────────────────────────────────────────
+
+/// "5 minutes ago", or "" when the time is not known.
+priv fn vo_ago(now_ms: u64, then_ms: u64) -> str {
+    if then_ms == 0u64 { return "" }
+    let secs = if now_ms > then_ms { (now_ms - then_ms) / 1000u64 } else { 0u64 }
+    if secs < 60u64 { return "just now" }
+    if secs < 3600u64 { return "${vo_plural(secs / 60u64, "minute", "minutes")} ago" }
+    if secs < 86400u64 { return "${vo_plural(secs / 3600u64, "hour", "hours")} ago" }
+    if secs < 2592000u64 { return "${vo_plural(secs / 86400u64, "day", "days")} ago" }
+    if secs < 31536000u64 { return "${vo_plural(secs / 2592000u64, "month", "months")} ago" }
+    "${vo_plural(secs / 31536000u64, "year", "years")} ago"
+}
+
+priv fn vo_comment(a: App, mut v: web.View<Msg>, author: str, agent: bool, text: str, at_ms: u64) {
+    v.div { v =>
+        v.class("bd-comment")
+        uikit.avatar(mut v, author, is_agent: agent, peer: if agent { "var(--bd-peer-1)" } else { "var(--bd-peer-6)" })
+        v.div { v =>
+            v.class("bd-comment-by")
+            v.span { v => v.text(author) }
+            v.el("time") { v => v.text(vo_ago(a.now_ms, at_ms)) }
+        }
+        v.div { v =>
+            v.class("bd-comment-text")
+            v.text(text)
+        }
+    }
+}
+
+priv fn vo_comment_box(a: App, mut v: web.View<Msg>, label: str, hint: str, action: str, msg: Msg) {
+    v.div { v =>
+        v.class("bd-comment-reply")
+        v.style_attr("margin-bottom:-12px")
+        v.textarea { v =>
+            v.id("bd-comment-input")
+            v.class("bd-textarea")
+            v.aria_label(label)
+            if !hint.is_empty() { v.placeholder(hint) }
+            v.value_prop(a.comment_draft)
+            v.on_input(.SetCommentDraft)
+            v.text(a.comment_draft)
+        }
+        uikit.btn(mut v, action, msg, kind: .Primary, disabled: a.comment_draft.trim().is_empty())
+    }
+}
+
+priv fn vo_comment_thread(a: App, mut v: web.View<Msg>, id: geom.NodeId) {
+    let at: Option<u64> = .None
+    for i in 0u64..a.d.comments.len() {
+        if a.d.comments[i].id == id && !a.d.comments[i].deleted { at = .Some(i) }
+    }
+    let .Some(ci) = at else { return }
+    let c = a.d.comments[ci]
+    vo_pop(a, mut v, "Comment ${c.num}", 288.0, geom.min_f64(200.0 + c.replies.len().to_f64() * 72.0, 520.0)) { v =>
+        v.div { v =>
+            v.class("bd-scroll")
+            v.data("bar", "none")
+            v.style_attr("max-height:min(376px, calc(100vh - 200px))")
+            vo_comment(a, mut v, c.author, c.is_agent, c.text, c.created_ms)
+            for i in 0u64..c.replies.len() {
+                let r = c.replies[i]
+                vo_comment(a, mut v, r.author, r.is_agent, r.text, r.created_ms)
+            }
+        }
+        vo_line(mut v) { v =>
+            uikit.btn(mut v, if c.resolved { "Reopen" } else { "Resolve" }, .ToggleCommentResolved(id), kind: .Ghost, icon: if c.resolved { "restart" } else { "check" })
+            uikit.btn(mut v, "Delete", .DeleteComment(id), kind: .Danger)
+        }
+        vo_comment_box(a, mut v, "Reply", "Reply", "Send", .SubmitCommentReply(id))
+    }
+}
+
+priv fn vo_comment_new(a: App, mut v: web.View<Msg>) {
+    vo_pop(a, mut v, "New comment", 288.0, 89.0) { v =>
+        v.div { v =>
+            v.style_attr("margin-top:-8px")
+            vo_comment_box(a, mut v, "Add a comment", "", "Post", .SubmitComment)
+        }
+    }
+}
+
+/// A button that carries `data-action`, for checks that drive the page.
+priv fn vo_act_btn(mut v: web.View<Msg>, action: str, label: str, variant: str, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-btn")
+        v.data("variant", variant)
+        v.data("action", action)
+        v.on_click(msg)
+        v.text(label)
+    }
+}
+
+/// An agent asked for a file. Nothing changes until a person answers.
+priv fn vo_agent_prompt(mut v: web.View<Msg>, p: AgentPromptUi) {
+    let body = match p {
+        .CreateFromLink { name } | .CreateWhileBusy { name, .. } => "Creates a new file named \"$name\" and gives the agent edit access.",
+        .OpenExisting { name, .. } => "Opens \"$name\" and gives the agent edit access.",
+    }
+    uikit.dialog(mut v, "Connect agent?", .DismissAgentPrompt, { v =>
+        match p {
+            .CreateFromLink { .. } => {
+                vo_act_btn(mut v, "dismiss-agent-prompt", "Cancel", "secondary", .DismissAgentPrompt)
+                vo_act_btn(mut v, "accept-agent-prompt", "Connect", "primary", .AcceptAgentPrompt)
+            }
+            .CreateWhileBusy { can_new_tab, .. } => {
+                vo_act_btn(mut v, "dismiss-agent-prompt", "Dismiss", "secondary", .DismissAgentPrompt)
+                vo_act_btn(mut v, "accept-agent-prompt", "Switch here", if can_new_tab { "secondary" } else { "primary" }, .AcceptAgentPrompt)
+                if can_new_tab { vo_act_btn(mut v, "newtab-agent-prompt", "New tab", "primary", .NewTabAgentPrompt) }
+            }
+            .OpenExisting { .. } => {
+                vo_act_btn(mut v, "dismiss-agent-prompt", "Deny", "secondary", .DismissAgentPrompt)
+                vo_act_btn(mut v, "accept-agent-prompt", "Allow", "primary", .AcceptAgentPrompt)
+            }
+        }
+    }, w: 360.0) { v =>
+        v.p { v =>
+            v.style_attr("margin:0;overflow-wrap:anywhere")
+            v.text(body)
+        }
+    }
+}
+
+// ── Share ────────────────────────────────────────────────────────────────────
+
+priv fn vo_share(a: App, mut v: web.View<Msg>) {
+    let live = !a.room_id.is_empty()
+    let here = std.num.max(a.room_peer_count.to_u64(), a.peers.peers.len() + 1u64)
+    let floating = a.floating_panels || a.ui_chrome is .Minimized
+    let x = geom.max_f64(8.0, a.cam.win_w - 328.0 - (if floating { 12.0 } else { 0.0 }))
+    // 4px under the Share button, wherever it is. In the panel that covers the whole tab row.
+    let y = if a.rail is .Variables && a.ui_chrome is .Full { 52.0 }
+        else if a.ui_chrome is .Minimized && a.selection.is_empty() { 64.0 }
+        else if floating { 56.0 }
+        else { 44.0 }
+    uikit.popover(mut v, "Share", "", x, y, w: 320.0, origin: "top right", on_close: .Some(.CloseOverlays)) { v =>
+        v.div { v =>
+            v.class("bd-scroll")
+            v.data("bar", "none")
+            v.style_attr("max-height:calc(100vh - ${vo_n0(y + 72.0)}px)")
+            v.div { v =>
+                v.class("bd-group-label")
+                v.role("status")
+                v.style_attr("gap:8px")
+                uikit.dot(mut v, match a.room_state { "connected" => .Live, "connecting" | "reconnecting" => .Wait, _ => .Off })
+                v.text(if a.room_state == "connected" { vo_plural(here, "person here", "people here") }
+                    else if a.room_state == "connecting" { "Connecting" }
+                    else if a.room_state == "reconnecting" { "Reconnecting" }
+                    else if live { "Offline, changes kept" }
+                    else { "Only you" })
+            }
+            if live {
+                v.div { v =>
+                    v.class("bd-share-link")
+                    v.div { v =>
+                        v.class("bd-field")
+                        v.data("size", "lg")
+                        v.input { v =>
+                            v.id("bd-share-link")
+                            v.class("bd-input bd-mono")
+                            v.bool_attr("readonly", true)
+                            v.aria_label("Link to this file")
+                            v.value_prop(a.room_url)
+                        }
+                    }
+                    uikit.btn(mut v, if a.share_copied { "Copied" } else { "Copy link" }, .CopyShareLink, kind: .Primary, size: .Lg)
+                }
+            } else {
+                vo_line(mut v) { v => uikit.btn(mut v, "Create live link", .CreateShareRoom, kind: .Primary, size: .Lg, block: true, icon: "link") }
+            }
+            v.div { v =>
+                v.class("bd-note")
+                v.style_attr("padding-top:4px")
+                v.text("End-to-end encrypted")
+            }
+            uikit.divider(mut v)
+            vo_share_people(a, mut v)
+            if live || a.bw_stats.is_p2p_direct {
+                vo_line(mut v) { v =>
+                    if live {
+                        uikit.btn(mut v, if a.spotlight_active { "Stop spotlight" } else { "Spotlight me" }, .ToggleSpotlight, icon: "users", pressed: .Some(a.spotlight_active))
+                    }
+                    uikit.btn(mut v, "Stop sharing", .LeaveShareRoom, kind: .Danger)
+                }
+            }
+            uikit.divider(mut v)
+            vo_share_snapshot(a, mut v)
+            uikit.divider(mut v)
+            v.details { v =>
+                v.key("share-advanced")
+                v.summary { v =>
+                    v.class("bd-disclosure")
+                    uikit.icon24(mut v, "chevron-right")
+                    v.text("Advanced")
+                }
+                vo_share_bandwidth(a, mut v, live)
+                // The hosted app may only reach its own relay.
+                if a.ws_origin != "wss://bleed.build" && a.ws_origin != "wss://www.bleed.build" { vo_share_relay(a, mut v) }
+                vo_share_direct(a, mut v)
+            }
+        }
+    }
+}
+
+priv fn vo_share_people(a: App, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("bd-item bd-peer")
+        uikit.avatar(mut v, a.peer_name, peer: crdt.peer_color_hex(a.peer_id))
+        v.div { v =>
+            v.class("bd-grow")
+            uikit.text_field(mut v, "peer-name", a.peer_name, "Your name", on_change: .Some(.SetPeerName))
+        }
+        v.span { v =>
+            v.class("bd-item-meta")
+            v.text("You")
+        }
+    }
+    for i in 0u64..a.peers.peers.len() {
+        let p = a.peers.peers[i].state
+        let on = p.peer == a.following_peer
+        let page = match a.d.idx_of(p.page_id) { .Some(pi) => a.d.nodes[pi].name.clone(), .None => "" }
+        v.div { v =>
+            v.key("peer-${p.peer}")
+            v.class("bd-item bd-peer")
+            uikit.avatar(mut v, p.name, peer: crdt.peer_color_hex(p.peer), is_agent: p.is_agent, following: on)
+            v.span { v =>
+                v.class("bd-item-name")
+                v.text(if p.name.is_empty() { "Someone" } else { p.name.clone() })
+            }
+            v.span { v =>
+                v.class("bd-item-meta bd-truncate")
+                v.style_attr("max-width:88px")
+                v.text(page)
+            }
+            uikit.btn(mut v, if on { "Stop" } else { "Follow" }, if on { .StopFollowing } else { .FollowPeer(p.peer) }, kind: .Ghost, pressed: .Some(on))
+        }
+    }
+}
+
+/// The app fills in its own relay at start, so that address counts as not chosen.
+priv fn vo_share_relay(a: App, mut v: web.View<Msg>) {
+    let own = a.relay_url.is_empty() || a.relay_url == "${a.ws_origin}/ws/room"
+    vo_pair(mut v, "Relay") { v =>
+        uikit.text_field(mut v, "relay-url", if own { "" } else { a.relay_url }, "Relay address",
+            placeholder: "Automatic",
+            on_change: .Some(.SetRelayUrl))
+    }
+}
+
+/// How this file syncs, and what that has cost so far.
+priv fn vo_share_bandwidth(a: App, mut v: web.View<Msg>, live: bool) {
+    let mode = match a.bw_mode { .Normal => 0u32, .DataSaver => 1u32, .OfflineOnly => 2u32 }
+    vo_pair(mut v, "Bandwidth") { v =>
+        uikit.seg_control(mut v, "Bandwidth", [
+            uikit.Item { label: "Normal" },
+            uikit.Item { label: "Data saver" },
+            uikit.Item { label: "Offline" },
+        ], mode, { i => .SetBwMode(i) })
+    }
+    if !live { return }
+    let s = a.bw_stats
+    v.div { v =>
+        v.key("share-bw")
+        v.class("bd-share-bw")
+        v.span { v =>
+            v.class("bd-num bd-grow")
+            let saved = s.savings_pct()
+            let tail = if saved > 0u32 { " · $saved% saved" } else { "" }
+            v.text("↑ ${crdt.fmt_bytes(s.tx_bytes)} · ↓ ${crdt.fmt_bytes(s.rx_bytes)}$tail")
+        }
+        if a.room_state == "connected" {
+            v.span { v =>
+                v.class("bd-badge")
+                if s.is_p2p_direct { v.data("tone", "success") }
+                v.data("tip", if s.is_p2p_direct { "Direct connection" } else { "Encrypted relay" })
+                v.text(if s.is_p2p_direct { "P2P" } else { "Relay" })
+            }
+        }
+    }
+}
+
+/// The whole file in the address itself: nothing is uploaded and nobody has to be online.
+priv fn vo_share_snapshot(a: App, mut v: web.View<Msg>) {
+    if a.share_snap_url.is_empty() {
+        vo_line(mut v) { v => uikit.btn(mut v, "Create snapshot link", .CreateSnapshotLink, block: true) }
+        v.div { v =>
+            v.class("bd-note")
+            v.text("Static copy in the URL.")
+        }
+    } else {
+        v.div { v =>
+            v.key("share-snap")
+            v.class("bd-share-link")
+            v.div { v =>
+                v.class("bd-field")
+                v.input { v =>
+                    v.id("bd-share-snap")
+                    v.class("bd-input bd-mono")
+                    v.bool_attr("readonly", true)
+                    v.aria_label("Snapshot link")
+                    v.value_prop(a.share_snap_url)
+                }
+            }
+            uikit.btn(mut v, if a.share_snap_copied { "Copied" } else { "Copy" }, .CopySnapshotLink)
+        }
+        vo_line(mut v) { v => uikit.btn(mut v, "Update", .CreateSnapshotLink, kind: .Ghost, aria_label: "Update snapshot") }
+    }
+    if !a.share_snap_err.is_empty() {
+        v.div { v =>
+            v.class("bd-note")
+            v.data("tone", "danger")
+            v.role("alert")
+            v.text(a.share_snap_err)
+        }
+    }
+}
+/// Two people, no relay: one sends an invite, the other answers it, and both compare six digits.
+priv fn vo_share_direct(a: App, mut v: web.View<Msg>) {
+    let pasted = !a.sdp_input.trim().is_empty()
+    v.div { v =>
+        v.key("share-direct")
+        vo_group_label(mut v, "Connect without a server")
+        v.div { v =>
+            v.class("bd-note")
+            v.text("Works on the same network or Tailscale.")
+        }
+        v.div { v =>
+            v.class("bd-handshake")
+            v.span { v =>
+                v.class("bd-num")
+                v.text("1")
+            }
+            v.div { v =>
+                v.style_attr("display:grid;gap:8px")
+                uikit.btn(mut v, "Create invite code", .CreateSdpOffer, block: true)
+                if !a.sdp_output.is_empty() {
+                    v.div { v =>
+                        v.class("bd-snippet")
+                        v.style_attr("margin:0;min-width:0")
+                        v.code { v =>
+                            v.class("bd-code")
+                            v.style_attr("height:56px")
+                            v.text(a.sdp_output)
+                        }
+                        uikit.copy_btn(mut v, "Copy code", a.sdp_copied, .CopySdpOutput)
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("bd-handshake")
+            v.span { v =>
+                v.class("bd-num")
+                v.text("2")
+            }
+            v.div { v =>
+                v.style_attr("display:grid;gap:8px;min-width:0")
+                uikit.textarea_field(mut v, "sdp-input", a.sdp_input, "Code from the other person", placeholder: "Paste their code", on_input: .Some(.SetSdpInput))
+                v.div { v =>
+                    v.style_attr("display:grid;grid-template-columns:1fr 1fr;gap:8px")
+                    uikit.btn(mut v, "Answer invite", .AcceptSdpOffer, block: true, disabled: !pasted)
+                    uikit.btn(mut v, "Accept answer", .AcceptSdpAnswer, block: true, disabled: !pasted)
+                }
+            }
+        }
+        let ready = !a.sdp_sas.is_empty()
+        v.div { v =>
+            v.class("bd-handshake")
+            v.aria("disabled", vo_tf(!ready))
+            v.span { v =>
+                v.class("bd-num")
+                v.text("3")
+            }
+            v.div { v =>
+                v.style_attr("display:flex;align-items:center;gap:8px;min-height:24px")
+                v.span { v =>
+                    v.class("bd-grow")
+                    v.text("Compare codes")
+                }
+                if ready {
+                    v.span { v =>
+                        v.class("bd-mono bd-strong")
+                        let s = a.sdp_sas
+                        v.text(if s.len() == 6u64 { "${s[0u64..3u64]} ${s[3u64..6u64]}" } else { s.clone() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Dialogs ──────────────────────────────────────────────────────────────────
+
+priv fn vo_modal_key(m: ModalKind) -> str {
+    match m {
+        .None => "none",
+        .QuickActions => "quick",
+        .Shortcuts => "keys",
+        .MissingFonts => "fonts",
+        .BatchRename => "rename",
+        .ImportHtml => "html",
+        .ExportModal => "export",
+        .ImportTokens => "tokens",
+        .ColorRangeModal => "range",
+        .NewProject => "new",
+        .ImageSize => "image-size",
+        .CanvasSize => "canvas-size",
+        .PhotoWarp => "photo-warp",
+        .MatchColor => "match-color",
+        .ColorToAlpha => "color-to-alpha",
+        .StrokeSelection => "stroke-selection",
+        .Feedback => "feedback",
+    }
+}
+
+priv fn vo_modal(a: App, mut v: web.View<Msg>) {
+    match a.modal {
+        .None => {}
+        .QuickActions => vo_quick(a, mut v),
+        .Shortcuts => vo_shortcuts(a, mut v),
+        .MissingFonts => vo_missing_fonts(a, mut v),
+        .BatchRename => vo_batch_rename(a, mut v),
+        .ImportHtml => vo_import_html(a, mut v),
+        .ExportModal => vo_export(a, mut v),
+        .ImportTokens => vo_import_tokens(a, mut v),
+        .ColorRangeModal => {
+            uikit.dialog(mut v, "Color range", .CloseOverlays, { v =>
+                uikit.btn(mut v, "Cancel", .CloseOverlays)
+                uikit.btn(mut v, "Select", .PhotoApplyColorRange, kind: .Primary)
+            }, w: 360.0, flush: true) { v =>
+                v.div { v =>
+                    v.style_attr("padding:12px 0")
+                    vo_range_body(a, mut v)
+                }
+            }
+        }
+        .NewProject => vo_new_project(a, mut v),
+        .ImageSize => vo_image_size(a, mut v),
+        .CanvasSize => vo_canvas_size(a, mut v),
+        .PhotoWarp => vo_warp(a, mut v),
+        .MatchColor => vo_match_color(a, mut v),
+        .ColorToAlpha => vo_color_to_alpha(a, mut v),
+        .StrokeSelection => vo_stroke_selection(a, mut v),
+        .Feedback => vo_feedback(a, mut v),
+    }
+}
+
+priv fn vo_quick(a: App, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("bd-scrim-hit")
+        v.aria_hidden()
+        v.style_attr("z-index:199")
+        v.on_click(.CloseOverlays)
+    }
+    let searching = !a.quick_query.trim().is_empty()
+    v.div { v =>
+        v.class("bd-quick")
+        v.role("dialog")
+        v.aria("modal", "true")
+        v.aria_label("Actions")
+        v.data("state", "open")
+        v.div { v =>
+            v.class("bd-quick-input")
+            uikit.icon24(mut v, "search")
+            v.input { v =>
+                v.id("bd-quick-input")
+                v.class("bd-input")
+                v.type_attr("text")
+                v.role("combobox")
+                v.aria("expanded", "true")
+                v.aria("controls", "bd-quick-list")
+                v.aria("activedescendant", "bd-quick-${a.quick_hot}")
+                v.aria_label("Search actions")
+                v.placeholder("Search actions")
+                v.attr("autocomplete", "off")
+                v.attr("spellcheck", "false")
+                v.value_prop(a.quick_query)
+                v.on_input(.SetQuickQuery)
+                v.on_keydown(.QuickKeyDown)
+            }
+        }
+        v.div { v =>
+            v.id("bd-quick-list")
+            v.class("bd-quick-list bd-scroll")
+            v.data("bar", "none")
+            v.role("listbox")
+            v.tabindex("0")
+            v.aria_label("Actions")
+            let last = ""
+            let recent = if searching { 0u64 } else { recent_commands(a).len() }
+            for i in 0u64..a.quick_results.len() {
+                let at = a.quick_results[i]
+                if at >= a.commands.len() { continue }
+                let c = a.commands[at]
+                // Recent and ranked rows mix groups, so there the group moves to the end of the row.
+                let mixed = searching || i < recent
+                let head = if i < recent { "Recent" } else { c.group.clone() }
+                if !searching && head != last {
+                    vo_group_label(mut v, head)
+                    last = head
+                }
+                let hot = i.to_u32() == a.quick_hot
+                v.button { v =>
+                    v.type_attr("button")
+                    v.id("bd-quick-$i")
+                    v.class("bd-item")
+                    v.role("option")
+                    v.tabindex("-1")
+                    v.aria("selected", vo_tf(hot))
+                    if hot { v.data("hot", "true") }
+                    // Only a moving pointer picks a row. One at rest stays out of the way of typing.
+                    v.on_pointer_move(.SetQuickHot(i.to_u32()))
+                    v.on_click(.RunCommand(c.id))
+                    uikit.icon24(mut v, c.icon)
+                    v.span { v =>
+                        v.class("bd-item-name")
+                        v.text(c.label)
+                    }
+                    if mixed {
+                        v.span { v =>
+                            v.class("bd-item-meta")
+                            v.text(c.group)
+                        }
+                    }
+                    if searching || !c.shortcut.is_empty() { uikit.kbd(mut v, c.shortcut) }
+                }
+            }
+            if a.quick_results.is_empty() {
+                uikit.empty_state(mut v, "No actions match", "", false) { _ => {} }
+            }
+        }
+    }
+}
+
+priv struct VoKeyRow {
+    group: str
+    label: str
+    keys: str
+}
+
+/// Everything with a key, by group: the commands, the letters that Draw gives to other tools, and
+/// the held keys that no command stands for.
+priv fn vo_key_rows(a: App) -> Vec<VoKeyRow> {
+    let all: Vec<VoKeyRow> = []
+    for i in 0u64..a.commands.len() {
+        let c = a.commands[i]
+        if c.shortcut.is_empty() || c.group == "Draw tools" { continue }
+        // Draw's own letters go before Photo's.
+        if c.group == "Photo tools" && !all.is_empty() && all[all.len() - 1u64].group == "Tools" { vo_draw_keys(mut all) }
+        all.push(VoKeyRow { group: c.group.clone(), label: c.label.clone(), keys: c.shortcut.clone() })
+    }
+    let held = ["Pan", "Show distances", "Nudge", "Nudge by 10", "Opacity, 10% to 100%", "Brush size", "Next healing tool", "Cursor chat"]
+    let keys = ["Space", "⌥", "← ↑ → ↓", "⇧ ← ↑ → ↓", "1 to 0", "[ ]", "⇧J", "/"]
+    for i in 0u64..held.len() { all.push(VoKeyRow { group: "Canvas", label: held[i].clone(), keys: keys[i].clone() }) }
+    let q = a.shortcuts_search.trim()
+    if q.is_empty() { return all }
+    let out: Vec<VoKeyRow> = []
+    for i in 0u64..all.len() {
+        let r = all[i]
+        if words_match(r.label, r.group, "", q) || ascii_lower(r.keys).contains(ascii_lower(q)) {
+            out.push(VoKeyRow { group: r.group.clone(), label: r.label.clone(), keys: r.keys.clone() })
+        }
+    }
+    out
+}
+
+priv fn vo_draw_keys(mut all: Vec<VoKeyRow>) {
+    for s in 12u32..17u32 {
+        let tools = tool_flyout_tools(s)
+        for i in 0u64..tools.len() {
+            let t = tools[i]
+            if t is .Move || t is .Hand || t is .Scale || t is .Pen || t is .Pencil { continue }
+            let keys = tool_keys(.Draw, t)
+            if !keys.is_empty() { all.push(VoKeyRow { group: "Draw tools", label: "${t.label()} tool", keys }) }
+        }
+    }
+}
+
+priv fn vo_shortcuts(a: App, mut v: web.View<Msg>) {
+    let rows = vo_key_rows(a)
+    uikit.dialog(mut v, "Keyboard shortcuts", .CloseOverlays, { v => uikit.btn(mut v, "Done", .CloseOverlays) }, w: 760.0) { v =>
+        v.div { v =>
+            v.style_attr("position:sticky;top:-16px;z-index:1;margin:-16px -16px 8px;padding:12px 16px;background:var(--bd-bg);border-bottom:1px solid var(--bd-border)")
+            uikit.text_field(mut v, "shortcuts-search", a.shortcuts_search, "Search shortcuts", icon: "search", placeholder: "Search", on_input: .Some(.SetShortcutsSearch))
+        }
+        v.div { v =>
+            v.style_attr("columns:3 200px;column-gap:32px;min-height:320px")
+            let i: u64 = 0u64
+            while i < rows.len() {
+                let group = rows[i].group.clone()
+                v.div { v =>
+                    v.class("bd-strong")
+                    v.style_attr("height:32px;padding-top:8px;break-after:avoid")
+                    v.text(group)
+                }
+                while i < rows.len() && rows[i].group == group {
+                    v.div { v =>
+                        v.class("bd-key")
+                        v.style_attr("gap:8px")
+                        v.span { v =>
+                            v.class("bd-truncate")
+                            v.text(rows[i].label)
+                        }
+                        uikit.kbd(mut v, rows[i].keys, keycap: true)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        if rows.is_empty() { uikit.empty_state(mut v, "No shortcuts match", "", false) { _ => {} } }
+    }
+}
+
+/// Families offered as a replacement: the suggestion, then recent, then bundled ones.
+priv fn vo_replacements(a: App, first: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !first.is_empty() { out.push(first.clone()) }
+    for i in 0u64..a.fonts.recent.len() {
+        if out.len() >= 8u64 { break }
+        vo_push_name(mut out, a.fonts.recent[i])
+    }
+    for i in 0u64..a.fonts.entries.len() {
+        if out.len() >= 40u64 { break }
+        if a.fonts.entries[i].source is .Bundled { vo_push_name(mut out, a.fonts.entries[i].name) }
+    }
+    if out.is_empty() { out.push("Inter") }
+    out
+}
+
+priv fn vo_push_name(mut out: Vec<str>, name: str) {
+    for i in 0u64..out.len() { if out[i] == name { return } }
+    out.push(name.clone())
+}
+
+priv fn vo_missing_fonts(a: App, mut v: web.View<Msg>) {
+    let n = a.missing_fonts.len()
+    uikit.dialog(mut v, "Missing fonts", .CloseOverlays, { v =>
+        if n > 0u64 {
+            uikit.btn(mut v, "Upload font…", .UploadCustomFont)
+            uikit.btn(mut v, "Skip", .CloseOverlays)
+            uikit.btn(mut v, "Replace all", .ReplaceAllMissingFonts, kind: .Primary)
+        } else {
+            uikit.btn(mut v, "Done", .CloseOverlays, kind: .Primary)
+        }
+    }, w: 560.0, flush: true) { v =>
+        if n == 0u64 {
+            uikit.empty_state(mut v, "No missing fonts", "", false) { _ => {} }
+        }
+        for i in 0u64..n {
+            let m = a.missing_fonts[i]
+            let names = vo_replacements(a, m.replacement)
+            v.div { v =>
+                v.class("bd-map")
+                v.style_attr("grid-template-columns:minmax(0, 1fr) 24px minmax(0, 1fr) auto")
+                v.div { v =>
+                    v.class("bd-truncate")
+                    v.text(m.family)
+                    v.small { v => v.text(vo_plural(m.count.to_u64(), "layer", "layers")) }
+                }
+                uikit.icon24(mut v, "chevron-right")
+                vo_value_select(mut v, "Replacement for ${m.family}", names.view_of(), names.view_of(), m.replacement, .SetMissingFontTarget(i.to_u32()))
+                uikit.btn(mut v, "Replace", .ReplaceMissingFont(i.to_u32()))
+            }
+        }
+    }
+}
+
+/// The name a layer gets from a batch rename. With `find` empty, `replacement` becomes the whole
+/// name; otherwise it takes the place of every match. In it, `$&` is the old name, `$n` counts up
+/// and `$N` counts down, with one digit at least per letter: `$nnn` gives 001.
+pub fn batch_rename_name(name: str, find: str, replacement: str, index: u64, count: u64) -> str {
+    let to = vo_rename_tokens(name, replacement, index, count)
+    if find.is_empty() { return if replacement.is_empty() { name.clone() } else { to } }
+    let out: str = ""
+    let n = name.len()
+    let k = find.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i + k <= n && name.is_char_boundary(i + k) && name[i..i + k] == find {
+            out.push(to)
+            i += k
+            continue
+        }
+        let end = i + 1u64
+        while end < n && !name.is_char_boundary(end) { end += 1u64 }
+        out.push(name[i..end])
+        i = end
+    }
+    if out.trim().is_empty() { name.clone() } else { out }
+}
+
+priv fn vo_rename_tokens(name: str, text: str, index: u64, count: u64) -> str {
+    let out: str = ""
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '$' && i + 1u64 < n {
+            let t = text.byte(i + 1u64)
+            if t == '&' {
+                out.push(name)
+                i += 2u64
+                continue
+            }
+            if t == 'n' || t == 'N' {
+                let end = i + 1u64
+                while end < n && text.byte(end) == t { end += 1u64 }
+                let num = if t == 'n' { index + 1u64 } else if count > index { count - index } else { 1u64 }
+                let digits = "$num"
+                for _ in digits.len()..std.num.max(digits.len(), end - i - 1u64) { out.push("0") }
+                out.push(digits)
+                i = end
+                continue
+            }
+        }
+        let end = i + 1u64
+        while end < n && !text.is_char_boundary(end) { end += 1u64 }
+        out.push(text[i..end])
+        i = end
+    }
+    out
+}
+
+priv fn vo_batch_rename(a: App, mut v: web.View<Msg>) {
+    let n = a.selection.len()
+    let changed: u64 = 0u64
+    let olds: Vec<str> = []
+    let news: Vec<str> = []
+    for i in 0u64..n {
+        let .Some(ni) = a.d.idx_of(a.selection[i]) else { continue }
+        let old = a.d.nodes[ni].name.clone()
+        let new = batch_rename_name(old, a.rename_find, a.rename_with, i, n)
+        if new != old { changed += 1u64 }
+        // The list shows the first 200; every layer is still renamed.
+        if olds.len() < 200u64 {
+            olds.push(old)
+            news.push(new)
+        }
+    }
+    uikit.dialog(mut v, "Rename layers", .CloseOverlays, { v =>
+        v.span { v =>
+            v.class("bd-muted bd-num")
+            v.text(if n == 0u64 { "" } else { "$changed of ${vo_plural(n, "layer", "layers")}" })
+        }
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Rename", .ApplyBatchRename, kind: .Primary, disabled: changed == 0u64)
+    }, w: 640.0, flush: true) { v =>
+        v.div { v =>
+            v.class("bd-rename")
+            v.div { v =>
+                v.class("bd-rename-form")
+                v.style_attr("padding:12px 0")
+                uikit.row_full(mut v, labeled: true) { v =>
+                    uikit.cell(mut v, "Match") { v => uikit.text_field(mut v, "rename-find", a.rename_find, "Match", placeholder: "Whole name", on_input: .Some(.SetRenameFind)) }
+                }
+                uikit.row_full(mut v, labeled: true) { v =>
+                    uikit.cell(mut v, "Rename to") { v => uikit.text_field(mut v, "rename-with", a.rename_with, "Rename to", placeholder: "Card $$nn", on_input: .Some(.SetRenameWith)) }
+                }
+                v.div { v =>
+                    v.style_attr("display:grid;grid-template-columns:auto 1fr;gap:4px 12px;padding:8px 16px;color:var(--bd-text-2)")
+                    vo_token(mut v, "$$&", "Current name")
+                    vo_token(mut v, "$$nn", "Counts up")
+                    vo_token(mut v, "$$NN", "Counts down")
+                }
+            }
+            v.div { v =>
+                v.class("bd-scroll")
+                v.style_attr("padding:12px 0")
+                for i in 0u64..olds.len() {
+                    v.div { v =>
+                        v.class("bd-rename-row")
+                        if olds[i] == news[i] { v.data("same", "true") }
+                        v.span { v => v.text(olds[i]) }
+                        uikit.icon16(mut v, "chevron-right")
+                        v.span { v => v.text(news[i]) }
+                    }
+                }
+                if n == 0u64 { uikit.empty_state(mut v, "Select layers to rename", "", false) { _ => {} } }
+            }
+        }
+    }
+}
+
+priv fn vo_token(mut v: web.View<Msg>, token: str, meaning: str) {
+    v.span { v =>
+        v.class("bd-mono")
+        v.style_attr("color:var(--bd-text)")
+        v.text(token)
+    }
+    v.span { v => v.text(meaning) }
+}
+
+/// A code box that fills a dialog.
+priv fn vo_code_input(mut v: web.View<Msg>, id: str, value: str, label: str, sample: str, msg: Msg) {
+    v.textarea { v =>
+        v.id(id)
+        v.bool_attr("autofocus", true)
+        v.class("bd-code")
+        v.style_attr("width:100%;height:320px;white-space:pre-wrap;caret-color:var(--bd-text)")
+        v.aria_label(label)
+        v.placeholder(sample)
+        v.attr("spellcheck", "false")
+        v.attr("autocomplete", "off")
+        v.value_prop(value)
+        v.on_input(msg)
+        v.text(value)
+    }
+}
+
+priv fn vo_import_html(a: App, mut v: web.View<Msg>) {
+    let ready = !a.html_import_draft.trim().is_empty()
+    uikit.dialog(mut v, "Import HTML", .CloseOverlays, { v =>
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Import", .ApplyHtmlImport, kind: .Primary, disabled: !ready)
+    }, w: 640.0) { v =>
+        vo_code_input(mut v, "bd-import-html", a.html_import_draft, "HTML, CSS or Tailwind",
+            "<div class=\"flex gap-4 rounded-xl bg-white p-6\">\n  <h2>Paste HTML, CSS or Tailwind</h2>\n</div>", .SetHtmlImportInput)
+    }
+}
+
+priv fn vo_import_tokens(a: App, mut v: web.View<Msg>) {
+    let ready = !a.import_tokens_draft.trim().is_empty()
+    uikit.dialog(mut v, "Import tokens", .CloseOverlays, { v =>
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Import", .ApplyImportTokens, kind: .Primary, disabled: !ready)
+    }, w: 640.0) { v =>
+        vo_code_input(mut v, "bd-import-tokens", a.import_tokens_draft, "Design tokens, DTCG JSON",
+            "{\n  \"color\": {\n    \"accent\": { \"$$type\": \"color\", \"$$value\": \"#e12631\" }\n  }\n}", .SetImportTokensInput)
+    }
+}
+
+priv fn vo_scale_text(s: doc.ExportSetting) -> str {
+    let n = geom.fmt_num(s.value, 2u32)
+    match s.scale_kind { .Scale => "${n}x", .Width => "${n}w", .Height => "${n}h" }
+}
+
+priv fn vo_export_at(f: doc.ExportFormat) -> u32 {
+    match f { .Png => 0u32, .Jpg => 1u32, .Webp => 2u32, .Svg => 3u32, .Pdf => 4u32, .Html => 5u32 }
+}
+
+/// A row with a name, a detail and one button.
+priv fn vo_download(mut v: web.View<Msg>, icon: str, name: str, detail: str, msg: Msg) {
+    v.div { v =>
+        v.class("bd-item")
+        v.data("static", "true")
+        v.style_attr("height:40px")
+        uikit.icon24(mut v, icon)
+        v.span { v =>
+            v.class("bd-item-name")
+            v.text(name)
+        }
+        v.span { v =>
+            v.class("bd-item-meta")
+            v.text(detail)
+        }
+        uikit.btn(mut v, "Download", msg)
+    }
+}
+
+priv fn vo_export(a: App, mut v: web.View<Msg>) {
+    let ni: Option<u64> = if a.selection.is_empty() { a.page_idx() } else { a.first_selected() }
+    let count: u64 = match ni { .Some(i) => a.d.nodes[i].exports.len(), .None => 0u64 }
+    let layers = std.num.max(a.selection.len(), 1u64)
+    uikit.dialog(mut v, "Export", .CloseOverlays, { v =>
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, if count == 0u64 { "Export" } else { "Export ${vo_plural(count * layers, "file", "files")}" }, .RunExportSelected, kind: .Primary, disabled: count == 0u64)
+    }, w: 520.0, flush: true) { v =>
+        if ni is .Some(i) {
+            let n = a.d.nodes[i]
+            v.div { v =>
+                v.class("bd-item")
+                v.data("static", "true")
+                v.style_attr("height:48px")
+                uikit.icon24(mut v, if n.kind is .Page { "file" } else { n.layer_icon() })
+                v.span { v =>
+                    v.class("bd-item-name bd-strong")
+                    v.text(if layers > 1u64 { vo_plural(layers, "layer", "layers") } else { n.name.clone() })
+                }
+                if !(n.kind is .Page) && layers == 1u64 {
+                    v.span { v =>
+                        v.class("bd-item-meta")
+                        v.text("${vo_n0(n.w)} × ${vo_n0(n.h)}")
+                    }
+                }
+                uikit.btn(mut v, "Add size", .AddExport, icon: "plus")
+            }
+            for k in 0u64..count {
+                let s = n.exports[k]
+                let at = k.to_u32()
+                v.div { v =>
+                    v.style_attr("display:grid;grid-template-columns:72px minmax(0, 1fr) 96px 24px 24px;gap:8px;padding:4px 16px")
+                    uikit.text_field(mut v, "", vo_scale_text(s), "Size", on_change: .Some(.SetExportScale(at)))
+                    uikit.text_field(mut v, "", s.suffix, "Suffix", placeholder: "Suffix", on_change: .Some(.SetExportSuffix(at)))
+                    uikit.native_select(mut v, "Format", ["PNG", "JPG", "WebP", "SVG", "PDF", "HTML"], vo_export_at(s.format), .SetExportFormat(at))
+                    uikit.icon_btn(mut v, "download", "Export this size", .RunExportOne(at))
+                    uikit.icon_btn(mut v, "minus", "Remove", .RemoveExport(at))
+                }
+            }
+        }
+        v.div { v =>
+            v.style_attr("margin-top:12px;padding:4px 0;border-top:1px solid var(--bd-border)")
+            // PSD files hold one frame, or the page when something else is selected.
+            let framed = a.selection.len() == 1u64 && (match ni { .Some(i) => a.d.nodes[i].kind.is_container() && !(a.d.nodes[i].kind is .Page), .None => false })
+            vo_group_label(mut v, if framed { "With layers" } else { "This page, with layers" })
+            vo_download(mut v, "layers-pixel", "Layered PSD", ".psd", .ExportPsd)
+            vo_group_label(mut v, "Whole file")
+            vo_download(mut v, "folder", "Project", ".bleed", .ExportProjectZip)
+            vo_download(mut v, "code", "Document", ".json", .ExportProjectJson)
+            vo_download(mut v, "variables", "Design tokens", ".tokens.json", .ExportTokensDtcg)
+        }
+    }
+}
+
+priv fn vo_start_row(mut v: web.View<Msg>, icon: str, label: str, msg: Msg) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bd-item")
+        v.style_attr("height:40px")
+        v.on_click(msg)
+        uikit.icon24(mut v, icon)
+        v.span { v =>
+            v.class("bd-item-name")
+            v.text(label)
+        }
+    }
+}
+
+priv fn vo_feedback(a: App, mut v: web.View<Msg>) {
+    let ready = !a.feedback_text.trim().is_empty()
+    let hint = match a.feedback_kind {
+        1u32 => "What would help?",
+        2u32 => "What's on your mind?",
+        _ => "What happened?",
+    }
+    uikit.dialog(mut v, "Send feedback", .CloseOverlays, { v =>
+        v.span { v =>
+            v.class("bd-muted")
+            v.text("Your file isn't sent.")
+        }
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Send", .SubmitFeedback, kind: .Primary, disabled: !ready || a.feedback_sending, busy: a.feedback_sending, id: "bd-feedback-send")
+    }, w: 400.0) { v =>
+        v.div { v =>
+            v.style_attr("display:flex;flex-direction:column;gap:12px")
+            uikit.seg_control(mut v, "Feedback type", [
+                uikit.Item { label: "Bug" },
+                uikit.Item { label: "Idea" },
+                uikit.Item { label: "Other" },
+            ], a.feedback_kind, { i => .SetFeedbackKind(i) })
+            v.textarea { v =>
+                v.class("bd-textarea")
+                v.data("field", "feedback-message")
+                v.aria_label("Message")
+                v.placeholder(hint)
+                v.attr("rows", "5")
+                v.attr("maxlength", "4000")
+                v.style_attr("min-height:112px;padding:8px 10px;resize:vertical;line-height:1.45")
+                v.disabled(a.feedback_sending)
+                v.value_prop(a.feedback_text)
+                v.on_input(.SetFeedbackText)
+                v.text(a.feedback_text)
+            }
+            uikit.text_field(mut v, "feedback-contact", a.feedback_contact, "Email or @handle (optional)",
+                placeholder: "Email or @handle (optional)", disabled: a.feedback_sending, on_input: .Some(.SetFeedbackContact))
+            if !a.feedback_error.is_empty() {
+                v.div { v =>
+                    v.role("alert")
+                    v.style_attr("color:var(--bd-danger-text);font:var(--bd-text-body)")
+                    v.text(a.feedback_error)
+                }
+            }
+        }
+    }
+}
+
+priv fn vo_new_project(a: App, mut v: web.View<Msg>) {
+    uikit.dialog(mut v, "New file", .CloseOverlays, { v =>
+        uikit.btn(mut v, "Cancel", .CloseOverlays)
+        uikit.btn(mut v, "Create blank file", .NewFile, kind: .Primary)
+    }, w: 400.0, flush: true) { v =>
+        v.div { v =>
+            v.style_attr("padding:4px 0 8px")
+            vo_start_row(mut v, "import", "Import .bleed, .fig, .psd, SVG or HTML", .PickImportFile)
+            vo_start_row(mut v, "folder-open", "Link a folder", .PickLocalFolder)
+            vo_group_label(mut v, "Samples")
+            vo_start_row(mut v, "file", "TeslaNav", .OpenSample(0u32))
+            vo_start_row(mut v, "styles", "Fieldnote", .OpenSample(1u32))
+            vo_start_row(mut v, "mode-photo", "Photo Lab", .OpenSample(2u32))
+        }
+    }
+}
+
+// ── Toasts ───────────────────────────────────────────────────────────────────
+
+/// One at a time: the newest is open and the ones before it fade out in the same place.
+priv fn vo_toasts(a: App, mut v: web.View<Msg>) {
+    vo_layer(mut v, "vo-toasts") { v =>
+        uikit.toasts(mut v) { v =>
+            let n = a.toasts.len()
+            for i in 0u64..n {
+                let t = a.toasts[i]
+                let icon = match t.tone { .Success => "check", .Warning | .Danger => "warning", _ => "" }
+                vo_layer(mut v, "toast-${t.id}") { v =>
+                    uikit.toast(mut v, t.text,
+                        open: t.open && i + 1u64 == n,
+                        icon: icon.clone(),
+                        danger: t.tone is .Danger,
+                        action: t.action_label.clone(),
+                        on_action: if t.action_label.is_empty() { .None } else { .Some(.ToastAction(t.id)) },
+                        on_close: .Some(.DismissToast(t.id)),
+                        on_enter: .Some(.PauseToast(t.id)),
+                        on_leave: .Some(.ResumeToast(t.id)))
+                }
+            }
+        }
+    }
+}

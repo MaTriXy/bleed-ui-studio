@@ -1,0 +1,2897 @@
+/// Pure-Blood 2D vector path engine: building, SVG 1.1 `d` parsing/formatting,
+/// tight Bézier bounds, parametric shapes (with G2 corner smoothing), adaptive
+/// flattening, pencil smoothing, hit-testing, offsetting, and anchor editing.
+namespace vector
+
+/// Maximum number of verbs accepted by `PathBuilder` and `parse_svg_d`.
+pub const MAX_PATH_VERBS: u64 = 262144u64
+/// Maximum total points emitted by a single `flatten` call.
+pub const MAX_FLATTEN_PTS: u64 = 131072u64
+
+priv const KAPPA: f64 = 0.5522847498307936
+priv const MAX_COORD: f64 = 1.0e12
+priv const MAX_FLAT_DEPTH: u32 = 14u32
+priv const MAX_SVG_BYTES: u64 = 16777216u64
+
+/// Flattened open or closed polyline contour (closed rings omit the trailing duplicate of `pts[0]`).
+@derive(Eq, Show)
+pub struct Polyline {
+    pub pts: Vec<geom.Pt>
+    pub closed: bool
+}
+
+/// Editable cubic-Bézier anchor point for vector-network / pen-tool UI.
+@derive(Copy, Eq, Show)
+pub struct Anchor {
+    pub pos: geom.Pt
+    pub in_h: geom.Pt
+    pub out_h: geom.Pt
+    pub has_in: bool
+    pub has_out: bool
+    pub contour: u32
+    pub closed: bool
+}
+
+/// Incremental builder for `doc.VectorData` paths (bounded and NaN/Inf-safe).
+@derive(Eq, Show)
+pub struct PathBuilder {
+    pub verbs: Vec<u8>
+    pub pts: Vec<geom.Pt>
+    pub fill_rule: doc.FillRule
+    pub cur: geom.Pt
+    pub start: geom.Pt
+    pub has_cur: bool
+    pub has_contour: bool
+    pub open_contour: bool
+    pub all_closed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Shared package-private geometry helpers (also used by tess.blood & boolean.blood)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn vec_finite_pt(p: geom.Pt) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+@inline
+priv fn vec_clamp_coord(x: f64) -> f64 {
+    geom.clamp_f64(x, -MAX_COORD, MAX_COORD)
+}
+
+@inline
+priv fn vec_sanitize_pt(x: f64, y: f64) -> Option<geom.Pt> {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(geom.Pt.new(vec_clamp_coord(x), vec_clamp_coord(y)))
+}
+
+@inline
+priv fn vec_cross3(a: geom.Pt, b: geom.Pt, c: geom.Pt) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+@inline
+priv fn vec_norm_tol(tol: f64) -> f64 {
+    if !std.f64.is_finite(tol) || tol <= 0.0 { return 0.25 }
+    geom.clamp_f64(tol, 1.0e-4, 1.0e6)
+}
+
+/// Signed area of a closed ring. In +X right / +Y down screen space,
+/// positive means clockwise (outer ring convention; `d.perp() = (-dy, dx)` points inward).
+priv fn ring_signed_area(pts: [geom.Pt]) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let sum = 0.0
+    for i in 0u64..n {
+        let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let a = pts[i]
+        let b = pts[j]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum * 0.5
+}
+
+/// Dan Sunday exact winding number of point `p` with respect to closed ring `pts`.
+priv fn ring_winding(pts: [geom.Pt], p: geom.Pt) -> i32 {
+    let n = pts.len()
+    if n < 3u64 { return 0i32 }
+    let wn: i32 = 0i32
+    for i in 0u64..n {
+        let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let a = pts[i]
+        let b = pts[j]
+        if a.y <= p.y {
+            if b.y > p.y && vec_cross3(a, b, p) > 0.0 {
+                wn += 1i32
+            }
+        } else {
+            if b.y <= p.y && vec_cross3(a, b, p) < 0.0 {
+                wn -= 1i32
+            }
+        }
+    }
+    wn
+}
+
+/// Bounding box of a point slice.
+priv fn ring_bbox(pts: [geom.Pt]) -> geom.Rect {
+    let n = pts.len()
+    if n == 0u64 { return geom.Rect.empty() }
+    let x0 = pts[0u64].x
+    let y0 = pts[0u64].y
+    let x1 = x0
+    let y1 = y0
+    for i in 1u64..n {
+        let p = pts[i]
+        if p.x < x0 { x0 = p.x }
+        if p.y < y0 { y0 = p.y }
+        if p.x > x1 { x1 = p.x }
+        if p.y > y1 { y1 = p.y }
+    }
+    geom.Rect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+/// Removes non-finite and near-duplicate consecutive vertices from a closed ring.
+priv fn clean_closed_ring(pts: [geom.Pt], eps_sq: f64) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if !vec_finite_pt(p) { continue }
+        if out.len() == 0u64 || out[out.len() - 1u64].dist_sq(p) > eps_sq {
+            out.push(p)
+        }
+    }
+    while out.len() > 1u64 && out[out.len() - 1u64].dist_sq(out[0u64]) <= eps_sq {
+        out.truncate(out.len() - 1u64)
+    }
+    out
+}
+
+/// Removes non-finite and near-duplicate consecutive vertices from an open polyline.
+priv fn clean_open_poly(pts: [geom.Pt], eps_sq: f64) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() {
+        let p = pts[i]
+        if !vec_finite_pt(p) { continue }
+        if out.len() == 0u64 || out[out.len() - 1u64].dist_sq(p) > eps_sq {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// Tests whether point `p` is within `eps` of any edge of closed ring `pts`.
+priv fn pt_on_ring_edge(pts: [geom.Pt], p: geom.Pt, eps: f64) -> bool {
+    let n = pts.len()
+    if n < 2u64 { return false }
+    for i in 0u64..n {
+        let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        if p.dist_to_segment(pts[i], pts[j]) <= eps { return true }
+    }
+    false
+}
+
+/// Tests whether closed ring `outer` encloses closed ring `inner` (for nesting classification).
+priv fn ring_contains_ring(outer: [geom.Pt], outer_bb: geom.Rect, inner: [geom.Pt], inner_bb: geom.Rect) -> bool {
+    let pad = 1.0e-5
+    if inner_bb.x < outer_bb.x - pad || inner_bb.y < outer_bb.y - pad
+        || inner_bb.x + inner_bb.w > outer_bb.x + outer_bb.w + pad
+        || inner_bb.y + inner_bb.h > outer_bb.y + outer_bb.h + pad {
+        return false
+    }
+    let n = inner.len()
+    let eps = 1.0e-6
+    // Prefer a vertex not touching `outer`'s boundary.
+    let step = if n > 16u64 { n / 16u64 } else { 1u64 }
+    let i: u64 = 0u64
+    while i < n {
+        let p = inner[i]
+        if !pt_on_ring_edge(outer, p, eps) {
+            return ring_winding(outer, p) != 0i32
+        }
+        i += step
+    }
+    // Try edge midpoints and slightly-inward-nudged midpoints for touching holes.
+    let area = ring_signed_area(inner)
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 }
+    for k in 0u64..n {
+        let j = if k + 1u64 < n { k + 1u64 } else { 0u64 }
+        let a = inner[k]
+        let b = inner[j]
+        let mid = a.mid(b)
+        if !pt_on_ring_edge(outer, mid, eps) {
+            return ring_winding(outer, mid) != 0i32
+        }
+        let d = b.sub(a)
+        let l = d.len()
+        if l > 1.0e-5 {
+            let n_in = geom.Pt.new(-d.y / l * sign, d.x / l * sign)
+            let probe = mid.add(n_in.scale(geom.min_f64(l * 0.05, 1.0e-3)))
+            if !pt_on_ring_edge(outer, probe, eps) {
+                return ring_winding(outer, probe) != 0i32
+            }
+        }
+    }
+    false
+}
+
+/// Classification of a closed ring inside a compound path.
+/// `role`: 0 = skip (redundant), 1 = outer, 2 = hole (attached to `owner` index).
+@derive(Copy, Eq, Show)
+priv struct RingClass {
+    role: u8
+    owner: u64
+    orig_idx: u64
+    area: f64
+}
+
+/// Classifies closed rings (sorted internally by descending |area|) into outer rings and holes
+/// according to `fill_rule`. Returns one `RingClass` per input ring in descending-|area| order.
+priv fn classify_rings(rings: [Vec<geom.Pt>], fill_rule: doc.FillRule) -> Vec<RingClass> {
+    let n = rings.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    let areas: Vec<f64> = Vec.with_capacity(n)
+    let bbs: Vec<geom.Rect> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        order.push(i)
+        areas.push(ring_signed_area(rings[i].view_of()))
+        bbs.push(ring_bbox(rings[i].view_of()))
+    }
+    // Sort indices by descending |area| (tie-break by original index for determinism).
+    order.sort_by { a, b =>
+        let aa = std.f64.abs(areas[a])
+        let ab = std.f64.abs(areas[b])
+        if aa > ab { .Less } else if aa < ab { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let none_idx = n
+    let parent: Vec<u64> = Vec.filled(n, none_idx)
+    let depth: Vec<u32> = Vec.filled(n, 0u32)
+    let out: Vec<RingClass> = Vec.with_capacity(n)
+    for si in 0u64..n {
+        let ri = order[si]
+        let ai = areas[ri]
+        let abs_i = std.f64.abs(ai)
+        if abs_i <= 1.0e-9 || rings[ri].len() < 3u64 {
+            out.push(RingClass { role: 0u8, owner: none_idx, orig_idx: ri, area: ai })
+            continue
+        }
+        // Find smallest-area strictly larger enclosing ring (walk backwards in sorted order).
+        let p_si = none_idx
+        let w_out: i32 = 0i32
+        let sj = si
+        while sj > 0u64 {
+            sj -= 1u64
+            let rj = order[sj]
+            if std.f64.abs(areas[rj]) <= abs_i + 1.0e-12 { continue }
+            if ring_contains_ring(rings[rj].view_of(), bbs[rj], rings[ri].view_of(), bbs[ri]) {
+                if p_si == none_idx { p_si = sj }
+                w_out += if areas[rj] > 0.0 { 1i32 } else { -1i32 }
+            }
+        }
+        parent[si] = p_si
+        let d: u32 = if p_si == none_idx { 0u32 } else { depth[p_si] + 1u32 }
+        depth[si] = d
+        let self_w: i32 = if ai > 0.0 { 1i32 } else { -1i32 }
+        let wi = w_out + self_w
+        if fill_rule is .EvenOdd {
+            if d % 2u32 == 0u32 {
+                out.push(RingClass { role: 1u8, owner: none_idx, orig_idx: ri, area: ai })
+            } else {
+                out.push(RingClass { role: 2u8, owner: p_si, orig_idx: ri, area: ai })
+            }
+        } else {
+            if w_out == 0i32 && wi != 0i32 {
+                out.push(RingClass { role: 1u8, owner: none_idx, orig_idx: ri, area: ai })
+            } else if w_out != 0i32 && wi == 0i32 {
+                // Walk up to nearest enclosing outer ring.
+                let cur = p_si
+                while cur != none_idx && out[cur].role != 1u8 {
+                    cur = parent[cur]
+                }
+                if cur != none_idx {
+                    out.push(RingClass { role: 2u8, owner: cur, orig_idx: ri, area: ai })
+                } else {
+                    out.push(RingClass { role: 0u8, owner: none_idx, orig_idx: ri, area: ai })
+                }
+            } else {
+                out.push(RingClass { role: 0u8, owner: none_idx, orig_idx: ri, area: ai })
+            }
+        }
+    }
+    out
+}
+
+/// Returns a copy of `pts` oriented so `signed_area > 0` if `want_pos` else `< 0`.
+priv fn orient_ring(pts: [geom.Pt], want_pos: bool) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    for i in 0u64..pts.len() { out.push(pts[i]) }
+    let a = ring_signed_area(out.view_of())
+    if (want_pos && a < 0.0) || (!want_pos && a > 0.0) {
+        out.reverse()
+    }
+    out
+}
+
+/// Removes strictly collinear intermediate vertices from a closed ring.
+priv fn simplify_collinear_ring(pts: [geom.Pt], eps: f64) -> Vec<geom.Pt> {
+    let cur = clean_closed_ring(pts, eps * eps)
+    if cur.len() < 3u64 { return cur }
+    let out: Vec<geom.Pt> = Vec.with_capacity(cur.len())
+    let n = cur.len()
+    for i in 0u64..n {
+        let prev = cur[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+        let p = cur[i]
+        let next = cur[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let d1 = p.sub(prev)
+        let d2 = next.sub(p)
+        let l1 = d1.len()
+        let l2 = d2.len()
+        if l1 <= eps || l2 <= eps { continue }
+        let cr = std.f64.abs(d1.cross(d2))
+        let dt = d1.dot(d2)
+        // Drop only forward-collinear vertices (keep 180-deg spikes for separate cleanup if any).
+        if cr <= eps * (l1 + l2) && dt > 0.0 {
+            continue
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// Offsets a single closed ring outward along `(dy, -dx) * delta` (with miter limit & bevel fallback).
+/// For `area > 0` outer rings, `+delta` expands; for `area < 0` holes, `+delta` shrinks the hole.
+priv fn offset_closed_ring_pts(pts: [geom.Pt], delta: f64, join: doc.StrokeJoin, miter_limit: f64, tol: f64) -> Vec<geom.Pt> {
+    let n = pts.len()
+    let out: Vec<geom.Pt> = []
+    if n < 3u64 { return out }
+    let ml = if std.f64.is_finite(miter_limit) && miter_limit >= 1.0 { miter_limit } else { 4.0 }
+    let abs_d = std.f64.abs(delta)
+    for i in 0u64..n {
+        let prev = pts[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+        let p = pts[i]
+        let next = pts[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let e0 = p.sub(prev)
+        let e1 = next.sub(p)
+        let l0 = e0.len()
+        let l1 = e1.len()
+        if l0 <= 1.0e-12 || l1 <= 1.0e-12 { continue }
+        let t0 = e0.scale(1.0 / l0)
+        let t1 = e1.scale(1.0 / l1)
+        // Outward normal for (area > 0) is (ty, -tx).
+        let n0 = geom.Pt.new(t0.y, -t0.x)
+        let n1 = geom.Pt.new(t1.y, -t1.x)
+        let cr = t0.cross(t1)
+        let is_outer_turn = if delta >= 0.0 { cr > 1.0e-9 } else { cr < -1.0e-9 }
+        let p0 = p.add(n0.scale(delta))
+        let p1 = p.add(n1.scale(delta))
+        if std.f64.abs(cr) <= 1.0e-9 {
+            if t0.dot(t1) >= 0.0 {
+                out.push(p0)
+            } else {
+                out.push(p0)
+                out.push(p1)
+            }
+            continue
+        }
+        if is_outer_turn {
+            append_offset_join(mut out, p, n0, n1, delta, abs_d, join, ml, tol)
+        } else {
+            // Inner corner: intersect the two offset lines, clamped so it cannot shoot past edges.
+            let bis = n0.add(n1)
+            let bl = bis.len()
+            if bl > 1.0e-9 {
+                let m = bis.scale(1.0 / bl)
+                let cos_h = m.dot(n0)
+                if cos_h > 1.0e-4 {
+                    let mlen = abs_d / cos_h
+                    let max_in = geom.min_f64(geom.min_f64(l0, l1) + abs_d, abs_d * ml)
+                    if mlen <= max_in {
+                        let sgn = if delta >= 0.0 { 1.0 } else { -1.0 }
+                        out.push(p.add(m.scale(sgn * mlen)))
+                    } else {
+                        out.push(p0)
+                        out.push(p1)
+                    }
+                } else {
+                    out.push(p0)
+                    out.push(p1)
+                }
+            } else {
+                out.push(p0)
+                out.push(p1)
+            }
+        }
+    }
+    clean_closed_ring(out.view_of(), 1.0e-12)
+}
+
+/// Appends outer-turn join vertices for an offset contour.
+priv fn append_offset_join(
+    mut out: Vec<geom.Pt>,
+    p: geom.Pt,
+    n0: geom.Pt,
+    n1: geom.Pt,
+    delta: f64,
+    abs_d: f64,
+    join: doc.StrokeJoin,
+    ml: f64,
+    tol: f64,
+) {
+    let p0 = p.add(n0.scale(delta))
+    let p1 = p.add(n1.scale(delta))
+    match join {
+        .Bevel => {
+            out.push(p0)
+            out.push(p1)
+        },
+        .Miter => {
+            let bis = n0.add(n1)
+            let bl = bis.len()
+            if bl > 1.0e-9 {
+                let m = bis.scale(1.0 / bl)
+                let cos_h = m.dot(n0)
+                if cos_h > 1.0e-6 && 1.0 / cos_h <= ml {
+                    let sgn = if delta >= 0.0 { 1.0 } else { -1.0 }
+                    out.push(p.add(m.scale(sgn * abs_d / cos_h)))
+                    return
+                }
+            }
+            out.push(p0)
+            out.push(p1)
+        },
+        .Round => {
+            let sgn = if delta >= 0.0 { 1.0 } else { -1.0 }
+            let u0 = n0.scale(sgn)
+            let u1 = n1.scale(sgn)
+            let a0 = std.f64.atan2(u0.y, u0.x)
+            let da = std.f64.atan2(u0.cross(u1), u0.dot(u1))
+            let steps = arc_step_count(abs_d, std.f64.abs(da), tol, 1u64, 48u64)
+            for s in 0u64..(steps + 1u64) {
+                let ang = a0 + da * (s.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                out.push(geom.Pt.new(p.x + cs * abs_d, p.y + sn * abs_d))
+            }
+        },
+    }
+}
+
+/// Computes an adaptive segment count for a circular arc of radius `r` and angle `sweep_rad`.
+priv fn arc_step_count(r: f64, sweep_rad: f64, tol: f64, min_s: u64, max_s: u64) -> u64 {
+    if r <= 1.0e-9 || sweep_rad <= 1.0e-9 { return min_s }
+    let t = geom.max_f64(tol, 1.0e-3)
+    let ratio = geom.clamp_f64(1.0 - t / r, -1.0, 1.0)
+    let step_ang = geom.clamp_f64(2.0 * std.f64.acos(ratio), 0.05, 0.52)
+    let raw = std.f64.ceil(sweep_rad / step_ang).to_u64()
+    if raw < min_s { min_s } else if raw > max_s { max_s } else { raw }
+}
+
+/// Offsets an open polyline along its right-hand normal `(dy, -dx) * delta`.
+priv fn offset_open_poly_pts(pts: [geom.Pt], delta: f64, join: doc.StrokeJoin, miter_limit: f64, tol: f64) -> Vec<geom.Pt> {
+    let n = pts.len()
+    let out: Vec<geom.Pt> = []
+    if n < 2u64 { return out }
+    let ml = if std.f64.is_finite(miter_limit) && miter_limit >= 1.0 { miter_limit } else { 4.0 }
+    let abs_d = std.f64.abs(delta)
+    let e_first = pts[1u64].sub(pts[0u64]).norm()
+    let n_first = geom.Pt.new(e_first.y, -e_first.x)
+    out.push(pts[0u64].add(n_first.scale(delta)))
+    for i in 1u64..(n - 1u64) {
+        let prev = pts[i - 1u64]
+        let p = pts[i]
+        let next = pts[i + 1u64]
+        let e0 = p.sub(prev)
+        let e1 = next.sub(p)
+        let l0 = e0.len()
+        let l1 = e1.len()
+        if l0 <= 1.0e-12 || l1 <= 1.0e-12 { continue }
+        let t0 = e0.scale(1.0 / l0)
+        let t1 = e1.scale(1.0 / l1)
+        let n0 = geom.Pt.new(t0.y, -t0.x)
+        let n1 = geom.Pt.new(t1.y, -t1.x)
+        let cr = t0.cross(t1)
+        let p0 = p.add(n0.scale(delta))
+        let p1 = p.add(n1.scale(delta))
+        if std.f64.abs(cr) <= 1.0e-9 {
+            out.push(p0)
+            if t0.dot(t1) < 0.0 { out.push(p1) }
+            continue
+        }
+        let is_outer_turn = if delta >= 0.0 { cr > 1.0e-9 } else { cr < -1.0e-9 }
+        if is_outer_turn {
+            append_offset_join(mut out, p, n0, n1, delta, abs_d, join, ml, tol)
+        } else {
+            let bis = n0.add(n1)
+            let bl = bis.len()
+            if bl > 1.0e-9 {
+                let m = bis.scale(1.0 / bl)
+                let cos_h = m.dot(n0)
+                if cos_h > 1.0e-4 {
+                    let mlen = abs_d / cos_h
+                    let max_in = geom.min_f64(geom.min_f64(l0, l1) + abs_d, abs_d * ml)
+                    if mlen <= max_in {
+                        let sgn = if delta >= 0.0 { 1.0 } else { -1.0 }
+                        out.push(p.add(m.scale(sgn * mlen)))
+                        continue
+                    }
+                }
+            }
+            out.push(p0)
+            out.push(p1)
+        }
+    }
+    let e_last = pts[n - 1u64].sub(pts[n - 2u64]).norm()
+    let n_last = geom.Pt.new(e_last.y, -e_last.x)
+    out.push(pts[n - 1u64].add(n_last.scale(delta)))
+    clean_open_poly(out.view_of(), 1.0e-12)
+}
+
+/// Emits a closed polygon ring into a `PathBuilder`.
+priv fn pb_push_closed_ring(mut b: PathBuilder, pts: [geom.Pt]) {
+    if pts.len() < 3u64 { return }
+    b.move_to(pts[0u64].x, pts[0u64].y)
+    for i in 1u64..pts.len() {
+        b.line_to(pts[i].x, pts[i].y)
+    }
+    b.close()
+}
+
+// ---------------------------------------------------------------------------
+// PathBuilder
+// ---------------------------------------------------------------------------
+
+pub fn PathBuilder.new() -> PathBuilder {
+    PathBuilder {
+        verbs: [],
+        pts: [],
+        fill_rule: .NonZero,
+        cur: geom.Pt.zero(),
+        start: geom.Pt.zero(),
+        has_cur: false,
+        has_contour: false,
+        open_contour: false,
+        all_closed: true,
+    }
+}
+
+pub fn PathBuilder.with_fill_rule(fill_rule: doc.FillRule) -> PathBuilder {
+    let b = PathBuilder.new()
+    b.fill_rule = fill_rule
+    b
+}
+
+pub fn PathBuilder.set_fill_rule(mut b: PathBuilder, fill_rule: doc.FillRule) {
+    b.fill_rule = fill_rule
+}
+
+pub fn PathBuilder.is_empty(b: PathBuilder) -> bool { b.verbs.len() == 0u64 }
+
+pub fn PathBuilder.clear(mut b: PathBuilder) {
+    b.verbs.clear()
+    b.pts.clear()
+    b.cur = geom.Pt.zero()
+    b.start = geom.Pt.zero()
+    b.has_cur = false
+    b.has_contour = false
+    b.open_contour = false
+    b.all_closed = true
+}
+
+pub fn PathBuilder.move_to(mut b: PathBuilder, x: f64, y: f64) {
+    if b.verbs.len() >= MAX_PATH_VERBS { return }
+    let .Some(p) = vec_sanitize_pt(x, y) else { return }
+    if b.open_contour { b.all_closed = false }
+    b.verbs.push(doc.VERB_MOVE)
+    b.pts.push(p)
+    b.cur = p
+    b.start = p
+    b.has_cur = true
+    b.has_contour = true
+    b.open_contour = true
+}
+
+pub fn PathBuilder.line_to(mut b: PathBuilder, x: f64, y: f64) {
+    if b.verbs.len() >= MAX_PATH_VERBS { return }
+    let .Some(p) = vec_sanitize_pt(x, y) else { return }
+    if !b.has_cur {
+        b.move_to(p.x, p.y)
+        return
+    }
+    b.verbs.push(doc.VERB_LINE)
+    b.pts.push(p)
+    b.cur = p
+    b.open_contour = true
+}
+
+pub fn PathBuilder.quad_to(mut b: PathBuilder, cx: f64, cy: f64, x: f64, y: f64) {
+    if b.verbs.len() >= MAX_PATH_VERBS { return }
+    let .Some(c) = vec_sanitize_pt(cx, cy) else { return }
+    let .Some(p) = vec_sanitize_pt(x, y) else { return }
+    if !b.has_cur {
+        b.move_to(p.x, p.y)
+        return
+    }
+    b.verbs.push(doc.VERB_QUAD)
+    b.pts.push(c)
+    b.pts.push(p)
+    b.cur = p
+    b.open_contour = true
+}
+
+pub fn PathBuilder.cubic_to(mut b: PathBuilder, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) {
+    if b.verbs.len() >= MAX_PATH_VERBS { return }
+    let .Some(c1) = vec_sanitize_pt(c1x, c1y) else { return }
+    let .Some(c2) = vec_sanitize_pt(c2x, c2y) else { return }
+    let .Some(p) = vec_sanitize_pt(x, y) else { return }
+    if !b.has_cur {
+        b.move_to(p.x, p.y)
+        return
+    }
+    b.verbs.push(doc.VERB_CUBIC)
+    b.pts.push(c1)
+    b.pts.push(c2)
+    b.pts.push(p)
+    b.cur = p
+    b.open_contour = true
+}
+
+/// Appends an elliptical arc centered at `(cx, cy)` with radii `(rx, ry)`, rotation `phi` (rad),
+/// starting at `theta1` (rad) and sweeping by `dtheta` (rad), approximated with cubic Béziers.
+priv fn pb_elliptical_arc(
+    mut b: PathBuilder,
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    phi: f64,
+    theta1: f64,
+    dtheta: f64,
+    pin_end: Option<geom.Pt>,
+) {
+    if std.f64.abs(dtheta) <= 1.0e-12 { return }
+    let (sin_p, cos_p) = std.f64.sin_cos(phi)
+    let raw_n = std.f64.ceil(std.f64.abs(dtheta) / (geom.PI * 0.5)).to_u64()
+    let n = if raw_n < 1u64 { 1u64 } else if raw_n > 16u64 { 16u64 } else { raw_n }
+    let dt = dtheta / n.to_f64()
+    let alpha = (4.0 / 3.0) * std.f64.tan(dt * 0.25)
+    let t0 = theta1
+    let (s0, c0) = std.f64.sin_cos(t0)
+    for i in 0u64..n {
+        let t1 = theta1 + dt * (i + 1u64).to_f64()
+        let (s1, c1) = std.f64.sin_cos(t1)
+        let q1x = rx * (c0 - alpha * s0)
+        let q1y = ry * (s0 + alpha * c0)
+        let q2x = rx * (c1 + alpha * s1)
+        let q2y = ry * (s1 - alpha * c1)
+        let ex = rx * c1
+        let ey = ry * s1
+        let cp1x = cx + cos_p * q1x - sin_p * q1y
+        let cp1y = cy + sin_p * q1x + cos_p * q1y
+        let cp2x = cx + cos_p * q2x - sin_p * q2y
+        let cp2y = cy + sin_p * q2x + cos_p * q2y
+        let px = cx + cos_p * ex - sin_p * ey
+        let py = cy + sin_p * ex + cos_p * ey
+        if i + 1u64 == n {
+            if pin_end is .Some(end_p) {
+                b.cubic_to(cp1x, cp1y, cp2x, cp2y, end_p.x, end_p.y)
+            } else {
+                b.cubic_to(cp1x, cp1y, cp2x, cp2y, px, py)
+            }
+        } else {
+            b.cubic_to(cp1x, cp1y, cp2x, cp2y, px, py)
+        }
+        s0 = s1
+        c0 = c1
+    }
+}
+
+priv fn svg_vec_angle(ux: f64, uy: f64, vx: f64, vy: f64) -> f64 {
+    let dot = ux * vx + uy * vy
+    let det = ux * vy - uy * vx
+    std.f64.atan2(det, dot)
+}
+
+/// Appends an SVG 1.1 endpoint-parameterized elliptical arc (Appendix F.6.5/F.6.6) as cubic Béziers.
+pub fn PathBuilder.arc_svg(
+    mut b: PathBuilder,
+    rx_in: f64,
+    ry_in: f64,
+    x_rot_deg: f64,
+    large_arc: bool,
+    sweep: bool,
+    x: f64,
+    y: f64,
+) {
+    let .Some(end_p) = vec_sanitize_pt(x, y) else { return }
+    if !b.has_cur {
+        b.move_to(end_p.x, end_p.y)
+        return
+    }
+    if !std.f64.is_finite(rx_in) || !std.f64.is_finite(ry_in) || !std.f64.is_finite(x_rot_deg) {
+        return
+    }
+    let p0 = b.cur
+    if p0.dist_sq(end_p) <= 1.0e-18 { return }
+    let rx = std.f64.abs(vec_clamp_coord(rx_in))
+    let ry = std.f64.abs(vec_clamp_coord(ry_in))
+    if rx <= 1.0e-9 || ry <= 1.0e-9 {
+        b.line_to(end_p.x, end_p.y)
+        return
+    }
+    let phi = geom.norm_deg(x_rot_deg) * geom.DEG_TO_RAD
+    let (sin_p, cos_p) = std.f64.sin_cos(phi)
+    let dx2 = (p0.x - end_p.x) * 0.5
+    let dy2 = (p0.y - end_p.y) * 0.5
+    let x1p = cos_p * dx2 + sin_p * dy2
+    let y1p = -sin_p * dx2 + cos_p * dy2
+
+    let rx_sq = rx * rx
+    let ry_sq = ry * ry
+    let x1p_sq = x1p * x1p
+    let y1p_sq = y1p * y1p
+
+    // F.6.6: scale radii up if too small to span the endpoints.
+    let lam = x1p_sq / rx_sq + y1p_sq / ry_sq
+    if lam > 1.0 {
+        let s = std.f64.sqrt(lam)
+        rx = rx * s
+        ry = ry * s
+        rx_sq = rx * rx
+        ry_sq = ry * ry
+    }
+
+    let denom = rx_sq * y1p_sq + ry_sq * x1p_sq
+    if denom <= 1.0e-30 {
+        b.line_to(end_p.x, end_p.y)
+        return
+    }
+    let num = geom.max_f64(0.0, rx_sq * ry_sq - denom)
+    let coef = std.f64.sqrt(num / denom)
+    let signed_coef = if large_arc == sweep { -coef } else { coef }
+    let cxp = signed_coef * (rx * y1p / ry)
+    let cyp = signed_coef * (-ry * x1p / rx)
+
+    let mx = (p0.x + end_p.x) * 0.5
+    let my = (p0.y + end_p.y) * 0.5
+    let cx = cos_p * cxp - sin_p * cyp + mx
+    let cy = sin_p * cxp + cos_p * cyp + my
+
+    let ux = (x1p - cxp) / rx
+    let uy = (y1p - cyp) / ry
+    let vx = (-x1p - cxp) / rx
+    let vy = (-y1p - cyp) / ry
+    let theta1 = svg_vec_angle(1.0, 0.0, ux, uy)
+    let dtheta = svg_vec_angle(ux, uy, vx, vy)
+    if !sweep && dtheta > 0.0 { dtheta -= geom.TAU }
+    if sweep && dtheta < 0.0 { dtheta += geom.TAU }
+
+    pb_elliptical_arc(mut b, cx, cy, rx, ry, phi, theta1, dtheta, .Some(end_p))
+}
+
+pub fn PathBuilder.close(mut b: PathBuilder) {
+    if !b.has_cur || !b.open_contour { return }
+    if b.verbs.len() >= MAX_PATH_VERBS { return }
+    if b.verbs.len() > 0u64 && b.verbs[b.verbs.len() - 1u64] == doc.VERB_CLOSE { return }
+    b.verbs.push(doc.VERB_CLOSE)
+    b.cur = b.start
+    b.open_contour = false
+}
+
+pub fn PathBuilder.build(b: PathBuilder) -> doc.VectorData {
+    let closed = b.has_contour && b.all_closed && !b.open_contour
+    doc.VectorData {
+        verbs: b.verbs.clone(),
+        pts: b.pts.clone(),
+        fill_rule: b.fill_rule,
+        closed,
+        bool_op: .Union,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SVG 1.1 `d` parser and formatter
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn svg_is_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 12u8
+}
+
+@inline
+priv fn svg_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+priv fn svg_is_cmd(c: u8) -> bool {
+    c == 'M' || c == 'm' || c == 'L' || c == 'l' || c == 'H' || c == 'h'
+        || c == 'V' || c == 'v' || c == 'C' || c == 'c' || c == 'S' || c == 's'
+        || c == 'Q' || c == 'q' || c == 'T' || c == 't' || c == 'A' || c == 'a'
+        || c == 'Z' || c == 'z'
+}
+
+priv fn svg_skip_ws(d: str, mut pos: u64, limit: u64) {
+    while pos < limit && svg_is_ws(d.byte(pos)) {
+        pos += 1u64
+    }
+}
+
+priv fn svg_skip_comma_wsp(d: str, mut pos: u64, limit: u64) {
+    svg_skip_ws(d, mut pos, limit)
+    if pos < limit && d.byte(pos) == ',' {
+        pos += 1u64
+        svg_skip_ws(d, mut pos, limit)
+    }
+}
+
+priv fn svg_pow10(e: i64) -> f64 {
+    let table: [f64; 23] = [
+        1.0, 1.0e1, 1.0e2, 1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7,
+        1.0e8, 1.0e9, 1.0e10, 1.0e11, 1.0e12, 1.0e13, 1.0e14, 1.0e15,
+        1.0e16, 1.0e17, 1.0e18, 1.0e19, 1.0e20, 1.0e21, 1.0e22,
+    ]
+    if e >= 0i64 && e <= 22i64 { return table[e.to_u64()] }
+    std.f64.pow(10.0, e.to_f64())
+}
+
+/// Zero-allocation SVG 1.1 number reader supporting `.5`, `5.`, `1-2`, `0.5.5`, and `1e-5`.
+priv fn svg_read_num(d: str, mut pos: u64, limit: u64) -> Option<f64> {
+    svg_skip_comma_wsp(d, mut pos, limit)
+    if pos >= limit { return .None }
+    let p = pos
+    let neg = false
+    let c0 = d.byte(p)
+    if c0 == '-' {
+        neg = true
+        p += 1u64
+    } else if c0 == '+' {
+        p += 1u64
+    }
+    let mant: u64 = 0u64
+    let sig: u32 = 0u32
+    let exp10: i64 = 0i64
+    let saw_digit = false
+    while p < limit && svg_is_digit(d.byte(p)) {
+        let dig = (d.byte(p) - '0').to_u64()
+        saw_digit = true
+        if sig < 18u32 {
+            if mant > 0u64 || dig > 0u64 {
+                mant = mant * 10u64 + dig
+                sig += 1u32
+            }
+        } else {
+            if exp10 < 10000i64 { exp10 += 1i64 }
+        }
+        p += 1u64
+    }
+    if p < limit && d.byte(p) == '.' {
+        p += 1u64
+        while p < limit && svg_is_digit(d.byte(p)) {
+            let dig = (d.byte(p) - '0').to_u64()
+            saw_digit = true
+            if sig < 18u32 {
+                if mant > 0u64 || dig > 0u64 {
+                    mant = mant * 10u64 + dig
+                    sig += 1u32
+                    exp10 -= 1i64
+                } else {
+                    if exp10 > -10000i64 { exp10 -= 1i64 }
+                }
+            }
+            p += 1u64
+        }
+    }
+    if !saw_digit { return .None }
+    if p < limit && (d.byte(p) == 'e' || d.byte(p) == 'E') {
+        let ep = p + 1u64
+        let eneg = false
+        if ep < limit && d.byte(ep) == '-' {
+            eneg = true
+            ep += 1u64
+        } else if ep < limit && d.byte(ep) == '+' {
+            ep += 1u64
+        }
+        let eval: i64 = 0i64
+        let saw_exp = false
+        while ep < limit && svg_is_digit(d.byte(ep)) {
+            saw_exp = true
+            if eval < 10000i64 {
+                eval = eval * 10i64 + (d.byte(ep) - '0').to_i64()
+            }
+            ep += 1u64
+        }
+        if !saw_exp { return .None }
+        exp10 += if eneg { -eval } else { eval }
+        p = ep
+    }
+    pos = p
+    if mant == 0u64 { return .Some(0.0) }
+    let val = if exp10 >= 0i64 {
+        if exp10 > 308i64 {
+            MAX_COORD
+        } else if exp10 <= 22i64 {
+            mant.to_f64() * svg_pow10(exp10)
+        } else {
+            mant.to_f64() * std.f64.pow(10.0, exp10.to_f64())
+        }
+    } else {
+        let ne = -exp10
+        if ne > 340i64 {
+            0.0
+        } else if ne <= 22i64 {
+            mant.to_f64() / svg_pow10(ne)
+        } else {
+            mant.to_f64() * std.f64.pow(10.0, exp10.to_f64())
+        }
+    }
+    if !std.f64.is_finite(val) {
+        return .Some(if neg { -MAX_COORD } else { MAX_COORD })
+    }
+    let clamped = vec_clamp_coord(if neg { -val } else { val })
+    .Some(clamped)
+}
+
+/// Reads a single-character SVG arc flag (`0` or `1`), allowing compact forms like `015`.
+priv fn svg_read_flag(d: str, mut pos: u64, limit: u64) -> Option<bool> {
+    svg_skip_comma_wsp(d, mut pos, limit)
+    if pos >= limit { return .None }
+    let c = d.byte(pos)
+    if c == '0' {
+        pos += 1u64
+        .Some(false)
+    } else if c == '1' {
+        pos += 1u64
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+/// Parses a full SVG 1.1 path `d` attribute (`M/L/H/V/C/S/Q/T/A/Z`, abs + rel,
+/// implicit repeats, compact arc flags, scientific notation). Stops safely at malformed input.
+pub fn parse_svg_d(d: str) -> doc.VectorData {
+    let b = PathBuilder.new()
+    let limit = if d.len() > MAX_SVG_BYTES { MAX_SVG_BYTES } else { d.len() }
+    let pos: u64 = 0u64
+    let cmd: u8 = 0u8
+    let prev_cmd: u8 = 0u8
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let last_ctrl = geom.Pt.zero()
+    let has_move = false
+    let max_steps = limit + 1u64
+    let steps: u64 = 0u64
+
+    while pos < limit && b.verbs.len() < MAX_PATH_VERBS && steps < max_steps {
+        steps += 1u64
+        let prev_pos = pos
+        svg_skip_ws(d, mut pos, limit)
+        if pos >= limit { break }
+        let ch = d.byte(pos)
+        if svg_is_cmd(ch) {
+            cmd = ch
+            pos += 1u64
+        } else if cmd == 0u8 || cmd == 'Z' || cmd == 'z' {
+            break
+        } else if ch == ',' {
+            // Comma between repeated argument tuples is valid; allow only after a command has started.
+            pos += 1u64
+            svg_skip_ws(d, mut pos, limit)
+            if pos >= limit { break }
+            if svg_is_cmd(d.byte(pos)) { break }
+        }
+
+        // Per SVG 1.1, a path must begin with M or m.
+        if !has_move && cmd != 'M' && cmd != 'm' { break }
+
+        if cmd == 'Z' || cmd == 'z' {
+            b.close()
+            cur = start
+            last_ctrl = cur
+            prev_cmd = 'Z'
+            continue
+        }
+
+        if cmd == 'M' || cmd == 'm' {
+            let .Some(rx) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(ry) = svg_read_num(d, mut pos, limit) else { break }
+            let rel = cmd == 'm' && has_move
+            let nx = if rel { cur.x + rx } else { rx }
+            let ny = if rel { cur.y + ry } else { ry }
+            b.move_to(nx, ny)
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            start = cur
+            last_ctrl = cur
+            has_move = true
+            prev_cmd = cmd
+            // Subsequent implicit coordinate pairs after M/m are L/l.
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+        } else if cmd == 'L' || cmd == 'l' {
+            let .Some(rx) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(ry) = svg_read_num(d, mut pos, limit) else { break }
+            let nx = if cmd == 'l' { cur.x + rx } else { rx }
+            let ny = if cmd == 'l' { cur.y + ry } else { ry }
+            b.line_to(nx, ny)
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            last_ctrl = cur
+            prev_cmd = cmd
+        } else if cmd == 'H' || cmd == 'h' {
+            let .Some(rx) = svg_read_num(d, mut pos, limit) else { break }
+            let nx = if cmd == 'h' { cur.x + rx } else { rx }
+            b.line_to(nx, cur.y)
+            cur = geom.Pt.new(vec_clamp_coord(nx), cur.y)
+            last_ctrl = cur
+            prev_cmd = cmd
+        } else if cmd == 'V' || cmd == 'v' {
+            let .Some(ry) = svg_read_num(d, mut pos, limit) else { break }
+            let ny = if cmd == 'v' { cur.y + ry } else { ry }
+            b.line_to(cur.x, ny)
+            cur = geom.Pt.new(cur.x, vec_clamp_coord(ny))
+            last_ctrl = cur
+            prev_cmd = cmd
+        } else if cmd == 'C' || cmd == 'c' {
+            let .Some(x1) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y1) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(x2) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y2) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(x) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y) = svg_read_num(d, mut pos, limit) else { break }
+            let ox = if cmd == 'c' { cur.x } else { 0.0 }
+            let oy = if cmd == 'c' { cur.y } else { 0.0 }
+            let c1x = ox + x1
+            let c1y = oy + y1
+            let c2x = ox + x2
+            let c2y = oy + y2
+            let nx = ox + x
+            let ny = oy + y
+            b.cubic_to(c1x, c1y, c2x, c2y, nx, ny)
+            last_ctrl = geom.Pt.new(vec_clamp_coord(c2x), vec_clamp_coord(c2y))
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            prev_cmd = cmd
+        } else if cmd == 'S' || cmd == 's' {
+            let .Some(x2) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y2) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(x) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y) = svg_read_num(d, mut pos, limit) else { break }
+            let reflect = prev_cmd == 'C' || prev_cmd == 'c' || prev_cmd == 'S' || prev_cmd == 's'
+            let c1x = if reflect { 2.0 * cur.x - last_ctrl.x } else { cur.x }
+            let c1y = if reflect { 2.0 * cur.y - last_ctrl.y } else { cur.y }
+            let ox = if cmd == 's' { cur.x } else { 0.0 }
+            let oy = if cmd == 's' { cur.y } else { 0.0 }
+            let c2x = ox + x2
+            let c2y = oy + y2
+            let nx = ox + x
+            let ny = oy + y
+            b.cubic_to(c1x, c1y, c2x, c2y, nx, ny)
+            last_ctrl = geom.Pt.new(vec_clamp_coord(c2x), vec_clamp_coord(c2y))
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            prev_cmd = cmd
+        } else if cmd == 'Q' || cmd == 'q' {
+            let .Some(x1) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y1) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(x) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y) = svg_read_num(d, mut pos, limit) else { break }
+            let ox = if cmd == 'q' { cur.x } else { 0.0 }
+            let oy = if cmd == 'q' { cur.y } else { 0.0 }
+            let cx = ox + x1
+            let cy = oy + y1
+            let nx = ox + x
+            let ny = oy + y
+            b.quad_to(cx, cy, nx, ny)
+            last_ctrl = geom.Pt.new(vec_clamp_coord(cx), vec_clamp_coord(cy))
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            prev_cmd = cmd
+        } else if cmd == 'T' || cmd == 't' {
+            let .Some(x) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y) = svg_read_num(d, mut pos, limit) else { break }
+            let reflect = prev_cmd == 'Q' || prev_cmd == 'q' || prev_cmd == 'T' || prev_cmd == 't'
+            let cx = if reflect { 2.0 * cur.x - last_ctrl.x } else { cur.x }
+            let cy = if reflect { 2.0 * cur.y - last_ctrl.y } else { cur.y }
+            let ox = if cmd == 't' { cur.x } else { 0.0 }
+            let oy = if cmd == 't' { cur.y } else { 0.0 }
+            let nx = ox + x
+            let ny = oy + y
+            b.quad_to(cx, cy, nx, ny)
+            last_ctrl = geom.Pt.new(vec_clamp_coord(cx), vec_clamp_coord(cy))
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            prev_cmd = cmd
+        } else if cmd == 'A' || cmd == 'a' {
+            let .Some(rx) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(ry) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(rot) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(fa) = svg_read_flag(d, mut pos, limit) else { break }
+            let .Some(fs) = svg_read_flag(d, mut pos, limit) else { break }
+            let .Some(x) = svg_read_num(d, mut pos, limit) else { break }
+            let .Some(y) = svg_read_num(d, mut pos, limit) else { break }
+            let ox = if cmd == 'a' { cur.x } else { 0.0 }
+            let oy = if cmd == 'a' { cur.y } else { 0.0 }
+            let nx = ox + x
+            let ny = oy + y
+            b.arc_svg(rx, ry, rot, fa, fs, nx, ny)
+            cur = geom.Pt.new(vec_clamp_coord(nx), vec_clamp_coord(ny))
+            last_ctrl = cur
+            prev_cmd = cmd
+        } else {
+            break
+        }
+
+        if pos <= prev_pos { break }
+    }
+    b.build()
+}
+
+priv fn svg_fmt_num(x: f64, dec: u8, half_ulp: f64) -> str {
+    if !std.f64.is_finite(x) { return "0" }
+    let c = vec_clamp_coord(x)
+    if std.f64.abs(c) < half_ulp { return "0" }
+    let s = ""
+    std.text.push_f64_trimmed(mut s, c, dec)
+    if s == "-0" || s == "" { return "0" }
+    s
+}
+
+/// Formats `v` into a clean, compact SVG 1.1 `d` string (`decimals` clamped to `0..=8`).
+pub fn to_svg_d(v: doc.VectorData, decimals: u32) -> str {
+    let dec_u32 = if decimals > 8u32 { 8u32 } else { decimals }
+    let dec = dec_u32.to_u8()
+    let half_ulp = 0.5 / svg_pow10(dec_u32.to_i64())
+    let out = std.text.with_capacity(v.verbs.len() * 12u64)
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let has_cur = false
+    let open = false
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            if open && v.closed { out.push_byte('Z') }
+            let p = v.pts[pi]
+            pi += 1u64
+            out.push_byte('M')
+            out.push(svg_fmt_num(p.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(p.y, dec, half_ulp))
+            cur = p
+            start = p
+            has_cur = true
+            open = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            let sx = svg_fmt_num(p.x, dec, half_ulp)
+            let sy = svg_fmt_num(p.y, dec, half_ulp)
+            if has_cur {
+                let cx = svg_fmt_num(cur.x, dec, half_ulp)
+                let cy = svg_fmt_num(cur.y, dec, half_ulp)
+                if sy == cy && sx != cx {
+                    out.push_byte('H')
+                    out.push(sx)
+                } else if sx == cx && sy != cy {
+                    out.push_byte('V')
+                    out.push(sy)
+                } else {
+                    out.push_byte('L')
+                    out.push(sx)
+                    out.push_byte(' ')
+                    out.push(sy)
+                }
+            } else {
+                out.push_byte('M')
+                out.push(sx)
+                out.push_byte(' ')
+                out.push(sy)
+                start = p
+                has_cur = true
+            }
+            cur = p
+            open = true
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            out.push_byte('Q')
+            out.push(svg_fmt_num(c.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(c.y, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(p.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(p.y, dec, half_ulp))
+            cur = p
+            has_cur = true
+            open = true
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            out.push_byte('C')
+            out.push(svg_fmt_num(c1.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(c1.y, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(c2.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(c2.y, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(p.x, dec, half_ulp))
+            out.push_byte(' ')
+            out.push(svg_fmt_num(p.y, dec, half_ulp))
+            cur = p
+            has_cur = true
+            open = true
+        } else if vb == doc.VERB_CLOSE {
+            if open {
+                out.push_byte('Z')
+                cur = start
+                open = false
+            }
+        }
+    }
+    if open && v.closed { out.push_byte('Z') }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tight bounds & transforms
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn eval_quad_1d(u0: f64, u1: f64, u2: f64, t: f64) -> f64 {
+    let mt = 1.0 - t
+    mt * mt * u0 + 2.0 * mt * t * u1 + t * t * u2
+}
+
+@inline
+priv fn eval_cubic_1d(u0: f64, u1: f64, u2: f64, u3: f64, t: f64) -> f64 {
+    let mt = 1.0 - t
+    let mt2 = mt * mt
+    let t2 = t * t
+    mt2 * mt * u0 + 3.0 * mt2 * t * u1 + 3.0 * mt * t2 * u2 + t2 * t * u3
+}
+
+priv fn expand_quad_1d(u0: f64, u1: f64, u2: f64, mut lo: f64, mut hi: f64) {
+    if u2 < lo { lo = u2 }
+    if u2 > hi { hi = u2 }
+    let denom = u0 - 2.0 * u1 + u2
+    if std.f64.abs(denom) > 1.0e-12 {
+        let t = (u0 - u1) / denom
+        if t > 0.0 && t < 1.0 {
+            let v = eval_quad_1d(u0, u1, u2, t)
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+}
+
+priv fn expand_cubic_1d(u0: f64, u1: f64, u2: f64, u3: f64, mut lo: f64, mut hi: f64) {
+    if u3 < lo { lo = u3 }
+    if u3 > hi { hi = u3 }
+    // Quick hull reject: if both control points are inside [lo, hi], no new extremum.
+    if u1 >= lo && u1 <= hi && u2 >= lo && u2 <= hi { return }
+    let a = -u0 + 3.0 * u1 - 3.0 * u2 + u3
+    let b = 2.0 * (u0 - 2.0 * u1 + u2)
+    let c = u1 - u0
+    if std.f64.abs(a) <= 1.0e-12 {
+        if std.f64.abs(b) > 1.0e-12 {
+            let t = -c / b
+            if t > 0.0 && t < 1.0 {
+                let v = eval_cubic_1d(u0, u1, u2, u3, t)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+        return
+    }
+    let disc = b * b - 4.0 * a * c
+    if disc < 0.0 { return }
+    let sd = std.f64.sqrt(disc)
+    let inv = 0.5 / a
+    let t1 = (-b + sd) * inv
+    if t1 > 0.0 && t1 < 1.0 {
+        let v = eval_cubic_1d(u0, u1, u2, u3, t1)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let t2 = (-b - sd) * inv
+    if t2 > 0.0 && t2 < 1.0 {
+        let v = eval_cubic_1d(u0, u1, u2, u3, t2)
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+}
+
+/// Exact tight axis-aligned bounding box of `v` (analytic quadratic & cubic Bézier extrema).
+/// Returns `geom.Rect.empty()` when `v` has no valid points.
+pub fn path_bounds(v: doc.VectorData) -> geom.Rect {
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let has_any = false
+    let has_cur = false
+    let x0 = 0.0
+    let y0 = 0.0
+    let x1 = 0.0
+    let y1 = 0.0
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if !has_any {
+                x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; has_any = true
+            } else {
+                if p.x < x0 { x0 = p.x }
+                if p.x > x1 { x1 = p.x }
+                if p.y < y0 { y0 = p.y }
+                if p.y > y1 { y1 = p.y }
+            }
+            cur = p
+            start = p
+            has_cur = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if !has_any {
+                x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; has_any = true
+            } else {
+                if p.x < x0 { x0 = p.x }
+                if p.x > x1 { x1 = p.x }
+                if p.y < y0 { y0 = p.y }
+                if p.y > y1 { y1 = p.y }
+            }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !vec_finite_pt(c) || !vec_finite_pt(p) { continue }
+            if !has_cur {
+                x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; has_any = true
+            } else {
+                expand_quad_1d(cur.x, c.x, p.x, mut x0, mut x1)
+                expand_quad_1d(cur.y, c.y, p.y, mut y0, mut y1)
+            }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !vec_finite_pt(c1) || !vec_finite_pt(c2) || !vec_finite_pt(p) { continue }
+            if !has_cur {
+                x0 = p.x; x1 = p.x; y0 = p.y; y1 = p.y; has_any = true
+            } else {
+                expand_cubic_1d(cur.x, c1.x, c2.x, p.x, mut x0, mut x1)
+                expand_cubic_1d(cur.y, c1.y, c2.y, p.y, mut y0, mut y1)
+            }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_CLOSE {
+            cur = start
+        }
+    }
+    if !has_any { geom.Rect.empty() } else { geom.Rect.new(x0, y0, x1 - x0, y1 - y0) }
+}
+
+/// Applies an affine transform to all points in `v`.
+pub fn transform_path(v: doc.VectorData, m: geom.Affine) -> doc.VectorData {
+    let pts: Vec<geom.Pt> = Vec.with_capacity(v.pts.len())
+    for i in 0u64..v.pts.len() {
+        let p = m.apply(v.pts[i])
+        pts.push(geom.Pt.new(vec_clamp_coord(p.x), vec_clamp_coord(p.y)))
+    }
+    doc.VectorData {
+        verbs: v.verbs.clone(),
+        pts: move pts,
+        fill_rule: v.fill_rule,
+        closed: v.closed,
+        bool_op: v.bool_op,
+    }
+}
+
+/// Translates `v` so its tight bounding box starts at `(0, 0)`, returning `(shifted, orig_bounds)`.
+pub fn normalize_path(v: doc.VectorData) -> (doc.VectorData, geom.Rect) {
+    let bb = path_bounds(v)
+    if !bb.is_valid() {
+        return (v.clone(), geom.Rect.zero())
+    }
+    let shifted = transform_path(v, geom.Affine.translate(-bb.x, -bb.y))
+    (shifted, bb)
+}
+
+// ---------------------------------------------------------------------------
+// Parametric shapes -> VectorData
+// ---------------------------------------------------------------------------
+
+priv fn edge_corner_share(edge_len: f64, r_self: f64, r_other: f64) -> f64 {
+    if r_self <= 0.0 { return 0.0 }
+    if r_other <= 0.0 { return edge_len }
+    edge_len * (r_self / (r_self + r_other))
+}
+
+/// Emits one 90-degree corner at `corner` with unit incoming-away vector `u_in` (pointing back
+/// along the incoming edge) and unit outgoing vector `u_out` (pointing forward along the outgoing edge).
+/// Supports exact circular arcs (`smoothing == 0`) and G2-continuous squircles (`0 < s <= 1`).
+priv fn pb_emit_rect_corner(
+    mut b: PathBuilder,
+    corner: geom.Pt,
+    u_in: geom.Pt,
+    u_out: geom.Pt,
+    r: f64,
+    smoothing: f64,
+    budget: f64,
+    is_first: bool,
+) {
+    if r <= 1.0e-6 {
+        if is_first { b.move_to(corner.x, corner.y) } else { b.line_to(corner.x, corner.y) }
+        return
+    }
+    let p_len = geom.min_f64((1.0 + smoothing) * r, geom.max_f64(budget, r))
+    let s_eff = if smoothing > 1.0e-4 { geom.clamp_f64(p_len / r - 1.0, 0.0, smoothing) } else { 0.0 }
+    if s_eff <= 1.0e-4 {
+        let p0 = corner.add(u_in.scale(r))
+        let p3 = corner.add(u_out.scale(r))
+        let h = r * (1.0 - KAPPA)
+        let c1 = corner.add(u_in.scale(h))
+        let c2 = corner.add(u_out.scale(h))
+        if is_first { b.move_to(p0.x, p0.y) } else { b.line_to(p0.x, p0.y) }
+        b.cubic_to(c1.x, c1.y, c2.x, c2.y, p3.x, p3.y)
+        return
+    }
+    // G2-continuous 3-part corner: transition cubic + circular arc (sweep beta) + mirrored cubic.
+    // Local coords: corner = (0,0), incoming edge along u_in, outgoing edge along u_out,
+    // inscribed circle center = r * u_in + r * u_out.
+    let theta = (geom.PI * 0.25) * s_eff
+    let half = theta * 0.5
+    let (sin_t, cos_t) = std.f64.sin_cos(theta)
+    let (sin_h, cos_h) = std.f64.sin_cos(half)
+    let tan_h = sin_h / cos_h
+    let t_dist = r * (1.0 - tan_h) // distance from corner to tangent-line hit T along u_in
+    let lead = p_len - t_dist
+    // Exact G2 handle distance b_len so curvature transitions from 0 at P0 to 1/r at P3.
+    let b_g2 = 0.75 * r * sin_h / (cos_h * cos_h * cos_h)
+    let b_len = geom.clamp_f64(b_g2, 0.0, lead * 0.85)
+    let p1_dist = t_dist + b_len
+
+    let p0 = corner.add(u_in.scale(p_len))
+    let p1 = corner.add(u_in.scale(p1_dist))
+    let p2 = corner.add(u_in.scale(t_dist))
+    let p3_u = r * (1.0 - sin_t)
+    let p3_v = r * (1.0 - cos_t)
+    let p3 = corner.add(u_in.scale(p3_u)).add(u_out.scale(p3_v))
+
+    let q3 = corner.add(u_in.scale(p3_v)).add(u_out.scale(p3_u))
+    let q2 = corner.add(u_out.scale(t_dist))
+    let q1 = corner.add(u_out.scale(p1_dist))
+    let q0 = corner.add(u_out.scale(p_len))
+
+    if is_first { b.move_to(p0.x, p0.y) } else { b.line_to(p0.x, p0.y) }
+    b.cubic_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y)
+
+    let beta = geom.PI * 0.5 - 2.0 * theta
+    if beta > 1.0e-5 {
+        let k = r * (4.0 / 3.0) * std.f64.tan(beta * 0.25)
+        // Unit tangent at p3 going toward q3: -cos_t * u_in + sin_t * u_out.
+        let ac1 = p3.add(u_in.scale(-cos_t * k)).add(u_out.scale(sin_t * k))
+        // Unit tangent at q3 going back toward p3: sin_t * u_in - cos_t * u_out.
+        let ac2 = q3.add(u_in.scale(sin_t * k)).add(u_out.scale(-cos_t * k))
+        b.cubic_to(ac1.x, ac1.y, ac2.x, ac2.y, q3.x, q3.y)
+    }
+    b.cubic_to(q2.x, q2.y, q1.x, q1.y, q0.x, q0.y)
+}
+
+priv fn build_rrect_path(w: f64, h: f64, radii: geom.Radii) -> doc.VectorData {
+    let b = PathBuilder.new()
+    if w <= 0.0 || h <= 0.0 { return b.build() }
+    let rc = radii.clamped(w, h)
+    if rc.is_zero() {
+        b.move_to(0.0, 0.0)
+        b.line_to(w, 0.0)
+        b.line_to(w, h)
+        b.line_to(0.0, h)
+        b.close()
+        return b.build()
+    }
+    let s = rc.smoothing
+    let b_tl = geom.min_f64(edge_corner_share(h, rc.tl, rc.bl), edge_corner_share(w, rc.tl, rc.tr))
+    let b_tr = geom.min_f64(edge_corner_share(w, rc.tr, rc.tl), edge_corner_share(h, rc.tr, rc.br))
+    let b_br = geom.min_f64(edge_corner_share(h, rc.br, rc.tr), edge_corner_share(w, rc.br, rc.bl))
+    let b_bl = geom.min_f64(edge_corner_share(w, rc.bl, rc.br), edge_corner_share(h, rc.bl, rc.tl))
+    // Clockwise in +Y-down: TL -> TR -> BR -> BL.
+    pb_emit_rect_corner(mut b, geom.Pt.new(0.0, 0.0), geom.Pt.new(0.0, 1.0), geom.Pt.new(1.0, 0.0), rc.tl, s, b_tl, true)
+    pb_emit_rect_corner(mut b, geom.Pt.new(w, 0.0), geom.Pt.new(-1.0, 0.0), geom.Pt.new(0.0, 1.0), rc.tr, s, b_tr, false)
+    pb_emit_rect_corner(mut b, geom.Pt.new(w, h), geom.Pt.new(0.0, -1.0), geom.Pt.new(-1.0, 0.0), rc.br, s, b_br, false)
+    pb_emit_rect_corner(mut b, geom.Pt.new(0.0, h), geom.Pt.new(1.0, 0.0), geom.Pt.new(0.0, -1.0), rc.bl, s, b_bl, false)
+    b.close()
+    b.build()
+}
+
+priv fn build_ellipse_path(w: f64, h: f64, sg: doc.ShapeGeom) -> doc.VectorData {
+    let b = PathBuilder.new()
+    let rx = w * 0.5
+    let ry = h * 0.5
+    if rx <= 0.0 || ry <= 0.0 { return b.build() }
+    let cx = rx
+    let cy = ry
+    let start_deg = geom.finite_or(sg.arc_start, 0.0)
+    let sweep_deg = geom.finite_or(sg.arc_sweep, 360.0)
+    let inner = geom.clamp_f64(sg.arc_inner, 0.0, 0.99)
+    let abs_sweep = std.f64.abs(sweep_deg)
+    if abs_sweep <= 1.0e-4 { return b.build() }
+
+    if abs_sweep >= 359.999 {
+        // Full outer ellipse (CW in +Y-down, positive signed area).
+        let p0 = geom.Pt.new(cx + rx, cy)
+        b.move_to(p0.x, p0.y)
+        pb_elliptical_arc(mut b, cx, cy, rx, ry, 0.0, 0.0, geom.TAU, .Some(p0))
+        b.close()
+        if inner > 1.0e-4 {
+            // Inner donut hole (CCW in +Y-down, negative signed area -> hole under NonZero & EvenOdd).
+            let irx = rx * inner
+            let iry = ry * inner
+            let ip0 = geom.Pt.new(cx + irx, cy)
+            b.move_to(ip0.x, ip0.y)
+            pb_elliptical_arc(mut b, cx, cy, irx, iry, 0.0, 0.0, -geom.TAU, .Some(ip0))
+            b.close()
+        }
+        return b.build()
+    }
+
+    let a0 = start_deg * geom.DEG_TO_RAD
+    let da = sweep_deg * geom.DEG_TO_RAD
+    let a1 = a0 + da
+    let (s0, c0) = std.f64.sin_cos(a0)
+    let (s1, c1) = std.f64.sin_cos(a1)
+    let outer_start = geom.Pt.new(cx + rx * c0, cy + ry * s0)
+    let outer_end = geom.Pt.new(cx + rx * c1, cy + ry * s1)
+    b.move_to(outer_start.x, outer_start.y)
+    pb_elliptical_arc(mut b, cx, cy, rx, ry, 0.0, a0, da, .Some(outer_end))
+    if inner > 1.0e-4 {
+        let irx = rx * inner
+        let iry = ry * inner
+        let inner_end = geom.Pt.new(cx + irx * c1, cy + iry * s1)
+        let inner_start = geom.Pt.new(cx + irx * c0, cy + iry * s0)
+        b.line_to(inner_end.x, inner_end.y)
+        pb_elliptical_arc(mut b, cx, cy, irx, iry, 0.0, a1, -da, .Some(inner_start))
+        b.close()
+    } else {
+        b.line_to(cx, cy)
+        b.close()
+    }
+    b.build()
+}
+
+/// Builds a closed polygon (convex or concave/star) with optional circular-fillet rounded corners.
+priv fn build_rounded_poly_path(verts: [geom.Pt], radius: f64) -> doc.VectorData {
+    let b = PathBuilder.new()
+    let n = verts.len()
+    if n < 3u64 { return b.build() }
+    let r = if std.f64.is_finite(radius) && radius > 1.0e-4 { radius } else { 0.0 }
+    if r <= 0.0 {
+        pb_push_closed_ring(mut b, verts)
+        return b.build()
+    }
+    for i in 0u64..n {
+        let prev = verts[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+        let v = verts[i]
+        let next = verts[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let e1 = prev.sub(v)
+        let e2 = next.sub(v)
+        let l1 = e1.len()
+        let l2 = e2.len()
+        if l1 <= 1.0e-9 || l2 <= 1.0e-9 {
+            if i == 0u64 { b.move_to(v.x, v.y) } else { b.line_to(v.x, v.y) }
+            continue
+        }
+        let u = e1.scale(1.0 / l1)
+        let w = e2.scale(1.0 / l2)
+        let cos_a = geom.clamp_f64(u.dot(w), -1.0, 1.0)
+        let half = 0.5 * std.f64.acos(cos_a)
+        let tan_h = std.f64.tan(half)
+        if tan_h <= 1.0e-4 || half >= geom.PI * 0.4999 {
+            if i == 0u64 { b.move_to(v.x, v.y) } else { b.line_to(v.x, v.y) }
+            continue
+        }
+        let d = geom.min_f64(r / tan_h, 0.5 * geom.min_f64(l1, l2))
+        let re = d * tan_h
+        let t1 = v.add(u.scale(d))
+        let t2 = v.add(w.scale(d))
+        let sweep = geom.PI - 2.0 * half
+        if i == 0u64 { b.move_to(t1.x, t1.y) } else { b.line_to(t1.x, t1.y) }
+        if sweep <= geom.PI * 0.5 + 1.0e-6 {
+            let k = re * (4.0 / 3.0) * std.f64.tan(sweep * 0.25)
+            let c1 = t1.sub(u.scale(k))
+            let c2 = t2.sub(w.scale(k))
+            b.cubic_to(c1.x, c1.y, c2.x, c2.y, t2.x, t2.y)
+        } else {
+            // Split sharp corners (> 90 deg sweep, e.g. star tips) into 2 cubic arcs for accuracy.
+            let bis = u.add(w).norm()
+            let sin_h = std.f64.sin(half)
+            let center = v.add(bis.scale(re / sin_h))
+            let a0 = std.f64.atan2(t1.y - center.y, t1.x - center.x)
+            let da = svg_vec_angle(t1.x - center.x, t1.y - center.y, t2.x - center.x, t2.y - center.y)
+            pb_elliptical_arc(mut b, center.x, center.y, re, re, 0.0, a0, da, .Some(t2))
+        }
+    }
+    b.close()
+    b.build()
+}
+
+/// Converts a parametric `doc.NodeKind` shape inside `[0, 0, w, h]` into a `doc.VectorData` path.
+pub fn shape_to_path(kind: doc.NodeKind, w_in: f64, h_in: f64, radii: geom.Radii, sg: doc.ShapeGeom) -> doc.VectorData {
+    let w = geom.max_f64(0.0, geom.finite_or(w_in, 0.0))
+    let h = geom.max_f64(0.0, geom.finite_or(h_in, 0.0))
+    match kind {
+        .Ellipse => build_ellipse_path(w, h, sg),
+        .Polygon => {
+            if w <= 0.0 || h <= 0.0 { return doc.VectorData {} }
+            let n_u32 = if sg.point_count < 3u32 { 3u32 } else if sg.point_count > 60u32 { 60u32 } else { sg.point_count }
+            let n = n_u32.to_u64()
+            let rx = w * 0.5
+            let ry = h * 0.5
+            let verts: Vec<geom.Pt> = Vec.with_capacity(n)
+            for i in 0u64..n {
+                let ang = -geom.PI * 0.5 + (i.to_f64() * geom.TAU) / n.to_f64()
+                let (sn, cs) = std.f64.sin_cos(ang)
+                verts.push(geom.Pt.new(rx + rx * cs, ry + ry * sn))
+            }
+            build_rounded_poly_path(verts.view_of(), radii.tl)
+        },
+        .Star => {
+            if w <= 0.0 || h <= 0.0 { return doc.VectorData {} }
+            let n_u32 = if sg.point_count < 3u32 { 3u32 } else if sg.point_count > 60u32 { 60u32 } else { sg.point_count }
+            let ratio = geom.clamp_f64(sg.star_ratio, 0.05, 0.99)
+            let total = n_u32.to_u64() * 2u64
+            let rx = w * 0.5
+            let ry = h * 0.5
+            let verts: Vec<geom.Pt> = Vec.with_capacity(total)
+            for i in 0u64..total {
+                let ang = -geom.PI * 0.5 + (i.to_f64() * geom.PI) / n_u32.to_f64()
+                let (sn, cs) = std.f64.sin_cos(ang)
+                let s = if i % 2u64 == 0u64 { 1.0 } else { ratio }
+                verts.push(geom.Pt.new(rx + rx * s * cs, ry + ry * s * sn))
+            }
+            build_rounded_poly_path(verts.view_of(), radii.tl)
+        },
+        .Line => {
+            let b = PathBuilder.new()
+            b.move_to(0.0, 0.0)
+            b.line_to(w, h)
+            b.build()
+        },
+        .Arrow => {
+            let b = PathBuilder.new()
+            b.move_to(0.0, 0.0)
+            let tip = geom.Pt.new(w, h)
+            let len = tip.len()
+            if len > 1.0e-6 {
+                b.line_to(w, h)
+                let dir = tip.scale(1.0 / len)
+                let perp = dir.perp()
+                let head = geom.min_f64(12.0, len * 0.35)
+                let (sa, ca) = std.f64.sin_cos(38.0 * geom.DEG_TO_RAD)
+                let back = tip.sub(dir.scale(head * ca))
+                let w1 = back.add(perp.scale(head * sa))
+                let w2 = back.sub(perp.scale(head * sa))
+                b.move_to(w1.x, w1.y)
+                b.line_to(tip.x, tip.y)
+                b.line_to(w2.x, w2.y)
+            }
+            b.build()
+        },
+        _ => build_rrect_path(w, h, radii),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive de Casteljau flattening
+// ---------------------------------------------------------------------------
+
+priv fn flat_push_pt(mut pts: Vec<geom.Pt>, p: geom.Pt, mut total: u64) {
+    if total >= MAX_FLATTEN_PTS { return }
+    if pts.len() == 0u64 || pts[pts.len() - 1u64].dist_sq(p) > 1.0e-18 {
+        pts.push(p)
+        total += 1u64
+    }
+}
+
+priv fn flat_quad(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, tol16_sq: f64, depth: u32, mut pts: Vec<geom.Pt>, mut total: u64) {
+    if total >= MAX_FLATTEN_PTS { return }
+    let dx = p0.x - 2.0 * p1.x + p2.x
+    let dy = p0.y - 2.0 * p1.y + p2.y
+    if depth >= MAX_FLAT_DEPTH || dx * dx + dy * dy <= tol16_sq {
+        flat_push_pt(mut pts, p2, mut total)
+        return
+    }
+    let q0 = p0.mid(p1)
+    let q1 = p1.mid(p2)
+    let m = q0.mid(q1)
+    flat_quad(p0, q0, m, tol16_sq, depth + 1u32, mut pts, mut total)
+    flat_quad(m, q1, p2, tol16_sq, depth + 1u32, mut pts, mut total)
+}
+
+priv fn flat_cubic(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt, tol16_sq: f64, depth: u32, mut pts: Vec<geom.Pt>, mut total: u64) {
+    if total >= MAX_FLATTEN_PTS { return }
+    let ux = 3.0 * p1.x - 2.0 * p0.x - p3.x
+    let uy = 3.0 * p1.y - 2.0 * p0.y - p3.y
+    let vx = 3.0 * p2.x - 2.0 * p3.x - p0.x
+    let vy = 3.0 * p2.y - 2.0 * p3.y - p0.y
+    if depth >= MAX_FLAT_DEPTH || geom.max_f64(ux * ux, vx * vx) + geom.max_f64(uy * uy, vy * vy) <= tol16_sq {
+        flat_push_pt(mut pts, p3, mut total)
+        return
+    }
+    let a = p0.mid(p1)
+    let b = p1.mid(p2)
+    let c = p2.mid(p3)
+    let d = a.mid(b)
+    let e = b.mid(c)
+    let m = d.mid(e)
+    flat_cubic(p0, a, d, m, tol16_sq, depth + 1u32, mut pts, mut total)
+    flat_cubic(m, e, c, p3, tol16_sq, depth + 1u32, mut pts, mut total)
+}
+
+priv fn flat_finish_contour(mut out: Vec<Polyline>, mut cur_pts: Vec<geom.Pt>, closed: bool) {
+    if cur_pts.len() == 0u64 { return }
+    if closed {
+        while cur_pts.len() > 1u64 && cur_pts[cur_pts.len() - 1u64].dist_sq(cur_pts[0u64]) <= 1.0e-18 {
+            cur_pts.truncate(cur_pts.len() - 1u64)
+        }
+    }
+    let taken = std.mem.replace(mut cur_pts, [])
+    out.push(Polyline { pts: move taken, closed })
+}
+
+/// Flattens `v` into polylines using adaptive de Casteljau subdivision bounded by `MAX_FLATTEN_PTS`.
+pub fn flatten(v: doc.VectorData, tol: f64) -> Vec<Polyline> {
+    let t = vec_norm_tol(tol)
+    let tol16_sq = 16.0 * t * t
+    let out: Vec<Polyline> = []
+    let cur_pts: Vec<geom.Pt> = []
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let has_cur = false
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let total: u64 = 0u64
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if cur_pts.len() > 0u64 {
+                flat_finish_contour(mut out, mut cur_pts, v.closed)
+            }
+            if total >= MAX_FLATTEN_PTS { break }
+            flat_push_pt(mut cur_pts, p, mut total)
+            cur = p
+            start = p
+            has_cur = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if !has_cur {
+                flat_push_pt(mut cur_pts, p, mut total)
+                start = p
+                has_cur = true
+            } else {
+                if cur_pts.len() == 0u64 { flat_push_pt(mut cur_pts, cur, mut total) }
+                flat_push_pt(mut cur_pts, p, mut total)
+            }
+            cur = p
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !vec_finite_pt(c) || !vec_finite_pt(p) { continue }
+            if !has_cur {
+                flat_push_pt(mut cur_pts, p, mut total)
+                start = p
+                has_cur = true
+            } else {
+                if cur_pts.len() == 0u64 { flat_push_pt(mut cur_pts, cur, mut total) }
+                flat_quad(cur, c, p, tol16_sq, 0u32, mut cur_pts, mut total)
+            }
+            cur = p
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !vec_finite_pt(c1) || !vec_finite_pt(c2) || !vec_finite_pt(p) { continue }
+            if !has_cur {
+                flat_push_pt(mut cur_pts, p, mut total)
+                start = p
+                has_cur = true
+            } else {
+                if cur_pts.len() == 0u64 { flat_push_pt(mut cur_pts, cur, mut total) }
+                flat_cubic(cur, c1, c2, p, tol16_sq, 0u32, mut cur_pts, mut total)
+            }
+            cur = p
+        } else if vb == doc.VERB_CLOSE {
+            if cur_pts.len() > 0u64 {
+                flat_finish_contour(mut out, mut cur_pts, true)
+            }
+            cur = start
+        }
+    }
+    if cur_pts.len() > 0u64 {
+        flat_finish_contour(mut out, mut cur_pts, v.closed)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pencil smoothing (iterative Ramer-Douglas-Peucker + centripetal Catmull-Rom)
+// ---------------------------------------------------------------------------
+
+priv fn rdp_open(pts: [geom.Pt], eps: f64) -> Vec<geom.Pt> {
+    let n = pts.len()
+    if n <= 2u64 {
+        let out: Vec<geom.Pt> = Vec.with_capacity(n)
+        for i in 0u64..n { out.push(pts[i]) }
+        return out
+    }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0u64] = true
+    keep[n - 1u64] = true
+    let stack_lo: Vec<u64> = [0u64]
+    let stack_hi: Vec<u64> = [n - 1u64]
+    while stack_lo.len() > 0u64 {
+        let top = stack_lo.len() - 1u64
+        let lo = stack_lo[top]
+        let hi = stack_hi[top]
+        stack_lo.truncate(top)
+        stack_hi.truncate(top)
+        if hi <= lo + 1u64 { continue }
+        let a = pts[lo]
+        let b = pts[hi]
+        let max_d = -1.0
+        let max_i = lo
+        for i in (lo + 1u64)..hi {
+            let d = pts[i].dist_to_segment(a, b)
+            if d > max_d {
+                max_d = d
+                max_i = i
+            }
+        }
+        if max_d > eps {
+            keep[max_i] = true
+            if max_i > lo + 1u64 {
+                stack_lo.push(lo)
+                stack_hi.push(max_i)
+            }
+            if hi > max_i + 1u64 {
+                stack_lo.push(max_i)
+                stack_hi.push(hi)
+            }
+        }
+    }
+    let out: Vec<geom.Pt> = []
+    for i in 0u64..n {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// Centripetal Catmull-Rom (alpha = 0.5) segment `p1 -> p2` converted to cubic Bézier controls `(c1, c2)`.
+priv fn catmull_rom_controls(p0: geom.Pt, p1: geom.Pt, p2: geom.Pt, p3: geom.Pt) -> (geom.Pt, geom.Pt) {
+    let d01 = std.f64.sqrt(p1.dist(p0))
+    let d12 = std.f64.sqrt(p2.dist(p1))
+    let d23 = std.f64.sqrt(p3.dist(p2))
+    let c1 = if d01 <= 1.0e-6 || d12 <= 1.0e-6 {
+        p1.lerp(p2, 1.0 / 3.0)
+    } else {
+        let d01_2 = d01 * d01
+        let d12_2 = d12 * d12
+        let denom = 3.0 * d01 * (d01 + d12)
+        let w1 = 2.0 * d01_2 + 3.0 * d01 * d12 + d12_2
+        geom.Pt.new(
+            (d01_2 * p2.x - d12_2 * p0.x + w1 * p1.x) / denom,
+            (d01_2 * p2.y - d12_2 * p0.y + w1 * p1.y) / denom,
+        )
+    }
+    let c2 = if d23 <= 1.0e-6 || d12 <= 1.0e-6 {
+        p2.lerp(p1, 1.0 / 3.0)
+    } else {
+        let d23_2 = d23 * d23
+        let d12_2 = d12 * d12
+        let denom = 3.0 * d23 * (d23 + d12)
+        let w2 = 2.0 * d23_2 + 3.0 * d23 * d12 + d12_2
+        geom.Pt.new(
+            (d23_2 * p1.x - d12_2 * p3.x + w2 * p2.x) / denom,
+            (d23_2 * p1.y - d12_2 * p3.y + w2 * p2.y) / denom,
+        )
+    }
+    (c1, c2)
+}
+
+/// Simplifies a raw freehand stroke with Ramer-Douglas-Peucker and fits smooth
+/// centripetal Catmull-Rom cubic Bézier curves.
+pub fn smooth_pencil(raw: [geom.Pt], tolerance: f64, closed: bool) -> doc.VectorData {
+    let b = PathBuilder.new()
+    let eps = geom.max_f64(0.0, geom.finite_or(tolerance, 1.0))
+    let clean = if closed {
+        clean_closed_ring(raw, 1.0e-12)
+    } else {
+        clean_open_poly(raw, 1.0e-12)
+    }
+    if clean.len() == 0u64 { return b.build() }
+    if clean.len() == 1u64 {
+        b.move_to(clean[0u64].x, clean[0u64].y)
+        return b.build()
+    }
+    if clean.len() == 2u64 {
+        b.move_to(clean[0u64].x, clean[0u64].y)
+        b.line_to(clean[1u64].x, clean[1u64].y)
+        if closed { b.close() }
+        return b.build()
+    }
+
+    let simp: Vec<geom.Pt> = if closed {
+        // Split closed loop at the vertex farthest from index 0 so RDP never collapses the loop.
+        let far_i: u64 = 1u64
+        let far_d = -1.0
+        for i in 1u64..clean.len() {
+            let d = clean[i].dist_sq(clean[0u64])
+            if d > far_d { far_d = d; far_i = i }
+        }
+        let half1: Vec<geom.Pt> = Vec.with_capacity(far_i + 1u64)
+        for i in 0u64..(far_i + 1u64) { half1.push(clean[i]) }
+        let half2: Vec<geom.Pt> = Vec.with_capacity(clean.len() - far_i + 1u64)
+        for i in far_i..clean.len() { half2.push(clean[i]) }
+        half2.push(clean[0u64])
+        let s1 = rdp_open(half1.view_of(), eps)
+        let s2 = rdp_open(half2.view_of(), eps)
+        let merged: Vec<geom.Pt> = Vec.with_capacity(s1.len() + s2.len())
+        for i in 0u64..s1.len() { merged.push(s1[i]) }
+        if s2.len() > 2u64 {
+            for i in 1u64..(s2.len() - 1u64) { merged.push(s2[i]) }
+        }
+        merged
+    } else {
+        rdp_open(clean.view_of(), eps)
+    }
+
+    let n = simp.len()
+    b.move_to(simp[0u64].x, simp[0u64].y)
+    if n == 2u64 {
+        b.line_to(simp[1u64].x, simp[1u64].y)
+        if closed { b.close() }
+        return b.build()
+    }
+    if closed {
+        for i in 0u64..n {
+            let p0 = simp[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+            let p1 = simp[i]
+            let p2 = simp[(i + 1u64) % n]
+            let p3 = simp[(i + 2u64) % n]
+            let (c1, c2) = catmull_rom_controls(p0, p1, p2, p3)
+            b.cubic_to(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+        }
+        b.close()
+    } else {
+        for i in 0u64..(n - 1u64) {
+            let p1 = simp[i]
+            let p2 = simp[i + 1u64]
+            let p0 = if i == 0u64 { p1.scale(2.0).sub(p2) } else { simp[i - 1u64] }
+            let p3 = if i + 2u64 < n { simp[i + 2u64] } else { p2.scale(2.0).sub(p1) }
+            let (c1, c2) = catmull_rom_controls(p0, p1, p2, p3)
+            b.cubic_to(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+        }
+    }
+    b.build()
+}
+
+// ---------------------------------------------------------------------------
+// Hit-testing & distance
+// ---------------------------------------------------------------------------
+
+/// Tests whether `p` lies inside the filled interior of `v`, respecting `v.fill_rule`.
+pub fn point_in_path(v: doc.VectorData, p: geom.Pt, tol: f64) -> bool {
+    if !vec_finite_pt(p) || v.verbs.len() == 0u64 { return false }
+    let polys = flatten(v, tol)
+    let wn: i32 = 0i32
+    for i in 0u64..polys.len() {
+        if polys[i].pts.len() >= 3u64 {
+            wn += ring_winding(polys[i].pts.view_of(), p)
+        }
+    }
+    match v.fill_rule {
+        .NonZero => wn != 0i32,
+        .EvenOdd => (wn % 2i32) != 0i32,
+    }
+}
+
+/// Minimum Euclidean distance from `p` to any stroked segment of `v` (`INFINITY` if empty).
+pub fn dist_to_path(v: doc.VectorData, p: geom.Pt, tol: f64) -> f64 {
+    if !vec_finite_pt(p) || v.verbs.len() == 0u64 { return std.f64.INFINITY }
+    let polys = flatten(v, tol)
+    let best = std.f64.INFINITY
+    for i in 0u64..polys.len() {
+        let n = polys[i].pts.len()
+        if n == 0u64 { continue }
+        if n == 1u64 {
+            let d = p.dist(polys[i].pts[0u64])
+            if d < best { best = d }
+            continue
+        }
+        for j in 0u64..(n - 1u64) {
+            let d = p.dist_to_segment(polys[i].pts[j], polys[i].pts[j + 1u64])
+            if d < best { best = d }
+        }
+        if polys[i].closed {
+            let d = p.dist_to_segment(polys[i].pts[n - 1u64], polys[i].pts[0u64])
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// Path operations: reverse, join, offset
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct PathSeg {
+    verb: u8
+    p0: geom.Pt
+    c1: geom.Pt
+    c2: geom.Pt
+    p1: geom.Pt
+}
+
+priv fn flush_reversed_contour(mut b: PathBuilder, segs: [PathSeg], start: geom.Pt, has_start: bool, closed: bool) {
+    if !has_start { return }
+    if segs.len() == 0u64 {
+        b.move_to(start.x, start.y)
+        if closed { b.close() }
+        return
+    }
+    let last_end = segs[segs.len() - 1u64].p1
+    b.move_to(last_end.x, last_end.y)
+    let i = segs.len()
+    while i > 0u64 {
+        i -= 1u64
+        let s = segs[i]
+        if s.verb == doc.VERB_LINE {
+            b.line_to(s.p0.x, s.p0.y)
+        } else if s.verb == doc.VERB_QUAD {
+            b.quad_to(s.c1.x, s.c1.y, s.p0.x, s.p0.y)
+        } else if s.verb == doc.VERB_CUBIC {
+            b.cubic_to(s.c2.x, s.c2.y, s.c1.x, s.c1.y, s.p0.x, s.p0.y)
+        }
+    }
+    if closed { b.close() }
+}
+
+/// Reverses the winding / direction of every contour in `v`.
+pub fn reverse_path(v: doc.VectorData) -> doc.VectorData {
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    let segs: Vec<PathSeg> = []
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let has_start = false
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if has_start {
+                flush_reversed_contour(mut b, segs.view_of(), start, true, v.closed)
+                segs.clear()
+            }
+            start = p
+            cur = p
+            has_start = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if has_start {
+                segs.push(PathSeg { verb: doc.VERB_LINE, p0: cur, c1: cur, c2: p, p1: p })
+            } else {
+                start = p; has_start = true
+            }
+            cur = p
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if has_start {
+                segs.push(PathSeg { verb: doc.VERB_QUAD, p0: cur, c1: c, c2: c, p1: p })
+            } else {
+                start = p; has_start = true
+            }
+            cur = p
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if has_start {
+                segs.push(PathSeg { verb: doc.VERB_CUBIC, p0: cur, c1, c2, p1: p })
+            } else {
+                start = p; has_start = true
+            }
+            cur = p
+        } else if vb == doc.VERB_CLOSE {
+            if has_start {
+                flush_reversed_contour(mut b, segs.view_of(), start, true, true)
+                segs.clear()
+                has_start = false
+            }
+            cur = start
+        }
+    }
+    if has_start {
+        flush_reversed_contour(mut b, segs.view_of(), start, true, v.closed)
+    }
+    let out = b.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+/// Joins multiple paths into one `VectorData`. Adjacent open paths whose endpoints coincide
+/// (within `1e-4`) are welded into a single continuous contour; otherwise contours are appended.
+pub fn join_paths(paths: [doc.VectorData]) -> doc.VectorData {
+    let b = PathBuilder.new()
+    let set_rule = false
+    for k in 0u64..paths.len() {
+        let v = paths[k]
+        if v.verbs.len() == 0u64 { continue }
+        if !set_rule {
+            b.set_fill_rule(v.fill_rule)
+            set_rule = true
+        }
+        let pi: u64 = 0u64
+        let npts = v.pts.len()
+        let first_verb = true
+        let sub_open = false
+        for vi in 0u64..v.verbs.len() {
+            let vb = v.verbs[vi]
+            if vb == doc.VERB_MOVE {
+                if pi >= npts { break }
+                let p = v.pts[pi]
+                pi += 1u64
+                if sub_open && v.closed { b.close() }
+                if first_verb && b.open_contour && !v.closed && b.cur.dist_sq(p) <= 1.0e-8 {
+                    // Seamlessly continue the preceding open contour.
+                    sub_open = true
+                } else {
+                    b.move_to(p.x, p.y)
+                    sub_open = true
+                }
+                first_verb = false
+            } else if vb == doc.VERB_LINE {
+                if pi >= npts { break }
+                let p = v.pts[pi]
+                pi += 1u64
+                b.line_to(p.x, p.y)
+                sub_open = true
+                first_verb = false
+            } else if vb == doc.VERB_QUAD {
+                if pi + 2u64 > npts { break }
+                let c = v.pts[pi]
+                let p = v.pts[pi + 1u64]
+                pi += 2u64
+                b.quad_to(c.x, c.y, p.x, p.y)
+                sub_open = true
+                first_verb = false
+            } else if vb == doc.VERB_CUBIC {
+                if pi + 3u64 > npts { break }
+                let c1 = v.pts[pi]
+                let c2 = v.pts[pi + 1u64]
+                let p = v.pts[pi + 2u64]
+                pi += 3u64
+                b.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+                sub_open = true
+                first_verb = false
+            } else if vb == doc.VERB_CLOSE {
+                b.close()
+                sub_open = false
+                first_verb = false
+            }
+        }
+        if sub_open && v.closed { b.close() }
+    }
+    b.build()
+}
+
+/// Offsets closed contours outward (`delta > 0`) or inward (`delta < 0`), and open contours
+/// along their right-hand normal `(dy, -dx) * delta`, with miter limit 4.0 and bevel fallback.
+pub fn offset_path(v: doc.VectorData, delta: f64) -> doc.VectorData {
+    if !std.f64.is_finite(delta) || std.f64.abs(delta) <= 1.0e-9 { return v.clone() }
+    let tol = geom.clamp_f64(std.f64.abs(delta) * 0.05, 0.08, 0.5)
+    let polys = flatten(v, tol)
+    let closed_rings: Vec<Vec<geom.Pt>> = []
+    let open_polys: Vec<Vec<geom.Pt>> = []
+    for i in 0u64..polys.len() {
+        if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-12)
+            if r.len() >= 3u64 && std.f64.abs(ring_signed_area(r.view_of())) > 1.0e-9 {
+                closed_rings.push(move r)
+            }
+        } else if polys[i].pts.len() >= 2u64 {
+            let op = clean_open_poly(polys[i].pts.view_of(), 1.0e-12)
+            if op.len() >= 2u64 { open_polys.push(move op) }
+        }
+    }
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    if closed_rings.len() > 0u64 {
+        let cls = classify_rings(closed_rings.view_of(), v.fill_rule)
+        for i in 0u64..cls.len() {
+            let c = cls[i]
+            if c.role == 0u8 { continue }
+            let want_pos = c.role == 1u8
+            let oriented = orient_ring(closed_rings[c.orig_idx].view_of(), want_pos)
+            let shrinking = (want_pos && delta < 0.0) || (!want_pos && delta > 0.0)
+            let orig_abs = std.f64.abs(c.area)
+            if shrinking {
+                let rbb = ring_bbox(oriented.view_of())
+                if 2.0 * std.f64.abs(delta) >= geom.min_f64(rbb.w, rbb.h) - 1.0e-9 {
+                    continue
+                }
+            }
+            let off = offset_closed_ring_pts(oriented.view_of(), delta, .Miter, 4.0, tol)
+            if off.len() >= 3u64 {
+                let oa = ring_signed_area(off.view_of())
+                // Skip rings that collapsed/inverted past zero area (including double-axis flip).
+                let sign_ok = (want_pos && oa > 1.0e-6) || (!want_pos && oa < -1.0e-6)
+                let size_ok = !shrinking || std.f64.abs(oa) < orig_abs
+                if sign_ok && size_ok {
+                    let simp = simplify_collinear_ring(off.view_of(), 1.0e-6)
+                    pb_push_closed_ring(mut b, simp.view_of())
+                }
+            }
+        }
+    }
+    for i in 0u64..open_polys.len() {
+        let off = offset_open_poly_pts(open_polys[i].view_of(), delta, .Miter, 4.0, tol)
+        if off.len() >= 2u64 {
+            b.move_to(off[0u64].x, off[0u64].y)
+            for j in 1u64..off.len() {
+                b.line_to(off[j].x, off[j].y)
+            }
+        }
+    }
+    b.build()
+}
+
+// ---------------------------------------------------------------------------
+// Vector-editing helpers (anchors & de Casteljau segment splitting)
+// ---------------------------------------------------------------------------
+
+priv fn finalize_anchor_contour(mut anchors: Vec<Anchor>, start_idx: u64, closed: bool) {
+    if !closed || anchors.len() <= start_idx { return }
+    // Merge trailing anchor back into first anchor when a closed curve returns to its start point.
+    if anchors.len() >= start_idx + 2u64 {
+        let last_i = anchors.len() - 1u64
+        let first = anchors[start_idx]
+        let last = anchors[last_i]
+        if first.pos.dist_sq(last.pos) <= 1.0e-12 {
+            anchors[start_idx].in_h = last.in_h
+            anchors[start_idx].has_in = last.has_in
+            anchors.truncate(last_i)
+        }
+    }
+    for i in start_idx..anchors.len() {
+        anchors[i].closed = true
+    }
+}
+
+/// Extracts editable cubic-Bézier `Anchor`s from `v` (quadratic segments are degree-elevated).
+pub fn extract_anchors(v: doc.VectorData) -> Vec<Anchor> {
+    let out: Vec<Anchor> = []
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let contour_id: u32 = 0u32
+    let contour_start: u64 = 0u64
+    let in_contour = false
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if in_contour {
+                finalize_anchor_contour(mut out, contour_start, v.closed)
+                contour_id += 1u32
+            }
+            contour_start = out.len()
+            out.push(Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: contour_id, closed: false })
+            in_contour = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !in_contour {
+                contour_start = out.len()
+                in_contour = true
+            }
+            out.push(Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: contour_id, closed: false })
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !in_contour || out.len() == contour_start {
+                contour_start = out.len()
+                out.push(Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: contour_id, closed: false })
+                in_contour = true
+            } else {
+                let prev_i = out.len() - 1u64
+                let p0 = out[prev_i].pos
+                let c1 = p0.lerp(c, 2.0 / 3.0)
+                let c2 = p.lerp(c, 2.0 / 3.0)
+                out[prev_i].out_h = c1
+                out[prev_i].has_out = c1.dist_sq(p0) > 1.0e-12
+                let hi = c2.dist_sq(p) > 1.0e-12
+                out.push(Anchor { pos: p, in_h: c2, out_h: p, has_in: hi, has_out: false, contour: contour_id, closed: false })
+            }
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !in_contour || out.len() == contour_start {
+                contour_start = out.len()
+                out.push(Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: contour_id, closed: false })
+                in_contour = true
+            } else {
+                let prev_i = out.len() - 1u64
+                let p0 = out[prev_i].pos
+                out[prev_i].out_h = c1
+                out[prev_i].has_out = c1.dist_sq(p0) > 1.0e-12
+                let hi = c2.dist_sq(p) > 1.0e-12
+                out.push(Anchor { pos: p, in_h: c2, out_h: p, has_in: hi, has_out: false, contour: contour_id, closed: false })
+            }
+        } else if vb == doc.VERB_CLOSE {
+            if in_contour {
+                finalize_anchor_contour(mut out, contour_start, true)
+                contour_id += 1u32
+                in_contour = false
+            }
+        }
+    }
+    if in_contour {
+        finalize_anchor_contour(mut out, contour_start, v.closed)
+    }
+    out
+}
+
+/// Rebuilds a `doc.VectorData` from editable `Anchor`s (grouped by consecutive `contour` ID).
+pub fn anchors_to_path(anchors: [Anchor], fill_rule: doc.FillRule) -> doc.VectorData {
+    let b = PathBuilder.with_fill_rule(fill_rule)
+    let n = anchors.len()
+    let s: u64 = 0u64
+    while s < n {
+        let cid = anchors[s].contour
+        let e = s + 1u64
+        let closed = anchors[s].closed
+        while e < n && anchors[e].contour == cid {
+            if anchors[e].closed { closed = true }
+            e += 1u64
+        }
+        let a0 = anchors[s]
+        b.move_to(a0.pos.x, a0.pos.y)
+        for i in s..(e - 1u64) {
+            let u = anchors[i]
+            let w = anchors[i + 1u64]
+            if u.has_out || w.has_in {
+                let c1 = if u.has_out { u.out_h } else { u.pos }
+                let c2 = if w.has_in { w.in_h } else { w.pos }
+                b.cubic_to(c1.x, c1.y, c2.x, c2.y, w.pos.x, w.pos.y)
+            } else {
+                b.line_to(w.pos.x, w.pos.y)
+            }
+        }
+        if closed {
+            if e - s >= 2u64 {
+                let u = anchors[e - 1u64]
+                let w = anchors[s]
+                if u.has_out || w.has_in {
+                    let c1 = if u.has_out { u.out_h } else { u.pos }
+                    let c2 = if w.has_in { w.in_h } else { w.pos }
+                    b.cubic_to(c1.x, c1.y, c2.x, c2.y, w.pos.x, w.pos.y)
+                }
+            }
+            b.close()
+        }
+        s = e
+    }
+    b.build()
+}
+
+/// Computes updated cubic-Bézier control points `(c1', c2')` (minimum-norm displacement) so that
+/// the curve `(p0, c1', c2', p3)` passes exactly through `target` at parameter `t` in `[0.05, 0.95]`.
+/// For a straight edge initialized with `c1 = lerp(p0, p3, 1/3)`, `c2 = lerp(p0, p3, 2/3)` at
+/// `t = 0.5`, both handles shift by `(4/3) * (target - midpoint)`.
+pub fn bend_cubic_controls(
+    p0: geom.Pt,
+    c1: geom.Pt,
+    c2: geom.Pt,
+    p3: geom.Pt,
+    t_in: f64,
+    target: geom.Pt,
+) -> (geom.Pt, geom.Pt) {
+    let t = geom.clamp_f64(geom.finite_or(t_in, 0.5), 0.05, 0.95)
+    let u = 1.0 - t
+    let b0 = u * u * u
+    let b1 = 3.0 * u * u * t
+    let b2 = 3.0 * u * t * t
+    let b3 = t * t * t
+    let cur = geom.Pt.new(
+        b0 * p0.x + b1 * c1.x + b2 * c2.x + b3 * p3.x,
+        b0 * p0.y + b1 * c1.y + b2 * c2.y + b3 * p3.y,
+    )
+    let delta = target.sub(cur)
+    let denom = b1 * b1 + b2 * b2
+    if denom <= 1.0e-12 { return (c1, c2) }
+    (c1.add(delta.scale(b1 / denom)), c2.add(delta.scale(b2 / denom)))
+}
+
+/// Half-width multiplier in `[0.08, 1.35]` along normalized arc-length `t` in `[0, 1]` for
+/// Draw-mode stroke width profiles: 0 = Uniform, 1 = Taper both, 2 = Taper end, 3 = Taper start,
+/// 4 = Bulge / Wave.
+pub fn width_profile_factor(profile: u32, t_in: f64) -> f64 {
+    let t = geom.clamp_f64(geom.finite_or(t_in, 0.5), 0.0, 1.0)
+    match profile {
+        1u32 => {
+            // Smooth lens taper (thin ends, full middle).
+            let s = std.f64.sin(t * 3.141592653589793)
+            0.08 + 0.92 * std.f64.sqrt(geom.max_f64(0.0, s))
+        },
+        2u32 => 1.0 - 0.90 * t * t,
+        3u32 => {
+            let u = 1.0 - t
+            1.0 - 0.90 * u * u
+        },
+        4u32 => {
+            // Calligraphic swell-and-pinch profile.
+            let s = std.f64.sin(t * 3.141592653589793)
+            0.22 + 0.78 * s * (0.65 + 0.35 * std.f64.cos(t * 6.283185307179586))
+        },
+        _ => 1.0,
+    }
+}
+
+/// Expands a path into a closed filled variable-width ribbon using `width_profile_factor(profile, t)`.
+/// When `nib_angle_rad` is non-zero (calligraphic brush), modulates half-width by the nib angle.
+pub fn expand_variable_stroke(v: doc.VectorData, weight: f64, profile: u32, nib_angle_rad: f64) -> doc.VectorData {
+    let hw = geom.max_f64(0.25, geom.finite_or(weight, 2.0) * 0.5)
+    let polys = flatten(v, 0.75)
+    let b = PathBuilder.with_fill_rule(.NonZero)
+    let has_nib = std.f64.is_finite(nib_angle_rad) && std.f64.abs(nib_angle_rad) > 1.0e-4
+    let nbx = if has_nib { std.f64.cos(nib_angle_rad) } else { 0.0 }
+    let nby = if has_nib { std.f64.sin(nib_angle_rad) } else { 0.0 }
+    for pi in 0u64..polys.len() {
+        let pts = polys[pi].pts.view_of()
+        let n = pts.len()
+        if n < 2u64 { continue }
+        let closed = polys[pi].closed
+        let cum: Vec<f64> = Vec.with_capacity(n)
+        cum.push(0.0)
+        let total = 0.0
+        for i in 1u64..n {
+            total += pts[i].dist(pts[i - 1u64])
+            cum.push(total)
+        }
+        if closed { total += pts[0u64].dist(pts[n - 1u64]) }
+        if total <= 1.0e-6 { continue }
+        let left: Vec<geom.Pt> = Vec.with_capacity(n)
+        let right: Vec<geom.Pt> = Vec.with_capacity(n)
+        for i in 0u64..n {
+            let p_prev = if i > 0u64 { pts[i - 1u64] } else if closed { pts[n - 1u64] } else { pts[0u64] }
+            let p_next = if i + 1u64 < n { pts[i + 1u64] } else if closed { pts[0u64] } else { pts[n - 1u64] }
+            let tx = p_next.x - p_prev.x
+            let ty = p_next.y - p_prev.y
+            let tl = std.f64.hypot(tx, ty)
+            let (nx, ny): (f64, f64) = if tl > 1.0e-9 { (-ty / tl, tx / tl) } else { (0.0f64, 1.0f64) }
+            let u = cum[i] / total
+            let r = hw * width_profile_factor(profile, u)
+            if has_nib {
+                let proj = std.f64.abs(nx * nbx + ny * nby)
+                r = r * (0.28 + 0.72 * proj)
+            }
+            left.push(geom.Pt.new(pts[i].x + nx * r, pts[i].y + ny * r))
+            right.push(geom.Pt.new(pts[i].x - nx * r, pts[i].y - ny * r))
+        }
+        if closed {
+            b.move_to(left[0u64].x, left[0u64].y)
+            for i in 1u64..n { b.line_to(left[i].x, left[i].y) }
+            b.close()
+            let last = n - 1u64
+            b.move_to(right[last].x, right[last].y)
+            let k = last
+            while k > 0u64 {
+                k -= 1u64
+                b.line_to(right[k].x, right[k].y)
+            }
+            b.close()
+        } else {
+            b.move_to(left[0u64].x, left[0u64].y)
+            for i in 1u64..n { b.line_to(left[i].x, left[i].y) }
+            let k = n
+            while k > 0u64 {
+                k -= 1u64
+                b.line_to(right[k].x, right[k].y)
+            }
+            b.close()
+        }
+    }
+    b.build()
+}
+
+/// Splits drawable segment `seg_idx` (counting `LINE`, `QUAD`, `CUBIC`, and non-zero implicit
+/// `CLOSE` edges) at parameter `t` in `[0, 1]` using exact de Casteljau subdivision.
+pub fn split_segment_at(v: doc.VectorData, seg_idx: u64, t_in: f64) -> doc.VectorData {
+    let t = geom.clamp_f64(t_in, 0.0, 1.0)
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let has_cur = false
+    let idx: u64 = 0u64
+    let did_split = false
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            b.move_to(p.x, p.y)
+            cur = p
+            start = p
+            has_cur = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if has_cur && idx == seg_idx {
+                let m = cur.lerp(p, t)
+                b.line_to(m.x, m.y)
+                b.line_to(p.x, p.y)
+                did_split = true
+            } else {
+                b.line_to(p.x, p.y)
+            }
+            if has_cur { idx += 1u64 }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if has_cur && idx == seg_idx {
+                let q0 = cur.lerp(c, t)
+                let q1 = c.lerp(p, t)
+                let m = q0.lerp(q1, t)
+                b.quad_to(q0.x, q0.y, m.x, m.y)
+                b.quad_to(q1.x, q1.y, p.x, p.y)
+                did_split = true
+            } else {
+                b.quad_to(c.x, c.y, p.x, p.y)
+            }
+            if has_cur { idx += 1u64 }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if has_cur && idx == seg_idx {
+                let p01 = cur.lerp(c1, t)
+                let p12 = c1.lerp(c2, t)
+                let p23 = c2.lerp(p, t)
+                let p012 = p01.lerp(p12, t)
+                let p123 = p12.lerp(p23, t)
+                let m = p012.lerp(p123, t)
+                b.cubic_to(p01.x, p01.y, p012.x, p012.y, m.x, m.y)
+                b.cubic_to(p123.x, p123.y, p23.x, p23.y, p.x, p.y)
+                did_split = true
+            } else {
+                b.cubic_to(c1.x, c1.y, c2.x, c2.y, p.x, p.y)
+            }
+            if has_cur { idx += 1u64 }
+            cur = p
+            has_cur = true
+        } else if vb == doc.VERB_CLOSE {
+            if has_cur && cur.dist_sq(start) > 1.0e-12 {
+                if idx == seg_idx {
+                    let m = cur.lerp(start, t)
+                    b.line_to(m.x, m.y)
+                    did_split = true
+                }
+                idx += 1u64
+            }
+            b.close()
+            cur = start
+        }
+    }
+    if !did_split { return v.clone() }
+    let out = b.build()
+    out.bool_op = v.bool_op
+    if v.closed { out.closed = true }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+test "svg d parse and round-trip" {
+    let p = parse_svg_d("M10 20 H50 V60 L10 60 Z")
+    assert p.closed
+    let s = to_svg_d(p, 2u32)
+    assert s == "M10 20H50V60H10Z"
+    let p2 = parse_svg_d(s)
+    assert p2.verbs.len() == p.verbs.len()
+    let bb = path_bounds(p2)
+    assert geom.approx_eq(bb.x, 10.0, 1.0e-6)
+    assert geom.approx_eq(bb.y, 20.0, 1.0e-6)
+    assert geom.approx_eq(bb.w, 40.0, 1.0e-6)
+    assert geom.approx_eq(bb.h, 40.0, 1.0e-6)
+
+    // Implicit repeats, relative m->l, compact numbers, scientific notation, smooth S/T, compact arc flags.
+    let c = parse_svg_d("m0 0 1e1 0 0 10.5.5-.5c1 2 3 4 5 0s2-3 4 0q2 4 4 0t4 0a10 10 0 0120 0z")
+    assert c.closed
+    assert c.verbs.len() >= 9u64
+    let cs = to_svg_d(c, 3u32)
+    let c2 = parse_svg_d(cs)
+    let b1 = path_bounds(c)
+    let b2 = path_bounds(c2)
+    assert geom.approx_eq(b1.x, b2.x, 1.0e-2)
+    assert geom.approx_eq(b1.y, b2.y, 1.0e-2)
+    assert geom.approx_eq(b1.w, b2.w, 1.0e-2)
+    assert geom.approx_eq(b1.h, b2.h, 1.0e-2)
+
+    // Compact arc flag: 0 and 1 glued to x=5, y=5.
+    let arc = parse_svg_d("M0 0A10 10 0 015 5")
+    assert !arc.closed
+    assert arc.pts.len() >= 4u64
+    let last = arc.pts[arc.pts.len() - 1u64]
+    assert geom.approx_eq(last.x, 5.0, 1.0e-6)
+    assert geom.approx_eq(last.y, 5.0, 1.0e-6)
+
+    // Malformed input stops safely without crashing.
+    let bad = parse_svg_d("M0 0 L10 10 L99 ??? L50 50")
+    assert bad.verbs.len() == 2u64
+    let bad2 = parse_svg_d("L10 10")
+    assert bad2.verbs.len() == 0u64
+    let bad3 = parse_svg_d("M1e9999 -1e9999 L1e-9999 0")
+    assert bad3.verbs.len() == 2u64
+}
+
+test "tight bezier bounds and normalize" {
+    // Cubic starting/ending at y=0, controls at y=100 -> exact max y = 0.75 * 100 = 75.
+    let c = parse_svg_d("M0 0 C0 100 100 100 100 0")
+    let bb = path_bounds(c)
+    assert geom.approx_eq(bb.x, 0.0, 1.0e-6)
+    assert geom.approx_eq(bb.y, 0.0, 1.0e-6)
+    assert geom.approx_eq(bb.w, 100.0, 1.0e-6)
+    assert geom.approx_eq(bb.h, 75.0, 1.0e-6)
+
+    // Quad starting/ending at y=0, control at y=80 -> exact max y = 40.
+    let q = parse_svg_d("M20 10 Q60 90 100 10")
+    let (nq, qb) = normalize_path(q)
+    assert geom.approx_eq(qb.x, 20.0, 1.0e-6)
+    assert geom.approx_eq(qb.y, 10.0, 1.0e-6)
+    assert geom.approx_eq(qb.h, 40.0, 1.0e-6)
+    let nb = path_bounds(nq)
+    assert geom.approx_eq(nb.x, 0.0, 1.0e-6)
+    assert geom.approx_eq(nb.y, 0.0, 1.0e-6)
+    assert !path_bounds(doc.VectorData {}).is_valid()
+}
+
+test "shapes: rrect squircle, donut, pie, polygon, star, line, arrow" {
+    let sg_def = doc.ShapeGeom {}
+    let rr = shape_to_path(.Rect, 120.0, 80.0, geom.Radii { tl: 20.0, tr: 20.0, br: 20.0, bl: 20.0, smoothing: 0.6 }, sg_def)
+    let rrb = path_bounds(rr)
+    assert rr.closed
+    assert geom.approx_eq(rrb.x, 0.0, 1.0e-4)
+    assert geom.approx_eq(rrb.y, 0.0, 1.0e-4)
+    assert geom.approx_eq(rrb.w, 120.0, 1.0e-4)
+    assert geom.approx_eq(rrb.h, 80.0, 1.0e-4)
+    assert point_in_path(rr, geom.Pt.new(60.0, 40.0), 0.25)
+    assert !point_in_path(rr, geom.Pt.new(1.0, 1.0), 0.25)
+
+    // Donut: center is hollow under both NonZero and EvenOdd.
+    let sg_donut = doc.ShapeGeom { arc_start: 0.0, arc_sweep: 360.0, arc_inner: 0.5, point_count: 5u32, star_ratio: 0.382 }
+    let donut = shape_to_path(.Ellipse, 100.0, 100.0, geom.Radii.zero(), sg_donut)
+    assert !point_in_path(donut, geom.Pt.new(50.0, 50.0), 0.2)
+    assert point_in_path(donut, geom.Pt.new(85.0, 50.0), 0.2)
+    assert !point_in_path(donut, geom.Pt.new(105.0, 50.0), 0.2)
+
+    // Quarter pie slice (0..90 deg = bottom-right quadrant in +Y down).
+    let sg_pie = doc.ShapeGeom { arc_start: 0.0, arc_sweep: 90.0, arc_inner: 0.0, point_count: 5u32, star_ratio: 0.382 }
+    let pie = shape_to_path(.Ellipse, 100.0, 100.0, geom.Radii.zero(), sg_pie)
+    assert point_in_path(pie, geom.Pt.new(70.0, 70.0), 0.2)
+    assert !point_in_path(pie, geom.Pt.new(30.0, 30.0), 0.2)
+
+    // Hexagon & rounded 5-point star.
+    let sg_hex = doc.ShapeGeom { point_count: 6u32 }
+    let hex = shape_to_path(.Polygon, 100.0, 100.0, geom.Radii.all(6.0), sg_hex)
+    assert hex.closed
+    assert point_in_path(hex, geom.Pt.new(50.0, 50.0), 0.25)
+
+    let sg_star = doc.ShapeGeom { point_count: 5u32, star_ratio: 0.4 }
+    let star = shape_to_path(.Star, 100.0, 100.0, geom.Radii.all(4.0), sg_star)
+    assert star.closed
+    assert point_in_path(star, geom.Pt.new(50.0, 50.0), 0.25)
+    assert !point_in_path(star, geom.Pt.new(5.0, 5.0), 0.25)
+
+    // Line and Arrow.
+    let ln = shape_to_path(.Line, 100.0, 0.0, geom.Radii.zero(), sg_def)
+    assert !ln.closed
+    assert geom.approx_eq(dist_to_path(ln, geom.Pt.new(50.0, 7.0), 0.25), 7.0, 1.0e-6)
+    let ar = shape_to_path(.Arrow, 100.0, 0.0, geom.Radii.zero(), sg_def)
+    assert !ar.closed
+    assert flatten(ar, 0.25).len() == 2u64
+}
+
+test "fill rule nonzero vs evenodd, reverse, join, offset" {
+    // Two concentric CW squares: NonZero fills center, EvenOdd cuts it out.
+    let two_cw = parse_svg_d("M0 0H100V100H0ZM25 25H75V75H25Z")
+    assert point_in_path(two_cw, geom.Pt.new(50.0, 50.0), 0.25)
+    let eo = two_cw.clone()
+    eo.fill_rule = .EvenOdd
+    assert !point_in_path(eo, geom.Pt.new(50.0, 50.0), 0.25)
+    assert point_in_path(eo, geom.Pt.new(10.0, 50.0), 0.25)
+
+    // Reverse flips signed area.
+    let sq = parse_svg_d("M0 0H10V10H0Z")
+    let rev = reverse_path(sq)
+    let f1 = flatten(sq, 0.25)
+    let f2 = flatten(rev, 0.25)
+    assert geom.approx_eq(ring_signed_area(f1[0u64].pts.view_of()), 100.0, 1.0e-6)
+    assert geom.approx_eq(ring_signed_area(f2[0u64].pts.view_of()), -100.0, 1.0e-6)
+
+    // Join adjacent open paths welds them into 1 contour.
+    let a = parse_svg_d("M0 0L10 0")
+    let b = parse_svg_d("M10 0L10 10")
+    let j = join_paths([move a, move b])
+    assert flatten(j, 0.25).len() == 1u64
+
+    // Offset expands and shrinks a square cleanly.
+    let big = offset_path(sq, 5.0)
+    let bbb = path_bounds(big)
+    assert geom.approx_eq(bbb.x, -5.0, 1.0e-4)
+    assert geom.approx_eq(bbb.w, 20.0, 1.0e-4)
+    let small = offset_path(sq, -2.0)
+    let sbb = path_bounds(small)
+    assert geom.approx_eq(sbb.x, 2.0, 1.0e-4)
+    assert geom.approx_eq(sbb.w, 6.0, 1.0e-4)
+    // Over-shrinking collapses cleanly instead of inverting.
+    let gone = offset_path(sq, -6.0)
+    assert gone.verbs.len() == 0u64
+
+    // Partial arc donut (ring sector).
+    let sg_sec = doc.ShapeGeom { arc_start: 0.0, arc_sweep: 180.0, arc_inner: 0.5 }
+    let sec = shape_to_path(.Ellipse, 100.0, 100.0, geom.Radii.zero(), sg_sec)
+    assert point_in_path(sec, geom.Pt.new(50.0, 85.0), 0.2)
+    assert !point_in_path(sec, geom.Pt.new(50.0, 55.0), 0.2)
+    assert !point_in_path(sec, geom.Pt.new(50.0, 15.0), 0.2)
+}
+
+test "pencil smoothing and anchor edit round-trip" {
+    // Noisy sine-like stroke: RDP reduces count and outputs smooth cubics.
+    let raw: Vec<geom.Pt> = []
+    for i in 0u64..41u64 {
+        let x = i.to_f64() * 5.0
+        let y = std.f64.sin(i.to_f64() * 0.2) * 30.0
+        raw.push(geom.Pt.new(x, y))
+    }
+    let sm = smooth_pencil(raw.view_of(), 1.5, false)
+    assert !sm.closed
+    assert sm.verbs.len() >= 3u64 && sm.verbs.len() < 25u64
+    let has_cubic = false
+    for i in 0u64..sm.verbs.len() {
+        if sm.verbs[i] == doc.VERB_CUBIC { has_cubic = true }
+    }
+    assert has_cubic
+    assert dist_to_path(sm, geom.Pt.new(0.0, 0.0), 0.25) < 1.0e-4
+    assert dist_to_path(sm, raw[40u64], 0.25) < 1.0e-4
+
+    // Closed pencil loop.
+    let ring: Vec<geom.Pt> = []
+    for i in 0u64..32u64 {
+        let a = i.to_f64() * geom.TAU / 32.0
+        let (sn, cs) = std.f64.sin_cos(a)
+        ring.push(geom.Pt.new(50.0 + 40.0 * cs, 50.0 + 40.0 * sn))
+    }
+    let smc = smooth_pencil(ring.view_of(), 1.0, true)
+    assert smc.closed
+    assert point_in_path(smc, geom.Pt.new(50.0, 50.0), 0.25)
+
+    // Anchor round-trip on a closed cubic ellipse (4 anchors, no duplicate seam anchor!).
+    let ell = shape_to_path(.Ellipse, 100.0, 60.0, geom.Radii.zero(), doc.ShapeGeom {})
+    let anchors = extract_anchors(ell)
+    assert anchors.len() == 4u64
+    for i in 0u64..4u64 {
+        assert anchors[i].closed
+        assert anchors[i].has_in && anchors[i].has_out
+    }
+    let rebuilt = anchors_to_path(anchors.view_of(), .NonZero)
+    assert rebuilt.closed
+    let eb = path_bounds(rebuilt)
+    assert geom.approx_eq(eb.w, 100.0, 1.0e-3)
+    assert geom.approx_eq(eb.h, 60.0, 1.0e-3)
+
+    // Split a cubic segment at t=0.5 preserves exact bounds and adds 1 anchor.
+    let split = split_segment_at(rebuilt, 0u64, 0.5)
+    assert extract_anchors(split).len() == 5u64
+    let sb = path_bounds(split)
+    assert geom.approx_eq(sb.w, 100.0, 1.0e-3)
+    assert geom.approx_eq(sb.h, 60.0, 1.0e-3)
+}
+
+test "vector: bend_cubic_controls (interior & closing edge) and expand_variable_stroke" {
+    let p0 = geom.Pt.new(0.0, 30.0)
+    let p3 = geom.Pt.new(271.0, 0.0)
+    let target = geom.Pt.new(135.5, -30.0)
+    let (c1, c2) = bend_cubic_controls(p0, p0.lerp(p3, 1.0 / 3.0), p0.lerp(p3, 2.0 / 3.0), p3, 0.5, target)
+    let mid = geom.Pt.new(
+        0.125 * p0.x + 0.375 * c1.x + 0.375 * c2.x + 0.125 * p3.x,
+        0.125 * p0.y + 0.375 * c1.y + 0.375 * c2.y + 0.125 * p3.y,
+    )
+    assert geom.approx_eq(mid.x, target.x, 1.0e-6)
+    assert geom.approx_eq(mid.y, target.y, 1.0e-6)
+
+    // Closed 4-point quad: bending the closing edge (3 -> 0) produces a cubic before CLOSE and round-trips.
+    let qb = PathBuilder.new()
+    qb.move_to(0.0, 30.0); qb.line_to(271.0, 0.0); qb.line_to(321.0, 240.0); qb.line_to(40.0, 280.0); qb.close()
+    let qv = qb.build()
+    let qa = extract_anchors(qv)
+    assert qa.len() == 4u64
+    let a3 = qa[3u64].pos
+    let a0 = qa[0u64].pos
+    let (cc1, cc2) = bend_cubic_controls(a3, a3.lerp(a0, 1.0 / 3.0), a3.lerp(a0, 2.0 / 3.0), a0, 0.5, geom.Pt.new(-20.0, 155.0))
+    qa[3u64].out_h = cc1; qa[3u64].has_out = true
+    qa[0u64].in_h = cc2; qa[0u64].has_in = true
+    let bent = anchors_to_path(qa.view_of(), .NonZero)
+    assert bent.closed && bent.verbs.len() == 6u64 && bent.verbs[4u64] == doc.VERB_CUBIC && bent.verbs[5u64] == doc.VERB_CLOSE
+    let qa2 = extract_anchors(bent)
+    assert qa2.len() == 4u64 && qa2[3u64].has_out && qa2[0u64].has_in
+
+    // Variable-width ribbon expands a straight line into a closed filled polygon.
+    let lb = PathBuilder.new()
+    lb.move_to(0.0, 0.0); lb.line_to(50.0, 0.0); lb.line_to(100.0, 0.0)
+    let rib = expand_variable_stroke(lb.build(), 10.0, 1u32, 0.0)
+    assert rib.closed && rib.pts.len() >= 6u64
+    let rb = path_bounds(rib)
+    assert geom.approx_eq(rb.w, 100.0, 1.0e-3)
+    assert rb.h > 8.0 && rb.h <= 10.01
+}

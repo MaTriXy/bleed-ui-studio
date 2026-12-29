@@ -1,0 +1,1031 @@
+/// Short-lived, scoped, in-memory agent sessions, credential minting, constant-time
+/// SHA-256 token verification, and agent turn tracking. Pure Blood (`caps: []`, zero FFI).
+namespace agent
+
+/// Minimum allowed agent session TTL (1 second, supports fast expiry checks).
+pub const MIN_TTL_MS: u64 = 1_000u64
+
+/// Default agent session TTL (4 hours).
+pub const DEFAULT_TTL_MS: u64 = 14_400_000u64
+
+/// Maximum allowed agent session TTL (24 hours; no "never expires" sessions).
+pub const MAX_TTL_MS: u64 = 86_400_000u64
+
+/// Maximum retained turn records in a `SessionStore`.
+pub const MAX_TURN_RECORDS: u64 = 500u64
+
+/// Maximum UTF-8 byte length for a session display name.
+priv const MAX_AGENT_NAME_BYTES: u64 = 48u64
+
+/// Default maximum concurrent active sessions (relay-safe; browser tabs may pass 8).
+priv const DEFAULT_MAX_ACTIVE_SESSIONS: u32 = 2_048u32
+
+/// Ordered permission lattice for agent sessions: `Read < Comment < Edit`.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    Read
+    Comment
+    Edit
+}
+
+priv fn scope_rank(s: Scope) -> u8 {
+    match s {
+        .Read => 0u8,
+        .Comment => 1u8,
+        .Edit => 2u8,
+    }
+}
+
+/// Canonical lowercase wire tag (`"read"`, `"comment"`, `"edit"`).
+pub fn Scope.tag(s: Scope) -> str {
+    match s {
+        .Read => "read",
+        .Comment => "comment",
+        .Edit => "edit",
+    }
+}
+
+/// Human-readable display label (`"Read"`, `"Comment"`, `"Edit"`).
+pub fn Scope.label(s: Scope) -> str {
+    match s {
+        .Read => "Read",
+        .Comment => "Comment",
+        .Edit => "Edit",
+    }
+}
+
+/// Parses a scope tag (case-insensitive, trimmed). Returns `.None` for unknown tags.
+pub fn Scope.from_tag(s: str) -> Option<Scope> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    match lo {
+        "read" => .Some(.Read),
+        "comment" => .Some(.Comment),
+        "edit" => .Some(.Edit),
+        _ => .None,
+    }
+}
+
+/// Returns `true` when a session holding `have` satisfies a command requiring `need`.
+pub fn Scope.allows(have: Scope, need: Scope) -> bool {
+    scope_rank(have) >= scope_rank(need)
+}
+
+/// Clamps a requested TTL in milliseconds into `[MIN_TTL_MS, MAX_TTL_MS]`.
+pub fn clamp_ttl_ms(ttl_ms: u64) -> u64 {
+    if ttl_ms < MIN_TTL_MS {
+        MIN_TTL_MS
+    } else if ttl_ms > MAX_TTL_MS {
+        MAX_TTL_MS
+    } else {
+        ttl_ms
+    }
+}
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn sanitize_agent_name(name: str) -> str {
+    let t = name.trim()
+    if t.is_empty() { return "Agent" }
+    truncate_utf8(t, MAX_AGENT_NAME_BYTES)
+}
+
+/// Computes exact `SHA-256(UTF8(token))` as lowercase 64-character hex (no prefix).
+pub fn hash_token_hex(token: str) -> str {
+    let bs = std.bytes.Bytes.from_vec(std.bytes.of_str(token))
+    let digest = std.crypto.sha256(bs.view_of())
+    bs.zeroize()
+    std.enc.hex_32(digest)
+}
+
+/// Constant-time verification of `token` against an expected 64-hex SHA-256 digest.
+/// Always hashes `token` and runs `std.crypto.ct_eq` to avoid early-exit timing leaks.
+pub fn verify_token(token: str, expected_sha256_hex: str) -> bool {
+    let got = hash_token_hex(token)
+    let exp_lo = std.text.ascii_lower_str(expected_sha256_hex)
+    let got_b = std.bytes.of_str(got)
+    let exp_b = std.bytes.of_str(exp_lo)
+    let eq = std.crypto.ct_eq(got_b.view_of(), exp_b.view_of())
+    eq && !token.is_empty() && expected_sha256_hex.len() == 64u64
+}
+
+/// Mints `(sid, "bda_" + b64url, token_sha256_hex)` from caller-supplied CSPRNG bytes.
+/// With 12-byte `rand_sid_12` and 32-byte `rand_tok_32`, produces a 16-char `sid` and
+/// a 47-char `bda_` token using unpadded base64url.
+pub fn mint_credentials(rand_sid_12: [u8], rand_tok_32: [u8]) -> (str, str, str) {
+    let sid_in = if rand_sid_12.len() > 12u64 { rand_sid_12[0u64..12u64] } else { rand_sid_12 }
+    let tok_in = if rand_tok_32.len() > 32u64 { rand_tok_32[0u64..32u64] } else { rand_tok_32 }
+    let sid = std.enc.base64_str(sid_in, .UrlNoPad)
+    let tok_body = std.enc.base64_str(tok_in, .UrlNoPad)
+    let token = "bda_$tok_body"
+    let token_sha256 = hash_token_hex(token)
+    (sid, token, token_sha256)
+}
+
+/// Returns (sid, code, relay token, token digest, encryption key). Short CSPRNG inputs yield no credentials.
+pub fn mint_code_credentials(rand_sid_12: [u8], rand_secret_32: [u8]) -> (str, str, str, str, [u8; 32]) {
+    if rand_sid_12.len() < 12u64 || rand_secret_32.len() < 32u64 { return ("", "", "", "", [0u8; 32]) }
+    let sid = crdt.to_base64url(rand_sid_12[0u64..12u64])
+    let sec = rand_secret_32[0u64..32u64]
+    let code = crdt.format_agent_code(sid, sec)
+    let relay_token = crdt.derive_agent_relay_token(sec)
+    let digest = hash_token_hex(relay_token)
+    (sid, code, relay_token, digest, crdt.derive_agent_e2ee_key(sec))
+}
+
+/// One live, paused, expired, or revoked agent session (stores only the SHA-256 hash, never the raw token).
+@derive(Eq, Show)
+pub struct AgentSession {
+    pub sid: str
+    pub name: str
+    pub scope: Scope
+    pub token_sha256: str
+    pub peer_id: u64
+    pub created_ms: u64
+    pub expires_ms: u64
+    pub revoked: bool
+    pub paused: bool = false
+    pub call_count: u32
+    pub last_cmd: str
+    pub last_active_ms: u64
+    pub active_turn_id: u64
+    pub state: str
+    pub doc_gen: u64 = 0u64
+    pub doc_id: str = ""
+}
+
+/// Summary of one undoable agent turn shown in the Agents rail and `history.turns`.
+@derive(Eq, Show)
+pub struct TurnRecord {
+    pub turn_id: u64
+    pub sid: str
+    pub agent_name: str
+    pub label: str
+    pub cmd_count: u32
+    pub ts_ms: u64
+    pub undone: bool
+}
+
+/// Per-session mutable turn and design-rules state so concurrent authenticated
+/// agent sessions never share baselines, touched nodes, overrides, or repair rounds.
+pub struct SessionTurnState {
+    pub sid: str
+    pub touched_ids: Vec<geom.NodeId> = []
+    pub rendered_since_edit: bool = false
+    pub pending_overrides: Vec<lint.OverrideReq> = []
+    pub baseline_keys: Vec<str> = []
+    pub repair_round: u32 = 0u32
+    pub last_bitmap: Option<lint.BitmapMetrics> = .None
+    pub last_text_backdrops: Vec<lint.TextBackdropResult> = []
+    pub last_bitmap_rev: u64 = 0u64
+    pub last_eval_json: str = ""
+}
+
+/// In-memory registry of short-lived agent sessions, recorded turns,
+/// persistent agent-only design-rules state, and the shared font-vibe index.
+/// Top-level turn fields serve unregistered/anonymous callers (e.g. local QA and
+/// direct unit tests); registered sessions are isolated in `turn_states`.
+pub struct SessionStore {
+    pub sessions: Vec<AgentSession> = []
+    pub turn_states: Vec<SessionTurnState> = []
+    pub turns: Vec<TurnRecord> = []
+    pub turn_owners: Map<u64, str> = Map.new()
+    pub next_turn_id: u64 = 1u64
+    pub max_active: u32 = 2_048u32
+    pub doc_gen: u64 = 0u64
+    pub doc_id: str = ""
+    pub rules_cfg: lint.RulesConfig = lint.RulesConfig {}
+    pub overrides: lint.OverrideStore = lint.OverrideStore {}
+    pub pending_overrides: Vec<lint.OverrideReq> = []
+    pub baseline_keys: Vec<str> = []
+    pub repair_round: u32 = 0u32
+    pub last_bitmap: Option<lint.BitmapMetrics> = .None
+    pub last_text_backdrops: Vec<lint.TextBackdropResult> = []
+    pub last_bitmap_rev: u64 = 0u64
+    pub last_eval_json: str = ""
+    pub vibe: fonts.VibeIndex = fonts.VibeIndex.new()
+}
+
+pub fn SessionStore.new() -> SessionStore {
+    SessionStore { max_active: DEFAULT_MAX_ACTIVE_SESSIONS }
+}
+
+pub fn SessionStore.with_max_active(max_active: u32) -> SessionStore {
+    SessionStore { max_active }
+}
+
+/// Loads a `BDFV` v1 binary font-vibe index into this `SessionStore` in place.
+pub fn SessionStore.load_vibe_bin(mut s: SessionStore, bytes: [u8]) -> Result<u32, str> {
+    s.vibe.load_bin(bytes)
+}
+
+priv fn session_is_live(sess: AgentSession, now_ms: u64) -> bool {
+    !sess.revoked && !sess.paused && now_ms < sess.expires_ms
+}
+
+priv fn session_matches_doc(sess: AgentSession, doc_gen: u64, doc_id: str) -> bool {
+    !sess.paused && sess.doc_gen == doc_gen && (sess.doc_id.is_empty() || doc_id.is_empty() || sess.doc_id == doc_id)
+}
+
+/// Snapshot of mutable `SessionStore` state for `dry_run` rollback (excludes read-only `vibe`).
+priv struct SessionDrySnap {
+    sessions: Vec<AgentSession>
+    turn_states: Vec<SessionTurnState>
+    turns: Vec<TurnRecord>
+    turn_owners: Map<u64, str>
+    next_turn_id: u64
+    doc_gen: u64
+    doc_id: str
+    rules_cfg: lint.RulesConfig
+    overrides: lint.OverrideStore
+    pending_overrides: Vec<lint.OverrideReq>
+    baseline_keys: Vec<str>
+    repair_round: u32
+    last_bitmap: Option<lint.BitmapMetrics>
+    last_text_backdrops: Vec<lint.TextBackdropResult>
+    last_bitmap_rev: u64
+    last_eval_json: str
+}
+
+priv fn capture_session_dry(s: SessionStore) -> SessionDrySnap {
+    SessionDrySnap {
+        sessions: s.sessions.clone(),
+        turn_states: s.turn_states.clone(),
+        turns: s.turns.clone(),
+        turn_owners: s.turn_owners.clone(),
+        next_turn_id: s.next_turn_id,
+        doc_gen: s.doc_gen,
+        doc_id: s.doc_id.clone(),
+        rules_cfg: s.rules_cfg.clone(),
+        overrides: s.overrides.clone(),
+        pending_overrides: s.pending_overrides.clone(),
+        baseline_keys: s.baseline_keys.clone(),
+        repair_round: s.repair_round,
+        last_bitmap: s.last_bitmap,
+        last_text_backdrops: s.last_text_backdrops.clone(),
+        last_bitmap_rev: s.last_bitmap_rev,
+        last_eval_json: s.last_eval_json.clone(),
+    }
+}
+
+priv fn restore_session_dry(mut s: SessionStore, move snap: SessionDrySnap) {
+    let SessionDrySnap {
+        sessions,
+        turn_states,
+        turns,
+        turn_owners,
+        next_turn_id,
+        doc_gen,
+        doc_id,
+        rules_cfg,
+        overrides,
+        pending_overrides,
+        baseline_keys,
+        repair_round,
+        last_bitmap,
+        last_text_backdrops,
+        last_bitmap_rev,
+        last_eval_json,
+    } = move snap
+    s.sessions = move sessions
+    s.turn_states = move turn_states
+    s.turns = move turns
+    s.turn_owners = move turn_owners
+    s.next_turn_id = next_turn_id
+    s.doc_gen = doc_gen
+    s.doc_id = move doc_id
+    s.rules_cfg = move rules_cfg
+    s.overrides = move overrides
+    s.pending_overrides = move pending_overrides
+    s.baseline_keys = move baseline_keys
+    s.repair_round = repair_round
+    s.last_bitmap = last_bitmap
+    s.last_text_backdrops = move last_text_backdrops
+    s.last_bitmap_rev = last_bitmap_rev
+    s.last_eval_json = move last_eval_json
+}
+
+/// Sets the active document generation and ID for newly registered sessions and auth checks.
+/// Does not silently re-bind existing sessions.
+pub fn SessionStore.set_doc_scope(mut s: SessionStore, doc_gen: u64, doc_id: str) {
+    s.doc_gen = doc_gen
+    s.doc_id = doc_id.clone()
+}
+
+/// Re-binds the store and active sessions from `old_id` to `new_id` strictly within the
+/// same `doc_gen` (e.g. when a pristine sample or empty-ID doc gets its first persistent ID).
+pub fn SessionStore.rebind_doc_id_same_gen(mut s: SessionStore, doc_gen: u64, old_id: str, new_id: str) {
+    if s.doc_gen != doc_gen || s.doc_id != old_id { return }
+    s.doc_id = new_id.clone()
+    for i in 0u64..s.sessions.len() {
+        if !s.sessions[i].revoked && !s.sessions[i].paused && s.sessions[i].doc_gen == doc_gen && s.sessions[i].doc_id == old_id {
+            s.sessions[i].doc_id = new_id.clone()
+        }
+    }
+}
+
+priv fn revoke_session(mut ss: AgentSession) {
+    ss.revoked = true
+    ss.paused = false
+    ss.active_turn_id = 0u64
+    ss.state = "revoked"
+}
+
+/// Pause only sessions for retained files. An untitled, deleted or expired grant cannot follow a switch.
+pub fn SessionStore.pause_for_doc_switch(mut s: SessionStore, keep_doc_ids: Set<str>, now_ms: u64) -> (Vec<str>, Vec<str>) {
+    let paused: Vec<str> = []
+    let revoked: Vec<str> = []
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].revoked { continue }
+        if now_ms < s.sessions[i].expires_ms && !s.sessions[i].doc_id.is_empty() && keep_doc_ids.contains(s.sessions[i].doc_id) {
+            s.sessions[i].paused = true
+            s.sessions[i].state = "paused"
+            paused.push(s.sessions[i].sid.clone())
+        } else {
+            revoke_session(mut s.sessions[i])
+            revoked.push(s.sessions[i].sid.clone())
+        }
+    }
+    s.reset_turns_for_doc()
+    (move paused, move revoked)
+}
+
+/// Rebind only paused grants for this same saved file, without extending any expiry.
+pub fn SessionStore.resume_for_doc(mut s: SessionStore, doc_gen: u64, doc_id: str, now_ms: u64) -> Vec<str> {
+    let resumed: Vec<str> = []
+    if doc_id.is_empty() { return resumed }
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].revoked || !s.sessions[i].paused || s.sessions[i].doc_id != doc_id || now_ms >= s.sessions[i].expires_ms {
+            continue
+        }
+        s.sessions[i].paused = false
+        s.sessions[i].doc_gen = doc_gen
+        s.sessions[i].state = "active"
+        s.sessions[i].active_turn_id = 0u64
+        resumed.push(s.sessions[i].sid.clone())
+    }
+    resumed
+}
+
+/// Revoke live and paused grants for a project deleted from Home.
+pub fn SessionStore.revoke_for_doc_id(mut s: SessionStore, doc_id: str) -> Vec<str> {
+    let revoked: Vec<str> = []
+    if doc_id.is_empty() { return revoked }
+    for i in 0u64..s.sessions.len() {
+        if !s.sessions[i].revoked && s.sessions[i].doc_id == doc_id {
+            revoke_session(mut s.sessions[i])
+            revoked.push(s.sessions[i].sid.clone())
+        }
+    }
+    if !revoked.is_empty() {
+        s.turn_states.retain { ts => !revoked.contains(ts.sid) }
+    }
+    revoked
+}
+
+/// Revokes every non-revoked session, clears `turn_states` and active turn metadata,
+/// and returns the list of newly revoked `sid`s.
+pub fn SessionStore.revoke_all(mut s: SessionStore) -> Vec<str> {
+    let revoked: Vec<str> = []
+    for i in 0u64..s.sessions.len() {
+        if !s.sessions[i].revoked {
+            revoke_session(mut s.sessions[i])
+            revoked.push(s.sessions[i].sid.clone())
+        } else {
+            s.sessions[i].active_turn_id = 0u64
+        }
+    }
+    s.turn_states.clear()
+    s.pending_overrides.clear()
+    s.baseline_keys.clear()
+    s.repair_round = 0u32
+    s.last_bitmap = .None
+    s.last_text_backdrops.clear()
+    s.last_bitmap_rev = 0u64
+    s.last_eval_json = ""
+    revoked
+}
+
+/// Clears all document-scoped turn records, turn ownership, overrides, and cached lint state
+/// on a document switch so nothing leaks into the next document. Keeps `next_turn_id` monotonic
+/// (resetting to 1 only if zero or past `doc.MAX_SAFE_SEQ`).
+pub fn SessionStore.reset_turns_for_doc(mut s: SessionStore) {
+    for i in 0u64..s.sessions.len() {
+        s.sessions[i].active_turn_id = 0u64
+    }
+    s.turn_states.clear()
+    s.turns.clear()
+    s.turn_owners = Map.new()
+    if s.next_turn_id == 0u64 || s.next_turn_id > doc.MAX_SAFE_SEQ {
+        s.next_turn_id = 1u64
+    }
+    s.overrides = lint.OverrideStore {}
+    s.pending_overrides.clear()
+    s.baseline_keys.clear()
+    s.repair_round = 0u32
+    s.last_bitmap = .None
+    s.last_text_backdrops.clear()
+    s.last_bitmap_rev = 0u64
+    s.last_eval_json = ""
+}
+
+/// Returns `true` iff `sid` exists, is live at `now_ms`, satisfies `min_scope`, and both
+/// the store and session are bound to `doc_gen` (with compatible `doc_id`).
+pub fn SessionStore.is_authorized_for_doc(s: SessionStore, sid: str, min_scope: Scope, doc_gen: u64, now_ms: u64) -> bool {
+    let .Some(i) = s.find_by_sid(sid) else { return false }
+    let sess = s.sessions[i]
+    session_is_live(sess, now_ms)
+        && sess.scope.allows(min_scope)
+        && s.doc_gen == doc_gen
+        && session_matches_doc(sess, doc_gen, s.doc_id)
+}
+
+/// Registers a new session with TTL clamped to `[MIN_TTL_MS, MAX_TTL_MS]`.
+/// Rejects empty or duplicate `sid`s, malformed SHA-256 hex, already-expired deadlines,
+/// and registrations exceeding `max_active`.
+pub fn SessionStore.register(
+    mut s: SessionStore,
+    sid: str,
+    name: str,
+    scope: Scope,
+    token_sha256: str,
+    peer_id: u64,
+    now_ms: u64,
+    expires_ms: u64,
+) -> bool {
+    let clean_sid = sid.trim()
+    if clean_sid.is_empty() || clean_sid.len() > 128u64 { return false }
+    if expires_ms <= now_ms { return false }
+    let lo_hash = std.text.ascii_lower_str(token_sha256.trim())
+    if lo_hash.len() != 64u64 || !std.enc.is_lower_hex(lo_hash) { return false }
+    if s.find_by_sid(clean_sid) is .Some(_) { return false }
+    if s.max_active > 0u32 && s.active_count(now_ms) >= s.max_active { return false }
+
+    let clamped_ttl = clamp_ttl_ms(expires_ms - now_ms)
+    let clamped_exp = sat_add_u64(now_ms, clamped_ttl)
+    s.sessions.push(AgentSession {
+        sid: clean_sid,
+        name: sanitize_agent_name(name),
+        scope,
+        token_sha256: lo_hash,
+        peer_id,
+        created_ms: now_ms,
+        expires_ms: clamped_exp,
+        revoked: false,
+        call_count: 0u32,
+        last_cmd: "",
+        last_active_ms: now_ms,
+        active_turn_id: 0u64,
+        state: "connected",
+        doc_gen: s.doc_gen,
+        doc_id: s.doc_id.clone(),
+    })
+    true
+}
+
+/// Immediately revokes `sid`. Returns `true` if the session existed and was not yet revoked.
+pub fn SessionStore.revoke(mut s: SessionStore, sid: str) -> bool {
+    let .Some(i) = s.find_by_sid(sid) else { return false }
+    if s.sessions[i].revoked { return false }
+    revoke_session(mut s.sessions[i])
+    s.turn_states.retain { ts => ts.sid != sid }
+    true
+}
+
+/// Updates the display/transport state string (e.g. `"connecting"`, `"connected"`, `"idle"`, `"closed"`).
+pub fn SessionStore.set_state(mut s: SessionStore, sid: str, state: str) {
+    if s.find_by_sid(sid) is .Some(i) {
+        if !s.sessions[i].revoked && !s.sessions[i].paused {
+            s.sessions[i].state = state.clone()
+        }
+    }
+}
+
+/// Removes all sessions whose `expires_ms <= now_ms` and returns their `sid`s.
+/// Revoked-but-unexpired entries remain until expiry to block `sid` replay and distinguish
+/// `session_revoked` from `unauthorized`.
+pub fn SessionStore.prune_expired(mut s: SessionStore, now_ms: u64) -> Vec<str> {
+    let removed: Vec<str> = []
+    let kept: Vec<AgentSession> = Vec.with_capacity(s.sessions.len())
+    for i in 0u64..s.sessions.len() {
+        if now_ms >= s.sessions[i].expires_ms {
+            removed.push(s.sessions[i].sid.clone())
+        } else {
+            kept.push(s.sessions[i].clone())
+        }
+    }
+    s.sessions = move kept
+    if !removed.is_empty() {
+        s.turn_states.retain { ts => !removed.contains(ts.sid) }
+    }
+    removed
+}
+
+/// Finds the isolated `SessionTurnState` index for `sid`, if created.
+pub fn SessionStore.find_turn_state(s: SessionStore, sid: str) -> Option<u64> {
+    if sid.is_empty() { return .None }
+    for i in 0u64..s.turn_states.len() {
+        if s.turn_states[i].sid == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Returns (creating if needed) the isolated `SessionTurnState` index for `sid`.
+pub fn SessionStore.ensure_turn_state(mut s: SessionStore, sid: str) -> u64 {
+    if s.find_turn_state(sid) is .Some(i) { return i }
+    let idx = s.turn_states.len()
+    s.turn_states.push(SessionTurnState { sid: sid.clone() })
+    idx
+}
+
+/// Returns a cloned copy of the registered session's touched node IDs.
+pub fn SessionStore.session_touched_ids(s: SessionStore, sid: str) -> Vec<geom.NodeId> {
+    if s.find_turn_state(sid) is .Some(i) { s.turn_states[i].touched_ids.clone() } else { [] }
+}
+
+/// Returns whether the registered session has rendered since its last edit.
+pub fn SessionStore.session_rendered_since_edit(s: SessionStore, sid: str) -> bool {
+    if s.find_turn_state(sid) is .Some(i) { s.turn_states[i].rendered_since_edit } else { false }
+}
+
+/// Persists `active_turn_id`, `touched_ids`, and `rendered_since_edit` for a registered session.
+pub fn SessionStore.save_session_ctx(
+    mut s: SessionStore,
+    sid: str,
+    active_turn_id: u64,
+    touched: [geom.NodeId],
+    rendered_since_edit: bool,
+) {
+    let .Some(si) = s.find_by_sid(sid) else { return }
+    if s.sessions[si].revoked || !session_matches_doc(s.sessions[si], s.doc_gen, s.doc_id) { return }
+    s.sessions[si].active_turn_id = active_turn_id
+    let ti = s.ensure_turn_state(sid)
+    let tv: Vec<geom.NodeId> = Vec.with_capacity(touched.len())
+    for i in 0u64..touched.len() { tv.push(touched[i]) }
+    s.turn_states[ti].touched_ids = move tv
+    s.turn_states[ti].rendered_since_edit = rendered_since_edit
+}
+
+/// Records a deferred mutation (such as async segmentation) against a registered session.
+pub fn SessionStore.mark_session_touched(mut s: SessionStore, sid: str, node_id: geom.NodeId) {
+    let .Some(si) = s.find_by_sid(sid) else { return }
+    if s.sessions[si].revoked || !session_matches_doc(s.sessions[si], s.doc_gen, s.doc_id) { return }
+    let ti = s.ensure_turn_state(sid)
+    if !s.turn_states[ti].touched_ids.contains(node_id) {
+        s.turn_states[ti].touched_ids.push(node_id)
+    }
+    s.turn_states[ti].rendered_since_edit = false
+}
+
+priv fn is_turn_id_used(s: SessionStore, turn_id: u64) -> bool {
+    if turn_id == 0u64 { return true }
+    if s.turn_owners.contains(turn_id) { return true }
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].active_turn_id == turn_id { return true }
+    }
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_id == turn_id { return true }
+    }
+    false
+}
+
+priv fn claim_turn_owner(mut s: SessionStore, turn_id: u64, sid: str) {
+    if turn_id == 0u64 || turn_id > doc.MAX_SAFE_SEQ { return }
+    match s.turn_owners.lookup(turn_id) {
+        .Some(existing) => {
+            if existing.is_empty() && !sid.is_empty() {
+                s.turn_owners.insert(turn_id, sid.clone())
+            }
+        }
+        .None => {
+            s.turn_owners.insert(turn_id, sid.clone())
+        }
+    }
+}
+
+/// Returns the owning `sid` if `turn_id` is currently open or recorded under a different session.
+pub fn SessionStore.turn_owned_by_other(s: SessionStore, turn_id: u64, sid: str) -> Option<str> {
+    if turn_id == 0u64 { return .None }
+    if s.turn_owners.lookup(turn_id) is .Some(owner) {
+        if !owner.is_empty() && owner != sid {
+            return .Some(owner.clone())
+        }
+    }
+    for i in 0u64..s.sessions.len() {
+        let ss = s.sessions[i]
+        if !ss.revoked && ss.active_turn_id == turn_id && ss.sid != sid {
+            return .Some(ss.sid.clone())
+        }
+    }
+    for i in 0u64..s.turns.len() {
+        let t = s.turns[i]
+        if t.turn_id == turn_id && !t.sid.is_empty() && t.sid != sid {
+            return .Some(t.sid.clone())
+        }
+    }
+    .None
+}
+
+/// Clears cached bitmap-lint metrics whose document revision no longer matches `rev`.
+pub fn SessionStore.invalidate_stale_bitmaps(mut s: SessionStore, rev: u64) {
+    if s.last_bitmap_rev != rev {
+        s.last_bitmap = .None
+        s.last_text_backdrops.clear()
+        s.last_bitmap_rev = 0u64
+    }
+    for i in 0u64..s.turn_states.len() {
+        if s.turn_states[i].last_bitmap_rev != rev {
+            s.turn_states[i].last_bitmap = .None
+            s.turn_states[i].last_text_backdrops.clear()
+            s.turn_states[i].last_bitmap_rev = 0u64
+        }
+    }
+}
+
+/// Finds a session index by `sid` (including revoked or expired entries not yet pruned).
+pub fn SessionStore.find_by_sid(s: SessionStore, sid: str) -> Option<u64> {
+    if sid.is_empty() { return .None }
+    for i in 0u64..s.sessions.len() {
+        if s.sessions[i].sid == sid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compare every stored digest in constant time, even when the caller specifies a SID.
+/// Prefer a grant for this document, retaining other matches to report paused/revoked access.
+priv fn find_unexpired_by_token(s: SessionStore, token: str, now_ms: u64, sid: str = "", paused_only: bool = false) -> Option<u64> {
+    let digest = hash_token_hex(token)
+    let matched_doc: Option<u64> = .None
+    let matched_any: Option<u64> = .None
+    for i in 0u64..s.sessions.len() {
+        let ss = s.sessions[i]
+        let eq = crdt.ct_eq_str(digest, ss.token_sha256)
+        if !eq || token.is_empty() || ss.revoked || now_ms >= ss.expires_ms { continue }
+        if (!sid.is_empty() && ss.sid != sid) || (paused_only && !ss.paused) { continue }
+        if session_matches_doc(ss, s.doc_gen, s.doc_id) {
+            if matched_doc is .None { matched_doc = .Some(i) }
+        } else if matched_any is .None {
+            matched_any = .Some(i)
+        }
+    }
+    if matched_doc is .Some(_) { matched_doc } else { matched_any }
+}
+
+pub fn SessionStore.find_paused_by_token(s: SessionStore, token: str, now_ms: u64) -> bool {
+    find_unexpired_by_token(s, token, now_ms, "", true) is .Some(_)
+}
+
+pub fn SessionStore.is_paused(s: SessionStore, sid: str, now_ms: u64) -> bool {
+    let .Some(i) = s.find_by_sid(sid) else { return false }
+    let ss = s.sessions[i]
+    ss.paused && !ss.revoked && now_ms < ss.expires_ms
+}
+
+/// Finds an active (non-revoked, non-expired, current-document) session index matching raw `token` in constant time.
+pub fn SessionStore.find_by_token(s: SessionStore, token: str, now_ms: u64) -> Option<u64> {
+    let .Some(i) = find_unexpired_by_token(s, token, now_ms) else { return .None }
+    if session_matches_doc(s.sessions[i], s.doc_gen, s.doc_id) { .Some(i) } else { .None }
+}
+
+/// Returns `true` if `sid` exists, is not revoked, has `now_ms < expires_ms`, and matches the active document scope.
+pub fn SessionStore.is_active(s: SessionStore, sid: str, now_ms: u64) -> bool {
+    let .Some(i) = s.find_by_sid(sid) else { return false }
+    session_is_live(s.sessions[i], now_ms) && session_matches_doc(s.sessions[i], s.doc_gen, s.doc_id)
+}
+
+/// Counts sessions that are currently non-revoked, non-expired, and bound to the active document scope at `now_ms`.
+pub fn SessionStore.active_count(s: SessionStore, now_ms: u64) -> u32 {
+    let n: u32 = 0u32
+    for i in 0u64..s.sessions.len() {
+        if session_is_live(s.sessions[i], now_ms) && session_matches_doc(s.sessions[i], s.doc_gen, s.doc_id) && n < std.u32.MAX {
+            n += 1u32
+        }
+    }
+    n
+}
+
+/// Allocates a monotonically increasing, previously unused `turn_id` in `1..=doc.MAX_SAFE_SEQ`
+/// (returns `0` only if the entire safe integer space is exhausted).
+pub fn SessionStore.alloc_turn_id(mut s: SessionStore) -> u64 {
+    let cand = if s.next_turn_id == 0u64 { 1u64 } else { s.next_turn_id }
+    while cand <= doc.MAX_SAFE_SEQ && is_turn_id_used(s, cand) {
+        cand += 1u64
+    }
+    if cand > doc.MAX_SAFE_SEQ {
+        cand = 1u64
+        while cand <= doc.MAX_SAFE_SEQ && is_turn_id_used(s, cand) {
+            cand += 1u64
+        }
+        if cand > doc.MAX_SAFE_SEQ { return 0u64 }
+    }
+    s.next_turn_id = if cand < doc.MAX_SAFE_SEQ { cand + 1u64 } else { doc.MAX_SAFE_SEQ + 1u64 }
+    s.turn_owners.insert(cand, "")
+    cand
+}
+
+/// Records or coalesces an agent turn summary (matching an existing active `turn_id` owned by `sid` adds `cmd_count`).
+/// Ignores `turn_id == 0`, `turn_id > doc.MAX_SAFE_SEQ`, or turns owned by another session, and never lets a
+/// large caller-supplied `turn_id` jump `next_turn_id` toward `MAX_SAFE_SEQ`.
+pub fn SessionStore.record_turn(
+    mut s: SessionStore,
+    turn_id: u64,
+    sid: str,
+    agent_name: str,
+    label: str,
+    cmd_count: u32,
+    ts_ms: u64,
+) {
+    if turn_id == 0u64 || turn_id > doc.MAX_SAFE_SEQ { return }
+    if s.turn_owned_by_other(turn_id, sid) is .Some(_) { return }
+    claim_turn_owner(mut s, turn_id, sid)
+    if turn_id == s.next_turn_id && s.next_turn_id <= doc.MAX_SAFE_SEQ {
+        s.next_turn_id += 1u64
+    }
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_id == turn_id && !s.turns[i].undone && s.turns[i].sid == sid {
+            let cur = s.turns[i].cmd_count
+            s.turns[i].cmd_count = if cur > std.u32.MAX - cmd_count { std.u32.MAX } else { cur + cmd_count }
+            if !label.is_empty() { s.turns[i].label = label.clone() }
+            if ts_ms >= s.turns[i].ts_ms { s.turns[i].ts_ms = ts_ms }
+            return
+        }
+    }
+    s.turns.push(TurnRecord {
+        turn_id,
+        sid: sid.clone(),
+        agent_name: if agent_name.is_empty() { "Agent" } else { agent_name.clone() },
+        label: label.clone(),
+        cmd_count,
+        ts_ms,
+        undone: false,
+    })
+    if s.turns.len() > MAX_TURN_RECORDS {
+        let drop_n = s.turns.len() - MAX_TURN_RECORDS
+        s.turns.drop_front(drop_n)
+    }
+}
+
+/// Marks a recorded turn as undone. Returns `true` if a matching turn was updated.
+pub fn SessionStore.mark_turn_undone(mut s: SessionStore, turn_id: u64) -> bool {
+    let hit = false
+    for i in 0u64..s.turns.len() {
+        if s.turns[i].turn_id == turn_id && !s.turns[i].undone {
+            s.turns[i].undone = true
+            hit = true
+        }
+    }
+    hit
+}
+
+/// Updates call statistics on `sid` if present.
+pub fn SessionStore.record_call(mut s: SessionStore, sid: str, cmd: str, now_ms: u64) {
+    if s.find_by_sid(sid) is .Some(i) {
+        if s.sessions[i].call_count < std.u32.MAX {
+            s.sessions[i].call_count += 1u32
+        }
+        s.sessions[i].last_cmd = cmd.clone()
+        s.sessions[i].last_active_ms = now_ms
+    }
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "scope lattice, tags, and labels" {
+    assert Scope.Read.tag() == "read"
+    assert Scope.Comment.tag() == "comment"
+    assert Scope.Edit.tag() == "edit"
+    assert Scope.Read.label() == "Read"
+    assert Scope.Comment.label() == "Comment"
+    assert Scope.Edit.label() == "Edit"
+    assert Scope.from_tag("READ") == .Some(.Read)
+    assert Scope.from_tag(" comment ") == .Some(.Comment)
+    assert Scope.from_tag("edit") == .Some(.Edit)
+    assert Scope.from_tag("admin") is .None
+
+    assert Scope.Read.allows(.Read)
+    assert !Scope.Read.allows(.Comment)
+    assert !Scope.Read.allows(.Edit)
+    assert Scope.Comment.allows(.Read)
+    assert Scope.Comment.allows(.Comment)
+    assert !Scope.Comment.allows(.Edit)
+    assert Scope.Edit.allows(.Read)
+    assert Scope.Edit.allows(.Comment)
+    assert Scope.Edit.allows(.Edit)
+}
+
+test "hash_token_hex, verify_token, and mint_credentials exact SHA-256" {
+    // Standard FIPS 180-4 vectors (no prefix).
+    assert hash_token_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hash_token_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert verify_token("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert !verify_token("abd", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert !verify_token("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert !verify_token("abc", "deadbeef")
+
+    let r_sid: Vec<u8> = []
+    for i in 0u64..12u64 { r_sid.push(((i * 19u64 + 7u64) & 255u64).to_u8()) }
+    let r_tok: Vec<u8> = []
+    for i in 0u64..32u64 { r_tok.push(((i * 37u64 + 251u64) & 255u64).to_u8()) }
+    let (sid, tok, h) = mint_credentials(r_sid.view_of(), r_tok.view_of())
+    assert sid.len() == 16u64
+    assert tok.len() == 47u64
+    assert tok.starts_with("bda_")
+    assert !tok.contains("=")
+    assert !tok.contains("+")
+    assert !tok.contains("/")
+    assert h.len() == 64u64
+    assert std.enc.is_lower_hex(h)
+    assert h == hash_token_hex(tok)
+    assert verify_token(tok, h)
+    assert !verify_token("bda_wrong", h)
+}
+
+test "SessionStore TTL clamp, expiry, prune, revoke, and turn tracking" {
+    let st = SessionStore.new()
+    let now = 1_000_000u64
+    let r1: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let r2: Vec<u8> = []
+    for i in 0u64..32u64 { r2.push((i + 1u64).to_u8()) }
+    let (sid1, tok1, h1) = mint_credentials(r1.view_of(), r2.view_of())
+
+    // Reject already expired & bad hash.
+    assert !st.register(sid1, "A", .Edit, h1, 10u64, now, now)
+    assert !st.register(sid1, "A", .Edit, "not-hex", 10u64, now, now + 5_000u64)
+
+    // Clamp > 24h down to MAX_TTL_MS.
+    assert st.register(sid1, "  ", .Edit, h1, 10u64, now, now + MAX_TTL_MS + 60_000u64)
+    assert !st.register(sid1, "Dup", .Read, h1, 11u64, now, now + 5_000u64)
+    let .Some(i1) = st.find_by_sid(sid1) else { assert false; return }
+    assert st.sessions[i1].expires_ms == now + MAX_TTL_MS
+    assert st.sessions[i1].name == "Agent"
+    assert st.is_active(sid1, now)
+    assert st.find_by_token(tok1, now) == .Some(i1)
+    assert st.find_by_token("bda_bad", now) is .None
+    assert st.active_count(now) == 1u32
+
+    // Clamp < 1s up to MIN_TTL_MS.
+    let h2 = hash_token_hex("bda_second_token")
+    assert st.register("sid_short", "Short", .Read, h2, 20u64, now, now + 50u64)
+    let .Some(i2) = st.find_by_sid("sid_short") else { assert false; return }
+    assert st.sessions[i2].expires_ms == now + MIN_TTL_MS
+    assert st.is_active("sid_short", now + 999u64)
+    assert !st.is_active("sid_short", now + MIN_TTL_MS)
+    assert st.find_by_token("bda_second_token", now + MIN_TTL_MS) is .None
+
+    // Prune removes only expired session.
+    let pruned = st.prune_expired(now + MIN_TTL_MS)
+    assert pruned.len() == 1u64
+    assert pruned[0u64] == "sid_short"
+    assert st.find_by_sid("sid_short") is .None
+    assert st.active_count(now + MIN_TTL_MS) == 1u32
+
+    // State + revoke.
+    st.set_state(sid1, "busy")
+    assert st.sessions[0u64].state == "busy"
+    assert st.revoke(sid1)
+    assert !st.revoke(sid1)
+    assert !st.is_active(sid1, now + 2_000u64)
+    assert st.find_by_token(tok1, now + 2_000u64) is .None
+    assert st.active_count(now + 2_000u64) == 0u32
+    // Cannot resurrect a revoked sid before expiry.
+    assert !st.register(sid1, "Replay", .Edit, h1, 10u64, now + 2_000u64, now + 10_000u64)
+
+    // Turn records coalesce by turn_id.
+    let tid = st.alloc_turn_id()
+    st.record_turn(tid, sid1, "Agent", "node.create", 1u32, now)
+    st.record_turn(tid, sid1, "Agent", "layout.set", 2u32, now + 10u64)
+    assert st.turns.len() == 1u64
+    assert st.turns[0u64].cmd_count == 3u32
+    assert st.mark_turn_undone(tid)
+    assert st.turns[0u64].undone
+}
+
+test "SessionStore doc_gen/doc_id binding, revoke_all, reset_turns_for_doc, and safe turn_id allocation" {
+    let st = SessionStore.new()
+    let now = 50_000u64
+    st.set_doc_scope(1u64, "")
+    let ha = hash_token_hex("bda_doc_a")
+    let hb = hash_token_hex("bda_doc_b")
+    assert st.register("sa", "A", .Edit, ha, 1u64, now, now + 60_000u64)
+    assert st.is_authorized_for_doc("sa", .Edit, 1u64, now)
+    assert !st.is_authorized_for_doc("sa", .Read, 2u64, now)
+
+    // Same-gen rebind updates store and live sessions matching old_id; wrong gen/old_id is a no-op.
+    st.rebind_doc_id_same_gen(2u64, "", "wrong")
+    assert st.doc_id == ""
+    st.rebind_doc_id_same_gen(1u64, "nope", "wrong")
+    assert st.doc_id == ""
+    st.rebind_doc_id_same_gen(1u64, "", "proj_1")
+    assert st.doc_id == "proj_1"
+    assert st.sessions[0u64].doc_id == "proj_1"
+    assert st.is_authorized_for_doc("sa", .Edit, 1u64, now)
+
+    // Changing doc_id or doc_gen via set_doc_scope does NOT rebind existing sessions.
+    st.set_doc_scope(1u64, "proj_2")
+    assert !st.is_authorized_for_doc("sa", .Read, 1u64, now)
+    assert !st.is_active("sa", now)
+    assert st.find_by_token("bda_doc_a", now) is .None
+    assert st.active_count(now) == 0u32
+
+    st.set_doc_scope(2u64, "proj_1")
+    assert !st.is_authorized_for_doc("sa", .Read, 2u64, now)
+    assert st.register("sb", "B", .Read, hb, 2u64, now, now + 60_000u64)
+    assert st.is_authorized_for_doc("sb", .Read, 2u64, now)
+    assert !st.is_authorized_for_doc("sb", .Edit, 2u64, now)
+
+    // Huge/unsafe turn_id cannot jump next_turn_id or collide with alloc_turn_id.
+    st.record_turn(std.u64.MAX, "sa", "A", "overflow", 1u32, now)
+    assert st.turns.is_empty()
+    st.record_turn(doc.MAX_SAFE_SEQ, "sa", "A", "maxsafe", 1u32, now)
+    assert st.turn_owned_by_other(doc.MAX_SAFE_SEQ, "sb") == .Some("sa")
+    // Pre-claim turn 1 for sa, undo it, and ensure alloc_turn_id skips 1 and returns 2 (never MAX_SAFE_SEQ).
+    st.record_turn(1u64, "sa", "A", "one", 1u32, now)
+    assert st.mark_turn_undone(1u64)
+    let t_next = st.alloc_turn_id()
+    assert t_next == 2u64
+    // Pruned turn records still retain ownership and cannot be reused or merged by sb.
+    st.turns.clear()
+    assert st.turn_owned_by_other(1u64, "sb") == .Some("sa")
+    st.record_turn(1u64, "sb", "B", "steal", 1u32, now)
+    assert st.turns.is_empty()
+
+    // revoke_all revokes all non-revoked sessions (including old-gen sa) and clears turn_states.
+    let _ = st.ensure_turn_state("sb")
+    st.last_eval_json = "{\"secret\":1}"
+    let rev = st.revoke_all()
+    assert rev.len() == 2u64
+    assert st.turn_states.is_empty()
+    assert st.last_eval_json.is_empty()
+    assert st.revoke_all().is_empty()
+
+    // reset_turns_for_doc clears turns, turn_owners, overrides, and keeps next_turn_id monotonic.
+    st.record_turn(5u64, "sb", "B", "five", 1u32, now)
+    st.reset_turns_for_doc()
+    assert st.turns.is_empty()
+    assert st.turn_owners.is_empty()
+    assert st.turn_owned_by_other(1u64, "sb") is .None
+    assert st.alloc_turn_id() >= 3u64
+}
+
+test "switching documents pauses retained grants and clears turns; deletion, revocation and expiry are final" {
+    let st = SessionStore.new()
+    let now = 5_000u64
+    let (sid, code, token, digest, key) = mint_code_credentials("abcdefghijkl", "0123456789abcdef0123456789abcdef")
+    let .Some(ac) = crdt.parse_agent_code(code) else { assert false; return }
+    assert sid.len() == 16u64 && sid == ac.sid && token == ac.relay_token
+    assert std.crypto.ct_eq(ac.e2ee_key, key) && verify_token(token, digest)
+    assert !verify_token(code, digest)
+    let keep: Set<str> = Set.new()
+    assert keep.insert("A")
+    st.set_doc_scope(1u64, "A")
+    assert st.register(sid, "Bot", .Edit, digest, 1u64, now, now + DEFAULT_TTL_MS)
+    assert st.register("expire", "E", .Read, hash_token_hex("expire"), 2u64, now, now + MIN_TTL_MS)
+    assert st.register("revoke", "R", .Edit, hash_token_hex("revoke"), 3u64, now, now + DEFAULT_TTL_MS)
+    st.save_session_ctx(sid, 17u64, [geom.NodeId.none()], true)
+    assert st.sessions[0u64].active_turn_id == 17u64
+    let (paused, revoked) = st.pause_for_doc_switch(keep, now)
+    assert paused.len() == 3u64 && revoked.is_empty()
+    assert st.is_paused(sid, now) && st.find_paused_by_token(token, now)
+    assert !st.find_paused_by_token("wrong", now) && st.find_by_token(token, now) is .None
+    assert !st.is_active(sid, now) && st.active_count(now) == 0u32
+    assert !st.is_authorized_for_doc(sid, .Read, 1u64, now)
+    st.save_session_ctx(sid, 42u64, [geom.NodeId.none()], true)
+    st.mark_session_touched(sid, geom.NodeId.none())
+    assert st.turn_states.is_empty() && st.sessions[0u64].active_turn_id == 0u64
+    st.set_doc_scope(2u64, "B")
+    assert st.resume_for_doc(2u64, "B", now).is_empty()
+    assert !st.is_authorized_for_doc(sid, .Read, 2u64, now) && !st.is_authorized_for_doc(sid, .Edit, 2u64, now)
+    assert st.revoke("revoke") && !st.is_paused("revoke", now)
+    assert st.register("lost", "L", .Edit, hash_token_hex("lost"), 4u64, now, now + DEFAULT_TTL_MS)
+    let later = now + MIN_TTL_MS
+    assert !st.is_paused("expire", later) && !st.find_paused_by_token("expire", later)
+    let (_, removed) = st.pause_for_doc_switch(keep, later)
+    assert removed.contains("lost") && removed.contains("expire")
+    assert st.resume_for_doc(3u64, "B", later).is_empty()
+    st.set_doc_scope(3u64, "A")
+    let resumed = st.resume_for_doc(3u64, "A", later)
+    assert resumed.len() == 1u64 && resumed[0u64] == sid
+    assert st.is_authorized_for_doc(sid, .Edit, 3u64, later) && st.find_by_token(token, later) == .Some(0u64)
+    assert !st.is_paused(sid, later) && st.sessions[0u64].state == "active"
+    assert st.sessions[0u64].expires_ms == now + DEFAULT_TTL_MS
+    let _ = st.pause_for_doc_switch(keep, later)
+    assert st.revoke_for_doc_id("A").contains(sid)
+    assert st.resume_for_doc(4u64, "A", later).is_empty()
+    assert st.revoke_for_doc_id("A").is_empty()
+}

@@ -1,0 +1,4020 @@
+/// Pure-Blood rich-text layout, wrapping, CSS `@font-face` parsing, `BWC2` raster emission,
+/// and 96 MiB LRU GPU texture cache (`caps: []`).
+///
+/// Replaces `web/host/bd-text.js`: all math, UTF-8 span slicing, grapheme-safe wrapping,
+/// truncation, lists, alignment, decorations, CSS parsing, URL resolution, and caching live
+/// here. The browser host (`web/host/bd-text-shim.js`) only provides the single-run
+/// `TextMeasureHost.measure_run` trampoline, `FontFace` loading, and `<textarea>` wiring.
+namespace render
+
+/// Default GPU text-texture cache budget (96 MiB).
+pub const DEFAULT_TEXT_CACHE_BYTES: u64 = 100_663_296u64
+/// Maximum rasterized text texture side in physical pixels.
+pub const TEXT_MAX_TEX_DIM: u32 = 4096u32
+
+priv const TX_MAX_RUN_CACHE: u64 = 8192u64
+priv const TX_MAX_METRICS_CACHE: u64 = 1024u64
+priv const TX_MAX_MEASURE_CACHE: u64 = 2048u64
+priv const TX_MAX_BOUNDS_CACHE: u64 = 8192u64
+// Per-frame sharpening budget when a fresh stale-bucket fallback is already resident (zero flicker).
+// With batched RHI_TEX_FROM_C2D staging, 96 labels upload in one copyExternalImageToTexture (~2 ms GPU).
+priv const TX_INTERACTIVE_MAX_RASTERS: u32 = 96u32
+priv const TX_INTERACTIVE_MAX_BYTES: u64 = 8_388_608u64
+// Higher cap for brand-new visible text with no cached fallback so cold loads and fast pans avoid
+// blank text pop-in while still bounding extreme multi-thousand-label or >32 MiB single-frame spikes.
+priv const TX_COLD_MAX_RASTERS: u32 = 512u32
+priv const TX_COLD_MAX_BYTES: u64 = 33_554_432u64
+priv const TX_MAX_LOGICAL_SIDE: f64 = 1_000_000.0
+priv const TX_LOG_1_5: f64 = 0.4054651081081644
+priv const TX_SANS_FALLBACK: str = "\"Inter Variable\", Inter, \"Inter Fallback\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"
+priv const TX_MONO_FALLBACK: str = "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, Consolas, monospace"
+priv const TX_ELLIPSIS: str = "…"
+priv const TX_BULLET: str = "• "
+
+/// Single-run font measurement returned by `TextMeasureHost.measure_run`.
+@derive(Copy, Eq, Show)
+pub struct RunMetrics {
+    pub width: f32
+    pub ascent: f32
+    pub descent: f32
+}
+
+/// Measured bounding box and first-line baseline of a `TextDraw` descriptor (CSS/world px).
+@derive(Copy, Eq, Show)
+pub struct TextMeasure {
+    pub w: f32
+    pub h: f32
+    pub baseline: f32
+    pub line_count: u32
+}
+
+/// Cached GPU texture descriptor returned by `TextCache.get_or_raster`.
+/// Quad in node-local CSS coordinates spans `[-pad_css, logical_w - pad_css] x [-pad_css, logical_h - pad_css]`.
+@derive(Copy, Eq, Show)
+pub struct TextTexEntry {
+    pub tex_id: u32
+    pub px_w: u32
+    pub px_h: u32
+    pub pad_css: f32
+    pub logical_w: f32
+    pub logical_h: f32
+}
+
+/// Parsed `@font-face` rule with the best-ranked resolved font binary URL.
+@derive(Eq, Show)
+pub struct FontFaceRule {
+    pub family: str
+    pub weight: str
+    pub style: str
+    pub url: str
+    pub unicode_range: str
+}
+
+/// Screen-space CSS styling for the inline on-canvas `<textarea>` editor.
+@derive(Eq, Show)
+pub struct InlineTextStyle {
+    pub left: f64
+    pub top: f64
+    pub width: f64
+    pub height: f64
+    pub rot_deg: f64
+    pub font_css: str
+    pub font_size_px: f64
+    pub line_height_px: f64
+    pub color_css: str
+    pub align: str
+}
+
+/// Host measurement service: WASM provides a layer calling the 1-line `bd_measure_run` import;
+/// native tests and headless callers provide `TextMeasureEstimate` or a custom mock layer.
+pub service TextMeasureHost {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> RunMetrics
+}
+
+/// Pure deterministic `TextMeasureHost` layer backed by `estimate_run`.
+pub layer TextMeasureEstimate: TextMeasureHost {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> RunMetrics {
+        estimate_run(font_css, text, letter_spacing)
+    }
+}
+
+// ============================================================================
+// String, UTF-8, and font-family helpers
+// ============================================================================
+
+@inline
+priv fn tx_is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0cu8 || b == 0x0bu8
+}
+
+@inline
+priv fn tx_floor_char_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    let p = if pos > n { n } else { pos }
+    while p > 0u64 && !std.text.is_char_boundary(s, p) {
+        p -= 1u64
+    }
+    p
+}
+
+@inline
+priv fn tx_slice(s: str, a: u64, b: u64) -> str {
+    let n = s.len()
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else { b }
+    if hi <= lo { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn tx_trim_ascii_range(s: str, a: u64, b: u64) -> (u64, u64) {
+    let n = s.len()
+    let lo = if a > n { n } else { a }
+    let hi = if b > n { n } else { b }
+    while lo < hi && tx_is_ascii_ws(s.byte(lo)) { lo += 1u64 }
+    while hi > lo && tx_is_ascii_ws(s.byte(hi - 1u64)) { hi -= 1u64 }
+    (lo, hi)
+}
+
+priv fn tx_trim_ascii(s: str) -> str {
+    let (lo, hi) = tx_trim_ascii_range(s, 0u64, s.len())
+    tx_slice(s, lo, hi)
+}
+
+priv fn tx_unquote_family(name: str) -> str {
+    let (lo, hi) = tx_trim_ascii_range(name, 0u64, name.len())
+    while hi > lo + 1u64 {
+        let a = name.byte(lo)
+        let b = name.byte(hi - 1u64)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            let (nlo, nhi) = tx_trim_ascii_range(name, lo + 1u64, hi - 1u64)
+            lo = nlo
+            hi = nhi
+        } else {
+            break
+        }
+    }
+    if hi <= lo { "" } else { tx_slice(name, lo, hi) }
+}
+
+priv fn tx_norm_family(name: str) -> str {
+    let s = tx_unquote_family(name)
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_map_css_family(family: str) -> str {
+    let raw = tx_unquote_family(family)
+    if raw.is_empty() { return "Inter Variable" }
+    let n = std.text.ascii_lower_str(raw)
+    if n == "inter" || n == "inter variable" { return "Inter Variable" }
+    if n == "jetbrains mono" || n == "jetbrainsmono" { return "JetBrains Mono" }
+    raw
+}
+
+priv fn tx_is_bundled_face(family: str, italic: bool) -> bool {
+    let n = tx_norm_family(family)
+    if n.is_empty() || n == "inter" || n == "inter variable" { return true }
+    if (n == "jetbrains mono" || n == "jetbrainsmono") && !italic { return true }
+    false
+}
+
+priv fn tx_is_mono_like(family: str) -> bool {
+    let n = tx_norm_family(family)
+    std.text.contains(n, "mono")
+        || std.text.contains(n, "code")
+        || std.text.contains(n, "console")
+        || std.text.contains(n, "courier")
+        || std.text.contains(n, "menlo")
+}
+
+priv fn tx_push_quoted_family(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte('"')
+    let n = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b == '\\' || b == '"' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+@inline
+priv fn tx_clamp_weight(w: u16) -> u16 {
+    if w == 0u16 { return 400u16 }
+    if w < 100u16 { return 100u16 }
+    if w > 900u16 { return 900u16 }
+    w
+}
+
+@inline
+priv fn tx_clamp_weight_f64(w: f64) -> u16 {
+    if !std.f64.is_finite(w) || w <= 0.0 { return 400u16 }
+    let r = std.f64.round(geom.clamp_f64(w, 100.0, 900.0)).to_u32()
+    r.to_u16()
+}
+
+priv fn tx_build_font_css_ex(family: str, weight: u16, italic: bool, small_caps: bool, size_px: f64, ot: str) -> str {
+    let w = tx_clamp_weight(weight)
+    let sz = if std.f64.is_finite(size_px) && size_px > 0.0 { geom.max_f64(0.5, size_px) } else { 14.0 }
+    let sz_str = geom.fmt_num(sz, 3u32)
+    let mapped = tx_map_css_family(family)
+    let out = std.bytes.Bytes.with_capacity(160u64 + mapped.len())
+    if italic { out.push_str("italic ") }
+    if small_caps { out.push_str("small-caps ") }
+    out.push_u64(w.to_u64())
+    out.push_byte(' ')
+    out.push_str(sz_str)
+    out.push_str("px ")
+    if !ot.is_empty() {
+        tx_push_quoted_family(mut out, "${mapped}__bd_ot_${ot}")
+        out.push_str(", ")
+    }
+    if mapped == "Inter Variable" {
+        out.push_str(TX_SANS_FALLBACK)
+    } else if mapped == "JetBrains Mono" {
+        out.push_str(TX_MONO_FALLBACK)
+    } else {
+        tx_push_quoted_family(mut out, mapped)
+        out.push_str(", ")
+        if tx_is_mono_like(mapped) {
+            out.push_str(TX_MONO_FALLBACK)
+        } else {
+            out.push_str(TX_SANS_FALLBACK)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds a clean CSS `font` shorthand string with bundled-font mapping and fallbacks.
+pub fn build_font_css(family: str, weight: u16, italic: bool, size_px: f64) -> str {
+    tx_build_font_css_ex(family, weight, italic, false, size_px, "")
+}
+
+/// Validates a 4-byte font binary magic header (`wOF2`, `wOFF`, TTF `00010000`/`true`, `OTTO`, `ttcf`).
+pub fn is_valid_font_magic(bytes: [u8]) -> bool {
+    if bytes.len() < 4u64 { return false }
+    let tag = std.bytes.load_u32_be(bytes, 0u64)
+    tag == 0x774f_4632u32
+        || tag == 0x774f_4646u32
+        || tag == 0x4f54_544fu32
+        || tag == 0x0001_0000u32
+        || tag == 0x7472_7565u32
+        || tag == 0x7474_6366u32
+}
+
+/// Quantizes `zoom * dpr` to a power-of-1.5 bucket (matching `bd-text.js`), clamped to `[0.25, 8.0]`.
+pub fn quantize_text_scale(raw_scale: f64) -> f64 {
+    let s = if std.f64.is_finite(raw_scale) && raw_scale > 0.0 { raw_scale } else { 1.0 }
+    if s <= 0.25 { return 0.25 }
+    if s >= 8.0 { return 8.0 }
+    let exp = std.f64.ceil(std.f64.ln(s) / TX_LOG_1_5 - 1.0e-9)
+    let q = std.f64.pow(1.5, exp)
+    geom.clamp_f64(q, 0.25, 8.0)
+}
+
+/// Parses the `<size>px` token from a CSS font shorthand string (defaults to `14.0`).
+priv fn tx_parse_font_css_size(font_css: str) -> f64 {
+    let n = font_css.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = font_css.byte(i)
+        if b == '"' || b == '\'' { break }
+        if (b == 'p' || b == 'P') && i + 1u64 < n {
+            let nb = font_css.byte(i + 1u64)
+            if nb == 'x' || nb == 'X' {
+                let after_ok = i + 2u64 == n || tx_is_ascii_ws(font_css.byte(i + 2u64)) || font_css.byte(i + 2u64) == '/'
+                if after_ok && i > 0u64 {
+                    let start = i
+                    while start > 0u64 {
+                        let pb = font_css.byte(start - 1u64)
+                        if (pb >= '0' && pb <= '9') || pb == '.' {
+                            start -= 1u64
+                        } else {
+                            break
+                        }
+                    }
+                    let before_ok = start == 0u64 || tx_is_ascii_ws(font_css.byte(start - 1u64))
+                    if before_ok && start < i {
+                        let num_s = tx_slice(font_css, start, i)
+                        let v = std.num.parse_f64(num_s) catch { std.Malformed { .. } => 0.0 }
+                        if std.f64.is_finite(v) && v > 0.0 {
+                            return v
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    14.0
+}
+
+/// Deterministic pure-Blood single-run metric estimator (for headless callers and tests).
+pub fn estimate_run(font_css: str, text: str, ls: f32) -> RunMetrics {
+    let size = tx_parse_font_css_size(font_css)
+    let ascent = (size * 0.88).to_f32()
+    let descent = (size * 0.24).to_f32()
+    let n = text.len()
+    if n == 0u64 {
+        return RunMetrics { width: 0.0, ascent, descent }
+    }
+    let is_mono = std.text.ends_with(font_css, "monospace")
+    let ls_f = if std.f32.is_finite(ls) { ls.to_f64() } else { 0.0 }
+    let glyph_w = if is_mono { size * 0.60 } else { size * 0.56 }
+    let space_w = if is_mono { size * 0.60 } else { size * 0.28 }
+    let w: f64 = 0.0
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let next = std.text.next_grapheme(text, pos)
+        if next == pos + 1u64 && text.byte(pos) == ' ' {
+            w += space_w
+        } else {
+            w += glyph_w
+        }
+        count += 1u64
+        pos = if next > pos { next } else { pos + 1u64 }
+    }
+    let total = geom.max_f64(0.0, w + count.to_f64() * ls_f)
+    RunMetrics { width: total.to_f32(), ascent, descent }
+}
+
+// ============================================================================
+// UTF-8-safe text case transform
+// ============================================================================
+
+priv fn tx_utf8_scalar_at(s: str, i: u64) -> (u32, u64) {
+    let n = s.len()
+    let b0 = s.byte(i)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        let cp = ((b0 & 0x0fu8).to_u32() << 12u32) | ((b1 & 0x3fu8).to_u32() << 6u32) | (b2 & 0x3fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        let b3 = s.byte(i + 3u64)
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3fu8).to_u32() << 12u32)
+            | ((b2 & 0x3fu8).to_u32() << 6u32)
+            | (b3 & 0x3fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (b0.to_u32(), 1u64)
+}
+
+@inline
+priv fn tx_push_latin1_or_ascii(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+@inline
+priv fn tx_is_letter_cp(cp: u32) -> bool {
+    if (cp >= 0x41u32 && cp <= 0x5au32) || (cp >= 0x61u32 && cp <= 0x7au32) { return true }
+    if cp >= 0x00c0u32 && cp <= 0x00ffu32 { return cp != 0x00d7u32 && cp != 0x00f7u32 }
+    if cp >= 0x0100u32 && cp <= 0x024fu32 { return true }
+    if cp >= 0x0370u32 && cp <= 0x052fu32 { return true }
+    if cp >= 0x1e00u32 && cp <= 0x1effu32 { return true }
+    false
+}
+
+@inline
+priv fn tx_upper_cp(cp: u32) -> u32 {
+    if cp >= 0x61u32 && cp <= 0x7au32 { return cp - 32u32 }
+    if cp >= 0x00e0u32 && cp <= 0x00feu32 && cp != 0x00f7u32 { return cp - 32u32 }
+    cp
+}
+
+@inline
+priv fn tx_lower_cp(cp: u32) -> u32 {
+    if cp >= 0x41u32 && cp <= 0x5au32 { return cp + 32u32 }
+    if cp >= 0x00c0u32 && cp <= 0x00deu32 && cp != 0x00d7u32 { return cp + 32u32 }
+    cp
+}
+
+/// Applies `TextCase` (`0=orig, 1=upper, 2=lower, 3=title, 4=smallcaps`) safely over UTF-8.
+/// `4` (smallcaps) preserves characters because it is rendered via CSS `small-caps` font-variant.
+pub fn apply_text_case(text: str, text_case: u32) -> str {
+    if text.is_empty() || text_case == 0u32 || text_case >= 4u32 {
+        return text.clone()
+    }
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_word = false
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, len) = tx_utf8_scalar_at(text, i)
+        let mapped = if text_case == 1u32 {
+            tx_upper_cp(cp)
+        } else if text_case == 2u32 {
+            tx_lower_cp(cp)
+        } else if tx_is_letter_cp(cp) {
+            let res = if !in_word { tx_upper_cp(cp) } else { tx_lower_cp(cp) }
+            in_word = true
+            res
+        } else {
+            in_word = false
+            cp
+        }
+        if mapped != cp && mapped <= 0x00ffu32 {
+            tx_push_latin1_or_ascii(mut out, mapped)
+        } else {
+            out.push_str_range(text, i, len)
+        }
+        i += len
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// CSS `@font-face` parser + URL resolution (Google, Bunny, Fontshare, FontLibrary)
+// ============================================================================
+
+priv fn tx_strip_css_comments(css: str) -> str {
+    let n = css.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let quote: u8 = 0u8
+    while i < n {
+        let b = css.byte(i)
+        if quote != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(css.byte(i + 1u64))
+                i += 2u64
+                continue
+            }
+            if b == quote { quote = 0u8 }
+            i += 1u64
+            continue
+        }
+        if b == '"' || b == '\'' {
+            quote = b
+            out.push_byte(b)
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && css.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(css.byte(i) == '*' && css.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_matches_ascii_ci(s: str, at: u64, lit_lower: str) -> bool {
+    let m = lit_lower.len()
+    if at > s.len() || s.len() - at < m { return false }
+    let i: u64 = 0u64
+    while i < m {
+        if std.text.ascii_lower(s.byte(at + i)) != lit_lower.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn tx_format_rank(url: str, fmt: str) -> u32 {
+    let f = std.text.ascii_lower_str(fmt)
+    let u_low = std.text.ascii_lower_str(url)
+    let cut = u_low.len()
+    let i: u64 = 0u64
+    while i < cut {
+        let b = u_low.byte(i)
+        if b == '?' || b == '#' { cut = i; break }
+        i += 1u64
+    }
+    let u = tx_slice(u_low, 0u64, cut)
+    if std.text.contains(f, "woff2") || std.text.ends_with(u, ".woff2") { return 0u32 }
+    if std.text.contains(f, "woff") || std.text.ends_with(u, ".woff") { return 1u32 }
+    if (std.text.contains(f, "opentype") && !std.text.contains(f, "embedded")) || std.text.ends_with(u, ".otf") { return 2u32 }
+    if std.text.contains(f, "truetype") || std.text.ends_with(u, ".ttf") { return 3u32 }
+    9u32
+}
+
+priv fn tx_read_paren_arg(s: str, open_pos: u64) -> (str, u64, bool) {
+    let n = s.len()
+    let i = open_pos + 1u64
+    while i < n && tx_is_ascii_ws(s.byte(i)) { i += 1u64 }
+    if i >= n { return ("", n, false) }
+    let first = s.byte(i)
+    if first == '\'' || first == '"' {
+        let q = first
+        i += 1u64
+        let start = i
+        while i < n && s.byte(i) != q {
+            if s.byte(i) == '\\' && i + 1u64 < n { i += 2u64 } else { i += 1u64 }
+        }
+        if i >= n { return ("", n, false) }
+        let val = tx_trim_ascii(tx_slice(s, start, i))
+        i += 1u64
+        while i < n && tx_is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i < n && s.byte(i) == ')' {
+            return (val, i + 1u64, true)
+        }
+        return ("", i, false)
+    }
+    let start = i
+    while i < n && s.byte(i) != ')' {
+        if s.byte(i) == '\'' || s.byte(i) == '"' { return ("", i + 1u64, false) }
+        i += 1u64
+    }
+    if i >= n { return ("", n, false) }
+    let val = tx_trim_ascii(tx_slice(s, start, i))
+    (val, i + 1u64, true)
+}
+
+priv fn tx_pick_best_src_url(src: str) -> str {
+    let n = src.len()
+    let best_url: str = ""
+    let best_rank: u32 = 99u32
+    let i: u64 = 0u64
+    while i < n {
+        if tx_matches_ascii_ci(src, i, "url(") {
+            let prev_ok = i == 0u64 || !std.text.is_ascii_alnum(src.byte(i - 1u64))
+            if prev_ok {
+                let (raw_url, after_url, ok) = tx_read_paren_arg(src, i + 3u64)
+                if ok {
+                    let j = after_url
+                    while j < n && tx_is_ascii_ws(src.byte(j)) { j += 1u64 }
+                    let fmt: str = ""
+                    if tx_matches_ascii_ci(src, j, "format(") {
+                        let (fval, after_fmt, fok) = tx_read_paren_arg(src, j + 6u64)
+                        if fok {
+                            fmt = fval
+                            j = after_fmt
+                        }
+                    }
+                    let is_data = tx_matches_ascii_ci(raw_url, 0u64, "data:")
+                    if !raw_url.is_empty() && !is_data {
+                        let rank = tx_format_rank(raw_url, fmt)
+                        if rank < best_rank {
+                            best_rank = rank
+                            best_url = raw_url
+                        }
+                    }
+                    i = j
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if best_rank < 9u32 { best_url } else { "" }
+}
+
+priv fn tx_url_scheme_end(u: str) -> u64 {
+    let n = u.len()
+    if n < 2u64 || !std.text.is_ascii_alpha(u.byte(0u64)) { return 0u64 }
+    let i: u64 = 1u64
+    while i < n {
+        let b = u.byte(i)
+        if b == ':' { return i + 1u64 }
+        if std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' {
+            i += 1u64
+        } else {
+            return 0u64
+        }
+    }
+    0u64
+}
+
+priv fn tx_normalize_url_path(raw: str) -> str {
+    let n = raw.len()
+    let segs: Vec<str> = []
+    let i: u64 = 0u64
+    let trailing_slash = n > 0u64 && raw.byte(n - 1u64) == '/'
+    while i < n {
+        while i < n && raw.byte(i) == '/' { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && raw.byte(i) != '/' { i += 1u64 }
+        let seg = tx_slice(raw, start, i)
+        if seg == "." {
+            continue
+        } else if seg == ".." {
+            if !segs.is_empty() {
+                segs.truncate(segs.len() - 1u64)
+            }
+        } else {
+            segs.push(move seg)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 2u64)
+    for k in 0u64..segs.len() {
+        out.push_byte('/')
+        out.push_str(segs[k])
+    }
+    if segs.is_empty() || trailing_slash {
+        out.push_byte('/')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_resolve_url(raw_url: str, base_url: str) -> str {
+    if tx_url_scheme_end(raw_url) > 0u64 {
+        return raw_url.clone()
+    }
+    let base = tx_trim_ascii(base_url)
+    let b_scheme_end = tx_url_scheme_end(base)
+    if std.text.starts_with(raw_url, "//") {
+        let scheme = if b_scheme_end > 0u64 { tx_slice(base, 0u64, b_scheme_end) } else { "https:" }
+        let out = std.bytes.Bytes.with_capacity(scheme.len() + raw_url.len())
+        out.push_str(scheme)
+        out.push_str(raw_url)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    if base.is_empty() || b_scheme_end == 0u64 {
+        return raw_url.clone()
+    }
+    // Extract origin `scheme://authority` and path (before `?`/`#`).
+    let bn = base.len()
+    if b_scheme_end + 1u64 >= bn || base.byte(b_scheme_end) != '/' || base.byte(b_scheme_end + 1u64) != '/' {
+        return raw_url.clone()
+    }
+    let auth_end = b_scheme_end + 2u64
+    while auth_end < bn {
+        let b = base.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' { break }
+        auth_end += 1u64
+    }
+    let origin = tx_slice(base, 0u64, auth_end)
+    if std.text.starts_with(raw_url, "/") {
+        let out = std.bytes.Bytes.with_capacity(origin.len() + raw_url.len())
+        out.push_str(origin)
+        out.push_str(raw_url)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let path_end = auth_end
+    while path_end < bn {
+        let b = base.byte(path_end)
+        if b == '?' || b == '#' { break }
+        path_end += 1u64
+    }
+    let base_path = if path_end > auth_end { tx_slice(base, auth_end, path_end) } else { "/" }
+    let dir_end = base_path.len()
+    while dir_end > 0u64 && base_path.byte(dir_end - 1u64) != '/' {
+        dir_end -= 1u64
+    }
+    let base_dir = if dir_end > 0u64 { tx_slice(base_path, 0u64, dir_end) } else { "/" }
+
+    // Split raw_url into path and ?query/#hash suffix.
+    let rn = raw_url.len()
+    let r_cut = rn
+    let ri: u64 = 0u64
+    while ri < rn {
+        let b = raw_url.byte(ri)
+        if b == '?' || b == '#' { r_cut = ri; break }
+        ri += 1u64
+    }
+    let rel_path = tx_slice(raw_url, 0u64, r_cut)
+    let suffix = tx_slice(raw_url, r_cut, rn)
+    let combined = std.bytes.Bytes.with_capacity(base_dir.len() + rel_path.len())
+    combined.push_str(base_dir)
+    combined.push_str(rel_path)
+    let norm = tx_normalize_url_path(std.bytes.Bytes.into_str_lossy(move combined))
+    let out = std.bytes.Bytes.with_capacity(origin.len() + norm.len() + suffix.len())
+    out.push_str(origin)
+    out.push_str(norm)
+    out.push_str(suffix)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_parse_css_weight(raw: str) -> (f64, f64, str) {
+    let s = tx_norm_family(raw)
+    if s.is_empty() || s == "normal" { return (400.0, 400.0, "400") }
+    if s == "bold" { return (700.0, 700.0, "700") }
+    let nums: Vec<f64> = []
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && tx_is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && !tx_is_ascii_ws(s.byte(i)) { i += 1u64 }
+        let tok = tx_slice(s, start, i)
+        let v = std.num.parse_f64(tok) catch { std.Malformed { .. } => 0.0 }
+        if std.f64.is_finite(v) && v > 0.0 {
+            nums.push(v)
+        }
+    }
+    if nums.len() >= 2u64 {
+        let lo = geom.min_f64(nums[0u64], nums[1u64])
+        let hi = geom.max_f64(nums[0u64], nums[1u64])
+        let desc = "${geom.fmt_num(lo, 2u32)} ${geom.fmt_num(hi, 2u32)}"
+        return (lo, hi, desc)
+    }
+    if nums.len() == 1u64 {
+        let v = nums[0u64]
+        return (v, v, geom.fmt_num(v, 2u32))
+    }
+    (400.0, 400.0, "400")
+}
+
+priv fn tx_has_word_it(s: str) -> bool {
+    let n = s.len()
+    if n < 2u64 { return false }
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if s.byte(i) == 'i' && s.byte(i + 1u64) == 't' {
+            let left_ok = i == 0u64 || !(std.text.is_ascii_alnum(s.byte(i - 1u64)) || s.byte(i - 1u64) == '_')
+            let right_ok = i + 2u64 == n || !(std.text.is_ascii_alnum(s.byte(i + 2u64)) || s.byte(i + 2u64) == '_')
+            if left_ok && right_ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tx_compact_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.ascii_lower(s.byte(i))
+        if !tx_is_ascii_ws(b) && b != '_' && b != '-' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_infer_weight_style(label: str) -> (u16, bool) {
+    let s = std.text.ascii_lower_str(label)
+    let c = tx_compact_lower(s)
+    let italic = std.text.contains(s, "italic") || std.text.contains(s, "oblique") || tx_has_word_it(s)
+    let weight: u16 = if std.text.contains(c, "thin") || std.text.contains(c, "hairline") {
+        100u16
+    } else if std.text.contains(c, "extralight") || std.text.contains(c, "ultralight") {
+        200u16
+    } else if std.text.contains(c, "light") {
+        300u16
+    } else if std.text.contains(c, "medium") {
+        500u16
+    } else if std.text.contains(c, "semibold") || std.text.contains(c, "demibold") {
+        600u16
+    } else if std.text.contains(c, "extrabold") || std.text.contains(c, "ultrabold") {
+        800u16
+    } else if std.text.contains(c, "black") || std.text.contains(c, "heavy") {
+        900u16
+    } else if std.text.contains(c, "bold") {
+        700u16
+    } else {
+        400u16
+    }
+    (weight, italic)
+}
+
+priv fn tx_unquote_css(raw: str) -> str {
+    let s = tx_trim_ascii(raw)
+    let n = s.len()
+    if n >= 2u64 {
+        let a = s.byte(0u64)
+        let b = s.byte(n - 1u64)
+        if (a == '\'' || a == '"') && a == b {
+            return tx_trim_ascii(tx_slice(s, 1u64, n - 1u64))
+        }
+    }
+    s
+}
+
+priv fn tx_parse_font_face_body(body: str, base_url: str) -> Option<FontFaceRule> {
+    let fam_raw: str = ""
+    let src_raw: str = ""
+    let weight_raw: str = ""
+    let style_raw: str = ""
+    let urange_raw: str = ""
+    let has_weight = false
+    let has_style = false
+
+    let n = body.len()
+    let i: u64 = 0u64
+    while i < n {
+        let decl_start = i
+        let quote: u8 = 0u8
+        let paren: u32 = 0u32
+        while i < n {
+            let b = body.byte(i)
+            if quote != 0u8 {
+                if b == '\\' && i + 1u64 < n { i += 2u64; continue }
+                if b == quote { quote = 0u8 }
+            } else if b == '\'' || b == '"' {
+                quote = b
+            } else if b == '(' {
+                if paren < std.u32.MAX { paren += 1u32 }
+            } else if b == ')' {
+                if paren > 0u32 { paren -= 1u32 }
+            } else if b == ';' && paren == 0u32 {
+                break
+            }
+            i += 1u64
+        }
+        let decl_end = i
+        if i < n && body.byte(i) == ';' { i += 1u64 }
+
+        let colon = decl_start
+        while colon < decl_end && body.byte(colon) != ':' { colon += 1u64 }
+        if colon <= decl_start || colon >= decl_end { continue }
+
+        let key = tx_norm_family(tx_slice(body, decl_start, colon))
+        let val = tx_trim_ascii(tx_slice(body, colon + 1u64, decl_end))
+        if key.is_empty() || val.is_empty() { continue }
+
+        if key == "font-family" { fam_raw = val }
+        else if key == "src" { src_raw = val }
+        else if key == "font-weight" { weight_raw = val; has_weight = true }
+        else if key == "font-style" { style_raw = val; has_style = true }
+        else if key == "unicode-range" { urange_raw = val }
+    }
+
+    if src_raw.is_empty() { return .None }
+    let best_url = tx_pick_best_src_url(src_raw)
+    if best_url.is_empty() { return .None }
+    let resolved = tx_resolve_url(best_url, base_url)
+    let family = tx_unquote_css(fam_raw)
+    let (w_min, w_max, w_desc_init) = tx_parse_css_weight(weight_raw)
+    let w_desc = w_desc_init
+    let st_low = std.text.ascii_lower_str(style_raw)
+    let style: str = if std.text.contains(st_low, "italic") || std.text.contains(st_low, "oblique") {
+        "italic"
+    } else {
+        "normal"
+    }
+
+    if !family.is_empty() && (!has_weight || (w_min == 400.0 && w_max == 400.0)) {
+        let (inf_w, inf_i) = tx_infer_weight_style(family)
+        if inf_w != 400u16 && !has_weight {
+            w_desc = "$inf_w"
+        }
+        if inf_i && !has_style {
+            style = "italic"
+        }
+    }
+
+    .Some(FontFaceRule {
+        family,
+        weight: w_desc,
+        style,
+        url: resolved,
+        unicode_range: urange_raw,
+    })
+}
+
+/// Parses `@font-face` blocks from Google Fonts, Bunny, Fontshare, or FontLibrary CSS,
+/// picking the best-supported font URL (`woff2` > `woff` > `otf` > `ttf`) and resolving it against `base_url`.
+pub fn parse_font_face_css(css: str, base_url: str) -> Vec<FontFaceRule> {
+    let cleaned = tx_strip_css_comments(css)
+    let n = cleaned.len()
+    let out: Vec<FontFaceRule> = []
+    let i: u64 = 0u64
+    while i < n {
+        if cleaned.byte(i) == '@' && tx_matches_ascii_ci(cleaned, i, "@font-face") {
+            let j = i + 10u64
+            while j < n && tx_is_ascii_ws(cleaned.byte(j)) { j += 1u64 }
+            if j < n && cleaned.byte(j) == '{' {
+                let body_start = j + 1u64
+                let k = body_start
+                let quote: u8 = 0u8
+                while k < n {
+                    let b = cleaned.byte(k)
+                    if quote != 0u8 {
+                        if b == '\\' && k + 1u64 < n { k += 2u64; continue }
+                        if b == quote { quote = 0u8 }
+                    } else if b == '\'' || b == '"' {
+                        quote = b
+                    } else if b == '}' {
+                        break
+                    }
+                    k += 1u64
+                }
+                if k < n {
+                    let body = tx_slice(cleaned, body_start, k)
+                    if tx_parse_font_face_body(body, base_url) is .Some(rule) {
+                        out.push(rule.clone())
+                    }
+                    i = k + 1u64
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ============================================================================
+// `TextDraw` JSON descriptor parsing (`CONTRACTS.md` §5)
+// ============================================================================
+
+priv struct TxStyle {
+    f: str = "Inter"
+    w: u16 = 400u16
+    i: bool = false
+    s: f64 = 14.0
+    lh: f64 = 0.0
+    lha: bool = true
+    lhp: bool = false
+    ls: f64 = 0.0
+    lsp: bool = false
+    d: u32 = 0u32
+    c: u32 = 0u32
+    li: u32 = 0u32
+    ot: str = ""
+    col: str = "#FFFFFF"
+}
+
+priv struct TxSpan {
+    a: u64 = 0u64
+    b: u64 = 0u64
+    f: str = ""
+    has_f: bool = false
+    w: u16 = 400u16
+    has_w: bool = false
+    i: bool = false
+    has_i: bool = false
+    s: f64 = 14.0
+    has_s: bool = false
+    lh: f64 = 0.0
+    has_lh: bool = false
+    lha: bool = true
+    has_lha: bool = false
+    lhp: bool = false
+    has_lhp: bool = false
+    ls: f64 = 0.0
+    has_ls: bool = false
+    lsp: bool = false
+    has_lsp: bool = false
+    d: u32 = 0u32
+    has_d: bool = false
+    c: u32 = 0u32
+    has_c: bool = false
+    li: u32 = 0u32
+    has_li: bool = false
+    ot: str = ""
+    has_ot: bool = false
+    col: str = ""
+    has_col: bool = false
+}
+
+priv struct TxFill {
+    k: u32 = 0u32 // 0 = solid, 1 = linear, 2 = radial
+    p0x: f64 = 0.5
+    p0y: f64 = 0.0
+    p1x: f64 = 0.5
+    p1y: f64 = 1.0
+    p2x: f64 = 1.0
+    p2y: f64 = 0.5
+    has_p2: bool = false
+    stops: Vec<f32> = [] // packed [t, r(0..255), g(0..255), b(0..255), a(0..1)]
+}
+
+@derive(Copy)
+priv struct TxStroke {
+    r: u8 = 255u8
+    g: u8 = 255u8
+    b: u8 = 255u8
+    a: f32 = 1.0f32
+    w: f64 = 1.0
+    al: u32 = 1u32 // 0 = inside, 1 = center, 2 = outside
+    j: u8 = 0u8    // 0 = miter, 1 = round, 2 = bevel
+}
+
+priv struct TxDesc {
+    t: str = ""
+    base: TxStyle = TxStyle {}
+    ps: f64 = 0.0
+    pi: f64 = 0.0
+    ah: u32 = 0u32
+    av: u32 = 0u32
+    ar: u32 = 0u32
+    ml: u32 = 0u32
+    tc: bool = false
+    nf: bool = false
+    max_w_hint: f64 = 0.0
+    sp: Vec<TxSpan> = []
+    fl: Vec<TxFill> = []
+    stk: Vec<TxStroke> = []
+}
+
+priv fn tx_j_str(c: std.json.Cursor, fallback: str) -> str {
+    c.as_str() catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn tx_j_bool(c: std.json.Cursor, fallback: bool) -> bool {
+    c.as_bool() catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn tx_j_f64_opt(c: std.json.Cursor) -> Option<f64> {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+priv fn tx_j_u32_opt(c: std.json.Cursor) -> Option<u32> {
+    let v = c.as_f64() catch { std.json.Bad { .. } => return .None }
+    if !std.f64.is_finite(v) || v < 0.0 { return .Some(0u32) }
+    .Some(std.f64.trunc(v).to_u32())
+}
+
+priv fn tx_j_u64_nonneg(c: std.json.Cursor) -> u64 {
+    let v = c.as_u64() catch {
+        std.json.Bad { .. } => {
+            let fv = c.as_f64() catch { std.json.Bad { .. } => return 0u64 }
+            if !std.f64.is_finite(fv) || fv <= 0.0 { return 0u64 }
+            return std.f64.floor(fv).to_u64()
+        }
+    }
+    v
+}
+
+priv fn tx_parse_span(c: std.json.Cursor) -> Option<TxSpan> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) { return .None }
+    let sp = TxSpan {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("a") { sp.a = tx_j_u64_nonneg(f.value) }
+        else if f.key_eq("b") { sp.b = tx_j_u64_nonneg(f.value) }
+        else if f.key_eq("f") {
+            let v = tx_j_str(f.value, "")
+            if !v.is_empty() { sp.f = v; sp.has_f = true }
+        } else if f.key_eq("w") {
+            if tx_j_f64_opt(f.value) is .Some(v) { sp.w = tx_clamp_weight_f64(v); sp.has_w = true }
+        } else if f.key_eq("i") {
+            if (try f.value.as_bool()) is .Ok(v) { sp.i = v; sp.has_i = true }
+        } else if f.key_eq("s") {
+            if tx_j_f64_opt(f.value) is .Some(v) && v > 0.0 { sp.s = v; sp.has_s = true }
+        } else if f.key_eq("lh") {
+            if tx_j_f64_opt(f.value) is .Some(v) { sp.lh = v; sp.has_lh = true }
+        } else if f.key_eq("lha") {
+            if (try f.value.as_bool()) is .Ok(v) { sp.lha = v; sp.has_lha = true }
+        } else if f.key_eq("lhp") {
+            if (try f.value.as_bool()) is .Ok(v) { sp.lhp = v; sp.has_lhp = true }
+        } else if f.key_eq("ls") {
+            if tx_j_f64_opt(f.value) is .Some(v) { sp.ls = v; sp.has_ls = true }
+        } else if f.key_eq("lsp") {
+            if (try f.value.as_bool()) is .Ok(v) { sp.lsp = v; sp.has_lsp = true }
+        } else if f.key_eq("d") {
+            if tx_j_u32_opt(f.value) is .Some(v) { sp.d = v; sp.has_d = true }
+        } else if f.key_eq("c") {
+            if tx_j_u32_opt(f.value) is .Some(v) { sp.c = v; sp.has_c = true }
+        } else if f.key_eq("li") {
+            if tx_j_u32_opt(f.value) is .Some(v) { sp.li = v; sp.has_li = true }
+        } else if f.key_eq("ot") {
+            sp.ot = tx_trim_ascii(tx_j_str(f.value, "")).clone()
+            sp.has_ot = true
+        } else if f.key_eq("col") {
+            let v = tx_j_str(f.value, "")
+            if !v.is_empty() { sp.col = v; sp.has_col = true }
+        }
+    }
+    .Some(sp)
+}
+
+priv fn tx_j_u8(c: std.json.Cursor, fallback: u8) -> u8 {
+    let .Some(v) = tx_j_f64_opt(c) else { return fallback }
+    std.f64.round(geom.clamp_f64(v, 0.0, 255.0)).to_u32().to_u8()
+}
+
+priv fn tx_parse_fill(c: std.json.Cursor) -> Option<TxFill> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) { return .None }
+    let fl = TxFill {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("k") {
+            if tx_j_u32_opt(f.value) is .Some(v) { fl.k = v }
+        } else if f.key_eq("p") {
+            let pk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if pk is .Array {
+                let ait = f.value
+                let pi: u32 = 0u32
+                loop {
+                    let ne = ait.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    let v = tx_j_f64_opt(el) ?? 0.0
+                    if pi == 0u32 { fl.p0x = v }
+                    else if pi == 1u32 { fl.p0y = v }
+                    else if pi == 2u32 { fl.p1x = v }
+                    else if pi == 3u32 { fl.p1y = v }
+                    else if pi == 4u32 { fl.p2x = v }
+                    else if pi == 5u32 { fl.p2y = v; fl.has_p2 = true }
+                    pi += 1u32
+                }
+            }
+        } else if f.key_eq("s") {
+            let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if sk is .Array {
+                let ait = f.value
+                loop {
+                    let ne = ait.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    if fl.stops.len() >= 160u64 { break }
+                    fl.stops.push((tx_j_f64_opt(el) ?? 0.0).to_f32())
+                }
+            }
+        }
+    }
+    if fl.stops.len() < 5u64 { return .None }
+    .Some(fl)
+}
+
+priv fn tx_parse_stroke(c: std.json.Cursor) -> Option<TxStroke> {
+    let k = c.kind() catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) { return .None }
+    let st = TxStroke {}
+    let it = c
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("r") { st.r = tx_j_u8(f.value, 255u8) }
+        else if f.key_eq("g") { st.g = tx_j_u8(f.value, 255u8) }
+        else if f.key_eq("b") { st.b = tx_j_u8(f.value, 255u8) }
+        else if f.key_eq("a") {
+            if tx_j_f64_opt(f.value) is .Some(v) { st.a = geom.clamp_f64(v, 0.0, 1.0).to_f32() }
+        } else if f.key_eq("w") {
+            if tx_j_f64_opt(f.value) is .Some(v) { st.w = geom.clamp_f64(v, 0.0, 512.0) }
+        } else if f.key_eq("al") {
+            if tx_j_u32_opt(f.value) is .Some(v) { st.al = if v <= 2u32 { v } else { 1u32 } }
+        } else if f.key_eq("j") {
+            if tx_j_u32_opt(f.value) is .Some(v) { st.j = (if v <= 2u32 { v } else { 0u32 }).to_u8() }
+        }
+    }
+    if st.w <= 0.0 || st.a <= 0.0005f32 { return .None }
+    .Some(st)
+}
+
+priv fn tx_parse_desc(desc_json: str, default_color_css: str) -> TxDesc {
+    let def_col = if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css.clone() }
+    let d = TxDesc {}
+    d.base.col = def_col
+    let cur = std.json.Cursor.new(desc_json)
+    let k = cur.kind() catch { std.json.Bad { .. } => return d }
+    if !(k is .Object) { return d }
+    let has_lha = false
+    let has_max_w = false
+    let it = cur
+    loop {
+        let nf = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = nf else { break }
+        if f.key_eq("t") { d.t = tx_j_str(f.value, "") }
+        else if f.key_eq("f") {
+            let v = tx_j_str(f.value, "")
+            if !v.is_empty() { d.base.f = v }
+        } else if f.key_eq("w") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.base.w = tx_clamp_weight_f64(v) }
+        } else if f.key_eq("i") { d.base.i = tx_j_bool(f.value, false) }
+        else if f.key_eq("s") {
+            if tx_j_f64_opt(f.value) is .Some(v) && v > 0.0 { d.base.s = v }
+        } else if f.key_eq("lh") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.base.lh = v }
+        } else if f.key_eq("lha") {
+            if (try f.value.as_bool()) is .Ok(v) { d.base.lha = v; has_lha = true }
+        } else if f.key_eq("lhp") { d.base.lhp = tx_j_bool(f.value, false) }
+        else if f.key_eq("ls") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.base.ls = v }
+        } else if f.key_eq("lsp") { d.base.lsp = tx_j_bool(f.value, false) }
+        else if f.key_eq("ps") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.ps = v }
+        } else if f.key_eq("pi") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.pi = v }
+        } else if f.key_eq("d") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.base.d = v }
+        } else if f.key_eq("c") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.base.c = v }
+        } else if f.key_eq("li") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.base.li = v }
+        } else if f.key_eq("ah") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.ah = v }
+        } else if f.key_eq("av") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.av = v }
+        } else if f.key_eq("ar") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.ar = v }
+        } else if f.key_eq("ml") {
+            if tx_j_u32_opt(f.value) is .Some(v) { d.ml = v }
+        } else if f.key_eq("tc") { d.tc = tx_j_bool(f.value, false) }
+        else if f.key_eq("nf") { d.nf = tx_j_bool(f.value, false) }
+        else if f.key_eq("ot") { d.base.ot = tx_trim_ascii(tx_j_str(f.value, "")).clone() }
+        else if f.key_eq("col") {
+            let v = tx_j_str(f.value, "")
+            if !v.is_empty() { d.base.col = v }
+        } else if f.key_eq("fl") {
+            let fk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if fk is .Array {
+                let ait = f.value
+                loop {
+                    let ne = ait.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    if d.fl.len() >= 8u64 { break }
+                    if tx_parse_fill(el) is .Some(fl) { d.fl.push(fl.clone()) }
+                }
+            }
+        } else if f.key_eq("stk") {
+            let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if sk is .Array {
+                let ait = f.value
+                loop {
+                    let ne = ait.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    if d.stk.len() >= 8u64 { break }
+                    if tx_parse_stroke(el) is .Some(st) { d.stk.push(st) }
+                }
+            }
+        } else if f.key_eq("maxW") {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.max_w_hint = v; has_max_w = true }
+        } else if f.key_eq("mw") && !has_max_w {
+            if tx_j_f64_opt(f.value) is .Some(v) { d.max_w_hint = v }
+        } else if f.key_eq("sp") {
+            let sk = f.value.kind() catch { std.json.Bad { .. } => continue }
+            if sk is .Array {
+                let ait = f.value
+                loop {
+                    let ne = ait.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(el) = ne else { break }
+                    if tx_parse_span(el) is .Some(sp) {
+                        d.sp.push(sp.clone())
+                    }
+                }
+            }
+        }
+    }
+    if !has_lha {
+        d.base.lha = !(d.base.lh > 0.0)
+    }
+    d
+}
+
+priv fn tx_merge_span(base: TxStyle, sp: TxSpan) -> TxStyle {
+    let out = base.clone()
+    if sp.has_f { out.f = sp.f.clone() }
+    if sp.has_w { out.w = sp.w }
+    if sp.has_i { out.i = sp.i }
+    if sp.has_s { out.s = sp.s }
+    if sp.has_lh { out.lh = sp.lh }
+    if sp.has_lha {
+        out.lha = sp.lha
+    } else if sp.has_lh && sp.lh > 0.0 {
+        out.lha = false
+    }
+    if sp.has_lhp { out.lhp = sp.lhp }
+    if sp.has_ls { out.ls = sp.ls }
+    if sp.has_lsp { out.lsp = sp.lsp }
+    if sp.has_d { out.d = sp.d }
+    if sp.has_c { out.c = sp.c }
+    if sp.has_li { out.li = sp.li }
+    if sp.has_ot { out.ot = sp.ot.clone() }
+    if sp.has_col { out.col = sp.col.clone() }
+    out
+}
+
+@inline
+priv fn tx_letter_spacing_px(st: TxStyle) -> f64 {
+    if !std.f64.is_finite(st.ls) || st.ls == 0.0 { return 0.0 }
+    if st.lsp { (st.ls * 0.01) * st.s } else { st.ls }
+}
+
+// ============================================================================
+// Run/font-metric caches and rich-text layout engine
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv struct TxFontMetrics {
+    ascent: f64
+    descent: f64
+    cap_height: f64
+    auto_lh: f64
+}
+
+priv struct TxEnriched {
+    css_font: str
+    col: str
+    ot: str
+    size: f64
+    ls_px: f64
+    ascent: f64
+    descent: f64
+    cap_height: f64
+    line_height: f64
+    decor: u32
+    list: u32
+}
+
+priv struct TxRun {
+    text: str
+    style_idx: u32
+}
+
+priv struct TxPiece {
+    text: str
+    style_idx: u32
+    width: f64
+    is_space: bool
+}
+
+priv struct TxToken {
+    is_space: bool
+    pieces: Vec<TxPiece>
+    width: f64
+}
+
+priv struct TxPrefix {
+    text: str
+    style_idx: u32
+    width: f64
+}
+
+priv struct TxLine {
+    items: Vec<TxPiece>
+    width: f64
+    indent: f64
+    ascent: f64
+    descent: f64
+    cap_height: f64
+    height: f64
+    baseline_offset: f64
+    space_count: u32
+    max_font_size: f64
+    is_para_end: bool
+    truncated: bool
+    para_gap: f64
+    y: f64
+    prefix: Option<TxPrefix>
+}
+
+priv struct TxLayout {
+    styles: Vec<TxEnriched>
+    lines: Vec<TxLine>
+    w: f64
+    h: f64
+    baseline: f64
+    max_font_size: f64
+    families: Vec<str>
+    faces: Vec<(str, u16, bool)>
+}
+
+priv struct TxMetricStore {
+    runs: Map<str, RunMetrics>
+    fonts: Map<str, TxFontMetrics>
+}
+
+priv fn TxMetricStore.new() -> TxMetricStore {
+    TxMetricStore {
+        runs: Map.new<str, RunMetrics>(),
+        fonts: Map.new<str, TxFontMetrics>(),
+    }
+}
+
+priv fn tx_run_key(css_font: str, ls_f32: f32, text: str) -> str {
+    let bits = if ls_f32 == 0.0 || !std.f32.is_finite(ls_f32) { 0u32 } else { std.f32.to_bits(ls_f32) }
+    let out = std.bytes.Bytes.with_capacity(css_font.len() + text.len() + 14u64)
+    out.push_str(css_font)
+    out.push_byte(0u8)
+    out.push_u64(bits.to_u64())
+    out.push_byte(0u8)
+    out.push_str(text)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn tx_measure_run_cached(mut ms: TxMetricStore, css_font: str, text: str, ls_px: f64) -> RunMetrics needs { TextMeasureHost } {
+    let ls_f = if std.f64.is_finite(ls_px) { ls_px.to_f32() } else { 0.0 }
+    let key = tx_run_key(css_font, ls_f, text)
+    if ms.runs.lookup_str(key) is .Some(hit) {
+        return hit
+    }
+    let rm = TextMeasureHost.measure_run(css_font, text, ls_f)
+    let clean = RunMetrics {
+        width: if std.f32.is_finite(rm.width) && rm.width > 0.0 { rm.width } else { 0.0 },
+        ascent: if std.f32.is_finite(rm.ascent) { rm.ascent } else { 0.0 },
+        descent: if std.f32.is_finite(rm.descent) { rm.descent } else { 0.0 },
+    }
+    if ms.runs.len() >= TX_MAX_RUN_CACHE {
+        ms.runs.clear()
+    }
+    ms.runs.insert(move key, clean)
+    clean
+}
+
+priv fn tx_measure_width(mut ms: TxMetricStore, css_font: str, text: str, ls_px: f64) -> f64 needs { TextMeasureHost } {
+    if text.is_empty() { return 0.0 }
+    let rm = tx_measure_run_cached(mut ms, css_font, text, ls_px)
+    geom.max_f64(0.0, rm.width.to_f64())
+}
+
+priv fn tx_get_font_metrics(mut ms: TxMetricStore, css_font: str, size: f64) -> TxFontMetrics needs { TextMeasureHost } {
+    if ms.fonts.lookup_str(css_font) is .Some(hit) {
+        return hit
+    }
+    let rm = tx_measure_run_cached(mut ms, css_font, "Hgqp", 0.0)
+    let has_asc = rm.ascent > 0.0
+    let ascent = if has_asc { rm.ascent.to_f64() } else { size * 0.88 }
+    let descent = if has_asc && rm.descent >= 0.0 { rm.descent.to_f64() } else { size * 0.24 }
+    let sum = ascent + descent
+    let auto_lh = if has_asc && sum > 0.0 { sum } else { size * 1.2 }
+    let cap_height = geom.min_f64(ascent, size * 0.72)
+    let fm = TxFontMetrics { ascent, descent, cap_height, auto_lh }
+    if ms.fonts.len() >= TX_MAX_METRICS_CACHE {
+        ms.fonts.clear()
+    }
+    ms.fonts.insert(css_font.clone(), fm)
+    fm
+}
+
+priv fn tx_enrich_style(mut ms: TxMetricStore, st: TxStyle) -> TxEnriched needs { TextMeasureHost } {
+    let size = if std.f64.is_finite(st.s) && st.s > 0.0 { geom.max_f64(0.5, st.s) } else { 14.0 }
+    let css_font = tx_build_font_css_ex(st.f, st.w, st.i, st.c == 4u32, size, st.ot)
+    let fm = tx_get_font_metrics(mut ms, css_font, size)
+    let lh = if st.lha || !(st.lh > 0.0) || !std.f64.is_finite(st.lh) {
+        fm.auto_lh
+    } else if st.lhp {
+        geom.max_f64(1.0, (st.lh * 0.01) * size)
+    } else {
+        geom.max_f64(1.0, st.lh)
+    }
+    TxEnriched {
+        css_font,
+        col: st.col.clone(),
+        ot: st.ot.clone(),
+        size,
+        ls_px: tx_letter_spacing_px(st),
+        ascent: fm.ascent,
+        descent: fm.descent,
+        cap_height: fm.cap_height,
+        line_height: lh,
+        decor: st.d,
+        list: st.li,
+    }
+}
+
+priv fn tx_push_unique_str(mut xs: Vec<str>, val: str) {
+    if val.is_empty() { return }
+    for i in 0u64..xs.len() {
+        if xs[i] == val { return }
+    }
+    xs.push(val.clone())
+}
+
+priv fn tx_record_style_font(mut families: Vec<str>, mut faces: Vec<(str, u16, bool)>, st: TxStyle) {
+    let raw = tx_trim_ascii(st.f)
+    let mapped = tx_map_css_family(raw)
+    tx_push_unique_str(mut families, tx_norm_family(mapped))
+    let raw_norm = tx_norm_family(raw)
+    if !raw_norm.is_empty() {
+        tx_push_unique_str(mut families, raw_norm)
+    }
+    if !raw.is_empty() {
+        let w = tx_clamp_weight(st.w)
+        let dup = for i in 0u64..faces.len() {
+            let (ef, ew, ei) = faces[i]
+            if ew == w && ei == st.i && tx_norm_family(ef) == raw_norm {
+                break true
+            }
+        } else { false }
+        if !dup {
+            faces.push((raw, w, st.i))
+        }
+    }
+}
+
+priv fn tx_split_word_by_grapheme(
+    mut ms: TxMetricStore,
+    styles: [TxEnriched],
+    pieces: [TxPiece],
+    first_avail_w: f64,
+    next_avail_w: f64,
+) -> Vec<Vec<TxPiece>> needs { TextMeasureHost } {
+    let chunks: Vec<Vec<TxPiece>> = []
+    let cur: Vec<TxPiece> = []
+    let cur_w: f64 = 0.0
+    let limit = geom.max_f64(1.0, first_avail_w)
+
+    for pi in 0u64..pieces.len() {
+        let sidx = pieces[pi].style_idx
+        let info = styles[sidx.to_u64()]
+        let ptext = pieces[pi].text.clone()
+        let pn = ptext.len()
+        let buf_start: u64 = 0u64
+        let buf_w: f64 = 0.0
+        let pos: u64 = 0u64
+        while pos < pn {
+            let next = std.text.next_grapheme(ptext, pos)
+            let end_pos = if next > pos { next } else { pos + 1u64 }
+            let g = tx_slice(ptext, pos, end_pos)
+            let gw = tx_measure_width(mut ms, info.css_font, g, info.ls_px)
+            if cur_w + buf_w + gw > limit && (!cur.is_empty() || pos > buf_start) {
+                if pos > buf_start {
+                    cur.push(TxPiece {
+                        text: tx_slice(ptext, buf_start, pos),
+                        style_idx: sidx,
+                        width: buf_w,
+                        is_space: false,
+                    })
+                    buf_start = pos
+                    buf_w = 0.0
+                }
+                chunks.push(std.mem.replace(mut cur, []))
+                cur_w = 0.0
+                limit = geom.max_f64(1.0, next_avail_w)
+            }
+            buf_w += gw
+            pos = end_pos
+        }
+        if pn > buf_start {
+            cur.push(TxPiece {
+                text: tx_slice(ptext, buf_start, pn),
+                style_idx: sidx,
+                width: buf_w,
+                is_space: false,
+            })
+            cur_w += buf_w
+        }
+    }
+    if !cur.is_empty() {
+        chunks.push(move cur)
+    }
+    chunks
+}
+
+priv fn tx_finalize_line(
+    styles: [TxEnriched],
+    move items: Vec<TxPiece>,
+    fallback_idx: u32,
+    indent: f64,
+    is_para_end: bool,
+) -> TxLine {
+    let orig_len = items.len()
+    let end = orig_len
+    while end > 0u64 && items[end - 1u64].is_space {
+        end -= 1u64
+    }
+
+    let width: f64 = 0.0
+    let ascent: f64 = 0.0
+    let descent: f64 = 0.0
+    let cap_height: f64 = 0.0
+    let height: f64 = 0.0
+    let space_count: u32 = 0u32
+    let max_font_size: f64 = 0.0
+
+    let scan_len = if end > 0u64 { end } else { orig_len }
+    if scan_len > 0u64 {
+        for i in 0u64..scan_len {
+            let it = items[i]
+            if i < end {
+                width += it.width
+                if it.is_space && space_count < std.u32.MAX { space_count += 1u32 }
+            }
+            let info = styles[it.style_idx.to_u64()]
+            if info.ascent > ascent { ascent = info.ascent }
+            if info.descent > descent { descent = info.descent }
+            if info.cap_height > cap_height { cap_height = info.cap_height }
+            if info.line_height > height { height = info.line_height }
+            if info.size > max_font_size { max_font_size = info.size }
+        }
+    } else {
+        let fb = styles[fallback_idx.to_u64()]
+        ascent = fb.ascent
+        descent = fb.descent
+        cap_height = fb.cap_height
+        height = fb.line_height
+        max_font_size = fb.size
+    }
+
+    let trimmed = move items
+    if end < orig_len {
+        trimmed.truncate(end)
+    }
+
+    let half_leading = (height - (ascent + descent)) * 0.5
+    let baseline_offset = half_leading + ascent
+
+    TxLine {
+        items: move trimmed,
+        width,
+        indent,
+        ascent,
+        descent,
+        cap_height,
+        height,
+        baseline_offset,
+        space_count,
+        max_font_size,
+        is_para_end,
+        truncated: false,
+        para_gap: 0.0,
+        y: 0.0,
+        prefix: .None,
+    }
+}
+
+priv fn tx_trim_end_ws(s: str) -> str {
+    let n = s.len()
+    let last_non_ws: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+        let next = pos + step
+        if !std.text.is_whitespace(dec.c) {
+            last_non_ws = next
+        }
+        pos = next
+    }
+    tx_slice(s, 0u64, last_non_ws)
+}
+
+priv fn tx_truncate_line_ellipsis(
+    mut ms: TxMetricStore,
+    styles: [TxEnriched],
+    mut line: TxLine,
+    max_w: f64,
+    fallback_idx: u32,
+) needs { TextMeasureHost } {
+    let avail = geom.max_f64(0.0, max_w - line.indent)
+    let last_idx = if !line.items.is_empty() {
+        line.items[line.items.len() - 1u64].style_idx
+    } else {
+        fallback_idx
+    }
+    let last_info = styles[last_idx.to_u64()]
+    let ell_w = tx_measure_width(mut ms, last_info.css_font, TX_ELLIPSIS, last_info.ls_px)
+
+    let total_w: f64 = 0.0
+    for i in 0u64..line.items.len() {
+        total_w += line.items[i].width
+    }
+
+    while !line.items.is_empty() && total_w + ell_w > avail {
+        let li = line.items.len() - 1u64
+        let lw = line.items[li].width
+        let lspace = line.items[li].is_space
+        if total_w - lw + ell_w >= avail || lspace {
+            total_w -= lw
+            line.items.truncate(li)
+            continue
+        }
+        let ltext = line.items[li].text.clone()
+        let lsidx = line.items[li].style_idx
+        let linfo = styles[lsidx.to_u64()]
+        let gends: Vec<u64> = []
+        let pos: u64 = 0u64
+        let ln = ltext.len()
+        while pos < ln {
+            let next = std.text.next_grapheme(ltext, pos)
+            let ep = if next > pos { next } else { pos + 1u64 }
+            gends.push(ep)
+            pos = ep
+        }
+        let base_w = total_w - lw
+        let lo: u64 = 0u64
+        let hi: u64 = gends.len()
+        while lo < hi {
+            let mid = lo + (hi - lo + 1u64) / 2u64
+            let sub = tx_slice(ltext, 0u64, gends[mid - 1u64])
+            let sw = tx_measure_width(mut ms, linfo.css_font, sub, linfo.ls_px)
+            if base_w + sw + ell_w <= avail {
+                lo = mid
+            } else {
+                hi = mid - 1u64
+            }
+        }
+        if lo > 0u64 {
+            let sub = tx_trim_end_ws(tx_slice(ltext, 0u64, gends[lo - 1u64]))
+            if !sub.is_empty() {
+                let sw = tx_measure_width(mut ms, linfo.css_font, sub, linfo.ls_px)
+                line.items[li] = TxPiece { text: sub, style_idx: lsidx, width: sw, is_space: false }
+                total_w = base_w + sw
+            } else {
+                line.items.truncate(li)
+                total_w = base_w
+            }
+        } else {
+            line.items.truncate(li)
+            total_w = base_w
+        }
+        break
+    }
+
+    while !line.items.is_empty() && line.items[line.items.len() - 1u64].is_space {
+        let li = line.items.len() - 1u64
+        total_w -= line.items[li].width
+        line.items.truncate(li)
+    }
+
+    let use_idx = if !line.items.is_empty() {
+        line.items[line.items.len() - 1u64].style_idx
+    } else {
+        last_idx
+    }
+    let use_info = styles[use_idx.to_u64()]
+    let final_ell_w = tx_measure_width(mut ms, use_info.css_font, TX_ELLIPSIS, use_info.ls_px)
+    line.items.push(TxPiece {
+        text: TX_ELLIPSIS,
+        style_idx: use_idx,
+        width: final_ell_w,
+        is_space: false,
+    })
+    line.width = geom.max_f64(0.0, total_w) + final_ell_w
+    line.truncated = true
+    line.is_para_end = true
+}
+
+priv fn tx_sum_pieces_w(items: [TxPiece]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0u64..items.len() { s += items[i].width }
+    s
+}
+
+priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: f64) -> TxLayout needs { TextMeasureHost } {
+    let families: Vec<str> = []
+    let faces: Vec<(str, u16, bool)> = []
+    tx_record_style_font(mut families, mut faces, desc.base)
+
+    let styles: Vec<TxEnriched> = []
+    styles.push(tx_enrich_style(mut ms, desc.base))
+
+    // Build normalized UTF-8 span ranges and sorted atomic boundaries.
+    let text = desc.t
+    let tlen = text.len()
+    let span_ranges: Vec<(u64, u64, u64)> = []
+    let bounds: Vec<u64> = [0u64, tlen]
+    if !desc.sp.is_empty() && tlen > 0u64 {
+        for i in 0u64..desc.sp.len() {
+            let a = tx_floor_char_boundary(text, desc.sp[i].a)
+            let b = tx_floor_char_boundary(text, desc.sp[i].b)
+            if b > a {
+                span_ranges.push((a, b, i))
+                bounds.push(a)
+                bounds.push(b)
+            }
+        }
+    }
+    std.Vec.sort_u64(mut bounds)
+
+    let paragraphs: Vec<Vec<TxRun>> = [[]]
+    let prev: u64 = 0u64
+    for bi in 1u64..bounds.len() {
+        let cur = bounds[bi]
+        if cur == prev { continue }
+        let st = desc.base.clone()
+        let changed = false
+        for si in 0u64..span_ranges.len() {
+            let (sa, sb, sidx) = span_ranges[si]
+            if sa <= prev && sb >= cur {
+                st = tx_merge_span(st, desc.sp[sidx])
+                changed = true
+            }
+        }
+        let style_idx: u32 = 0u32
+        if changed {
+            tx_record_style_font(mut families, mut faces, st)
+            style_idx = styles.len().to_u32()
+            styles.push(tx_enrich_style(mut ms, st))
+        }
+
+        // Split `text[prev..cur]` on `\n`, stripping trailing `\r`.
+        let seg_start = prev
+        let p = prev
+        while p <= cur {
+            let at_nl = p < cur && text.byte(p) == '\n'
+            if at_nl || p == cur {
+                let seg_end = p
+                if seg_end > seg_start && text.byte(seg_end - 1u64) == '\r' {
+                    seg_end -= 1u64
+                }
+                if seg_end > seg_start {
+                    let raw_seg = tx_slice(text, seg_start, seg_end)
+                    let transformed = apply_text_case(raw_seg, st.c)
+                    let last_p = paragraphs.len() - 1u64
+                    paragraphs[last_p].push(TxRun { text: transformed, style_idx })
+                }
+                if at_nl {
+                    paragraphs.push([])
+                    seg_start = p + 1u64
+                }
+            }
+            p += 1u64
+        }
+        prev = cur
+    }
+
+    let has_wrap = std.f64.is_finite(wrap_w) && wrap_w > 0.0
+    let lines: Vec<TxLine> = []
+    let list_counter: u64 = 0u64
+    let max_font_size = styles[0u64].size
+    let styles_view = styles.view_of()
+
+    for p_idx in 0u64..paragraphs.len() {
+        let runs = paragraphs[p_idx].view_of()
+        let para_sidx = if !runs.is_empty() { runs[0u64].style_idx } else { 0u32 }
+        let para_info = styles_view[para_sidx.to_u64()]
+        let list_kind = if para_info.list != 0u32 { para_info.list } else { desc.base.li }
+
+        let prefix: Option<TxPrefix> = .None
+        let hang_indent: f64 = 0.0
+        if list_kind == 1u32 {
+            list_counter = 0u64
+            let pw = tx_measure_width(mut ms, para_info.css_font, TX_BULLET, para_info.ls_px)
+            prefix = .Some(TxPrefix { text: TX_BULLET, style_idx: para_sidx, width: pw })
+            hang_indent = pw
+        } else if list_kind == 2u32 {
+            list_counter = list_counter.wrapping_add(1u64)
+            let ptxt = "$list_counter. "
+            let pw = tx_measure_width(mut ms, para_info.css_font, ptxt, para_info.ls_px)
+            prefix = .Some(TxPrefix { text: ptxt, style_idx: para_sidx, width: pw })
+            hang_indent = pw
+        } else {
+            list_counter = 0u64
+        }
+
+        let first_indent = geom.max_f64(0.0, desc.pi) + hang_indent
+        let cont_indent = hang_indent
+
+        // Tokenize runs into words (merged across span boundaries) and whitespace tokens.
+        let tokens: Vec<TxToken> = []
+        for ri in 0u64..runs.len() {
+            let r_sidx = runs[ri].style_idx
+            let r_info = styles_view[r_sidx.to_u64()]
+            if r_info.size > max_font_size { max_font_size = r_info.size }
+            let rtext = runs[ri].text.clone()
+            let rn = rtext.len()
+            let pos: u64 = 0u64
+            while pos < rn {
+                let d0 = std.text.decode_char(rtext, pos)
+                let is_sp = std.text.is_whitespace(d0.c)
+                let end_pos = pos + (if d0.len > 0u64 { d0.len } else { 1u64 })
+                while end_pos < rn {
+                    let dn = std.text.decode_char(rtext, end_pos)
+                    if std.text.is_whitespace(dn.c) != is_sp { break }
+                    end_pos += if dn.len > 0u64 { dn.len } else { 1u64 }
+                }
+                let part = tx_slice(rtext, pos, end_pos)
+                let pw = tx_measure_width(mut ms, r_info.css_font, part, r_info.ls_px)
+                let piece = TxPiece { text: part, style_idx: r_sidx, width: pw, is_space: is_sp }
+                if !is_sp && !tokens.is_empty() && !tokens[tokens.len() - 1u64].is_space {
+                    let last_t = tokens.len() - 1u64
+                    tokens[last_t].pieces.push(move piece)
+                    tokens[last_t].width += pw
+                } else {
+                    tokens.push(TxToken { is_space: is_sp, pieces: [move piece], width: pw })
+                }
+                pos = end_pos
+            }
+        }
+
+        let para_start_line = lines.len()
+        if tokens.is_empty() {
+            let ln = tx_finalize_line(styles_view, [], para_sidx, first_indent, true)
+            ln.prefix = prefix.clone()
+            lines.push(move ln)
+        } else {
+            let cur_items: Vec<TxPiece> = []
+            let cur_w: f64 = 0.0
+            let is_first = true
+
+            for ti in 0u64..tokens.len() {
+                let tok_space = tokens[ti].is_space
+                let tok_w = tokens[ti].width
+                if tok_space {
+                    if !cur_items.is_empty() || !has_wrap {
+                        for k in 0u64..tokens[ti].pieces.len() {
+                            cur_items.push(tokens[ti].pieces[k].clone())
+                        }
+                        cur_w += tok_w
+                    }
+                    continue
+                }
+
+                let cur_ind = if is_first { first_indent } else { cont_indent }
+                let avail = if has_wrap { geom.max_f64(1.0, wrap_w - cur_ind) } else { std.f64.INFINITY }
+                if !has_wrap || cur_w + tok_w <= avail + 0.01 {
+                    for k in 0u64..tokens[ti].pieces.len() {
+                        cur_items.push(tokens[ti].pieces[k].clone())
+                    }
+                    cur_w += tok_w
+                } else if !cur_items.is_empty() {
+                    let ln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cur_ind, false)
+                    if is_first { ln.prefix = prefix.clone() }
+                    lines.push(move ln)
+                    cur_w = 0.0
+                    is_first = false
+
+                    let next_avail = geom.max_f64(1.0, wrap_w - cont_indent)
+                    if tok_w <= next_avail + 0.01 {
+                        for k in 0u64..tokens[ti].pieces.len() {
+                            cur_items.push(tokens[ti].pieces[k].clone())
+                        }
+                        cur_w += tok_w
+                    } else {
+                        let chunks = tx_split_word_by_grapheme(mut ms, styles_view, tokens[ti].pieces.view_of(), next_avail, next_avail)
+                        for ci in 0u64..chunks.len() {
+                            cur_items = std.mem.replace(mut chunks[ci], [])
+                            cur_w = tx_sum_pieces_w(cur_items.view_of())
+                            if ci + 1u64 < chunks.len() {
+                                let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cont_indent, false)
+                                lines.push(move cln)
+                                cur_w = 0.0
+                            }
+                        }
+                    }
+                } else {
+                    let cont_avail = geom.max_f64(1.0, wrap_w - cont_indent)
+                    let chunks = tx_split_word_by_grapheme(mut ms, styles_view, tokens[ti].pieces.view_of(), avail, cont_avail)
+                    for ci in 0u64..chunks.len() {
+                        cur_items = std.mem.replace(mut chunks[ci], [])
+                        cur_w = tx_sum_pieces_w(cur_items.view_of())
+                        if ci + 1u64 < chunks.len() {
+                            let ind = if is_first { first_indent } else { cont_indent }
+                            let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, ind, false)
+                            if is_first { cln.prefix = prefix.clone() }
+                            lines.push(move cln)
+                            cur_w = 0.0
+                            is_first = false
+                        }
+                    }
+                }
+            }
+            let end_ind = if is_first { first_indent } else { cont_indent }
+            let fln = tx_finalize_line(styles_view, move cur_items, para_sidx, end_ind, true)
+            if is_first { fln.prefix = prefix.clone() }
+            lines.push(move fln)
+        }
+
+        if p_idx + 1u64 < paragraphs.len() && lines.len() > para_start_line {
+            let last_l = lines.len() - 1u64
+            lines[last_l].para_gap = desc.ps
+        }
+    }
+
+    if lines.is_empty() {
+        lines.push(tx_finalize_line(styles_view, [], 0u32, 0.0, true))
+    }
+
+    // Apply `max_lines` and `ar == 3` (Truncate) ellipsis.
+    let truncated = false
+    let keep_count = lines.len()
+    if desc.ml > 0u32 && keep_count > desc.ml.to_u64() {
+        keep_count = desc.ml.to_u64()
+        truncated = true
+    }
+    if desc.ar == 3u32 && std.f64.is_finite(max_h) && max_h > 0.0 {
+        let acc_y: f64 = 0.0
+        let fit: u64 = 0u64
+        for i in 0u64..keep_count {
+            let next_y = acc_y + lines[i].height
+            if i == 0u64 || next_y <= max_h + 0.5 {
+                fit = i + 1u64
+                acc_y = next_y + lines[i].para_gap
+            } else {
+                break
+            }
+        }
+        if fit < keep_count {
+            keep_count = if fit > 0u64 { fit } else { 1u64 }
+            truncated = true
+        }
+    }
+    if keep_count < lines.len() {
+        lines.truncate(keep_count)
+        let last_i = lines.len() - 1u64
+        lines[last_i].para_gap = 0.0
+    }
+    if truncated && has_wrap {
+        let last_i = lines.len() - 1u64
+        tx_truncate_line_ellipsis(mut ms, styles_view, mut lines[last_i], wrap_w, 0u32)
+    } else if desc.ar == 3u32 && has_wrap {
+        let last_i = lines.len() - 1u64
+        if lines[last_i].indent + lines[last_i].width > wrap_w + 0.5 {
+            tx_truncate_line_ellipsis(mut ms, styles_view, mut lines[last_i], wrap_w, 0u32)
+        }
+    }
+
+    // Assign vertical positions and compute total bounds.
+    let y: f64 = 0.0
+    let max_line_w: f64 = 0.0
+    let nlines = lines.len()
+    for i in 0u64..nlines {
+        lines[i].y = y
+        let gap = if i + 1u64 < nlines { lines[i].para_gap } else { 0.0 }
+        y += lines[i].height + gap
+        let lw = lines[i].indent + lines[i].width
+        if lw > max_line_w { max_line_w = lw }
+    }
+
+    let total_h = y
+    if desc.tc && nlines > 0u64 {
+        let top_trim = geom.max_f64(0.0, lines[0u64].baseline_offset - lines[0u64].cap_height)
+        let last_i = nlines - 1u64
+        let bot_trim = geom.max_f64(0.0, lines[last_i].height - lines[last_i].baseline_offset)
+        for i in 0u64..nlines {
+            lines[i].y -= top_trim
+        }
+        total_h = geom.max_f64(1.0, total_h - top_trim - bot_trim)
+    }
+
+    let first_baseline = lines[0u64].y + lines[0u64].baseline_offset
+    TxLayout {
+        styles: move styles,
+        lines: move lines,
+        w: std.f64.ceil(max_line_w * 100.0) / 100.0,
+        h: std.f64.ceil(total_h * 100.0) / 100.0,
+        baseline: first_baseline,
+        max_font_size,
+        families: move families,
+        faces: move faces,
+    }
+}
+
+/// Stateless measurement of a `TextDraw` JSON descriptor (`max_w <= 0` means unconstrained).
+pub fn measure_text_desc(desc_json: str, max_w: f64) -> TextMeasure needs { TextMeasureHost } {
+    let ms = TxMetricStore.new()
+    let desc = tx_parse_desc(desc_json, "#FFFFFF")
+    let mw = if std.f64.is_finite(max_w) && max_w > 0.0 {
+        max_w
+    } else if desc.max_w_hint > 0.0 {
+        desc.max_w_hint
+    } else {
+        std.f64.INFINITY
+    }
+    let layout = tx_layout_text(mut ms, desc, mw, std.f64.INFINITY)
+    TextMeasure {
+        w: layout.w.to_f32(),
+        h: layout.h.to_f32(),
+        baseline: layout.baseline.to_f32(),
+        line_count: layout.lines.len().to_u32(),
+    }
+}
+
+/// Computes screen-space CSS styling for the inline on-canvas `<textarea>` editor.
+pub fn compute_inline_editor_style(
+    cam: scene.Camera,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rot_deg: f64,
+    td: doc.TextData,
+    color: geom.Color,
+) -> InlineTextStyle {
+    let lo = geom.max_f64(1.0e-4, geom.finite_or(cam.min_zoom, 0.01))
+    let hi = geom.max_f64(lo, geom.finite_or(cam.max_zoom, 256.0))
+    let z = geom.clamp_f64(geom.finite_or(cam.zoom, 1.0), lo, hi)
+    let pt = cam.world_to_screen(geom.finite_or(x, 0.0), geom.finite_or(y, 0.0))
+
+    let st = td.style
+    let base_sz = if std.f64.is_finite(st.font_size) && st.font_size > 0.0 { st.font_size } else { 14.0 }
+    let base_lh = if st.line_height_auto || !(st.line_height > 0.0) || !std.f64.is_finite(st.line_height) {
+        base_sz * 1.2
+    } else if st.line_height_pct {
+        geom.max_f64(1.0, st.line_height * 0.01 * base_sz)
+    } else {
+        geom.max_f64(1.0, st.line_height)
+    }
+
+    let font_size_px = geom.max_f64(0.5, base_sz * z)
+    let line_height_px = geom.max_f64(1.0, base_lh * z)
+    let world_w = geom.max_f64(8.0, if std.f64.is_finite(w) && w > 0.0 { w } else { base_sz })
+    let world_h = geom.max_f64(base_lh, if std.f64.is_finite(h) && h > 0.0 { h } else { base_lh })
+    let width = geom.max_f64(8.0, world_w * z)
+    let height = geom.max_f64(line_height_px, world_h * z)
+
+    let font_css = tx_build_font_css_ex(
+        st.font_family,
+        st.font_weight,
+        st.italic,
+        st.text_case is .SmallCaps,
+        font_size_px,
+        "",
+    )
+    let use_col = if st.has_color { st.color } else { color }
+    let align = match td.align_h {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .Justify => "justify",
+    }
+
+    InlineTextStyle {
+        left: pt.x,
+        top: pt.y,
+        width,
+        height,
+        rot_deg: geom.finite_or(rot_deg, 0.0),
+        font_css,
+        font_size_px,
+        line_height_px,
+        color_css: use_col.to_css(),
+        align,
+    }
+}
+
+// ============================================================================
+// `BWC2` raster emission
+// ============================================================================
+
+priv fn tx_emit_bwc2(
+    mut c2d: web.Canvas2d,
+    desc: TxDesc,
+    layout: TxLayout,
+    eff_w: f64,
+    eff_h: f64,
+    offset_y: f64,
+    base_pad: f64,
+    pad_css: f64,
+    logical_w: f64,
+    logical_h: f64,
+    px_w: u32,
+    px_h: u32,
+    scale: f64,
+) -> Vec<u8> {
+    c2d.clear()
+    let pw_f = px_w.to_f32()
+    let ph_f = px_h.to_f32()
+    c2d.size(pw_f, ph_f, 1.0)
+    c2d.save()
+    c2d.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    c2d.clear_rect(0.0, 0.0, pw_f, ph_f)
+    c2d.alpha(1.0)
+    let sf = scale.to_f32()
+    let _ = logical_w
+    let _ = logical_h
+    c2d.set_transform(sf, 0.0, 0.0, sf, 0.0, 0.0)
+    c2d.translate(pad_css.to_f32(), pad_css.to_f32())
+    c2d.text_align(0u8)
+    c2d.text_baseline(0u8)
+    c2d.letter_spacing(0.0)
+
+    if desc.ar == 3u32 {
+        c2d.begin_path()
+        c2d.rect(
+            (-base_pad * 0.25).to_f32(),
+            (-base_pad * 0.25).to_f32(),
+            (eff_w + base_pad * 0.5).to_f32(),
+            (eff_h + base_pad * 0.5).to_f32(),
+        )
+        c2d.clip()
+    }
+
+    let last_font_idx: u32 = NO_INDEX
+    let last_ls: f32 = 0.0
+    let last_ot: str = ""
+    let inv_scale = 1.0 / geom.max_f64(1.0, scale)
+
+    if !desc.nf {
+        if desc.fl.is_empty() {
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 0u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+        } else {
+            for fi in 0u64..desc.fl.len() {
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 0u32, fi.to_u32(), mut last_font_idx, mut last_ls, mut last_ot)
+            }
+        }
+    }
+
+    if !desc.stk.is_empty() {
+        // Inside strokes (clipped to filled glyphs via source-atop before outside strokes are added).
+        for si in 0u64..desc.stk.len() {
+            let st = desc.stk[si]
+            if st.al != 0u32 { continue }
+            c2d.stroke_rgba(st.r, st.g, st.b, st.a)
+            c2d.line_join(st.j)
+            if !desc.nf {
+                c2d.composite("source-atop")
+                c2d.line_width((st.w * 2.0).to_f32())
+            } else {
+                c2d.composite("source-over")
+                c2d.line_width(st.w.to_f32())
+            }
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+        }
+        // Outside strokes (drawn behind fills via destination-over so adjacent glyphs stay crisp).
+        for si in 0u64..desc.stk.len() {
+            let st = desc.stk[si]
+            if st.al != 2u32 { continue }
+            c2d.stroke_rgba(st.r, st.g, st.b, st.a)
+            c2d.line_join(st.j)
+            c2d.line_width((st.w * 2.0).to_f32())
+            if !desc.nf {
+                c2d.composite("destination-over")
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+            } else {
+                c2d.composite("source-over")
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+                c2d.composite("destination-out")
+                c2d.fill_style("#000000")
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 2u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+            }
+        }
+        // Center strokes.
+        for si in 0u64..desc.stk.len() {
+            let st = desc.stk[si]
+            if st.al == 0u32 || st.al == 2u32 { continue }
+            c2d.composite("source-over")
+            c2d.stroke_rgba(st.r, st.g, st.b, st.a)
+            c2d.line_join(st.j)
+            c2d.line_width(st.w.to_f32())
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+        }
+        c2d.composite("source-over")
+    }
+
+    if !last_ot.is_empty() {
+        c2d.font_features("")
+    }
+    c2d.restore()
+    c2d.to_vec()
+}
+
+priv fn tx_apply_fill(mut c2d: web.Canvas2d, fl: TxFill, eff_w: f64, eff_h: f64) {
+    if fl.stops.len() < 5u64 { return }
+    let w = geom.max_f64(1.0, eff_w)
+    let h = geom.max_f64(1.0, eff_h)
+    if fl.k == 1u32 {
+        let x0 = fl.p0x * w
+        let y0 = fl.p0y * h
+        let dx = fl.p1x - fl.p0x
+        let dy = fl.p1y - fl.p0y
+        let d2 = dx * dx + dy * dy
+        if d2 > 1.0e-10 {
+            // Map UV-space dot(uv - p0, d)/dot(d, d) into pixel-space Canvas2D linear gradient endpoints.
+            let gx = (dx / w) / d2
+            let gy = (dy / h) / d2
+            let g2 = gx * gx + gy * gy
+            let (x1, y1) = if g2 > 1.0e-18 {
+                (x0 + gx / g2, y0 + gy / g2)
+            } else {
+                (fl.p1x * w, fl.p1y * h)
+            }
+            c2d.linear_grad_stops(x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32(), fl.stops.view_of())
+            return
+        }
+    } else if fl.k == 2u32 {
+        let cx = fl.p0x * w
+        let cy = fl.p0y * h
+        let r1 = std.f64.hypot((fl.p1x - fl.p0x) * w, (fl.p1y - fl.p0y) * h)
+        let r2 = if fl.has_p2 { std.f64.hypot((fl.p2x - fl.p0x) * w, (fl.p2y - fl.p0y) * h) } else { 0.0 }
+        let rad = geom.max_f64(0.5, geom.max_f64(r1, r2))
+        c2d.radial_grad_stops(cx.to_f32(), cy.to_f32(), 0.0f32, cx.to_f32(), cy.to_f32(), rad.to_f32(), fl.stops.view_of())
+        return
+    }
+    let r = std.f64.round(geom.clamp_f64(fl.stops[1u64].to_f64(), 0.0, 255.0)).to_u32().to_u8()
+    let g = std.f64.round(geom.clamp_f64(fl.stops[2u64].to_f64(), 0.0, 255.0)).to_u32().to_u8()
+    let b = std.f64.round(geom.clamp_f64(fl.stops[3u64].to_f64(), 0.0, 255.0)).to_u32().to_u8()
+    let a = geom.clamp_f32(fl.stops[4u64], 0.0f32, 1.0f32)
+    c2d.fill_rgba(r, g, b, a)
+}
+
+priv fn tx_sync_font_state(
+    mut c2d: web.Canvas2d,
+    style_idx: u32,
+    info: TxEnriched,
+    mut last_font_idx: u32,
+    mut last_ls: f32,
+    mut last_ot: str,
+) {
+    // Clear prior OpenType overrides before setting ctx.font so CSS small-caps on the next run is kept.
+    if info.ot.is_empty() && !last_ot.is_empty() {
+        c2d.font_features("")
+        last_ot = ""
+    }
+    let font_changed = last_font_idx != style_idx
+    if font_changed {
+        c2d.font(info.css_font)
+        last_font_idx = style_idx
+    }
+    let ls = info.ls_px.to_f32()
+    if ls != last_ls {
+        c2d.letter_spacing(ls)
+        last_ls = ls
+    }
+    if !info.ot.is_empty() && (info.ot != last_ot || font_changed) {
+        c2d.font_features(info.ot)
+        last_ot = info.ot.clone()
+    }
+}
+
+priv fn tx_sync_fill_style(
+    mut c2d: web.Canvas2d,
+    desc: TxDesc,
+    fill_idx: u32,
+    col: str,
+    eff_w: f64,
+    eff_h: f64,
+    mut last_col: str,
+    mut last_was_paint: bool,
+) {
+    let use_paint = fill_idx != NO_INDEX && col == desc.base.col
+    if use_paint {
+        if !last_was_paint {
+            tx_apply_fill(mut c2d, desc.fl[fill_idx.to_u64()], eff_w, eff_h)
+            last_was_paint = true
+            last_col = ""
+        }
+    } else if last_was_paint || last_col != col {
+        c2d.fill_style(col)
+        last_col = col.clone()
+        last_was_paint = false
+    }
+}
+
+/// Emits one pass over all laid-out lines: `mode` 0 = fill + decor, 1 = stroke, 2 = mask fill (current fillStyle).
+priv fn tx_emit_glyph_pass(
+    mut c2d: web.Canvas2d,
+    desc: TxDesc,
+    layout: TxLayout,
+    eff_w: f64,
+    eff_h: f64,
+    offset_y: f64,
+    inv_scale: f64,
+    mode: u32,
+    fill_idx: u32,
+    mut last_font_idx: u32,
+    mut last_ls: f32,
+    mut last_ot: str,
+) {
+    let last_col: str = ""
+    let last_was_paint = false
+
+    for li in 0u64..layout.lines.len() {
+        let ln = layout.lines[li]
+        let baseline_y = offset_y + ln.y + ln.baseline_offset
+        let avail_w = geom.max_f64(0.0, eff_w - ln.indent)
+        let start_x = ln.indent
+        let extra_space: f64 = 0.0
+
+        if desc.ah == 1u32 {
+            start_x = ln.indent + (avail_w - ln.width) * 0.5
+        } else if desc.ah == 2u32 {
+            start_x = ln.indent + (avail_w - ln.width)
+        } else if desc.ah == 3u32 && !ln.is_para_end && !ln.truncated && ln.space_count > 0u32 && avail_w > ln.width {
+            extra_space = (avail_w - ln.width) / ln.space_count.to_f64()
+        }
+
+        if ln.prefix is .Some(pf) {
+            let pinfo = layout.styles[pf.style_idx.to_u64()]
+            if mode == 0u32 {
+                tx_sync_fill_style(mut c2d, desc, fill_idx, pinfo.col, eff_w, eff_h, mut last_col, mut last_was_paint)
+            }
+            tx_sync_font_state(mut c2d, pf.style_idx, pinfo, mut last_font_idx, mut last_ls, mut last_ot)
+            let px = (start_x - pf.width).to_f32()
+            let py = baseline_y.to_f32()
+            if mode == 1u32 { c2d.stroke_text(pf.text, px, py) } else { c2d.fill_text(pf.text, px, py) }
+        }
+
+        let x = start_x
+        for ii in 0u64..ln.items.len() {
+            let it = ln.items[ii]
+            let info = layout.styles[it.style_idx.to_u64()]
+            let adv = it.width + (if it.is_space { extra_space } else { 0.0 })
+
+            if !it.is_space && !it.text.is_empty() {
+                if mode == 0u32 {
+                    tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
+                }
+                tx_sync_font_state(mut c2d, it.style_idx, info, mut last_font_idx, mut last_ls, mut last_ot)
+                if mode == 1u32 {
+                    c2d.stroke_text(it.text, x.to_f32(), baseline_y.to_f32())
+                } else {
+                    c2d.fill_text(it.text, x.to_f32(), baseline_y.to_f32())
+                }
+            }
+
+            if mode == 0u32 && info.decor != 0u32 && adv > 0.0 {
+                tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
+                let thick = geom.max_f64(inv_scale, info.size * 0.065)
+                if (info.decor & 1u32) != 0u32 {
+                    let uy = baseline_y + geom.max_f64(1.2, info.size * 0.12)
+                    c2d.fill_rect(x.to_f32(), uy.to_f32(), adv.to_f32(), thick.to_f32())
+                }
+                if (info.decor & 2u32) != 0u32 {
+                    let sy_dec = baseline_y - info.size * 0.31
+                    c2d.fill_rect(x.to_f32(), sy_dec.to_f32(), adv.to_f32(), thick.to_f32())
+                }
+            }
+
+            x += adv
+        }
+    }
+}
+
+// ============================================================================
+// `TextCache` — LRU GPU texture cache + run/measure caches + font-request queue
+// ============================================================================
+
+priv struct TxMeasureRec {
+    res: TextMeasure
+    families: Vec<str>
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TxBoundsKey {
+    node_key: u64
+    bw_q: u64
+    bh_q: u64
+}
+
+priv struct TxBoundsRec {
+    empty: bool
+    pad_css: f64
+    logical_w: f64
+    logical_h: f64
+    desc_hash: u64
+    desc_json: str
+    font_gen: u64
+    families: Vec<str>
+    fam_gens: Vec<u64>
+}
+
+priv struct TxCacheRec {
+    entry: TextTexEntry
+    node_key: u64
+    bw_q: u64
+    bh_q: u64
+    col_key: str
+    desc_hash: u64
+    desc_json: str
+    bytes: u64
+    font_gen: u64
+    families: Vec<str>
+    fam_gens: Vec<u64>
+    last_use: u64
+    last_frame: u64
+}
+
+/// LRU cache of rasterized text GPU textures (`tex_id`), run-width metrics, and layout measurements.
+/// All fields are owned and `std.Storable` (safe inside `std.hot`).
+pub struct TextCache {
+    priv max_bytes: u64
+    priv max_tex_dim: u32
+    priv used_bytes: u64
+    priv font_gen: u64
+    priv frame: u64
+    priv use_tick: u64
+    priv allow_defer: bool
+    priv frame_rasters: u32
+    priv frame_raster_bytes: u64
+    priv frame_evictions: u32
+    priv frame_fallbacks: u32
+    priv frame_deferred: bool
+    priv family_gen: Map<str, u64>
+    priv entries: Map<str, TxCacheRec>
+    priv node_last_key: Map<u64, str>
+    priv bounds_cache: Map<TxBoundsKey, TxBoundsRec>
+    priv measure_cache: Map<str, TxMeasureRec>
+    priv metrics: TxMetricStore
+    priv requested_faces: Set<str>
+    priv pending_requests: Vec<(str, u16, bool)>
+    priv c2d: web.Canvas2d
+}
+
+/// Creates a `TextCache` with the given GPU texture byte budget (pass `DEFAULT_TEXT_CACHE_BYTES` for 96 MiB).
+pub fn TextCache.new(max_bytes: u64) -> TextCache {
+    TextCache {
+        max_bytes,
+        max_tex_dim: TEXT_MAX_TEX_DIM,
+        used_bytes: 0u64,
+        font_gen: 0u64,
+        frame: 0u64,
+        use_tick: 0u64,
+        allow_defer: false,
+        frame_rasters: 0u32,
+        frame_raster_bytes: 0u64,
+        frame_evictions: 0u32,
+        frame_fallbacks: 0u32,
+        frame_deferred: false,
+        family_gen: Map.new<str, u64>(),
+        entries: Map.new<str, TxCacheRec>(),
+        node_last_key: Map.new<u64, str>(),
+        bounds_cache: Map.new<TxBoundsKey, TxBoundsRec>(),
+        measure_cache: Map.new<str, TxMeasureRec>(),
+        metrics: TxMetricStore.new(),
+        requested_faces: Set.new<str>(),
+        pending_requests: [],
+        c2d: web.Canvas2d.new(),
+    }
+}
+
+/// Advances the frame counter so LRU eviction prefers textures unused in the current frame,
+/// and resets per-frame interactive raster budget accounting.
+pub fn TextCache.begin_frame(mut tc: TextCache) {
+    tc.frame = tc.frame.wrapping_add(1u64)
+    tc.frame_rasters = 0u32
+    tc.frame_raster_bytes = 0u64
+    tc.frame_evictions = 0u32
+    tc.frame_fallbacks = 0u32
+    tc.frame_deferred = false
+}
+
+/// Enables or disables per-frame interactive raster deferral (disabled during exports and QA mode).
+pub fn TextCache.set_allow_defer(mut tc: TextCache, allow: bool) {
+    tc.allow_defer = allow
+}
+
+/// Returns true when at least one visible text raster was deferred by the interactive per-frame budget.
+pub fn TextCache.has_deferred(tc: TextCache) -> bool {
+    tc.frame_deferred
+}
+
+/// Returns total cached GPU texture bytes (`sum(px_w * px_h * 4)`).
+pub fn TextCache.cache_bytes(tc: TextCache) -> u64 { tc.used_bytes }
+
+/// Returns the number of cached GPU text textures.
+pub fn TextCache.entry_count(tc: TextCache) -> u32 { tc.entries.len().to_u32() }
+
+/// Returns the number of text textures rasterized in the current frame.
+pub fn TextCache.frame_rasters(tc: TextCache) -> u32 { tc.frame_rasters }
+
+/// Returns total RGBA bytes of text textures rasterized in the current frame.
+pub fn TextCache.frame_raster_bytes(tc: TextCache) -> u64 { tc.frame_raster_bytes }
+
+/// Returns the number of cached text textures evicted in the current frame.
+pub fn TextCache.frame_evictions(tc: TextCache) -> u32 { tc.frame_evictions }
+
+/// Returns the number of visible text draws served from a stale zoom-bucket fallback this frame.
+pub fn TextCache.frame_fallbacks(tc: TextCache) -> u32 { tc.frame_fallbacks }
+
+/// Drains newly observed non-bundled `(family, weight, italic)` font faces for the host to load.
+pub fn TextCache.take_font_requests(mut tc: TextCache) -> Vec<(str, u16, bool)> {
+    std.mem.replace(mut tc.pending_requests, [])
+}
+
+priv fn tx_record_font_requests(mut tc: TextCache, faces: [(str, u16, bool)]) {
+    for i in 0u64..faces.len() {
+        let (fam, w, it) = faces[i]
+        if fam.is_empty() || tx_is_bundled_face(fam, it) { continue }
+        let cw = tx_clamp_weight(w)
+        let norm = tx_norm_family(fam)
+        let flag: u8 = if it { 1u8 } else { 0u8 }
+        let key = "$norm|$cw|$flag"
+        if !tc.requested_faces.contains_str(key) {
+            let _ = tc.requested_faces.insert(move key)
+            tc.pending_requests.push((fam.clone(), cw, it))
+        }
+    }
+}
+
+priv fn tx_families_match(fams: [str], a: str, b: str) -> bool {
+    for i in 0u64..fams.len() {
+        if fams[i] == a || fams[i] == b { return true }
+    }
+    false
+}
+
+priv fn tx_drop_last_key(mut tc: TextCache, node_key: u64, removed_key: str) {
+    let matches = match tc.node_last_key.get_view(node_key) {
+        .Some(k) => k == removed_key,
+        .None => false,
+    }
+    if matches {
+        let _ = tc.node_last_key.remove(node_key)
+    }
+}
+
+priv fn tx_free_node_entries(mut tc: TextCache, node_key: u64, mut rhi: RhiBuf) {
+    let _ = tc.node_last_key.remove(node_key)
+    let dead: Vec<str> = []
+    let ek = tc.entries.keys_view()
+    let ev = tc.entries.values_view()
+    for i in 0u64..ek.len() {
+        if ev[i].node_key == node_key {
+            dead.push(ek[i].clone())
+        }
+    }
+    for i in 0u64..dead.len() {
+        if tc.entries.remove(dead[i]) is .Some(rec) {
+            rhi.tex_free(rec.entry.tex_id)
+            tx_sub_bytes(mut tc, rec.bytes)
+        }
+    }
+}
+
+priv fn tx_sub_bytes(mut tc: TextCache, bytes: u64) {
+    if tc.used_bytes >= bytes {
+        tc.used_bytes -= bytes
+    } else {
+        tc.used_bytes = 0u64
+    }
+}
+
+priv fn tx_bump_fam(mut tc: TextCache, key: str) {
+    if key.is_empty() { return }
+    let cur = tc.family_gen.lookup_str(key) ?? 0u64
+    tc.family_gen.insert(key.clone(), cur.wrapping_add(1u64))
+}
+
+/// Invalidates all cached metrics, measurements, and GPU textures referencing `family`.
+pub fn TextCache.invalidate_family(mut tc: TextCache, family: str, mut rhi: RhiBuf) {
+    let mapped_key = tx_norm_family(tx_map_css_family(family))
+    let raw_key = tx_norm_family(family)
+    tc.font_gen = tc.font_gen.wrapping_add(1u64)
+    tx_bump_fam(mut tc, mapped_key)
+    if raw_key != mapped_key {
+        tx_bump_fam(mut tc, raw_key)
+    }
+
+    tc.metrics.runs.clear()
+    tc.metrics.fonts.clear()
+
+    let dead_m: Vec<str> = []
+    let mk = tc.measure_cache.keys_view()
+    let mv = tc.measure_cache.values_view()
+    for i in 0u64..mk.len() {
+        if tx_families_match(mv[i].families.view_of(), mapped_key, raw_key) {
+            dead_m.push(mk[i].clone())
+        }
+    }
+    for i in 0u64..dead_m.len() {
+        let _ = tc.measure_cache.remove(dead_m[i])
+    }
+
+    let dead_b: Vec<TxBoundsKey> = []
+    let bk = tc.bounds_cache.keys_view()
+    let bv = tc.bounds_cache.values_view()
+    for i in 0u64..bk.len() {
+        if tx_families_match(bv[i].families.view_of(), mapped_key, raw_key) {
+            dead_b.push(bk[i])
+        }
+    }
+    for i in 0u64..dead_b.len() {
+        let _ = tc.bounds_cache.remove(dead_b[i])
+    }
+
+    let dead_e: Vec<str> = []
+    let ek = tc.entries.keys_view()
+    let ev = tc.entries.values_view()
+    for i in 0u64..ek.len() {
+        if tx_families_match(ev[i].families.view_of(), mapped_key, raw_key) {
+            dead_e.push(ek[i].clone())
+        }
+    }
+    for i in 0u64..dead_e.len() {
+        let dk = dead_e[i]
+        if tc.entries.remove(dk) is .Some(rec) {
+            tx_drop_last_key(mut tc, rec.node_key, dk)
+            rhi.tex_free(rec.entry.tex_id)
+            tx_sub_bytes(mut tc, rec.bytes)
+        }
+    }
+}
+
+/// Bumps the global font generation and frees all cached text textures and measurements.
+pub fn TextCache.bump_font_gen(mut tc: TextCache, mut rhi: RhiBuf) {
+    tc.font_gen = tc.font_gen.wrapping_add(1u64)
+    tc.family_gen.clear()
+    tc.clear(mut rhi)
+}
+
+/// Drops all GPU texture records after a GPU context loss without emitting `RHI_TEX_FREE`.
+pub fn TextCache.invalidate_gpu(mut tc: TextCache) {
+    tc.entries.clear()
+    tc.node_last_key.clear()
+    tc.used_bytes = 0u64
+}
+
+/// Frees all cached GPU text textures via `rhi` and clears CPU metric/measure caches.
+pub fn TextCache.clear(mut tc: TextCache, mut rhi: RhiBuf) {
+    let ev = tc.entries.values_view()
+    for i in 0u64..ev.len() {
+        rhi.tex_free(ev[i].entry.tex_id)
+    }
+    tc.entries.clear()
+    tc.node_last_key.clear()
+    tc.bounds_cache.clear()
+    tc.used_bytes = 0u64
+    tc.frame_deferred = false
+    tc.measure_cache.clear()
+    tc.metrics.runs.clear()
+    tc.metrics.fonts.clear()
+}
+
+priv fn tx_evict_for(mut tc: TextCache, incoming_bytes: u64, protect_prev: bool, mut rhi: RhiBuf) {
+    let force_all = tc.max_bytes == 0u64
+    let hard_cap = if tc.max_bytes <= std.u64.MAX / 4u64 {
+        tc.max_bytes * 4u64
+    } else {
+        std.u64.MAX
+    }
+    let has_prev = tc.frame > 0u64
+    let prev_frame = if has_prev { tc.frame - 1u64 } else { 0u64 }
+    while !tc.entries.is_empty() {
+        let over_soft = incoming_bytes > tc.max_bytes || tc.used_bytes > tc.max_bytes - incoming_bytes
+        if !over_soft { break }
+        let over_hard = force_all || incoming_bytes > hard_cap || tc.used_bytes > hard_cap - incoming_bytes
+        let victim_idx: u64 = 0u64
+        let best_rank: u8 = 3u8
+        let best_tick: u64 = std.u64.MAX
+        let found = false
+        let ks = tc.entries.keys_view()
+        let vs = tc.entries.values_view()
+        for i in 0u64..ks.len() {
+            let lf = vs[i].last_frame
+            let same_frame = lf == tc.frame
+            let is_prev = has_prev && lf == prev_frame
+            // Mid-frame interactive rasters spare previous-frame entries (up to hard_cap) so later
+            // nodes in the same frame keep their stale-bucket fallback without flickering blank;
+            // end-of-frame evict_to_budget passes protect_prev=false to reclaim unused ones.
+            if !over_hard && (same_frame || (protect_prev && is_prev)) { continue }
+            let rank: u8 = if same_frame { 2u8 } else if is_prev { 1u8 } else { 0u8 }
+            let tick = vs[i].last_use
+            if !found || rank < best_rank || (rank == best_rank && tick < best_tick) {
+                found = true
+                best_rank = rank
+                best_tick = tick
+                victim_idx = i
+            }
+        }
+        if !found { break }
+        let victim_key = ks[victim_idx].clone()
+        if tc.entries.remove(victim_key) is .Some(rec) {
+            tx_drop_last_key(mut tc, rec.node_key, victim_key)
+            rhi.tex_free(rec.entry.tex_id)
+            tx_sub_bytes(mut tc, rec.bytes)
+            tc.frame_evictions += 1u32
+        } else {
+            break
+        }
+    }
+}
+
+/// Evicts least-recently-used GPU text textures (preferring older frames) until `cache_bytes <= max_bytes`.
+pub fn TextCache.evict_to_budget(mut tc: TextCache, mut rhi: RhiBuf) {
+    tx_evict_for(mut tc, 0u64, false, mut rhi)
+}
+
+/// Measures a `TextDraw` JSON descriptor using the cache's run-width and layout caches.
+pub fn TextCache.measure(mut tc: TextCache, desc_json: str, max_w: f64) -> TextMeasure needs { TextMeasureHost } {
+    let mw_arg = if std.f64.is_finite(max_w) && max_w > 0.0 { max_w } else { 0.0 }
+    let mw_bits = if mw_arg == 0.0 { 0u64 } else { std.f64.to_bits(mw_arg) }
+    let key = "$mw_bits|$desc_json"
+    if tc.measure_cache.get_view_str(key) is .Some(hit) {
+        return hit.res
+    }
+
+    let desc = tx_parse_desc(desc_json, "#FFFFFF")
+    let eff_mw = if mw_arg > 0.0 {
+        mw_arg
+    } else if desc.max_w_hint > 0.0 {
+        desc.max_w_hint
+    } else {
+        std.f64.INFINITY
+    }
+    let layout = tx_layout_text(mut tc.metrics, desc, eff_mw, std.f64.INFINITY)
+    tx_record_font_requests(mut tc, layout.faces.view_of())
+
+    let res = TextMeasure {
+        w: layout.w.to_f32(),
+        h: layout.h.to_f32(),
+        baseline: layout.baseline.to_f32(),
+        line_count: layout.lines.len().to_u32(),
+    }
+    if tc.measure_cache.len() >= TX_MAX_MEASURE_CACHE {
+        tc.measure_cache.clear()
+    }
+    tc.measure_cache.insert(move key, TxMeasureRec { res, families: layout.families.clone() })
+    res
+}
+
+priv fn tx_box_intersects_world(
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
+    lx0: f64, ly0: f64, lx1: f64, ly1: f64,
+    wx0: f64, wy0: f64, wx1: f64, wy1: f64,
+) -> bool {
+    let p0x = a * lx0 + c * ly0 + tx
+    let p0y = b * lx0 + d * ly0 + ty
+    let p1x = a * lx1 + c * ly0 + tx
+    let p1y = b * lx1 + d * ly0 + ty
+    let p2x = a * lx0 + c * ly1 + tx
+    let p2y = b * lx0 + d * ly1 + ty
+    let p3x = a * lx1 + c * ly1 + tx
+    let p3y = b * lx1 + d * ly1 + ty
+    let max_x = geom.max_f64(geom.max_f64(p0x, p1x), geom.max_f64(p2x, p3x))
+    let min_x = geom.min_f64(geom.min_f64(p0x, p1x), geom.min_f64(p2x, p3x))
+    let max_y = geom.max_f64(geom.max_f64(p0y, p1y), geom.max_f64(p2y, p3y))
+    let min_y = geom.min_f64(geom.min_f64(p0y, p1y), geom.min_f64(p2y, p3y))
+    !(max_x < wx0 || min_x > wx1 || max_y < wy0 || min_y > wy1)
+}
+
+priv fn tx_fonts_fresh(tc: TextCache, font_gen: u64, families: [str], fam_gens: [u64]) -> bool {
+    if font_gen == tc.font_gen { return true }
+    for fi in 0u64..families.len() {
+        let cur_fg = tc.family_gen.lookup_str(families[fi]) ?? 0u64
+        if cur_fg != fam_gens[fi] { return false }
+    }
+    true
+}
+
+priv struct TxGeomBox {
+    eff_w: f64
+    eff_h: f64
+    offset_y: f64
+    base_pad: f64
+    pad_css: f64
+    logical_w: f64
+    logical_h: f64
+}
+
+priv fn tx_compute_geom(desc: TxDesc, layout: TxLayout, bw: f64, bh: f64) -> TxGeomBox {
+    let eff_w = geom.max_f64(1.0, if bw > 0.0 { bw } else { layout.w })
+    let eff_h = geom.max_f64(1.0, if bh > 0.0 { bh } else { layout.h })
+
+    let offset_y: f64 = if desc.av == 1u32 {
+        (eff_h - layout.h) * 0.5
+    } else if desc.av == 2u32 {
+        eff_h - layout.h
+    } else {
+        0.0
+    }
+
+    let stroke_pad: f64 = 0.0
+    for si in 0u64..desc.stk.len() {
+        let st = desc.stk[si]
+        let ext = if st.al == 2u32 { st.w } else if st.al == 1u32 { st.w * 0.5 } else { 0.0 }
+        if ext > 0.0 {
+            let sp = if st.j == 0u8 { ext * 1.5 + 2.0 } else { ext + 2.0 }
+            if sp > stroke_pad { stroke_pad = sp }
+        }
+    }
+    let base_pad = std.f64.ceil(geom.max_f64(4.0, layout.max_font_size * 0.35) + stroke_pad)
+    let min_x: f64 = 0.0
+    let max_x: f64 = eff_w
+    let min_y: f64 = 0.0
+    let max_y: f64 = eff_h
+
+    if desc.ar != 3u32 {
+        let extra_w = geom.max_f64(0.0, layout.w - eff_w)
+        if extra_w > 0.0 {
+            if desc.ah == 1u32 {
+                min_x = -extra_w * 0.5
+                max_x = eff_w + extra_w * 0.5
+            } else if desc.ah == 2u32 {
+                min_x = -extra_w
+            } else {
+                max_x = eff_w + extra_w
+            }
+        }
+        if offset_y < 0.0 { min_y = offset_y }
+        if offset_y + layout.h > eff_h { max_y = offset_y + layout.h }
+        // Include full glyph ascent/descent extents so trim_cap and tight line_height_pct
+        // (e.g. 84% on tall display faces like Anton) never clip ascenders or descenders.
+        for li in 0u64..layout.lines.len() {
+            let ln = layout.lines[li]
+            let by = offset_y + ln.y + ln.baseline_offset
+            let top_y = by - ln.ascent
+            let bot_y = by + ln.descent
+            if top_y < min_y { min_y = top_y }
+            if bot_y > max_y { max_y = bot_y }
+        }
+    }
+
+    let pad_css = std.f64.ceil(geom.max_f64(base_pad, geom.max_f64(base_pad - min_x, base_pad - min_y)))
+    let logical_w = geom.clamp_f64(std.f64.ceil(max_x + pad_css * 2.0), 1.0, TX_MAX_LOGICAL_SIDE)
+    let logical_h = geom.clamp_f64(std.f64.ceil(max_y + pad_css * 2.0), 1.0, TX_MAX_LOGICAL_SIDE)
+    TxGeomBox { eff_w, eff_h, offset_y, base_pad, pad_css, logical_w, logical_h }
+}
+
+priv fn tx_get_or_raster_impl(
+    mut tc: TextCache,
+    node_key: u64,
+    desc_json: str,
+    box_w: f64,
+    box_h: f64,
+    zoom: f64,
+    dpr: f64,
+    default_color_css: str,
+    cull: bool,
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
+    vis_wx0: f64, vis_wy0: f64, vis_wx1: f64, vis_wy1: f64,
+    enforce_budget: bool,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Option<TextTexEntry> needs { TextMeasureHost } {
+    let z = if std.f64.is_finite(zoom) && zoom > 0.0 { zoom } else { 1.0 }
+    let dp = if std.f64.is_finite(dpr) && dpr > 0.0 { dpr } else { 1.0 }
+    let bucket_scale = quantize_text_scale(z * dp)
+    let bw = if std.f64.is_finite(box_w) && box_w > 0.0 { geom.min_f64(box_w, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
+    let bh = if std.f64.is_finite(box_h) && box_h > 0.0 { geom.min_f64(box_h, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
+    let bw_q = std.f64.round(bw * 10.0).to_u64()
+    let bh_q = std.f64.round(bh * 10.0).to_u64()
+    let bounds_key = TxBoundsKey { node_key, bw_q, bh_q }
+    let desc_hash = std.hash.wyhash(desc_json, 0x7478_7431_6264_0001u64)
+
+    // 1. Scale-independent bounds lookup (exact layout extent for pre-raster viewport culling).
+    let has_bounds = false
+    let stale_bounds = false
+    let empty_bounds = false
+    let pad_css = 0.0
+    let logical_w = 1.0
+    let logical_h = 1.0
+    if tc.bounds_cache.get_view(bounds_key) is .Some(brec) {
+        if brec.desc_hash == desc_hash && brec.desc_json == desc_json
+            && tx_fonts_fresh(tc, brec.font_gen, brec.families.view_of(), brec.fam_gens.view_of()) {
+            empty_bounds = brec.empty
+            has_bounds = true
+            pad_css = brec.pad_css
+            logical_w = brec.logical_w
+            logical_h = brec.logical_h
+        } else {
+            stale_bounds = true
+        }
+    }
+    if empty_bounds { return .None }
+    if stale_bounds { let _ = tc.bounds_cache.remove(bounds_key) }
+
+    let have_layout = false
+    let parsed_desc = TxDesc {}
+    let parsed_layout = TxLayout { styles: [], lines: [], w: 0.0, h: 0.0, baseline: 0.0, max_font_size: 14.0, families: [], faces: [] }
+    let geom_box = TxGeomBox { eff_w: 1.0, eff_h: 1.0, offset_y: 0.0, base_pad: 4.0, pad_css: 4.0, logical_w: 1.0, logical_h: 1.0 }
+
+    if !has_bounds {
+        let init_col = if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css }
+        let desc = tx_parse_desc(desc_json, init_col)
+        if desc.t.is_empty() && desc.base.li == 0u32 {
+            // Free all prior GPU textures (across zoom buckets) held for this node when text becomes empty.
+            tx_free_node_entries(mut tc, node_key, mut rhi)
+            if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tc.bounds_cache.clear() }
+            tc.bounds_cache.insert(bounds_key, TxBoundsRec {
+                empty: true,
+                pad_css: 0.0,
+                logical_w: 1.0,
+                logical_h: 1.0,
+                desc_hash,
+                desc_json: desc_json.clone(),
+                font_gen: tc.font_gen,
+                families: [],
+                fam_gens: [],
+            })
+            return .None
+        }
+        let wrap_w = if desc.ar == 0u32 { std.f64.INFINITY } else if bw > 0.0 { bw } else { std.f64.INFINITY }
+        let max_h = if desc.ar == 3u32 && bh > 0.0 { bh } else { std.f64.INFINITY }
+        let layout = tx_layout_text(mut tc.metrics, desc, wrap_w, max_h)
+        tx_record_font_requests(mut tc, layout.faces.view_of())
+        let gb = tx_compute_geom(desc, layout, bw, bh)
+        pad_css = gb.pad_css
+        logical_w = gb.logical_w
+        logical_h = gb.logical_h
+
+        let b_fgs: Vec<u64> = Vec.with_capacity(layout.families.len())
+        for fi in 0u64..layout.families.len() {
+            b_fgs.push(tc.family_gen.lookup_str(layout.families[fi]) ?? 0u64)
+        }
+        if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tc.bounds_cache.clear() }
+        tc.bounds_cache.insert(bounds_key, TxBoundsRec {
+            empty: false,
+            pad_css,
+            logical_w,
+            logical_h,
+            desc_hash,
+            desc_json: desc_json.clone(),
+            font_gen: tc.font_gen,
+            families: layout.families.clone(),
+            fam_gens: move b_fgs,
+        })
+        have_layout = true
+        parsed_desc = move desc
+        parsed_layout = move layout
+        geom_box = gb
+    }
+
+    // 2. Clamp scale to max_tex_dim BEFORE culling and cache-keying so 4096-capped text
+    // never re-rasterizes identically across higher zoom buckets.
+    let max_dim = if tc.max_tex_dim > 0u32 { tc.max_tex_dim } else { TEXT_MAX_TEX_DIM }
+    let max_dim_f = max_dim.to_f64()
+    let max_scale = geom.min_f64(max_dim_f / logical_w, max_dim_f / logical_h)
+    let scale = geom.max_f64(1.0e-6, geom.min_f64(bucket_scale, max_scale))
+    let px_w = geom.clamp_f64(std.f64.ceil(logical_w * scale), 1.0, max_dim_f).to_u32()
+    let px_h = geom.clamp_f64(std.f64.ceil(logical_h * scale), 1.0, max_dim_f).to_u32()
+    // Keep raster transform strictly isotropic (1:1 X/Y) and size the GPU quad to match
+    // the exact ceil'd texture dimensions so glyphs can never stretch vertically or horizontally.
+    let quad_w = px_w.to_f64() / scale
+    let quad_h = px_h.to_f64() / scale
+
+    // 3. Pre-raster viewport culling: skip off-screen text before cache touch, eviction, or upload.
+    if cull {
+        let qx0 = -pad_css
+        let qy0 = -pad_css
+        let qx1 = quad_w - pad_css
+        let qy1 = quad_h - pad_css
+        if !tx_box_intersects_world(a, b, c, d, tx, ty, qx0, qy0, qx1, qy1, vis_wx0, vis_wy0, vis_wx1, vis_wy1) {
+            return .None
+        }
+    }
+
+    // 4. Exact-scale GPU texture cache lookup (only reached for visible text).
+    let col_key = if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css.clone() }
+    let scale_q = std.f64.round(scale * 1_000_000.0).to_u64()
+    let cache_key = "$node_key|$scale_q|${bw_q}x${bh_q}|$col_key"
+
+    if tc.entries.index_of_str_opt(cache_key) is .Some(idx) {
+        let hit_ok = false
+        let hit_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
+        let vs = tc.entries.values_view()
+        let rec = vs[idx]
+        if rec.desc_hash == desc_hash && rec.desc_json == desc_json
+            && tx_fonts_fresh(tc, rec.font_gen, rec.families.view_of(), rec.fam_gens.view_of()) {
+            hit_ok = true
+            hit_entry = rec.entry
+        }
+        if hit_ok {
+            tc.use_tick = tc.use_tick.wrapping_add(1u64)
+            let tick = tc.use_tick
+            let cur_frame = tc.frame
+            let cur_fg = tc.font_gen
+            tc.entries.with_value_mut(idx, { r =>
+                r.last_use = tick
+                r.last_frame = cur_frame
+                r.font_gen = cur_fg
+            })
+            let same_last = match tc.node_last_key.get_view(node_key) {
+                .Some(k) => k == cache_key,
+                .None => false,
+            }
+            if !same_last {
+                tc.node_last_key.insert(node_key, move cache_key)
+            }
+            return .Some(hit_entry)
+        }
+        if tc.entries.remove(cache_key) is .Some(old) {
+            tx_drop_last_key(mut tc, old.node_key, cache_key)
+            rhi.tex_free(old.entry.tex_id)
+            tx_sub_bytes(mut tc, old.bytes)
+        }
+    }
+
+    let bytes = px_w.to_u64() * px_h.to_u64() * 4u64
+    let can_defer = enforce_budget && tc.allow_defer
+
+    // 5. Interactive per-frame raster budget:
+    //    - Nodes WITH a fresh stale-bucket fallback defer past TX_INTERACTIVE_MAX_* (zero flicker).
+    //    - Brand-new nodes WITHOUT a fallback get TX_COLD_MAX_* to avoid blank text pop-in.
+    if can_defer && tc.frame_rasters > 0u32 {
+        let over_cnt = tc.frame_rasters >= TX_INTERACTIVE_MAX_RASTERS
+        let over_bytes = bytes > TX_INTERACTIVE_MAX_BYTES || tc.frame_raster_bytes > TX_INTERACTIVE_MAX_BYTES - bytes
+        if over_cnt || over_bytes {
+            let fb_idx_opt: Option<u64> = match tc.node_last_key.get_view(node_key) {
+                .Some(fb_k) => tc.entries.index_of_str_opt(fb_k),
+                .None => .None,
+            }
+            if fb_idx_opt is .Some(fidx) {
+                let fb_ok = false
+                let fb_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
+                let vs = tc.entries.values_view()
+                let frec = vs[fidx]
+                if frec.bw_q == bw_q && frec.bh_q == bh_q && frec.col_key == col_key
+                    && frec.desc_hash == desc_hash && frec.desc_json == desc_json
+                    && tx_fonts_fresh(tc, frec.font_gen, frec.families.view_of(), frec.fam_gens.view_of()) {
+                    fb_ok = true
+                    fb_entry = frec.entry
+                }
+                if fb_ok {
+                    tc.use_tick = tc.use_tick.wrapping_add(1u64)
+                    let tick = tc.use_tick
+                    let cur_frame = tc.frame
+                    let cur_fg = tc.font_gen
+                    tc.entries.with_value_mut(fidx, { r =>
+                        r.last_use = tick
+                        r.last_frame = cur_frame
+                        r.font_gen = cur_fg
+                    })
+                    tc.frame_deferred = true
+                    tc.frame_fallbacks += 1u32
+                    return .Some(fb_entry)
+                }
+            }
+            let over_cold_cnt = tc.frame_rasters >= TX_COLD_MAX_RASTERS
+            let over_cold_bytes = bytes > TX_COLD_MAX_BYTES || tc.frame_raster_bytes > TX_COLD_MAX_BYTES - bytes
+            if over_cold_cnt || over_cold_bytes {
+                tc.frame_deferred = true
+                return .None
+            }
+        }
+    }
+
+    if next_tex_id == NO_INDEX {
+        return .None
+    }
+
+    if !have_layout {
+        let desc = tx_parse_desc(desc_json, col_key)
+        if desc.t.is_empty() && desc.base.li == 0u32 {
+            return .None
+        }
+        let wrap_w = if desc.ar == 0u32 { std.f64.INFINITY } else if bw > 0.0 { bw } else { std.f64.INFINITY }
+        let max_h = if desc.ar == 3u32 && bh > 0.0 { bh } else { std.f64.INFINITY }
+        let layout = tx_layout_text(mut tc.metrics, desc, wrap_w, max_h)
+        tx_record_font_requests(mut tc, layout.faces.view_of())
+        let gb = tx_compute_geom(desc, layout, bw, bh)
+        parsed_desc = move desc
+        parsed_layout = move layout
+        geom_box = gb
+    }
+
+    tx_evict_for(mut tc, bytes, can_defer, mut rhi)
+
+    let bwc2 = tx_emit_bwc2(
+        mut tc.c2d, parsed_desc, parsed_layout, geom_box.eff_w, geom_box.eff_h, geom_box.offset_y,
+        geom_box.base_pad, pad_css, quad_w, quad_h, px_w, px_h, scale,
+    )
+
+    if next_tex_id == 0u32 { next_tex_id = 1u32 }
+    let tid = next_tex_id
+    next_tex_id += 1u32
+
+    rhi.tex_alloc(tid, TEX_FMT_RGBA8, px_w, px_h)
+    rhi.tex_from_c2d(tid, px_w, px_h, bwc2.view_of())
+
+    let entry = TextTexEntry {
+        tex_id: tid,
+        px_w,
+        px_h,
+        pad_css: pad_css.to_f32(),
+        logical_w: quad_w.to_f32(),
+        logical_h: quad_h.to_f32(),
+    }
+
+    let fam_gens: Vec<u64> = Vec.with_capacity(parsed_layout.families.len())
+    for fi in 0u64..parsed_layout.families.len() {
+        fam_gens.push(tc.family_gen.lookup_str(parsed_layout.families[fi]) ?? 0u64)
+    }
+
+    tc.use_tick = tc.use_tick.wrapping_add(1u64)
+    let rec = TxCacheRec {
+        entry,
+        node_key,
+        bw_q,
+        bh_q,
+        col_key: move col_key,
+        desc_hash,
+        desc_json: desc_json.clone(),
+        bytes,
+        font_gen: tc.font_gen,
+        families: parsed_layout.families.clone(),
+        fam_gens: move fam_gens,
+        last_use: tc.use_tick,
+        last_frame: tc.frame,
+    }
+    let last_k = cache_key.clone()
+    tc.entries.insert(move cache_key, move rec)
+    tc.node_last_key.insert(node_key, move last_k)
+    tc.used_bytes = if std.u64.MAX - tc.used_bytes >= bytes { tc.used_bytes + bytes } else { std.u64.MAX }
+    tc.frame_rasters += 1u32
+    tc.frame_raster_bytes = if std.u64.MAX - tc.frame_raster_bytes >= bytes {
+        tc.frame_raster_bytes + bytes
+    } else {
+        std.u64.MAX
+    }
+    .Some(entry)
+}
+
+/// Returns a cached GPU text texture or rasterizes `desc_json` into `BWC2` and emits
+/// `rhi.tex_alloc` + `rhi.tex_from_c2d`. Returns `.None` for empty non-list text or exhausted `next_tex_id`.
+pub fn TextCache.get_or_raster(
+    mut tc: TextCache,
+    node_key: u64,
+    desc_json: str,
+    box_w: f64,
+    box_h: f64,
+    zoom: f64,
+    dpr: f64,
+    default_color_css: str,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Option<TextTexEntry> needs { TextMeasureHost } {
+    tx_get_or_raster_impl(
+        mut tc, node_key, desc_json, box_w, box_h, zoom, dpr, default_color_css,
+        false, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        false, mut next_tex_id, mut rhi,
+    )
+}
+
+/// Viewport-culled variant of `get_or_raster`: rejects off-screen text using exact cached layout
+/// bounds BEFORE rasterization or GPU texture allocation, and applies the per-frame interactive
+/// raster budget when `enforce_budget` is true and `set_allow_defer(true)` is active.
+pub fn TextCache.get_or_raster_visible(
+    mut tc: TextCache,
+    node_key: u64,
+    desc_json: str,
+    box_w: f64,
+    box_h: f64,
+    zoom: f64,
+    dpr: f64,
+    default_color_css: str,
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
+    vis_wx0: f64, vis_wy0: f64, vis_wx1: f64, vis_wy1: f64,
+    enforce_budget: bool,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Option<TextTexEntry> needs { TextMeasureHost } {
+    tx_get_or_raster_impl(
+        mut tc, node_key, desc_json, box_w, box_h, zoom, dpr, default_color_css,
+        true, a, b, c, d, tx, ty, vis_wx0, vis_wy0, vis_wx1, vis_wy1,
+        enforce_budget, mut next_tex_id, mut rhi,
+    )
+}
+
+// ============================================================================
+// Inline unit tests
+// ============================================================================
+
+priv fn tx_require_storable<T: Storable>() {}
+
+/// Fixed-width deterministic mock: every grapheme is `0.5 * size` wide, ascent `0.8 * size`, descent `0.2 * size`.
+priv layer TxMockMeasure: TextMeasureHost {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> RunMetrics {
+        let sz = tx_parse_font_css_size(font_css)
+        let n = text.len()
+        let count: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < n {
+            let next = std.text.next_grapheme(text, pos)
+            count += 1u64
+            pos = if next > pos { next } else { pos + 1u64 }
+        }
+        let w = geom.max_f64(0.0, count.to_f64() * (sz * 0.5 + letter_spacing.to_f64()))
+        RunMetrics {
+            width: w.to_f32(),
+            ascent: (sz * 0.8).to_f32(),
+            descent: (sz * 0.2).to_f32(),
+        }
+    }
+}
+
+priv fn tx_read_varint(buf: [u8], mut p: u64) -> u32 {
+    let v: u32 = 0u32
+    let shift: u32 = 0u32
+    while p < buf.len() {
+        let b = buf[p]
+        p += 1u64
+        v = v | (((b & 127u8).to_u32()) << shift)
+        if (b & 128u8) == 0u8 { break }
+        shift += 7u32
+        if shift >= 32u32 { break }
+    }
+    v
+}
+
+priv struct TxBwc2Text {
+    text: str
+    x: f32
+    y: f32
+}
+
+priv struct TxBwc2Summary {
+    texts: Vec<TxBwc2Text>
+    stroke_texts: u32
+    linear_grads: u32
+    radial_grads: u32
+    fill_rects: u32
+    letter_spacings: Vec<f32>
+    fonts: Vec<str>
+    font_features: Vec<str>
+    composites: Vec<str>
+    has_clip: bool
+}
+
+priv fn tx_inspect_bwc2(bwc2: [u8]) -> TxBwc2Summary {
+    let sum = TxBwc2Summary {
+        texts: [], stroke_texts: 0u32, linear_grads: 0u32, radial_grads: 0u32,
+        fill_rects: 0u32, letter_spacings: [], fonts: [], font_features: [],
+        composites: [], has_clip: false,
+    }
+    assert bwc2.len() >= 16u64
+    assert std.bytes.load_u32_le(bwc2, 0u64) == 0x3243_5742u32
+    let ops_len = std.bytes.load_u32_le(bwc2, 8u64).to_u64()
+    let ops_end = 16u64 + ops_len
+    let p: u64 = 16u64
+    while p < ops_end {
+        let op = bwc2[p]
+        p += 1u64
+        if op == web.C2D_OP_SIZE { p += 12u64 }
+        else if op == web.C2D_OP_CLEAR_RECT || op == web.C2D_OP_RECT { p += 16u64 }
+        else if op == web.C2D_OP_FILL_RECT { sum.fill_rects += 1u32; p += 16u64 }
+        else if op == web.C2D_OP_BEGIN_PATH || op == web.C2D_OP_SAVE || op == web.C2D_OP_RESTORE { }
+        else if op == web.C2D_OP_CLIP { sum.has_clip = true }
+        else if op == web.C2D_OP_TRANSLATE { p += 8u64 }
+        else if op == web.C2D_OP_SET_TRANSFORM { p += 24u64 }
+        else if op == web.C2D_OP_ALPHA { p += 4u64 }
+        else if op == web.C2D_OP_TEXT_ALIGN || op == web.C2D_OP_TEXT_BASELINE { p += 1u64 }
+        else if op == web.C2D_OP_LETTER_SPACING {
+            let ls = std.f32.from_bits(std.bytes.load_u32_le(bwc2, p))
+            sum.letter_spacings.push(ls)
+            p += 4u64
+        } else if op == web.C2D_OP_FILL_STYLE {
+            let _ = tx_read_varint(bwc2, mut p)
+            let _ = tx_read_varint(bwc2, mut p)
+        } else if op == web.C2D_OP_FONT {
+            let off = tx_read_varint(bwc2, mut p).to_u64()
+            let len = tx_read_varint(bwc2, mut p).to_u64()
+            sum.fonts.push(std.text.from_utf8_lossy(bwc2[ops_end + off..ops_end + off + len]))
+        } else if op == web.C2D_OP_FILL_TEXT {
+            let off = tx_read_varint(bwc2, mut p).to_u64()
+            let len = tx_read_varint(bwc2, mut p).to_u64()
+            let x = std.f32.from_bits(std.bytes.load_u32_le(bwc2, p))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(bwc2, p + 4u64))
+            p += 8u64
+            let s = std.text.from_utf8_lossy(bwc2[ops_end + off..ops_end + off + len])
+            sum.texts.push(TxBwc2Text { text: s, x, y })
+        } else if op == web.C2D_OP_STROKE_TEXT {
+            let _ = tx_read_varint(bwc2, mut p)
+            let _ = tx_read_varint(bwc2, mut p)
+            p += 8u64
+            sum.stroke_texts += 1u32
+        } else if op == web.C2D_OP_FILL_RGBA || op == web.C2D_OP_STROKE_RGBA {
+            p += 7u64
+        } else if op == web.C2D_OP_LINE_WIDTH {
+            p += 4u64
+        } else if op == web.C2D_OP_LINE_JOIN || op == web.C2D_OP_LINE_CAP {
+            p += 1u64
+        } else if op == web.C2D_OP_COMPOSITE {
+            let off = tx_read_varint(bwc2, mut p).to_u64()
+            let len = tx_read_varint(bwc2, mut p).to_u64()
+            sum.composites.push(std.text.from_utf8_lossy(bwc2[ops_end + off..ops_end + off + len]))
+        } else if op == web.C2D_OP_LINEAR_GRAD_STOPS {
+            p += 16u64
+            let n = tx_read_varint(bwc2, mut p).to_u64()
+            p += n * 20u64
+            sum.linear_grads += 1u32
+        } else if op == web.C2D_OP_RADIAL_GRAD_STOPS {
+            p += 24u64
+            let n = tx_read_varint(bwc2, mut p).to_u64()
+            p += n * 20u64
+            sum.radial_grads += 1u32
+        } else if op == web.C2D_OP_FONT_FEATURES {
+            let off = tx_read_varint(bwc2, mut p).to_u64()
+            let len = tx_read_varint(bwc2, mut p).to_u64()
+            sum.font_features.push(std.text.from_utf8_lossy(bwc2[ops_end + off..ops_end + off + len]))
+        } else {
+            assert false
+        }
+    }
+    sum
+}
+
+priv fn tx_extract_last_bwc2(rhi: RhiBuf) -> Vec<u8> {
+    let ops = rhi.ops.view_of()
+    let p: u64 = 0u64
+    let last: Vec<u8> = []
+    while p < ops.len() {
+        let op = ops[p]
+        p += 1u64
+        if op == RHI_TEX_ALLOC { p += 13u64 }
+        else if op == RHI_TEX_FREE { p += 4u64 }
+        else if op == RHI_TEX_FROM_C2D {
+            let len = std.bytes.load_u32_le(ops, p + 12u64).to_u64()
+            p += 16u64
+            last = []
+            last.push_bytes(ops[p..p + len])
+            p += len
+        } else {
+            assert false
+        }
+    }
+    last
+}
+
+priv fn tx_collect_freed_tex_ids(rhi: RhiBuf) -> Vec<u32> {
+    let ops = rhi.ops.view_of()
+    let p: u64 = 0u64
+    let freed: Vec<u32> = []
+    while p < ops.len() {
+        let op = ops[p]
+        p += 1u64
+        if op == RHI_TEX_ALLOC { p += 13u64 }
+        else if op == RHI_TEX_FREE {
+            freed.push(std.bytes.load_u32_le(ops, p))
+            p += 4u64
+        } else if op == RHI_TEX_FROM_C2D {
+            let len = std.bytes.load_u32_le(ops, p + 12u64).to_u64()
+            p += 16u64 + len
+        } else {
+            assert false
+        }
+    }
+    freed
+}
+
+test "text: is_valid_font_magic covers all supported headers" {
+    assert is_valid_font_magic([0x77u8, 0x4fu8, 0x46u8, 0x32u8, 0u8]) // wOF2
+    assert is_valid_font_magic([0x77u8, 0x4fu8, 0x46u8, 0x46u8])       // wOFF
+    assert is_valid_font_magic([0x00u8, 0x01u8, 0x00u8, 0x00u8])       // TTF
+    assert is_valid_font_magic([0x74u8, 0x72u8, 0x75u8, 0x65u8])       // true
+    assert is_valid_font_magic([0x4fu8, 0x54u8, 0x54u8, 0x4fu8])       // OTTO
+    assert is_valid_font_magic([0x74u8, 0x74u8, 0x63u8, 0x66u8])       // ttcf
+    assert !is_valid_font_magic([])
+    assert !is_valid_font_magic([0x77u8, 0x4fu8, 0x46u8])
+    assert !is_valid_font_magic([0x3cu8, 0x68u8, 0x74u8, 0x6du8])      // <htm
+}
+
+test "text: parse_font_face_css handles Google, Bunny, Fontshare, comments, and relative URLs" {
+    let cb = std.bytes.Bytes.new()
+    cb.push_byte('/'); cb.push_byte('*')
+    cb.push_str(" latin @font-face { src: url(ignored.woff2); } ")
+    cb.push_byte('*'); cb.push_byte('/')
+    cb.push_str("""
+        @font-face {
+          font-family: 'Space Grotesk';
+          font-style: normal;
+          font-weight: 300 700;
+          src: url(data:font/woff2;base64,AAAA) format('woff2'),
+               url('../files/sg.ttf') format('truetype'),
+               url("../files/sg.woff2?v=2") format("woff2");
+          unicode-range: U+0000-00FF;
+        }
+        @FONT-FACE {
+          font-family: "Satoshi";
+          font-style: oblique 10deg;
+          font-weight: bold;
+          src: url(//cdn.fontshare.com/wf/satoshi.woff) format('woff');
+        }
+        @font-face {
+          font-family: 'JelleeBoldItalic';
+          src: url(/assets/fonts/jellee.otf);
+        }
+        @font-face {
+          font-family: 'BadOnly';
+          src: url(/assets/fonts/bad.eot) format('embedded-opentype');
+        }
+    """)
+    let css = std.bytes.Bytes.into_str_lossy(move cb)
+    let rules = parse_font_face_css(css, "https://fonts.bunny.net/css/space.css?family=space")
+    assert rules.len() == 3u64
+
+    assert rules[0u64].family == "Space Grotesk"
+    assert rules[0u64].weight == "300 700"
+    assert rules[0u64].style == "normal"
+    assert rules[0u64].url == "https://fonts.bunny.net/files/sg.woff2?v=2"
+    assert rules[0u64].unicode_range == "U+0000-00FF"
+
+    assert rules[1u64].family == "Satoshi"
+    assert rules[1u64].weight == "700"
+    assert rules[1u64].style == "italic"
+    assert rules[1u64].url == "https://cdn.fontshare.com/wf/satoshi.woff"
+
+    assert rules[2u64].family == "JelleeBoldItalic"
+    assert rules[2u64].weight == "700"
+    assert rules[2u64].style == "italic"
+    assert rules[2u64].url == "https://fonts.bunny.net/assets/fonts/jellee.otf"
+
+    // Protocol-relative without base_url defaults to https:
+    let r2 = parse_font_face_css("@font-face{font-family:A;src:url(//cdn.example.com/a.woff2)}", "")
+    assert r2.len() == 1u64 && r2[0u64].url == "https://cdn.example.com/a.woff2"
+}
+
+test "text: apply_text_case, quantize_text_scale, and build_font_css" {
+    assert apply_text_case("Hello, café—world! 🎨", 0u32) == "Hello, café—world! 🎨"
+    assert apply_text_case("Hello, café—world! 🎨", 1u32) == "HELLO, CAFÉ—WORLD! 🎨"
+    assert apply_text_case("Hello, CAFÉ—WORLD! 🎨", 2u32) == "hello, café—world! 🎨"
+    assert apply_text_case("hELLO, cAFÉ—wORLD! 日本語", 3u32) == "Hello, Café—World! 日本語"
+    assert apply_text_case("Small Caps", 4u32) == "Small Caps"
+
+    assert quantize_text_scale(0.0) == 1.0
+    assert quantize_text_scale(std.f64.NAN) == 1.0
+    assert quantize_text_scale(0.05) == 0.25
+    assert quantize_text_scale(0.20) == 0.25
+    assert quantize_text_scale(0.25) == 0.25
+    assert quantize_text_scale(0.26) > 0.25
+    assert quantize_text_scale(1.0) == 1.0
+    assert quantize_text_scale(1.2) == 1.5
+    assert quantize_text_scale(1.5) == 1.5
+    assert quantize_text_scale(2.0) == 2.25
+    assert quantize_text_scale(8.0) == 8.0
+    assert quantize_text_scale(32.0) == 8.0
+
+    let fc = build_font_css("Inter", 700u16, true, 50.0)
+    assert std.text.starts_with(fc, "italic 700 50px \"Inter Variable\", Inter, ")
+    assert std.text.ends_with(fc, "sans-serif")
+    let fm = build_font_css("Fira Code", 400u16, false, 13.5)
+    assert std.text.starts_with(fm, "400 13.5px \"Fira Code\", \"JetBrains Mono\"")
+    assert std.text.ends_with(fm, "monospace")
+
+    let est = estimate_run(fc, "Hi", 2.0)
+    assert geom.approx_eq(est.width.to_f64(), 2.0 * 28.0 + 4.0, 0.01)
+    assert geom.approx_eq(est.ascent.to_f64(), 44.0, 0.01)
+    assert geom.approx_eq(est.descent.to_f64(), 12.0, 0.01)
+}
+
+test "text: TeslaNav multi-span 27..39 underlined 30px and UTF-8 byte spans" {
+    provide { TxMockMeasure } {
+        let td = doc.TextData {
+            content: "TeslaNav - Waze for Teslas\nteslanav.com",
+            style: doc.TextStyle {
+                font_family: "Inter",
+                font_weight: 700u16,
+                font_size: 50.0,
+                line_height_auto: true,
+            },
+            spans: [doc.TextSpan {
+                start: 27u32,
+                end: 39u32,
+                style: doc.TextStyle {
+                    font_family: "Inter",
+                    font_weight: 700u16,
+                    font_size: 30.0,
+                    line_height: 44.0,
+                    line_height_auto: false,
+                    decor: .Underline,
+                },
+            }],
+            align_h: .Left,
+            align_v: .Middle,
+            auto_resize: .Fixed,
+        }
+        let json = doc.encode_text_desc(td, geom.Color.white())
+        let m = measure_text_desc(json, 0.0)
+        // Line 1: 26 chars * 25px = 650px, auto lh = 50 (40+10).
+        // Line 2: 12 chars * 15px = 180px, explicit lh = 44.
+        assert m.line_count == 2u32
+        assert geom.approx_eq(m.w.to_f64(), 650.0, 0.05)
+        assert geom.approx_eq(m.h.to_f64(), 94.0, 0.05)
+        assert geom.approx_eq(m.baseline.to_f64(), 40.0, 0.05)
+
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let rhi = RhiBuf.new()
+        let next_id: u32 = 10u32
+        let got = tc.get_or_raster(1u64, json, 660.0, 120.0, 1.0, 1.0, "#FFFFFF", mut next_id, mut rhi)
+        let .Some(ent) = got else { assert false; return }
+        assert ent.tex_id == 10u32 && next_id == 11u32
+        let bwc2 = tx_extract_last_bwc2(rhi)
+        let sum = tx_inspect_bwc2(bwc2.view_of())
+        // Exactly 1 underline rect (for "teslanav.com") and both 50px & 30px fonts emitted.
+        assert sum.fill_rects == 1u32
+        assert sum.fonts.len() == 2u64
+        assert std.text.contains(sum.fonts[0u64], "50px")
+        assert std.text.contains(sum.fonts[1u64], "30px")
+        let last_t = sum.texts[sum.texts.len() - 1u64]
+        assert last_t.text == "teslanav.com"
+        // Vertical middle in 120px box: offset_y = (120 - 94) / 2 = 13; line1 baseline = 13 + 40 = 53.
+        assert geom.approx_eq(sum.texts[0u64].y.to_f64(), 53.0, 0.05)
+        // Line2: y=50, half_leading=(44-30)/2=7, ascent=24 -> baseline = 13 + 50 + 31 = 94.
+        assert geom.approx_eq(last_t.y.to_f64(), 94.0, 0.05)
+        // Bundled Inter should not emit a font load request.
+        assert tc.take_font_requests().is_empty()
+
+        // Multi-byte UTF-8 span: "é" is 2 bytes, "🎨" is 4 bytes; "ab" starts at byte 6..8.
+        let u_json = "{\"t\":\"é🎨ab\",\"s\":20,\"sp\":[{\"a\":6,\"b\":8,\"s\":40,\"d\":3}]}"
+        let um = measure_text_desc(u_json, 0.0)
+        // 2 graphemes * 10 + 2 graphemes * 20 = 60, height = 40.
+        assert geom.approx_eq(um.w.to_f64(), 60.0, 0.05)
+        assert geom.approx_eq(um.h.to_f64(), 40.0, 0.05)
+    }
+}
+
+test "text: word wrap, long-word break, truncation, lists, trim_cap, and H/V alignment" {
+    provide { TxMockMeasure } {
+        // size=20 -> each char is 10px wide, line height 20px.
+        let wrap_j = "{\"t\":\"one two three\",\"s\":20,\"ar\":1}"
+        let wm = measure_text_desc(wrap_j, 70.0)
+        // "one two" = 7*10 = 70, "three" = 50 -> 2 lines, h=40.
+        assert wm.line_count == 2u32
+        assert geom.approx_eq(wm.w.to_f64(), 70.0, 0.05)
+        assert geom.approx_eq(wm.h.to_f64(), 40.0, 0.05)
+
+        // Long word grapheme break: 10 chars in 35px -> 3, 3, 3, 1 = 4 lines.
+        let lw = measure_text_desc("{\"t\":\"abcdefghij\",\"s\":20,\"ar\":1}", 35.0)
+        assert lw.line_count == 4u32
+
+        // Truncation with max_lines + ellipsis + clip.
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let rhi = RhiBuf.new()
+        let nid: u32 = 1u32
+        let tr_j = "{\"t\":\"alpha beta gamma\",\"s\":20,\"ar\":3,\"ml\":1}"
+        let _ = tc.get_or_raster(1u64, tr_j, 80.0, 40.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let tr_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert tr_sum.has_clip
+        assert tr_sum.texts[tr_sum.texts.len() - 1u64].text == "…"
+
+        // Bullet and numbered lists + paragraph spacing + indent.
+        rhi.reset()
+        let li_j = "{\"t\":\"A\\nB\",\"s\":20,\"li\":2,\"ps\":10,\"pi\":5,\"ar\":1}"
+        let lm = tc.measure(li_j, 200.0)
+        // "1. " (30) + pi (5) + "A" (10) = 45; h = 20 + 10 + 20 = 50.
+        assert lm.line_count == 2u32
+        assert geom.approx_eq(lm.w.to_f64(), 45.0, 0.05)
+        assert geom.approx_eq(lm.h.to_f64(), 50.0, 0.05)
+        let _ = tc.get_or_raster(2u64, li_j, 200.0, 100.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let li_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert li_sum.texts[0u64].text == "1. "
+        assert li_sum.texts[2u64].text == "2. "
+
+        // Horizontal right + vertical bottom + letter_spacing + justify.
+        rhi.reset()
+        let rb_j = "{\"t\":\"Hi\",\"s\":20,\"ah\":2,\"av\":2,\"ar\":2,\"ls\":10,\"lsp\":true}"
+        // ls = 10% of 20 = 2px -> "Hi" width = 2 * (10 + 2) = 24px.
+        let _ = tc.get_or_raster(3u64, rb_j, 100.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let rb_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert geom.approx_eq(rb_sum.texts[0u64].x.to_f64(), 76.0, 0.05)
+        // Bottom align: offset_y = 60 - 20 = 40, baseline = 40 + 16 = 56.
+        assert geom.approx_eq(rb_sum.texts[0u64].y.to_f64(), 56.0, 0.05)
+        assert rb_sum.letter_spacings.len() == 2u64
+        assert geom.approx_eq(rb_sum.letter_spacings[1u64].to_f64(), 2.0, 0.01)
+
+        // Justify distributes remaining width on non-final line of paragraph.
+        rhi.reset()
+        let j_j = "{\"t\":\"aa bb cccccc\",\"s\":20,\"ah\":3,\"ar\":1}"
+        // wrap=80: line1 "aa bb" (50px, 1 space -> extra=30px, so "bb" starts at 20+10+30=60).
+        let _ = tc.get_or_raster(4u64, j_j, 80.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let j_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert j_sum.texts[0u64].text == "aa" && geom.approx_eq(j_sum.texts[0u64].x.to_f64(), 0.0, 0.05)
+        assert j_sum.texts[1u64].text == "bb" && geom.approx_eq(j_sum.texts[1u64].x.to_f64(), 60.0, 0.05)
+
+        // Bullet list, center align, small-caps, underline+strikethrough (d=3), and height truncation.
+        rhi.reset()
+        let bl_j = "{\"t\":\"X\",\"s\":20,\"li\":1,\"ah\":1,\"c\":4,\"d\":3,\"ar\":2}"
+        let _ = tc.get_or_raster(5u64, bl_j, 100.0, 40.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let bl_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert bl_sum.texts[0u64].text == "• "
+        assert bl_sum.texts[1u64].text == "X"
+        // indent = 20, avail = 80, width = 10 -> start_x = 20 + 35 = 55.
+        assert geom.approx_eq(bl_sum.texts[1u64].x.to_f64(), 55.0, 0.05)
+        assert bl_sum.fill_rects == 2u32
+        assert std.text.contains(bl_sum.fonts[0u64], "small-caps ")
+
+        rhi.reset()
+        let ht_j = "{\"t\":\"aa\\nbb\\ncc\",\"s\":20,\"ar\":3}"
+        let _ = tc.get_or_raster(6u64, ht_j, 60.0, 40.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let ht_sum = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert ht_sum.texts.len() == 3u64
+        assert ht_sum.texts[0u64].text == "aa"
+        assert ht_sum.texts[1u64].text == "bb"
+        assert ht_sum.texts[2u64].text == "…"
+
+        // Mid-codepoint UTF-8 span offsets are safely floored without trapping.
+        let bad_sp = measure_text_desc("{\"t\":\"é🎨ab\",\"s\":20,\"sp\":[{\"a\":1,\"b\":3,\"s\":20}]}", 0.0)
+        assert bad_sp.line_count == 1u32
+
+        // Huge box clamps raster texture dimensions to TEXT_MAX_TEX_DIM (4096).
+        rhi.reset()
+        let .Some(big) = tc.get_or_raster(7u64, "{\"t\":\"Big\",\"s\":20,\"ar\":2}", 10000.0, 100.0, 4.0, 2.0, "#FFF", mut nid, mut rhi) else {
+            assert false; return
+        }
+        assert big.px_w <= TEXT_MAX_TEX_DIM && big.px_h <= TEXT_MAX_TEX_DIM
+
+        // trim_cap trims top (baseline 16 - cap 14.4 = 1.6) and bottom (20 - 16 = 4.0) -> h = 14.4.
+        let tcm = measure_text_desc("{\"t\":\"H\",\"s\":20,\"tc\":true}", 0.0)
+        assert geom.approx_eq(tcm.h.to_f64(), 14.4, 0.05)
+
+        // Wave 1: trim_cap + tight line_height_pct keeps strictly isotropic texture/quad scale and
+        // expands pad_css for ascender overhang; quoted family names invalidate cleanly.
+        rhi.reset()
+        let .Some(tce) = tc.get_or_raster(
+            8u64, "{\"t\":\"VILLA\",\"f\":\"Barlow Condensed\",\"s\":200,\"lh\":84,\"lha\":false,\"lhp\":true,\"tc\":true,\"ar\":0}",
+            600.0, 144.0, 1.3, 1.0, "#FFF", mut nid, mut rhi,
+        ) else { assert false; return }
+        let rx = tce.px_w.to_f64() / tce.logical_w.to_f64()
+        let ry = tce.px_h.to_f64() / tce.logical_h.to_f64()
+        assert std.f64.abs(rx - ry) < 1.0e-4
+        assert tce.pad_css > 70.0f32
+        let before_cnt = tc.entry_count()
+        tc.invalidate_family("\"Barlow Condensed\"", mut rhi)
+        assert tc.entry_count() + 1u32 == before_cnt
+    }
+}
+
+test "text: TextCache hit, miss, LRU eviction, invalidate_family, context loss, and font requests" {
+    tx_require_storable<TextCache>()
+    provide { TextMeasureEstimate } {
+        // Measure one entry's exact byte size first so budget holds exactly 2 entries.
+        let probe = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let prhi = RhiBuf.new()
+        let pid: u32 = 1u32
+        let j_a = "{\"t\":\"AAA\",\"f\":\"Roboto\",\"w\":500,\"s\":16,\"ar\":2}"
+        let j_b = "{\"t\":\"BBB\",\"f\":\"Inter\",\"w\":400,\"s\":16,\"ar\":2}"
+        let j_c = "{\"t\":\"CCC\",\"f\":\"Inter\",\"w\":400,\"s\":16,\"ar\":2}"
+        let .Some(pe) = probe.get_or_raster(1u64, j_a, 80.0, 30.0, 1.0, 1.0, "#FFF", mut pid, mut prhi) else {
+            assert false; return
+        }
+        let one_bytes = pe.px_w.to_u64() * pe.px_h.to_u64() * 4u64
+        let reqs = probe.take_font_requests()
+        assert reqs.len() == 1u64
+        let (rf, rw, ri) = reqs[0u64]
+        assert rf == "Roboto" && rw == 500u16 && !ri
+        assert probe.take_font_requests().is_empty()
+
+        // Budget fits 2 entries of identical dimensions.
+        let tc = TextCache.new(one_bytes * 2u64)
+        let rhi = RhiBuf.new()
+        let nid: u32 = 100u32
+
+        tc.begin_frame()
+        let .Some(ea) = tc.get_or_raster(1u64, j_a, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let .Some(eb) = tc.get_or_raster(2u64, j_b, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert tc.entry_count() == 2u32
+        assert tc.cache_bytes() == one_bytes * 2u64
+
+        // Next frame: touch A (cache hit, zero RHI ops), then insert C -> B must be evicted!
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(ea2) = tc.get_or_raster(1u64, j_a, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert ea2.tex_id == ea.tex_id && rhi.op_count == 0u32
+
+        let .Some(ec) = tc.get_or_raster(3u64, j_c, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let freed = tx_collect_freed_tex_ids(rhi)
+        assert freed.len() == 1u64 && freed[0u64] == eb.tex_id
+        assert tc.entry_count() == 2u32
+
+        // invalidate_family("Roboto") frees A only, leaving C (Inter) alive.
+        rhi.reset()
+        tc.invalidate_family("Roboto", mut rhi)
+        let freed_fam = tx_collect_freed_tex_ids(rhi)
+        assert freed_fam.len() == 1u64 && freed_fam[0u64] == ea.tex_id
+        assert tc.entry_count() == 1u32
+        assert tc.cache_bytes() == one_bytes
+
+        // C is still a cache hit after unrelated family invalidation.
+        rhi.reset()
+        let .Some(ec2) = tc.get_or_raster(3u64, j_c, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert ec2.tex_id == ec.tex_id && rhi.op_count == 0u32
+
+        // Empty non-list text returns .None and frees any prior entry for the same slot.
+        rhi.reset()
+        let empty_res = tc.get_or_raster(3u64, "{\"t\":\"\"}", 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        assert empty_res is .None
+        assert tc.entry_count() == 0u32
+        assert tx_collect_freed_tex_ids(rhi).len() == 1u64
+
+        // Context loss drops entries without emitting tex_free.
+        let _ = tc.get_or_raster(4u64, j_b, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        assert tc.entry_count() == 1u32
+        tc.invalidate_gpu()
+        assert tc.entry_count() == 0u32 && tc.cache_bytes() == 0u64
+
+        // bump_font_gen and clear free all cached GPU textures.
+        rhi.reset()
+        let .Some(ed) = tc.get_or_raster(5u64, j_b, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        tc.evict_to_budget(mut rhi)
+        assert tc.entry_count() == 1u32
+        rhi.reset()
+        tc.bump_font_gen(mut rhi)
+        let freed_bump = tx_collect_freed_tex_ids(rhi)
+        assert freed_bump.len() == 1u64 && freed_bump[0u64] == ed.tex_id
+        assert tc.entry_count() == 0u32 && tc.cache_bytes() == 0u64
+
+        // Inline editor style maps world coords and scales size/line-height by zoom.
+        let cam = scene.Camera { x: 0.0, y: 0.0, zoom: 2.0, stage_w: 1000.0, stage_h: 600.0 }
+        let td = doc.TextData {
+            content: "Edit",
+            style: doc.TextStyle { font_family: "Inter", font_weight: 600u16, font_size: 20.0, line_height: 150.0, line_height_auto: false, line_height_pct: true },
+            align_h: .Center,
+        }
+        let ist = compute_inline_editor_style(cam, 10.0, -20.0, 100.0, 40.0, 15.0, td, geom.Color.white())
+        assert geom.approx_eq(ist.left, 520.0, 0.01)
+        assert geom.approx_eq(ist.top, 260.0, 0.01)
+        assert geom.approx_eq(ist.width, 200.0, 0.01)
+        assert geom.approx_eq(ist.height, 80.0, 0.01)
+        assert geom.approx_eq(ist.font_size_px, 40.0, 0.01)
+        assert geom.approx_eq(ist.line_height_px, 60.0, 0.01)
+        assert ist.rot_deg == 15.0 && ist.align == "center"
+
+        // T201: linear/radial gradient fill + outside stroke emit BWC2 gradient & stroke_text ops and expand pad.
+        let tc2 = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        rhi.reset()
+        let j_plain = "{\"t\":\"BLEED\",\"s\":72,\"w\":700,\"col\":\"#FF2D55\"}"
+        let .Some(ep) = tc2.get_or_raster(9u64, j_plain, 300.0, 90.0, 1.0, 1.0, "#FF2D55", mut nid, mut rhi) else { assert false; return }
+        rhi.reset()
+        let j_grad = "{\"t\":\"BLEED\",\"s\":72,\"w\":700,\"col\":\"#FF2D55\",\"fl\":[{\"k\":1,\"p\":[0,0.5,1,0.5],\"s\":[0,255,45,85,1,0.5,255,214,10,1,1,10,132,255,1]}],\"stk\":[{\"r\":255,\"g\":255,\"b\":255,\"a\":1,\"w\":4,\"al\":2,\"j\":0}]}"
+        let .Some(eg) = tc2.get_or_raster(9u64, j_grad, 300.0, 90.0, 1.0, 1.0, "#FF2D55", mut nid, mut rhi) else { assert false; return }
+        assert eg.tex_id != ep.tex_id && eg.pad_css > ep.pad_css
+        let gs = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert gs.linear_grads == 1u32 && gs.texts.len() == 1u64 && gs.stroke_texts == 1u32
+        assert gs.composites.len() == 2u64 && gs.composites[0u64] == "destination-over" && gs.composites[1u64] == "source-over"
+
+        rhi.reset()
+        let j_rad = "{\"t\":\"HI\",\"s\":40,\"col\":\"#FFFFFF\",\"fl\":[{\"k\":2,\"p\":[0.5,0.5,0.5,1,1,0.5],\"s\":[0,255,0,0,1,1,0,0,255,1]}]}"
+        let .Some(_) = tc2.get_or_raster(10u64, j_rad, 120.0, 50.0, 1.0, 1.0, "#FFFFFF", mut nid, mut rhi) else { assert false; return }
+        let rs = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert rs.radial_grads == 1u32 && rs.texts.len() == 1u64
+
+        // T195: open_type emits C2D_OP_FONT_FEATURES, resets before restore, and invalidates TextCache.
+        rhi.reset()
+        let j_ot0 = "{\"t\":\"1111\",\"s\":96,\"ot\":\"\"}"
+        let .Some(eo0) = tc2.get_or_raster(11u64, j_ot0, 240.0, 120.0, 1.0, 1.0, "#FFFFFF", mut nid, mut rhi) else { assert false; return }
+        let os0 = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert os0.font_features.is_empty()
+        rhi.reset()
+        let j_ot1 = "{\"t\":\"1111\",\"s\":96,\"ot\":\"tnum,liga\"}"
+        let .Some(eo1) = tc2.get_or_raster(11u64, j_ot1, 240.0, 120.0, 1.0, 1.0, "#FFFFFF", mut nid, mut rhi) else { assert false; return }
+        assert eo1.tex_id != eo0.tex_id
+        let os1 = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert os1.font_features.len() == 2u64 && os1.font_features[0u64] == "tnum,liga" && os1.font_features[1u64] == ""
+    }
+}
+
+/// Wider mock simulating a webfont finishing loading (1.0 * size per grapheme vs 0.5 * size).
+priv layer TxWideMockMeasure: TextMeasureHost {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> RunMetrics {
+        let sz = tx_parse_font_css_size(font_css)
+        let n = text.len()
+        let count: u64 = 0u64
+        let pos: u64 = 0u64
+        while pos < n {
+            let next = std.text.next_grapheme(text, pos)
+            count += 1u64
+            pos = if next > pos { next } else { pos + 1u64 }
+        }
+        RunMetrics {
+            width: geom.max_f64(0.0, count.to_f64() * (sz + letter_spacing.to_f64())).to_f32(),
+            ascent: (sz * 1.1).to_f32(),
+            descent: (sz * 0.3).to_f32(),
+        }
+    }
+}
+
+test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fallback, and font bounds invalidation" {
+    let rhi = RhiBuf.new()
+    let nid: u32 = 1u32
+
+    // 1. Pre-raster viewport culling: off-screen emits 0 RHI ops; overflowing/tight-leading/
+    //    bottom-aligned/stroked/rotated text entering [0..200, 0..200] IS rendered.
+    provide { TxMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        tc.begin_frame()
+        let j_small = "{\"t\":\"Hello\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+        let off = tc.get_or_raster_visible(1u64, j_small, 80.0, 24.0, 1.0, 2.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 500.0, 0.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert off is .None && rhi.op_count == 0u32 && tc.entry_count() == 0u32 && tc.frame_rasters() == 0u32
+
+        // Auto-width (ar=0) overflowing right from x=-120 (box_w=10, 20 chars * 10px = 200px -> reaches x=+80).
+        let j_ov = "{\"t\":\"01234567890123456789\",\"f\":\"Inter\",\"s\":20,\"ar\":0}"
+        let ov_r = tc.get_or_raster_visible(2u64, j_ov, 10.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, -120.0, 50.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert ov_r is .Some(_)
+
+        // Right-aligned (ah=2) overflowing left from x=260 (box_w=10, 200px wide -> reaches x=70).
+        let j_ovl = "{\"t\":\"01234567890123456789\",\"f\":\"Inter\",\"s\":20,\"ar\":0,\"ah\":2}"
+        let ov_l = tc.get_or_raster_visible(3u64, j_ovl, 10.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 260.0, 50.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert ov_l is .Some(_)
+
+        // Tight leading / tall ascent on large display text (s=100, lh=20) placed at y=225 -> ascender/pad enters y<=200.
+        let j_tight = "{\"t\":\"A\",\"f\":\"Inter\",\"s\":100,\"lh\":20,\"ar\":2}"
+        let ov_t = tc.get_or_raster_visible(4u64, j_tight, 80.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 20.0, 225.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert ov_t is .Some(_)
+
+        // Outside stroke (w=30, al=2) pushes pad into viewport from x=230.
+        let j_stk = "{\"t\":\"X\",\"f\":\"Inter\",\"s\":16,\"ar\":2,\"stk\":[{\"r\":255,\"g\":0,\"b\":0,\"a\":1,\"w\":30,\"al\":2,\"j\":1}]}"
+        let ov_s = tc.get_or_raster_visible(5u64, j_stk, 20.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 230.0, 50.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert ov_s is .Some(_)
+
+        // 90-degree rotated text (a=0, b=1, c=-1, d=0) starting at (50, -40) with w=100 spans y in [-40, +60].
+        let ov_rot = tc.get_or_raster_visible(6u64, j_small, 100.0, 20.0, 1.0, 1.0, "#FFF", 0.0, 1.0, -1.0, 0.0, 50.0, -40.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert ov_rot is .Some(_)
+
+        // 2. Same-frame working set exceeding max_bytes (2 entries) does NOT thrash (3 entries <= 4x=8 hard cap),
+        //    does NOT re-rasterize on next frame, evicts stale entries once unused, and honors 4x hard cap.
+        let probe = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let pr = RhiBuf.new()
+        let .Some(pe) = probe.get_or_raster(1u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut pr) else { assert false; return }
+        let one_b = pe.px_w.to_u64() * pe.px_h.to_u64() * 4u64
+        let tc_ws = TextCache.new(one_b * 2u64)
+        tc_ws.begin_frame()
+        rhi.reset()
+        for k in 1u64..4u64 {
+            let _ = tc_ws.get_or_raster_visible(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+        }
+        tc_ws.evict_to_budget(mut rhi)
+        assert tc_ws.entry_count() == 3u32 && tc_ws.frame_evictions() == 0u32
+        // Next frame (same 3 visible, panned): 0 rasters, 0 RHI ops!
+        tc_ws.begin_frame()
+        rhi.reset()
+        for k in 1u64..4u64 {
+            let _ = tc_ws.get_or_raster_visible(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+        }
+        tc_ws.evict_to_budget(mut rhi)
+        assert tc_ws.frame_rasters() == 0u32 && rhi.op_count == 0u32 && tc_ws.entry_count() == 3u32
+        // Next frame: only node 1 visible -> nodes 2/3 become stale and shrink back to max_bytes (2 entries).
+        tc_ws.begin_frame()
+        rhi.reset()
+        let _ = tc_ws.get_or_raster_visible(1u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+        tc_ws.evict_to_budget(mut rhi)
+        assert tc_ws.entry_count() == 2u32 && tc_ws.frame_evictions() == 1u32
+        // Hard safety ceiling (4x = 8 entries): inserting 12 entries in one frame caps at 8.
+        tc_ws.begin_frame()
+        for k in 10u64..22u64 {
+            let _ = tc_ws.get_or_raster(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        }
+        assert tc_ws.cache_bytes() <= one_b * 8u64 && tc_ws.entry_count() == 8u32
+        assert tc_ws.node_last_key.len() == 8u64 // evicted entries pruned from node_last_key
+
+        // 3. 4096-clamped text does NOT re-rasterize when zooming into higher buckets.
+        let tc_big = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        tc_big.begin_frame()
+        rhi.reset()
+        let .Some(b1) = tc_big.get_or_raster(99u64, j_small, 2600.0, 34.0, 2.0, 2.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert b1.px_w == TEXT_MAX_TEX_DIM
+        tc_big.begin_frame()
+        rhi.reset()
+        let .Some(b2) = tc_big.get_or_raster(99u64, j_small, 2600.0, 34.0, 4.0, 2.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert b2.tex_id == b1.tex_id && rhi.op_count == 0u32 && tc_big.frame_rasters() == 0u32
+
+        // 4. Interactive defer budget:
+        //    - Cold load of 120 (> TX_INTERACTIVE_MAX_RASTERS=96, <= TX_COLD_MAX_RASTERS=512) renders all 120 with no pop-in.
+        //    - Zooming to a new bucket with tight max_bytes keeps prev-frame fallbacks alive (0 blank!),
+        //      sets has_deferred(), and converges to 0 deferred on the next frame.
+        //    - enforce_budget=false (export) is strictly 1-frame synchronous.
+        let n_lbl: u64 = 120u64
+        let tc_def = TextCache.new(one_b * 130u64)
+        tc_def.set_allow_defer(true)
+        tc_def.begin_frame()
+        let old_ids: Vec<u32> = []
+        for k in 0u64..n_lbl {
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            old_ids.push(e.tex_id)
+        }
+        assert !tc_def.has_deferred() && tc_def.frame_rasters() == 120u32
+
+        // Zoom 1.0 -> 1.5 (all 120 have stale fallbacks; max_bytes=130*one_b is exceeded mid-frame,
+        // so protect_prev must spare nodes 96..119's prev-frame fallbacks!).
+        tc_def.begin_frame()
+        for k in 0u64..n_lbl {
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            if k >= TX_INTERACTIVE_MAX_RASTERS.to_u64() {
+                assert e.tex_id == old_ids[k]
+            } else {
+                assert e.tex_id != old_ids[k]
+            }
+        }
+        assert tc_def.has_deferred() && tc_def.frame_rasters() == TX_INTERACTIVE_MAX_RASTERS
+        assert tc_def.frame_fallbacks() == (120u32 - TX_INTERACTIVE_MAX_RASTERS)
+        // Color change must NOT return the stale-color fallback.
+        let .Some(ec_new) = tc_def.get_or_raster_visible(1099u64, j_small, 80.0, 24.0, 1.5, 1.0, "#F00", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+        assert ec_new.tex_id != old_ids[99u64]
+        tc_def.evict_to_budget(mut rhi)
+
+        // Follow-up frame converges cleanly to 0 deferred.
+        tc_def.begin_frame()
+        for k in 0u64..n_lbl {
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            assert e.tex_id != old_ids[k]
+        }
+        assert !tc_def.has_deferred() && tc_def.frame_fallbacks() == 0u32
+
+        // Export (enforce_budget=false) ignores allow_defer and finishes all 120 in 1 frame.
+        tc_def.begin_frame()
+        for k in 0u64..n_lbl {
+            let res = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 2.25, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi)
+            assert res is .Some(_)
+        }
+        assert !tc_def.has_deferred() && tc_def.frame_rasters() == 120u32
+
+        // Empty text frees ALL zoom buckets for that node_key.
+        let tc_emp = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let _ = tc_emp.get_or_raster(7u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let _ = tc_emp.get_or_raster(7u64, j_small, 80.0, 24.0, 2.0, 1.0, "#FFF", mut nid, mut rhi)
+        assert tc_emp.entry_count() == 2u32
+        rhi.reset()
+        assert tc_emp.get_or_raster(7u64, "{\"t\":\"\"}", 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) is .None
+        assert tc_emp.entry_count() == 0u32 && tx_collect_freed_tex_ids(rhi).len() == 2u64
+    }
+
+    // 5. Webfont load (invalidate_family) invalidates bounds_cache so wider glyphs become visible.
+    let tc_wf = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+    let j_wf = "{\"t\":\"0123456789\",\"f\":\"Syne\",\"s\":20,\"ar\":0}"
+    provide { TxMockMeasure } {
+        tc_wf.begin_frame()
+        // Narrow: 10 * 10 = 100px wide at x=-150 -> ends near -43, outside [0..200].
+        let r0 = tc_wf.get_or_raster_visible(55u64, j_wf, 10.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, -150.0, 20.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert r0 is .None
+    }
+    tc_wf.invalidate_family("Syne", mut rhi)
+    provide { TxWideMockMeasure } {
+        tc_wf.begin_frame()
+        // Wide: 10 * 20 = 200px wide at x=-150 -> reaches +50, inside [0..200]!
+        let r1 = tc_wf.get_or_raster_visible(55u64, j_wf, 10.0, 20.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, -150.0, 20.0, 0.0, 0.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert r1 is .Some(_)
+    }
+}

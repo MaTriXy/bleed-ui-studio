@@ -1,0 +1,699 @@
+/// Alignment, equal-gap distribution, 1D/2D tidy-up, and smart-selection gap detection.
+namespace scene
+
+/// Edge or center alignment target.
+@derive(Copy, Eq, Show)
+pub enum AlignKind {
+    Left
+    HCenter
+    Right
+    Top
+    VCenter
+    Bottom
+}
+
+@derive(Copy)
+priv struct ArItem {
+    id: geom.NodeId
+    bounds: geom.Rect
+}
+
+priv fn ar_collect(d: doc.Doc, ids: [geom.NodeId], skip_locked: bool) -> Vec<ArItem> {
+    let out: Vec<ArItem> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if id.is_none() { continue }
+        let dup = false
+        for j in 0u64..out.len() {
+            if out[j].id == id { dup = true; break }
+        }
+        if dup { continue }
+        let .Some(ni) = d.idx_of(id) else { continue }
+        if d.nodes[ni].deleted || d.nodes[ni].kind is .Page { continue }
+        if skip_locked && d.nodes[ni].locked { continue }
+        let wb = d.nodes[ni].world_bounds
+        if !wb.is_valid() { continue }
+        out.push(ArItem { id, bounds: wb })
+    }
+    out
+}
+
+priv fn ar_union(items: [ArItem]) -> geom.Rect {
+    let bb = geom.Rect.empty()
+    for i in 0u64..items.len() {
+        bb = bb.union(items[i].bounds)
+    }
+    bb
+}
+
+priv fn ar_sort_x(mut items: Vec<ArItem>) {
+    if items.len() <= 1u64 { return }
+    items.sort_unstable_by { a, b =>
+        if a.bounds.x < b.bounds.x { .Less }
+        else if a.bounds.x > b.bounds.x { .Greater }
+        else if a.bounds.cx() < b.bounds.cx() { .Less }
+        else if a.bounds.cx() > b.bounds.cx() { .Greater }
+        else if a.bounds.y < b.bounds.y { .Less }
+        else if a.bounds.y > b.bounds.y { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn ar_sort_y(mut items: Vec<ArItem>) {
+    if items.len() <= 1u64 { return }
+    items.sort_unstable_by { a, b =>
+        if a.bounds.y < b.bounds.y { .Less }
+        else if a.bounds.y > b.bounds.y { .Greater }
+        else if a.bounds.cy() < b.bounds.cy() { .Less }
+        else if a.bounds.cy() > b.bounds.cy() { .Greater }
+        else if a.bounds.x < b.bounds.x { .Less }
+        else if a.bounds.x > b.bounds.x { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn ar_sort_cy(mut items: Vec<ArItem>) {
+    if items.len() <= 1u64 { return }
+    items.sort_unstable_by { a, b =>
+        let ay = a.bounds.cy()
+        let by = b.bounds.cy()
+        if ay < by { .Less }
+        else if ay > by { .Greater }
+        else if a.bounds.x < b.bounds.x { .Less }
+        else if a.bounds.x > b.bounds.x { .Greater }
+        else { .Equal }
+    }
+}
+
+/// Moves `id` by world-space `(dx, dy)`, converting through its parent's inverse transform.
+priv fn ar_move_world(mut d: doc.Doc, id: geom.NodeId, dx: f64, dy: f64, mut parents: Vec<geom.NodeId>) -> bool {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return false }
+    if std.f64.abs(dx) <= 1.0e-5 && std.f64.abs(dy) <= 1.0e-5 { return false }
+    let .Some(ni) = d.idx_of(id) else { return false }
+    let parent = d.nodes[ni].parent
+    let delta = if d.idx_of(parent) is .Some(pi) && !(d.nodes[pi].kind is .Page) {
+        match d.nodes[pi].world_xf.invert() {
+            .Some(inv) => inv.apply_vec(geom.Pt.new(dx, dy)),
+            .None => return false,
+        }
+    } else {
+        geom.Pt.new(dx, dy)
+    }
+    d.nodes[ni].x = d.nodes[ni].x + delta.x
+    d.nodes[ni].y = d.nodes[ni].y + delta.y
+    d.nodes[ni].rev += 1u64
+    d.recompute_subtree_transforms(id)
+    if parent.is_some() && !parents.contains(parent) {
+        parents.push(parent)
+    }
+    true
+}
+
+priv fn ar_finish(mut d: doc.Doc, parents: [geom.NodeId], changed: bool) -> bool {
+    if !changed { return false }
+    for i in 0u64..parents.len() {
+        let p = parents[i]
+        d.fit_group_if_needed(p)
+        if d.idx_of(p) is .Some(pi) && d.nodes[pi].kind is .Group {
+            d.recompute_subtree_transforms(p)
+        }
+    }
+    d.bump_layout()
+    true
+}
+
+/// Clusters items into horizontal rows ordered top-to-bottom, with each row sorted left-to-right.
+priv fn ar_cluster_rows(items_in: [ArItem]) -> Vec<Vec<ArItem>> {
+    let sorted: Vec<ArItem> = Vec.with_capacity(items_in.len())
+    for i in 0u64..items_in.len() { sorted.push(items_in[i]) }
+    ar_sort_cy(mut sorted)
+
+    let rows: Vec<Vec<ArItem>> = []
+    let row_cy: Vec<f64> = []
+    let row_h: Vec<f64> = []
+
+    for i in 0u64..sorted.len() {
+        let it = sorted[i]
+        let placed = false
+        if rows.len() > 0u64 {
+            let ri = rows.len() - 1u64
+            let tol = geom.max_f64(row_h[ri], it.bounds.h) * 0.5
+            if std.f64.abs(it.bounds.cy() - row_cy[ri]) <= tol {
+                let cnt = rows[ri].len().to_f64()
+                row_cy[ri] = (row_cy[ri] * cnt + it.bounds.cy()) / (cnt + 1.0)
+                if it.bounds.h > row_h[ri] { row_h[ri] = it.bounds.h }
+                rows[ri].push(it)
+                placed = true
+            }
+        }
+        if !placed {
+            let r: Vec<ArItem> = [it]
+            rows.push(move r)
+            row_cy.push(it.bounds.cy())
+            row_h.push(it.bounds.h)
+        }
+    }
+
+    for r in 0u64..rows.len() {
+        ar_sort_x(mut rows[r])
+    }
+    rows
+}
+
+/// Aligns 2+ nodes to their combined world bounds, or 1 node to its parent container.
+pub fn align_nodes(mut d: doc.Doc, ids: [geom.NodeId], kind: AlignKind) -> bool {
+    let items = ar_collect(d, ids, true)
+    if items.len() == 0u64 { return false }
+
+    let ref_box = if items.len() == 1u64 {
+        let .Some(ni) = d.idx_of(items[0u64].id) else { return false }
+        let .Some(pi) = d.idx_of(d.nodes[ni].parent) else { return false }
+        if d.nodes[pi].deleted || d.nodes[pi].kind is .Page { return false }
+        d.nodes[pi].world_bounds
+    } else {
+        ar_union(items.view_of())
+    }
+    if !ref_box.is_valid() { return false }
+
+    let parents: Vec<geom.NodeId> = []
+    let changed = false
+    for i in 0u64..items.len() {
+        let b = items[i].bounds
+        let (dx, dy) = match kind {
+            .Left => (ref_box.x - b.x, 0.0f64),
+            .HCenter => (ref_box.cx() - b.cx(), 0.0f64),
+            .Right => (ref_box.right() - b.right(), 0.0f64),
+            .Top => (0.0f64, ref_box.y - b.y),
+            .VCenter => (0.0f64, ref_box.cy() - b.cy()),
+            .Bottom => (0.0f64, ref_box.bottom() - b.bottom()),
+        }
+        if ar_move_world(mut d, items[i].id, dx, dy, mut parents) {
+            changed = true
+        }
+    }
+    ar_finish(mut d, parents.view_of(), changed)
+}
+
+priv fn ar_item_sz(it: ArItem, horizontal: bool) -> f64 {
+    if horizontal { it.bounds.w } else { it.bounds.h }
+}
+
+/// Finds the largest uniform edge-to-edge gap `g` for `items` (starting at `0`) such that
+/// leading edges stay non-decreasing (`x_i >= x_{i-1}`) and every item fits inside `[0, span]`.
+/// When `span >= sum_sz` (or overlap is mild, `sz_i + g_std >= 0`), this equals `(span - sum_sz) / (n - 1)`.
+priv fn ar_monotone_gap(items: [ArItem], span: f64, horizontal: bool, require_tie_asc: bool) -> Option<f64> {
+    let n = items.len()
+    if n < 2u64 { return .None }
+    let s0 = ar_item_sz(items[0u64], horizontal)
+    if s0 > span + 1.0e-9 { return .None }
+    let lo = -s0
+    let pref = s0
+    let hi = 0.0
+    let has_hi = false
+    for i in 1u64..n {
+        let prev_s = ar_item_sz(items[i - 1u64], horizontal)
+        if -prev_s > lo { lo = -prev_s }
+        pref += ar_item_sz(items[i], horizontal)
+        let cap = (span - pref) / i.to_f64()
+        if !has_hi || cap < hi {
+            hi = cap
+            has_hi = true
+        }
+    }
+    if lo > hi + 1.0e-9 { return .None }
+    let g = if hi < lo { lo } else { hi }
+    if require_tie_asc {
+        for i in 1u64..n {
+            let prev_s = ar_item_sz(items[i - 1u64], horizontal)
+            let cur_s = ar_item_sz(items[i], horizontal)
+            if prev_s + g <= 1.0e-9 && cur_s + 1.0e-9 < prev_s {
+                return .None
+            }
+        }
+    }
+    .Some(g)
+}
+
+/// Distributes 3+ nodes so the gaps between consecutive world bounds are equal while preserving
+/// the true `[min_start, max_end]` selection span (never pushing a node outside selection bounds).
+pub fn distribute_nodes(mut d: doc.Doc, ids: [geom.NodeId], horizontal: bool) -> bool {
+    let items = ar_collect(d, ids, true)
+    if items.len() < 3u64 { return false }
+    if horizontal { ar_sort_x(mut items) } else { ar_sort_y(mut items) }
+
+    let n = items.len()
+    let start = if horizontal { items[0u64].bounds.x } else { items[0u64].bounds.y }
+    let end = if horizontal { items[0u64].bounds.right() } else { items[0u64].bounds.bottom() }
+    let sum_sz = 0.0
+    for i in 0u64..n {
+        let b = items[i].bounds
+        if horizontal {
+            sum_sz += b.w
+            if b.x < start { start = b.x }
+            if b.right() > end { end = b.right() }
+        } else {
+            sum_sz += b.h
+            if b.y < start { start = b.y }
+            if b.bottom() > end { end = b.bottom() }
+        }
+    }
+    let span = end - start
+    let gap = (span - sum_sz) / (n - 1u64).to_f64()
+    if ar_monotone_gap(items.view_of(), span, horizontal, true) is .Some(g0) {
+        gap = g0
+    } else {
+        // Severe overlap (e.g. after Align left with differing widths, where a narrow item would
+        // step the cursor backward past `start`): place the narrowest item last and the rest in
+        // ascending size order. This is always feasible with exact equal gaps for n == 3.
+        let by_sz = items.clone()
+        by_sz.sort_unstable_by { a, b =>
+            let sa = ar_item_sz(a, horizontal)
+            let sb = ar_item_sz(b, horizontal)
+            if sa < sb { .Less }
+            else if sa > sb { .Greater }
+            else { .Equal }
+        }
+        let cand: Vec<ArItem> = Vec.with_capacity(n)
+        for i in 1u64..n { cand.push(by_sz[i]) }
+        cand.push(by_sz[0u64])
+        if ar_monotone_gap(cand.view_of(), span, horizontal, false) is .Some(g1) {
+            items = move cand
+            gap = g1
+        } else {
+            // For n >= 4 where no monotone equal-gap placement fits inside [start, end],
+            // anchor the widest item first and clamp positions strictly within [start, end].
+            let alt: Vec<ArItem> = Vec.with_capacity(n)
+            alt.push(by_sz[n - 1u64])
+            for i in 0u64..(n - 1u64) { alt.push(by_sz[i]) }
+            items = move alt
+        }
+    }
+
+    let cursor = start
+    let parents: Vec<geom.NodeId> = []
+    let changed = false
+    for i in 0u64..n {
+        let b = items[i].bounds
+        let sz = ar_item_sz(items[i], horizontal)
+        let pos = geom.clamp_f64(cursor, start, geom.max_f64(start, end - sz))
+        let (dx, dy) = if horizontal {
+            (pos - b.x, 0.0f64)
+        } else {
+            (0.0f64, pos - b.y)
+        }
+        if ar_move_world(mut d, items[i].id, dx, dy, mut parents) {
+            changed = true
+        }
+        cursor += sz + gap
+    }
+    ar_finish(mut d, parents.view_of(), changed)
+}
+
+/// Arranges 2+ nodes into a clean 1D row, 1D column, or 2D grid with uniform pixel-rounded gaps.
+pub fn tidy_up(mut d: doc.Doc, ids: [geom.NodeId]) -> bool {
+    let items = ar_collect(d, ids, true)
+    let n = items.len()
+    if n < 2u64 { return false }
+    let bb = ar_union(items.view_of())
+    if !bb.is_valid() { return false }
+
+    let rows = ar_cluster_rows(items.view_of())
+    let parents: Vec<geom.NodeId> = []
+    let changed = false
+
+    if rows.len() == 1u64 {
+        // 1D horizontal row
+        let row = rows[0u64]
+        let sum_w = 0.0
+        let min_y = row[0u64].bounds.y
+        let max_y = min_y
+        let min_cy = row[0u64].bounds.cy()
+        let max_cy = min_cy
+        let sum_cy = 0.0
+        for i in 0u64..n {
+            let b = row[i].bounds
+            sum_w += b.w
+            if b.y < min_y { min_y = b.y }
+            if b.y > max_y { max_y = b.y }
+            let cy = b.cy()
+            if cy < min_cy { min_cy = cy }
+            if cy > max_cy { max_cy = cy }
+            sum_cy += cy
+        }
+        let align_top = (max_y - min_y) <= (max_cy - min_cy) + 1.0e-6
+        let target_cy = std.f64.round(sum_cy / n.to_f64())
+        let target_y = std.f64.round(min_y)
+        let gap = geom.max_f64(0.0, std.f64.round((bb.w - sum_w) / (n - 1u64).to_f64()))
+        let cx = std.f64.round(bb.x)
+        for i in 0u64..n {
+            let b = row[i].bounds
+            let ty = if align_top { target_y } else { target_cy - b.h * 0.5 }
+            if ar_move_world(mut d, row[i].id, cx - b.x, ty - b.y, mut parents) {
+                changed = true
+            }
+            cx += b.w + gap
+        }
+        return ar_finish(mut d, parents.view_of(), changed)
+    }
+
+    if rows.len() == n {
+        // 1D vertical column
+        ar_sort_y(mut items)
+        let sum_h = 0.0
+        let min_x = items[0u64].bounds.x
+        let max_x = min_x
+        let min_cx = items[0u64].bounds.cx()
+        let max_cx = min_cx
+        let sum_cx = 0.0
+        for i in 0u64..n {
+            let b = items[i].bounds
+            sum_h += b.h
+            if b.x < min_x { min_x = b.x }
+            if b.x > max_x { max_x = b.x }
+            let cx = b.cx()
+            if cx < min_cx { min_cx = cx }
+            if cx > max_cx { max_cx = cx }
+            sum_cx += cx
+        }
+        let align_left = (max_x - min_x) <= (max_cx - min_cx) + 1.0e-6
+        let target_cx = std.f64.round(sum_cx / n.to_f64())
+        let target_x = std.f64.round(min_x)
+        let gap = geom.max_f64(0.0, std.f64.round((bb.h - sum_h) / (n - 1u64).to_f64()))
+        let cy = std.f64.round(bb.y)
+        for i in 0u64..n {
+            let b = items[i].bounds
+            let tx = if align_left { target_x } else { target_cx - b.w * 0.5 }
+            if ar_move_world(mut d, items[i].id, tx - b.x, cy - b.y, mut parents) {
+                changed = true
+            }
+            cy += b.h + gap
+        }
+        return ar_finish(mut d, parents.view_of(), changed)
+    }
+
+    // 2D grid
+    let nr = rows.len()
+    let nc: u64 = 0u64
+    for r in 0u64..nr {
+        if rows[r].len() > nc { nc = rows[r].len() }
+    }
+    if nc == 0u64 { return false }
+
+    let col_w = Vec.filled(nc, 0.0f64)
+    let row_h = Vec.filled(nr, 0.0f64)
+    for r in 0u64..nr {
+        for c in 0u64..rows[r].len() {
+            let b = rows[r][c].bounds
+            if b.w > col_w[c] { col_w[c] = b.w }
+            if b.h > row_h[r] { row_h[r] = b.h }
+        }
+    }
+    let sum_cw = 0.0
+    for c in 0u64..nc { sum_cw += col_w[c] }
+    let sum_rh = 0.0
+    for r in 0u64..nr { sum_rh += row_h[r] }
+
+    let gap_x = if nc > 1u64 {
+        geom.max_f64(0.0, std.f64.round((bb.w - sum_cw) / (nc - 1u64).to_f64()))
+    } else { 0.0 }
+    let gap_y = if nr > 1u64 {
+        geom.max_f64(0.0, std.f64.round((bb.h - sum_rh) / (nr - 1u64).to_f64()))
+    } else { 0.0 }
+
+    let col_x = Vec.filled(nc, 0.0f64)
+    let cur_x = std.f64.round(bb.x)
+    for c in 0u64..nc {
+        col_x[c] = cur_x
+        cur_x += col_w[c] + gap_x
+    }
+    let cur_y = std.f64.round(bb.y)
+    for r in 0u64..nr {
+        for c in 0u64..rows[r].len() {
+            let it = rows[r][c]
+            if ar_move_world(mut d, it.id, col_x[c] - it.bounds.x, cur_y - it.bounds.y, mut parents) {
+                changed = true
+            }
+        }
+        cur_y += row_h[r] + gap_y
+    }
+    ar_finish(mut d, parents.view_of(), changed)
+}
+
+priv fn ar_h_gap_rect(a: geom.Rect, b: geom.Rect) -> geom.Rect {
+    let y0 = geom.max_f64(a.y, b.y)
+    let y1 = geom.min_f64(a.bottom(), b.bottom())
+    let (ry, rh) = if y1 > y0 {
+        (y0, y1 - y0)
+    } else {
+        let lo = geom.min_f64(a.y, b.y)
+        let hi = geom.max_f64(a.bottom(), b.bottom())
+        (lo, geom.max_f64(1.0, hi - lo))
+    }
+    geom.Rect.new(a.right(), ry, geom.max_f64(0.0, b.x - a.right()), rh)
+}
+
+priv fn ar_v_gap_rect(a: geom.Rect, b: geom.Rect) -> geom.Rect {
+    let x0 = geom.max_f64(a.x, b.x)
+    let x1 = geom.min_f64(a.right(), b.right())
+    let (rx, rw) = if x1 > x0 {
+        (x0, x1 - x0)
+    } else {
+        let lo = geom.min_f64(a.x, b.x)
+        let hi = geom.max_f64(a.right(), b.right())
+        (lo, geom.max_f64(1.0, hi - lo))
+    }
+    geom.Rect.new(rx, a.bottom(), rw, geom.max_f64(0.0, b.y - a.bottom()))
+}
+
+/// Detects uniform horizontal and/or vertical spacing across a multi-selection
+/// (1D row, 1D column, or 2D grid). Returns `(gap_rect, is_horizontal, gap_px)`.
+pub fn detect_equal_gaps(d: doc.Doc, ids: [geom.NodeId]) -> Vec<(geom.Rect, bool, f64)> {
+    let out: Vec<(geom.Rect, bool, f64)> = []
+    if ids.len() < 2u64 || ids.len() > 256u64 { return out }
+    let items = ar_collect(d, ids, false)
+    let n = items.len()
+    if n < 2u64 { return out }
+
+    let tol = 0.5
+    let rows = ar_cluster_rows(items.view_of())
+
+    // Check horizontal gaps across every row with 2+ items.
+    let has_hg = false
+    let ref_hg = 0.0
+    let hg_ok = true
+    let h_rects: Vec<(geom.Rect, f64)> = []
+    for r in 0u64..rows.len() {
+        let rl = rows[r].len()
+        if rl < 2u64 { continue }
+        for c in 0u64..(rl - 1u64) {
+            let a = rows[r][c].bounds
+            let b = rows[r][c + 1u64].bounds
+            let g = b.x - a.right()
+            if g < -tol { hg_ok = false; break }
+            let gv = geom.max_f64(0.0, g)
+            if !has_hg {
+                ref_hg = gv
+                has_hg = true
+            } else if std.f64.abs(gv - ref_hg) > tol {
+                hg_ok = false
+                break
+            }
+            if gv > 0.05 {
+                h_rects.push((ar_h_gap_rect(a, b), gv))
+            }
+        }
+        if !hg_ok { break }
+    }
+    if has_hg && hg_ok {
+        for i in 0u64..h_rects.len() {
+            out.push((h_rects[i].0, true, h_rects[i].1))
+        }
+    }
+
+    // Check vertical gaps between consecutive rows (1D column or 2D grid).
+    if rows.len() >= 2u64 {
+        let has_vg = false
+        let ref_vg = 0.0
+        let vg_ok = true
+        let v_rects: Vec<(geom.Rect, f64)> = []
+        if rows.len() == n {
+            // 1D column: require horizontal overlap with neighbors.
+            ar_sort_y(mut items)
+            for i in 0u64..(n - 1u64) {
+                let a = items[i].bounds
+                let b = items[i + 1u64].bounds
+                let ov_x = geom.min_f64(a.right(), b.right()) - geom.max_f64(a.x, b.x)
+                if ov_x < 0.0 { vg_ok = false; break }
+                let g = b.y - a.bottom()
+                if g < -tol { vg_ok = false; break }
+                let gv = geom.max_f64(0.0, g)
+                if !has_vg {
+                    ref_vg = gv
+                    has_vg = true
+                } else if std.f64.abs(gv - ref_vg) > tol {
+                    vg_ok = false
+                    break
+                }
+                if gv > 0.05 {
+                    v_rects.push((ar_v_gap_rect(a, b), gv))
+                }
+            }
+        } else {
+            // 2D grid: compare row-to-row bounding bands.
+            for r in 0u64..(rows.len() - 1u64) {
+                let ra = ar_union(rows[r].view_of())
+                let rb = ar_union(rows[r + 1u64].view_of())
+                let g = rb.y - ra.bottom()
+                if g < -tol { vg_ok = false; break }
+                let gv = geom.max_f64(0.0, g)
+                if !has_vg {
+                    ref_vg = gv
+                    has_vg = true
+                } else if std.f64.abs(gv - ref_vg) > tol {
+                    vg_ok = false
+                    break
+                }
+                if gv > 0.05 {
+                    v_rects.push((ar_v_gap_rect(ra, rb), gv))
+                }
+            }
+        }
+        if has_vg && vg_ok {
+            for i in 0u64..v_rects.len() {
+                out.push((v_rects[i].0, false, v_rects[i].1))
+            }
+        }
+    }
+
+    out
+}
+
+priv fn ar_mk_rect(x: f64, y: f64, w: f64, h: f64) -> doc.Node {
+    let n = doc.Node.new(geom.NodeId.none(), .Rect, "R")
+    n.x = x; n.y = y; n.w = w; n.h = h
+    n
+}
+
+test "align, distribute, tidy_up 1D & 2D, detect_equal_gaps" {
+    let d = doc.Doc.new("a1", "Arrange", 1u64)
+    let page = d.pages[0u64]
+
+    let id1 = d.add_node(page, ar_mk_rect(10.0, 20.0, 40.0, 30.0))
+    let id2 = d.add_node(page, ar_mk_rect(70.0, 50.0, 40.0, 30.0))
+    let id3 = d.add_node(page, ar_mk_rect(170.0, 35.0, 40.0, 30.0))
+    let ids: Vec<geom.NodeId> = [id1, id2, id3]
+
+    // Align top -> all y == 20
+    assert align_nodes(mut d, ids.view_of(), .Top)
+    let .Some(n2) = d.get_cloned(id2) else { assert false; return }
+    assert geom.approx_eq(n2.y, 20.0, 1.0e-6)
+
+    // Distribute horizontally: [10..50], [90..130], [170..210] (gap = 40)
+    assert distribute_nodes(mut d, ids.view_of(), true)
+    let .Some(n2b) = d.get_cloned(id2) else { assert false; return }
+    assert geom.approx_eq(n2b.x, 90.0, 1.0e-6)
+
+    let gaps = detect_equal_gaps(d, ids.view_of())
+    assert gaps.len() == 2u64
+    assert gaps[0u64].1 && geom.approx_eq(gaps[0u64].2, 40.0, 1.0e-6)
+
+    // Single node aligns to parent frame
+    let fr = doc.Node.new(geom.NodeId.none(), .Frame, "F")
+    fr.x = 300.0; fr.y = 0.0; fr.w = 200.0; fr.h = 100.0
+    let fid = d.add_node(page, move fr)
+    let cid = d.add_node(fid, ar_mk_rect(5.0, 5.0, 40.0, 20.0))
+    assert align_nodes(mut d, [cid], .HCenter)
+    assert align_nodes(mut d, [cid], .Bottom)
+    let .Some(cn) = d.get_cloned(cid) else { assert false; return }
+    assert geom.approx_eq(cn.x, 80.0, 1.0e-6)
+    assert geom.approx_eq(cn.y, 80.0, 1.0e-6)
+
+    // 2D tidy_up (2x2 slightly messy grid)
+    let g0 = d.add_node(page, ar_mk_rect(0.0, 300.0, 50.0, 40.0))
+    let g1 = d.add_node(page, ar_mk_rect(70.0, 306.0, 50.0, 40.0))
+    let g2 = d.add_node(page, ar_mk_rect(4.0, 360.0, 50.0, 40.0))
+    let g3 = d.add_node(page, ar_mk_rect(68.0, 356.0, 50.0, 40.0))
+    let gids: Vec<geom.NodeId> = [g0, g1, g2, g3]
+    assert tidy_up(mut d, gids.view_of())
+    let .Some(gn0) = d.get_cloned(g0) else { assert false; return }
+    let .Some(gn1) = d.get_cloned(g1) else { assert false; return }
+    let .Some(gn2) = d.get_cloned(g2) else { assert false; return }
+    let .Some(gn3) = d.get_cloned(g3) else { assert false; return }
+    assert geom.approx_eq(gn0.y, gn1.y, 1.0e-6)
+    assert geom.approx_eq(gn2.y, gn3.y, 1.0e-6)
+    assert geom.approx_eq(gn0.x, gn2.x, 1.0e-6)
+    assert geom.approx_eq(gn1.x, gn3.x, 1.0e-6)
+    let gg = detect_equal_gaps(d, gids.view_of())
+    // 2 horizontal gaps + 1 vertical row gap
+    assert gg.len() == 3u64
+}
+
+test "distribute_nodes preserves bounds and equal gaps after align left and on overlaps (T108)" {
+    let d = doc.Doc.new("a2", "DistOverlap", 1u64)
+    let page = d.pages[0u64]
+
+    // Exact T108 repro: w = 100, 161, 60 aligned left at x = -369 -> span [-369, -208].
+    let r1 = d.add_node(page, ar_mk_rect(-369.0, 0.0, 100.0, 40.0))
+    let r2 = d.add_node(page, ar_mk_rect(-109.0, 20.0, 161.0, 40.0))
+    let r3 = d.add_node(page, ar_mk_rect(212.0, 10.0, 60.0, 40.0))
+    let ids: Vec<geom.NodeId> = [r1, r2, r3]
+    assert align_nodes(mut d, ids.view_of(), .Left)
+    assert align_nodes(mut d, ids.view_of(), .VCenter)
+    assert distribute_nodes(mut d, ids.view_of(), true)
+    assert !distribute_nodes(mut d, ids.view_of(), true) // idempotent
+
+    let out = ar_collect(d, ids.view_of(), false)
+    ar_sort_x(mut out)
+    let bb = ar_union(out.view_of())
+    assert geom.approx_eq(bb.x, -369.0, 1.0e-6)
+    assert geom.approx_eq(bb.right(), -208.0, 1.0e-6)
+    let g0 = out[1u64].bounds.x - out[0u64].bounds.right()
+    let g1 = out[2u64].bounds.x - out[1u64].bounds.right()
+    assert geom.approx_eq(g0, g1, 1.0e-6)
+
+    // Partial severe overlap: w = 60, 100, 161 in [0, 200] -> strictly increasing x, equal gaps -61.
+    let p1 = d.add_node(page, ar_mk_rect(0.0, 100.0, 60.0, 20.0))
+    let p2 = d.add_node(page, ar_mk_rect(10.0, 100.0, 100.0, 20.0))
+    let p3 = d.add_node(page, ar_mk_rect(39.0, 100.0, 161.0, 20.0))
+    let pids: Vec<geom.NodeId> = [p1, p2, p3]
+    assert distribute_nodes(mut d, pids.view_of(), true)
+    let pout = ar_collect(d, pids.view_of(), false)
+    ar_sort_x(mut pout)
+    let pbb = ar_union(pout.view_of())
+    assert geom.approx_eq(pbb.x, 0.0, 1.0e-6) && geom.approx_eq(pbb.right(), 200.0, 1.0e-6)
+    let pg0 = pout[1u64].bounds.x - pout[0u64].bounds.right()
+    let pg1 = pout[2u64].bounds.x - pout[1u64].bounds.right()
+    assert geom.approx_eq(pg0, -61.0, 1.0e-6) && geom.approx_eq(pg1, -61.0, 1.0e-6)
+
+    // Mild overlap keeps standard gap (220 - 321) / 2 = -50.5 and bounds [0, 220].
+    let m1 = d.add_node(page, ar_mk_rect(0.0, 200.0, 60.0, 20.0))
+    let m2 = d.add_node(page, ar_mk_rect(5.0, 200.0, 100.0, 20.0))
+    let m3 = d.add_node(page, ar_mk_rect(59.0, 200.0, 161.0, 20.0))
+    let mids: Vec<geom.NodeId> = [m1, m2, m3]
+    assert distribute_nodes(mut d, mids.view_of(), true)
+    let mout = ar_collect(d, mids.view_of(), false)
+    ar_sort_x(mut mout)
+    assert geom.approx_eq(mout[1u64].bounds.x - mout[0u64].bounds.right(), -50.5, 1.0e-6)
+    assert geom.approx_eq(mout[2u64].bounds.x - mout[1u64].bounds.right(), -50.5, 1.0e-6)
+
+    // 4-item extreme overlap never escapes [0, 200], and vertical align-top + distribute preserves bounds.
+    let q1 = d.add_node(page, ar_mk_rect(0.0, 300.0, 10.0, 20.0))
+    let q2 = d.add_node(page, ar_mk_rect(0.0, 300.0, 190.0, 20.0))
+    let q3 = d.add_node(page, ar_mk_rect(0.0, 300.0, 190.0, 20.0))
+    let q4 = d.add_node(page, ar_mk_rect(0.0, 300.0, 200.0, 20.0))
+    let qids: Vec<geom.NodeId> = [q1, q2, q3, q4]
+    let _ = distribute_nodes(mut d, qids.view_of(), true)
+    let qbb = ar_union(ar_collect(d, qids.view_of(), false).view_of())
+    assert qbb.x >= -1.0e-6 && qbb.right() <= 200.0 + 1.0e-6
+
+    let v1 = d.add_node(page, ar_mk_rect(500.0, 10.0, 20.0, 100.0))
+    let v2 = d.add_node(page, ar_mk_rect(500.0, 10.0, 20.0, 160.0))
+    let v3 = d.add_node(page, ar_mk_rect(500.0, 10.0, 20.0, 50.0))
+    let vids: Vec<geom.NodeId> = [v1, v2, v3]
+    assert distribute_nodes(mut d, vids.view_of(), false)
+    let vout = ar_collect(d, vids.view_of(), false)
+    ar_sort_y(mut vout)
+    let vbb = ar_union(vout.view_of())
+    assert geom.approx_eq(vbb.y, 10.0, 1.0e-6) && geom.approx_eq(vbb.bottom(), 170.0, 1.0e-6)
+    assert geom.approx_eq(vout[1u64].bounds.y - vout[0u64].bounds.bottom(), vout[2u64].bounds.y - vout[1u64].bounds.bottom(), 1.0e-6)
+}

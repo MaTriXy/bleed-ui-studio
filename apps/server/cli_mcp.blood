@@ -1,0 +1,2150 @@
+/// Unified project-less stdio MCP server (90 tools: 7 `project_*` + 83 doc tools)
+/// and shared project creation / sharing / browser-open helpers for `bleed`.
+namespace server
+
+priv const CM_MAX_LIST_PROJECTS: u64 = 200u64
+priv const CM_MAX_FONT_DATA_BYTES: u64 = 33_554_432u64
+priv const CM_DEFAULT_DROP_TTL_SECS: u64 = 1_800u64
+priv const CM_OPEN_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const CM_MCP_PROTO_VER: str = "2025-03-26"
+
+@derive(Eq, Show)
+priv struct CmConfig {
+    pub file: str = ""
+    pub dir: str = ""
+    pub code: str = ""
+    pub url: str = ""
+    pub token: str = ""
+    pub relay: str = "https://bleed.build"
+    pub renderer: CrRendererMode = .Auto
+    pub dist: str = ""
+    pub projects_dir: str = "."
+    pub chrome: str = ""
+    pub home_dir: str = ""
+    pub tmp_dir: str = ""
+    pub argv0: str = ""
+    pub allow_insecure_http: bool = false
+}
+
+priv enum CmMode {
+    Idle
+    LocalFile { path: str, leaf: str }
+    LocalDir { path: str }
+    RemoteTab {
+        base_url: str,
+        mcp_url: str,
+        sid: str,
+        relay_token: str,
+        e2ee_key: Option<[u8; 32]>,
+        allow_http: bool,
+        scope: str,
+        name: str,
+        expires_ms: u64,
+    }
+    RemoteGateway {
+        base_url: str,
+        bdk_code: str,
+        mcp_sid: str,
+        allow_http: bool,
+    }
+}
+
+priv struct CmShareResult {
+    pub mode: str
+    pub url: str
+    pub drop_id: str = ""
+    pub bytes: u64 = 0u64
+    pub burn_after_read: bool = true
+    pub expires_ms: u64 = 0u64
+}
+
+/// Structurally linear MCP session state (holds optional pinned `std.os.DirFd`).
+/// Always consume with `cm_state_close`.
+priv struct CmState {
+    pub cfg: CmConfig
+    pub dist_dir: str
+    pub fonts_loaded: u32
+    pub vibe_loaded: bool
+    pub mode: CmMode
+    pub pinned_dir: Option<std.os.DirFd>
+    pub doc_gen: u64
+    pub dirty: bool
+    pub d: doc.Doc
+    pub store: photo.PhotoStore
+    pub hist: crdt.History
+    pub snaps: crdt.SnapshotStore
+    pub catalog: fonts.FontCatalog
+    pub sessions: agent.SessionStore
+    pub bridge: agent.McpBridge
+    pub ctx: agent.AgentCtx
+    pub assets: Vec<codec.BleedAssetBlob>
+    pub fonts_v: Vec<codec.VirtualFile>
+    pub luts: Vec<codec.VirtualFile>
+    pub history: Vec<codec.VirtualFile>
+    pub thumbnail_png: Vec<u8>
+    pub rules_json: str
+    pub last_rules: str
+    pub images: Map<str, raster.DecodedImage>
+    pub images_loaded: bool
+}
+
+// ---------------------------------------------------------------------------
+// Discovery, font loading, URL helpers, and browser launch
+// ---------------------------------------------------------------------------
+
+priv fn cm_find_dist(explicit_dist: str, argv0: str, home_dir: str) -> str
+    needs { std.sys.Fs, std.os.Libc }
+{
+    cr_find_dist(explicit_dist, argv0, home_dir)
+}
+
+priv fn cm_load_fonts_from_dist(
+    dist_dir: str,
+    mut catalog: fonts.FontCatalog,
+    mut sessions: agent.SessionStore,
+) -> (u32, bool) needs { std.sys.Fs, std.os.Libc } {
+    if dist_dir.is_empty() { return (0u32, false) }
+    let .Ok(root) = cli_open_dir_nofollow(dist_dir, false) else { return (0u32, false) }
+    defer std.os.DirFd.close_quiet(move root)
+    if cli_check_at(root, "data", true) != .Ok(true) { return (0u32, false) }
+    let .Ok(data_dir) = cli_open_child(root, "data", false) else { return (0u32, false) }
+    defer std.os.DirFd.close_quiet(move data_dir)
+
+    let count: u32 = 0u32
+    if cli_read_optional_file_nofollow(data_dir, "fonts-catalog.json", CM_MAX_FONT_DATA_BYTES) is .Ok(.Some(bs)) {
+        count = catalog.load_json(bs.view_of())
+    }
+    let vibe_ok = false
+    if cli_read_optional_file_nofollow(data_dir, "fonts-vibe.bin", CM_MAX_FONT_DATA_BYTES) is .Ok(.Some(vb)) {
+        vibe_ok = sessions.load_vibe_bin(vb.view_of()) is .Ok(_)
+    }
+    (count, vibe_ok)
+}
+
+priv fn cm_find_substr(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() { return .Some(0u64) }
+    if hay.len() < needle.len() { return .None }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if hay[i..(i + needle.len())] == needle {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cm_strip_agent_suffix(raw: str) -> str {
+    let s = cli_strip_trailing_slashes(raw)
+    if cm_find_substr(s, "/agent/") is .Some(idx) {
+        return cli_strip_trailing_slashes(s[0u64..idx].clone())
+    }
+    if s.ends_with("/agent") {
+        return cli_strip_trailing_slashes(s[0u64..(s.len() - 6u64)].clone())
+    }
+    if s.ends_with("/mcp") {
+        return cli_strip_trailing_slashes(s[0u64..(s.len() - 4u64)].clone())
+    }
+    s
+}
+
+priv fn cm_extract_agent_sid(raw: str) -> str {
+    let .Some(idx) = cm_find_substr(raw, "/agent/") else { return "" }
+    let start = idx + 7u64
+    let end = find_byte(raw, '/', start)
+    let q = find_byte(raw, '?', start)
+    let stop = if q < end { q } else { end }
+    if stop <= start { "" } else { raw[start..stop].clone() }
+}
+
+priv fn cm_open_url_in_browser(url: str) -> Result<(), str> needs { std.sys.Process } {
+    let lo = std.text.ascii_lower_str(url.trim())
+    if !lo.starts_with("https://") && !lo.starts_with("http://") {
+        return .Err("refusing to open non-http(s) URL")
+    }
+    let prog = if std.os.macos() {
+        "open"
+    } else if std.os.linux() {
+        "xdg-open"
+    } else {
+        return .Err("opening URLs is unsupported on this OS")
+    }
+    let cmd = std.sys.argv_command([prog.clone(), url.trim().clone()])
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, CM_OPEN_TIMEOUT_NS)
+    let ok: bool = try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { .Ok(()) } else { .Err("failed to launch '$prog'") }
+}
+
+priv fn cm_jdoc_bool(n: std.json.DocNode, key: str, default_val: bool) -> bool {
+    if n.get(key) is .Some(v) { v.as_bool() ?? default_val } else { default_val }
+}
+
+// ---------------------------------------------------------------------------
+// Shared project creation, listing, and sharing helpers (reused by `cli.blood`)
+// ---------------------------------------------------------------------------
+
+priv fn cm_build_sample_doc(sample: str, name: str, now_ms: u64) -> Result<doc.Doc, str>
+    needs { std.sys.Random }
+{
+    let key = std.text.ascii_lower_str(sample.trim())
+    let d = match key {
+        "" | "empty" => {
+            let title = if name.trim().is_empty() { "Untitled" } else { name.trim() }
+            let id = match try std.sys.Random.bytes(6u64) {
+                .Ok(rb) => "doc_${std.enc.hex_str(rb.view_of())}",
+                .Err(_) => "doc_$now_ms",
+            }
+            doc.Doc.new(id, title, 1u64)
+        }
+        "teslanav" => samples.build_teslanav(),
+        "showcase" => samples.build_showcase(),
+        "photo" | "photo_lab" | "photo-lab" => samples.build_photo_lab(),
+        _ => return .Err("unknown sample '$sample' (expected: empty, showcase, photo, teslanav)"),
+    }
+    if !name.trim().is_empty() {
+        d.name = name.trim().clone()
+    }
+    if d.created_ms == 0u64 { d.created_ms = now_ms }
+    d.updated_ms = now_ms
+    for i in 0u64..d.pages.len() {
+        layout.layout_page(mut d, d.pages[i])
+    }
+    d.recompute_all_transforms()
+    .Ok(move d)
+}
+
+priv const CM_MAX_SLUG_ATTEMPTS: u64 = 1_000u64
+
+/// Atomically creates a brand-new directory (`mkdirat`, mode `0o700`), returning `.Exists` on `EEXIST`.
+priv fn cm_mkdir_new_excl_at(parent: std.os.DirFd, leaf: str) -> Result<CliCreateOutcome, str>
+    needs { std.os.Libc }
+{
+    cli_check_leaf(leaf)?
+    // 448 == 0o700 (owner-only directory, matching 0o600 .bleed files).
+    match try parent.mkdir_at_bytes(leaf, 448u32) {
+        .Ok(()) => .Ok(.Created),
+        .Err(e) => {
+            if e.code == std.os.EEXIST { return .Ok(.Exists) }
+            .Err("cannot create directory '$leaf': ${e.message()}")
+        }
+    }
+}
+
+priv fn cm_populate_new_dir(parent: std.os.DirFd, leaf: str, d: doc.Doc) -> Result<std.os.DirFd, str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    let root = match try parent.open_dir_at_nofollow(leaf) {
+        .Ok(fd) => move fd,
+        .Err(e) => return .Err("cannot open new directory '$leaf' (symlinks refused): ${e.message()}"),
+    }
+    let existing = match cli_list_dir(root, leaf) {
+        .Ok(es) => move es,
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move root)
+            return .Err(move e)
+        }
+    }
+    if !existing.is_empty() {
+        std.os.DirFd.close_quiet(move root)
+        return .Err("Directory already exists and is not empty: '$leaf'")
+    }
+    if save_project_dir(root, d) is .Err(e) {
+        std.os.DirFd.close_quiet(move root)
+        return .Err(move e)
+    }
+    match cli_open_child(root, "assets", true) {
+        .Ok(adir) => std.os.DirFd.close_quiet(move adir),
+        .Err(e) => {
+            std.os.DirFd.close_quiet(move root)
+            return .Err(move e)
+        }
+    }
+    .Ok(move root)
+}
+
+/// Creates a new `.bleed` archive or project directory atomically via `DirFd` (`linkat` / `mkdirat`).
+/// Never overwrites an existing file, symlink, or directory. Returns `(created_path, is_dir, doc)`.
+priv fn cm_create_local_project(
+    path_arg: str,
+    name_arg: str,
+    format_arg: str,
+    sample_arg: str,
+    projects_dir: str,
+) -> Result<(str, bool, doc.Doc), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock }
+{
+    let (created_path, _, is_dir, d, pinned) = cm_create_local_project_pinned(path_arg, name_arg, format_arg, sample_arg, projects_dir)?
+    std.os.DirFd.close_quiet(move pinned)
+    .Ok((move created_path, is_dir, move d))
+}
+
+/// Like `cm_create_local_project`, retaining the pinned `DirFd` (the new directory itself for
+/// `dir`, or the parent directory for `bleed`) so callers never reopen by pathname.
+priv fn cm_create_local_project_pinned(
+    path_arg: str,
+    name_arg: str,
+    format_arg: str,
+    sample_arg: str,
+    projects_dir: str,
+) -> Result<(str, str, bool, doc.Doc, std.os.DirFd), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock }
+{
+    let fmt = std.text.ascii_lower_str(format_arg.trim())
+    let is_dir = match fmt {
+        "" | "bleed" => false,
+        "dir" => true,
+        _ => return .Err("invalid format '$format_arg' (expected: bleed, dir)"),
+    }
+    let now_ms = wall_now_ms()
+    let raw_path = path_arg.trim()
+    let clean_dir_path = if is_dir && !raw_path.is_empty() {
+        let c = cli_strip_trailing_slashes(raw_path)
+        if c.is_empty() || c == "." || c == ".." || c == "/" || c.ends_with("/.") || c.ends_with("/..") {
+            return .Err("invalid project directory path '$raw_path'")
+        }
+        c
+    } else {
+        ""
+    }
+    let eff_name = if !name_arg.trim().is_empty() {
+        name_arg.trim().clone()
+    } else if !raw_path.is_empty() {
+        let name_src = if is_dir { clean_dir_path.clone() } else { raw_path.clone() }
+        match try std.path.file_name(name_src) {
+            .Ok(fnm) => {
+                let stem = if !is_dir && fnm.ends_with(".bleed") { fnm[0u64..(fnm.len() - 6u64)].clone() } else { fnm }
+                if stem.trim().is_empty() { "Untitled" } else { stem }
+            }
+            .Err(_) => "Untitled",
+        }
+    } else {
+        ""
+    }
+    let d = cm_build_sample_doc(sample_arg, eff_name, now_ms)?
+    let store = photo.PhotoStore.new()
+
+    if raw_path.is_empty() {
+        let base_dir = if projects_dir.trim().is_empty() { "." } else { projects_dir.trim() }
+        let slug = codec.slugify(if name_arg.trim().is_empty() { d.name } else { name_arg.trim() })
+        let parent = cli_open_dir_nofollow(base_dir, true)?
+        if is_dir {
+            defer std.os.DirFd.close_quiet(move parent)
+            let n: u64 = 1u64
+            while n <= CM_MAX_SLUG_ATTEMPTS {
+                let leaf = if n == 1u64 { slug.clone() } else { "$slug-$n" }
+                match cm_mkdir_new_excl_at(parent, leaf)? {
+                    .Exists => { n += 1u64 }
+                    .Created => {
+                        let root = cm_populate_new_dir(parent, leaf, d)?
+                        let full = std.path.join(base_dir, leaf)
+                        return .Ok((move full, "", true, move d, move root))
+                    }
+                }
+            }
+            return .Err("could not find an unused directory name for '$slug'")
+        } else {
+            let bytes = match codec.export_bleed(d, store, codec.BleedExportOpts { now_ms }) {
+                .Ok(bs) => move bs,
+                .Err(e) => { std.os.DirFd.close_quiet(move parent); return .Err(move e) }
+            }
+            let n: u64 = 1u64
+            while n <= CM_MAX_SLUG_ATTEMPTS {
+                let leaf = if n == 1u64 { "$slug.bleed" } else { "$slug-$n.bleed" }
+                let outcome = match cli_write_new_excl_at(parent, leaf, bytes.view_of()) {
+                    .Ok(o) => o,
+                    .Err(e) => { std.os.DirFd.close_quiet(move parent); return .Err(move e) }
+                }
+                match outcome {
+                    .Exists => { n += 1u64 }
+                    .Created => {
+                        let full = std.path.join(base_dir, leaf)
+                        return .Ok((move full, move leaf, false, move d, move parent))
+                    }
+                }
+            }
+            std.os.DirFd.close_quiet(move parent)
+            return .Err("could not find an unused filename for '$slug.bleed'")
+        }
+    }
+
+    if is_dir {
+        let (parent, leaf) = cli_open_file_parent(clean_dir_path, true)?
+        defer std.os.DirFd.close_quiet(move parent)
+        match cm_mkdir_new_excl_at(parent, leaf)? {
+            .Exists => .Err("Directory already exists: '$raw_path'. Use project_open to open it, or choose a different path."),
+            .Created => {
+                let root = cm_populate_new_dir(parent, leaf, d)?
+                .Ok((move clean_dir_path, "", true, move d, move root))
+            }
+        }
+    } else {
+        if raw_path.ends_with("/") || raw_path == "." || raw_path == ".." || raw_path.ends_with("/.") || raw_path.ends_with("/..") {
+            return .Err("invalid file path '$raw_path'")
+        }
+        let target = if raw_path.ends_with(".bleed") {
+            raw_path.clone()
+        } else {
+            "$raw_path.bleed"
+        }
+        let (parent, leaf) = cli_open_file_parent(target, true)?
+        let outcome = match cli_bleed_create_new(parent, leaf, d, store, now_ms) {
+            .Ok(o) => o,
+            .Err(e) => { std.os.DirFd.close_quiet(move parent); return .Err(move e) }
+        }
+        match outcome {
+            .Exists => {
+                std.os.DirFd.close_quiet(move parent)
+                .Err("File already exists: '$target'. Use project_open to open it, or choose a different path.")
+            }
+            .Created => .Ok((move target, move leaf, false, move d, move parent)),
+        }
+    }
+}
+
+priv fn cm_collect_projects_in_dir(
+    dir_path: str,
+    mut seen: Set<str>,
+    mut out: Vec<(str, str, str)>,
+) needs { std.sys.Fs, std.os.Libc } {
+    if out.len() >= CM_MAX_LIST_PROJECTS { return }
+    let t = dir_path.trim()
+    if t.is_empty() { return }
+    let .Ok(fd) = cli_open_dir_nofollow(t, false) else { return }
+    defer std.os.DirFd.close_quiet(move fd)
+    let .Ok(entries) = cli_list_dir(fd, t) else { return }
+    let display_base = match try std.sys.Fs.resolve(t) {
+        .Ok(r) => move r,
+        .Err(_) => std.path.normalize(t),
+    }
+    for i in 0u64..entries.len() {
+        if out.len() >= CM_MAX_LIST_PROJECTS { break }
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        if name.starts_with(".") { continue }
+        if kind is .Symlink { continue }
+        if cli_check_leaf(name) is .Err(_) { continue }
+        if kind is .File && name.ends_with(".bleed") {
+            if cli_check_at(fd, name, false) != .Ok(true) { continue }
+            let full = std.path.join(display_base, name)
+            if seen.contains(full) { continue }
+            let _ = seen.insert(full.clone())
+            out.push((name, move full, "bleed"))
+        } else if kind is .Dir {
+            let .Ok(sub) = cli_open_child(fd, name, false) else { continue }
+            let is_proj = cli_check_at(sub, "project.bleed.json", false) == .Ok(true)
+                || cli_check_at(sub, "project.bd.json", false) == .Ok(true)
+            std.os.DirFd.close_quiet(move sub)
+            if is_proj {
+                let full = std.path.join(display_base, name)
+                if seen.contains(full) { continue }
+                let _ = seen.insert(full.clone())
+                out.push((name, move full, "dir"))
+            }
+        }
+    }
+}
+
+priv fn cm_filter_live_assets(assets: [codec.BleedAssetBlob], live_hashes: Set<str>) -> Vec<codec.BleedAssetBlob> {
+    let out: Vec<codec.BleedAssetBlob> = []
+    for i in 0u64..assets.len() {
+        let h = assets[i].hash.trim()
+        if !h.is_empty() && live_hashes.contains(h) && live_hashes.contains(assets[i].hash) {
+            out.push(assets[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cm_filter_live_luts(luts: [codec.VirtualFile], live_hashes: Set<str>) -> Vec<codec.VirtualFile> {
+    let out: Vec<codec.VirtualFile> = []
+    for i in 0u64..luts.len() {
+        let p = luts[i].path
+        let base = if p.starts_with("luts/") { p[5u64..p.len()].clone() } else { p.clone() }
+        let stem = file_stem(base)
+        if live_hashes.contains(p) || live_hashes.contains(base) || (!stem.is_empty() && live_hashes.contains(stem)) {
+            out.push(luts[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cm_norm_font_key(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) }
+        else if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cm_filter_live_fonts(
+    fonts_v: [codec.VirtualFile],
+    d: doc.Doc,
+    live_ids: Set<geom.NodeId>,
+    live_hashes: Set<str>,
+) -> Vec<codec.VirtualFile> {
+    if fonts_v.is_empty() { return [] }
+    let fams: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.deleted || !live_ids.contains(n.id) { continue }
+        let .Some(td) = n.text else { continue }
+        let k0 = cm_norm_font_key(td.style.font_family)
+        if !k0.is_empty() && seen.insert(k0.clone()) { fams.push(move k0) }
+        for j in 0u64..td.spans.len() {
+            let ks = cm_norm_font_key(td.spans[j].style.font_family)
+            if !ks.is_empty() && seen.insert(ks.clone()) { fams.push(move ks) }
+        }
+    }
+    let out: Vec<codec.VirtualFile> = []
+    for i in 0u64..fonts_v.len() {
+        let p = fonts_v[i].path
+        let base = if p.starts_with("fonts/") { p[6u64..p.len()].clone() } else { p.clone() }
+        let stem = file_stem(base)
+        let keep = live_hashes.contains(p) || live_hashes.contains(base) || (!stem.is_empty() && live_hashes.contains(stem))
+        if !keep {
+            let ns = cm_norm_font_key(stem)
+            if !ns.is_empty() {
+                for j in 0u64..fams.len() {
+                    let fk = fams[j]
+                    if ns == fk || (fk.len() >= 3u64 && ns.starts_with(fk)) { keep = true; break }
+                }
+            }
+        }
+        if keep { out.push(fonts_v[i].clone()) }
+    }
+    out
+}
+
+priv fn cm_has_live_surfaces(d: doc.Doc, live_ids: Set<geom.NodeId>, store: photo.PhotoStore) -> bool {
+    if store.surfaces.is_empty() && store.masks.is_empty() { return false }
+    for i in 0u64..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.deleted || !live_ids.contains(n.id) { continue }
+        if n.pixel is .Some(pr) {
+            if pr.surface_id != 0u64 && (store.surface_idx(pr.surface_id) is .Some(_)) { return true }
+            if pr.mask_surface_id != 0u64 && (store.mask_idx(pr.mask_surface_id) is .Some(_)) { return true }
+        }
+    }
+    false
+}
+
+priv fn cm_share_snapshot_or_drop(
+    d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    mode: str,
+    keep: bool,
+    relay: str,
+    allow_insecure_http: bool,
+) -> Result<CmShareResult, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let base = cli_strip_trailing_slashes(if relay.trim().is_empty() { CLI_DEFAULT_RELAY } else { relay })
+    let m = std.text.ascii_lower_str(mode.trim())
+    let eff = if m.is_empty() { "auto" } else { m }
+    if eff != "auto" && eff != "snapshot" && eff != "drop" {
+        return .Err("invalid share mode '$mode' (expected: auto, snapshot, drop, live)")
+    }
+
+    // Restrict shared media strictly to assets/LUTs referenced by live nodes or live shared styles.
+    let live_ids = d.share_live_ids()
+    let live_hashes = d.asset_hashes_for_nodes(live_ids, true)
+    let live_assets = cm_filter_live_assets(assets.view_of(), live_hashes)
+    let live_luts = cm_filter_live_luts(luts.view_of(), live_hashes)
+    let live_fonts = cm_filter_live_fonts(fonts_v.view_of(), d, live_ids, live_hashes)
+
+    if eff == "auto" {
+        if !cm_has_live_surfaces(d, live_ids, store) && live_assets.is_empty() && live_luts.is_empty() {
+            let json = doc.encode_doc_share(d, false)
+            if crdt.encode_share_fragment(json, crdt.DEFAULT_MAX_SHARE_CHARS) is .Ok(tok) {
+                return .Ok(CmShareResult {
+                    mode: "snapshot",
+                    url: "$base/app#s=$tok",
+                    bytes: 0u64,
+                    burn_after_read: false,
+                })
+            }
+        }
+    } else if eff == "snapshot" {
+        let json = doc.encode_doc_share(d, false)
+        match crdt.encode_share_fragment(json, crdt.DEFAULT_MAX_SHARE_CHARS) {
+            .Ok(tok) => {
+                return .Ok(CmShareResult {
+                    mode: "snapshot",
+                    url: "$base/app#s=$tok",
+                    bytes: 0u64,
+                    burn_after_read: false,
+                })
+            }
+            .Err(e) => {
+                return .Err("document does not fit in a #s= snapshot URL ($e); use mode 'drop' instead")
+            }
+        }
+    }
+
+    // E2EE #drop= upload (`export_bleed` with `include_unused_surfaces: false` omits deleted
+    // nodes/tombstones, deleted styles, unreferenced `d.assets`, and unused surfaces/masks).
+    let allow_http = check_cli_bearer_url(base, allow_insecure_http)?
+    let now_ms = wall_now_ms()
+    let opts = codec.BleedExportOpts {
+        assets: move live_assets,
+        fonts: move live_fonts,
+        luts: move live_luts,
+        history: [],
+        thumbnail_png: [],
+        rules_json: rules_json.clone(),
+        now_ms,
+        include_unused_surfaces: false,
+    }
+    let bleed_bytes = if d.snapshots.is_empty() {
+        codec.export_bleed(d, store, opts)?
+    } else {
+        let share_doc = d.clone()
+        share_doc.snapshots = []
+        codec.export_bleed(share_doc, store, opts)?
+    }
+    let .Ok(rand32) = (try std.sys.Random.bytes(32u64)) else {
+        return .Err("failed to generate drop key")
+    }
+    let .Ok(iv12) = (try std.sys.Random.bytes(12u64)) else {
+        return .Err("failed to generate drop IV")
+    }
+    let (drop_id, drop_cap, key_b64) = crdt.make_drop_credentials(rand32.view_of())
+    if drop_id.is_empty() || drop_cap.is_empty() {
+        return .Err("failed to derive drop credentials")
+    }
+    let sealed = crdt.seal_drop_bytes(rand32.view_of(), iv12.view_of(), drop_id, bleed_bytes.view_of())?
+    let sealed_len = sealed.len()
+    let endpoint = "$base/drop/$drop_id"
+    let hdrs: Vec<(str, str)> = [("X-Blob-Ttl", "$CM_DEFAULT_DROP_TTL_SECS")]
+    if keep {
+        hdrs.push(("X-Burn-After-Read", "0"))
+    }
+    let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+    let (status, resp_body) = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        cli_put_bearer_bytes(endpoint, drop_cap, "application/octet-stream", hdrs.view_of(), move sealed)
+    }?
+    if status < 200u16 || status >= 300u16 {
+        let detail = resp_body.trim()
+        if detail.is_empty() {
+            return .Err("drop upload failed: HTTP $status from $endpoint")
+        }
+        return .Err("drop upload failed: HTTP $status: ${truncate_utf8(detail, 256u64)}")
+    }
+    let expires_ms = sat_add_u64(now_ms, CM_DEFAULT_DROP_TTL_SECS * 1_000u64)
+    if (try std.json.Doc.parse_with(resp_body, std.json.ParseOptions { max_depth: 16u64 })) is .Ok(jd) {
+        if jdoc_u64(jd.root(), "expires_ms") is .Some(em) && em > 0u64 {
+            expires_ms = em
+        }
+    }
+    let frag = crdt.format_drop_hash(drop_id, key_b64)
+    .Ok(CmShareResult {
+        mode: "drop",
+        url: "$base/app$frag",
+        drop_id: move drop_id,
+        bytes: sealed_len,
+        burn_after_read: !keep,
+        expires_ms,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Remote gateway (`bdk_...` -> `POST <relay>/mcp`) helper
+// ---------------------------------------------------------------------------
+
+priv fn cm_unwrap_sse_json(body: str) -> str {
+    let t = body.trim()
+    if t.starts_with("{") || t.is_empty() { return t.clone() }
+    let i: u64 = 0u64
+    let last_data = ""
+    while i < t.len() {
+        let nl = find_byte(t, '\n', i)
+        let line = t[i..nl].trim()
+        if line.starts_with("data:") {
+            let payload = line[5u64..line.len()].trim()
+            if payload.starts_with("{") {
+                last_data = payload.clone()
+            }
+        }
+        i = if nl < t.len() { nl + 1u64 } else { t.len() }
+    }
+    if last_data.is_empty() { t.clone() } else { last_data }
+}
+
+priv fn cm_post_gateway(
+    base_url: str,
+    bdk_code: str,
+    mut mcp_sid: str,
+    body_json: str,
+    allow_http: bool,
+) -> Result<(u16, str), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let endpoint = "$base_url/mcp"
+    let timeout = cli_http_timeout()
+    let req_res: Result<http.ClientRequest, http.InvalidHeader> = try {
+        let r = http.ClientRequest.post(endpoint)
+        let r = http.ClientRequest.with_bearer(move r, bdk_code)?
+        let r = http.ClientRequest.with_header(move r, "Accept", "application/json, text/event-stream")?
+        let r = if !mcp_sid.is_empty() {
+            http.ClientRequest.with_header(move r, "Mcp-Session-Id", mcp_sid)?
+        } else {
+            move r
+        }
+        let r = http.ClientRequest.with_json_body(move r, body_json)
+        let r = http.ClientRequest.with_timeout(move r, timeout)
+        http.ClientRequest.with_max_response_bytes(move r, CLI_MAX_RESP_BYTES)
+    }
+    let .Ok(req) = req_res else {
+        return .Err("invalid gateway request header or pairing key")
+    }
+    let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+    let resp = match provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        try http.Client.execute(req)
+    } {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(e.describe()),
+    }
+    if resp.headers.get("Mcp-Session-Id") is .Some(sid) && !sid.trim().is_empty() {
+        mcp_sid = sid.trim().clone()
+    } else if resp.headers.get("mcp-session-id") is .Some(sid2) && !sid2.trim().is_empty() {
+        mcp_sid = sid2.trim().clone()
+    }
+    let status = resp.status
+    let text = cm_unwrap_sse_json(std.text.from_utf8_lossy(resp.body.view_of()))
+    .Ok((status, move text))
+}
+
+priv fn cm_forward_gateway(mut st: CmState, line: str, id_raw: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let (base_url, bdk_code, sid0, allow_http) = match st.mode {
+        .RemoteGateway { base_url, bdk_code, mcp_sid, allow_http } => {
+            (base_url.clone(), bdk_code.clone(), mcp_sid.clone(), allow_http)
+        }
+        _ => return agent.format_mcp_tool_err(id_raw, "Not connected to a paired browser gateway."),
+    }
+    let sid = sid0
+    let res = cm_post_gateway(base_url, bdk_code, mut sid, line, allow_http)
+    st.mode = .RemoteGateway { base_url, bdk_code, mcp_sid: sid, allow_http }
+    match move res {
+        .Ok((status, body)) => {
+            let t = body.trim()
+            if status == 202u16 || status == 204u16 || (status == 200u16 && t.is_empty()) {
+                ""
+            } else if status >= 200u16 && status < 300u16 {
+                t.clone()
+            } else if !id_raw.is_empty() {
+                format_jsonrpc_error(id_raw, -32000i64, "Upstream gateway HTTP $status")
+            } else {
+                ""
+            }
+        }
+        .Err(err) => {
+            if !id_raw.is_empty() {
+                format_jsonrpc_error(id_raw, -32000i64, "Upstream gateway error: $err")
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+priv fn cm_rewrite_jsonrpc_id(reply_json: str, id_raw: str) -> str {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(reply_json, opts)) else { return reply_json.clone() }
+    let root = jd.root()
+    if !root.is_object() { return reply_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(reply_json.len() + id_raw.len() + 16u64)
+    out.push_byte('{')
+    let first = true
+    let saw_id = false
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        let k = f.key_str()
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        if k == "id" {
+            saw_id = true
+            out.push_str(if id_raw.is_empty() { "null" } else { id_raw })
+        } else {
+            f.value.encode_into(mut out)
+        }
+    }
+    if !saw_id {
+        if !first { out.push_byte(',') }
+        out.push_str("\"id\":")
+        out.push_str(if id_raw.is_empty() { "null" } else { id_raw })
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// State lifecycle, persistence, and teardown
+// ---------------------------------------------------------------------------
+
+priv fn cm_make_bundle(st: CmState) -> Option<ClRoomBundle> {
+    match st.mode {
+        .LocalFile { .. } => .Some(ClRoomBundle {
+            store: st.store.clone_without_undo(),
+            fonts_v: st.fonts_v.clone(),
+            luts: st.luts.clone(),
+            history: st.history.clone(),
+            thumbnail_png: st.thumbnail_png.clone(),
+            rules_json: st.rules_json.clone(),
+        }),
+        _ => .None,
+    }
+}
+
+priv fn cm_set_pinned_dir(mut st: CmState, move fd: std.os.DirFd) needs { std.os.Libc } {
+    if std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .Some(move fd)) is .Some(old) {
+        std.os.DirFd.close_quiet(move old)
+    }
+}
+
+priv fn cm_save_local(mut st: CmState, now_ms: u64) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Random }
+{
+    match st.mode {
+        .LocalFile { path: _, leaf } => {
+            let .Some(parent) = std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .None) else {
+                return .Err("missing pinned parent directory")
+            }
+            cli_bleed_merge_snaps(mut st.history, st.snaps)
+            let cur_rules = st.sessions.rules_cfg.encode_json()
+            if cur_rules != st.last_rules {
+                st.rules_json = cur_rules.clone()
+                st.last_rules = move cur_rules
+            }
+            let res = cli_bleed_save(
+                parent, leaf, st.d, st.store, st.assets,
+                st.fonts_v, st.luts, st.history, st.thumbnail_png, st.rules_json, now_ms,
+            )
+            cm_set_pinned_dir(mut st, move parent)
+            let _ = res?
+            st.dirty = false
+            .Ok(())
+        }
+        .LocalDir { .. } => {
+            let .Some(root) = std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .None) else {
+                return .Err("missing pinned project directory")
+            }
+            let res = save_project_dir(root, st.d)
+            if res is .Ok(_) && !st.assets.is_empty() {
+                if cli_open_child(root, "assets", true) is .Ok(adir) {
+                    for i in 0u64..st.assets.len() {
+                        let a = st.assets[i]
+                        if a.hash.is_empty() || a.bytes.is_empty() { continue }
+                        let fname = if a.ext.is_empty() { a.hash.clone() } else { "${a.hash}.${cl_safe_asset_ext(a.ext)}" }
+                        if codec.sanitize_rel_path(fname) is .None { continue }
+                        if cli_check_at(adir, fname, false) == .Ok(false) {
+                            let _ = cli_write_atomic_at(adir, fname, a.bytes.view_of())
+                        }
+                    }
+                    std.os.DirFd.close_quiet(move adir)
+                }
+            }
+            cm_set_pinned_dir(mut st, move root)
+            let _ = res?
+            st.dirty = false
+            .Ok(())
+        }
+        _ => .Ok(()),
+    }
+}
+
+priv fn cm_drain_room_into_state(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) {
+    let is_local = (st.mode is .LocalFile { .. }) || (st.mode is .LocalDir { .. })
+    if !is_local { return }
+    if cl_drain_inbound(room_shared) is .Some((nd, nassets)) {
+        st.d = move nd
+        st.assets = move nassets
+        st.images_loaded = false
+        if !st.ctx.page_id.is_some() || !st.d.contains(st.ctx.page_id) {
+            st.ctx.page_id = if !st.d.pages.is_empty() { st.d.pages[0u64] } else { geom.NodeId.none() }
+        }
+        cr_sidecar_invalidate(mut sc)
+    }
+}
+
+priv fn cm_teardown_active(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) needs { std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    cm_drain_room_into_state(mut st, mut sc, room_shared)
+    if st.dirty {
+        if cm_save_local(mut st, wall_now_ms()) is .Err(e) {
+            std.sys.Stdio.eprintln("mcp save error during switch: $e")
+        }
+    }
+    cl_stop_room(room_shared)
+    if std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .None) is .Some(fd) {
+        std.os.DirFd.close_quiet(move fd)
+    }
+    st.mode = .Idle
+    st.dirty = false
+    st.doc_gen += 1u64
+    st.d = doc.Doc.new("idle", "Untitled", 1u64)
+    st.store = photo.PhotoStore.new()
+    st.hist = crdt.History.new()
+    st.snaps = crdt.SnapshotStore.new()
+    // Preserve loaded font vibe embeddings while wiping all per-document session state.
+    st.sessions.reset_turns_for_doc()
+    st.sessions.set_doc_scope(st.doc_gen, "")
+    st.sessions.rules_cfg = lint.RulesConfig {}
+    st.ctx.page_id = geom.NodeId.none()
+    st.ctx.selection.clear()
+    st.ctx.sel_mask_id = 0u64
+    st.ctx.pixel_clip = .None
+    st.ctx.touched_ids.clear()
+    st.ctx.rendered_since_edit = false
+    st.ctx.active_turn_id = 0u64
+    st.ctx.doc_mutated = false
+    st.ctx.selection_changed = false
+    st.ctx.pending_render = .None
+    st.ctx.pending_assets.clear()
+    st.ctx.pending_font_loads.clear()
+    st.ctx.pending_ui_ops.clear()
+    st.ctx.pending_rasterize = .None
+    st.ctx.pending_rasterize_ids.clear()
+    st.ctx.rules = lint.DesignRules {}
+    st.assets = []
+    st.fonts_v = []
+    st.luts = []
+    st.history = []
+    st.thumbnail_png = []
+    st.rules_json = ""
+    st.last_rules = st.sessions.rules_cfg.encode_json()
+    st.images = Map.new()
+    st.images_loaded = false
+    cr_sidecar_invalidate(mut sc)
+}
+
+priv fn cm_state_close(move st: CmState) needs { std.os.Libc } {
+    let CmState { pinned_dir, .. } = move st
+    if move pinned_dir is .Some(fd) {
+        std.os.DirFd.close_quiet(move fd)
+    }
+}
+
+priv fn cm_open_local_path(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    path: str,
+) -> Result<(str, str, str, str, u64), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+{
+    let is_dir = cli_path_is_dir_nofollow(path)?
+    if is_dir {
+        let root = cli_open_dir_nofollow(path, false)?
+        let loaded = match load_project_dir(root) {
+            .Ok(d) => move d,
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move root)
+                return .Err(move e)
+            }
+        }
+        let store = photo.PhotoStore.new()
+        if cli_read_optional_file_nofollow(root, "surfaces.json", MAX_PROJECT_TEXT_BYTES) is .Ok(.Some(sfb)) {
+            if (try std.bytes.to_str(sfb.view_of())) is .Ok(sft) && !sft.trim().is_empty() {
+                let tiles: Vec<codec.VirtualFile> = []
+                if cli_bleed_collect_extra(root, "tiles", mut tiles) is .Ok(()) {
+                    let _ = codec.import_bleed_surfaces(sft, tiles.view_of(), mut loaded, mut store)
+                }
+            }
+        }
+        let assets = match cli_load_dir_asset_blobs(root, loaded) {
+            .Ok(a) => move a,
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move root)
+                return .Err(move e)
+            }
+        }
+        let fonts_v: Vec<codec.VirtualFile> = []
+        let luts: Vec<codec.VirtualFile> = []
+        if cli_bleed_collect_extra(root, "fonts", mut fonts_v) is .Err(_) { fonts_v.clear() }
+        if cli_bleed_collect_extra(root, "luts", mut luts) is .Err(_) { luts.clear() }
+        let rules_json = match cli_read_optional_file_nofollow(root, "rules.json", MAX_PROJECT_TEXT_BYTES) {
+            .Ok(.Some(rb)) => match try std.bytes.to_str(rb.view_of()) {
+                .Ok(s) => s.clone(),
+                .Err(_) => "",
+            },
+            _ => "",
+        }
+        cm_teardown_active(mut st, mut sc, room_shared)
+        let page_id = if !loaded.pages.is_empty() { loaded.pages[0u64] } else { geom.NodeId.none() }
+        let doc_id = loaded.id.clone()
+        let name = loaded.name.clone()
+        let rev = loaded.rev
+        st.d = move loaded
+        st.store = move store
+        st.assets = move assets
+        st.fonts_v = move fonts_v
+        st.luts = move luts
+        st.rules_json = rules_json.clone()
+        if !rules_json.trim().is_empty() {
+            if lint.RulesConfig.decode_json(rules_json) is .Ok(rc) {
+                st.sessions.rules_cfg = move rc
+            }
+        }
+        st.last_rules = st.sessions.rules_cfg.encode_json()
+        st.sessions.set_doc_scope(st.doc_gen, doc_id)
+        st.ctx.page_id = page_id
+        cm_set_pinned_dir(mut st, move root)
+        st.mode = .LocalDir { path: path.clone() }
+        .Ok(("local_dir", doc_id, name, page_id.to_key(), rev))
+    } else {
+        let (parent, leaf) = cli_open_file_parent(path, false)?
+        let (bundle, store) = match cli_bleed_load(parent, leaf) {
+            .Ok(pair) => move pair,
+            .Err(e) => {
+                std.os.DirFd.close_quiet(move parent)
+                return .Err(move e)
+            }
+        }
+        cm_teardown_active(mut st, mut sc, room_shared)
+        let d = bundle.doc.clone()
+        let page_id = if !d.pages.is_empty() { d.pages[0u64] } else { geom.NodeId.none() }
+        let doc_id = d.id.clone()
+        let name = d.name.clone()
+        let rev = d.rev
+        st.assets = bundle.assets.clone()
+        st.fonts_v = bundle.fonts.clone()
+        st.luts = bundle.luts.clone()
+        st.history = bundle.history.clone()
+        st.thumbnail_png = bundle.thumbnail_png.clone()
+        st.rules_json = bundle.rules_json.clone()
+        cli_bleed_restore_snaps(d, st.history.view_of(), mut st.snaps)
+        if !st.rules_json.trim().is_empty() {
+            if lint.RulesConfig.decode_json(st.rules_json) is .Ok(rc) {
+                st.sessions.rules_cfg = move rc
+            }
+        }
+        st.last_rules = st.sessions.rules_cfg.encode_json()
+        st.d = move d
+        st.store = move store
+        st.sessions.set_doc_scope(st.doc_gen, doc_id)
+        st.ctx.page_id = page_id
+        cm_set_pinned_dir(mut st, move parent)
+        st.mode = .LocalFile { path: path.clone(), leaf: move leaf }
+        .Ok(("local_file", doc_id, name, page_id.to_key(), rev))
+    }
+}
+
+priv fn cm_connect_code(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    code_raw: str,
+    url_raw: str,
+    id_raw: str,
+) -> Result<str, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio }
+{
+    let code = code_raw.trim()
+    let url = url_raw.trim()
+    if crdt.parse_agent_code(code) is .Some(ac) {
+        let base = if !url.is_empty() {
+            cm_strip_agent_suffix(url)
+        } else {
+            cli_strip_trailing_slashes(st.cfg.relay)
+        }
+        let info_url = "$base/agent/${ac.sid}/info"
+        let allow_http = check_cli_bearer_url(info_url, st.cfg.allow_insecure_http)?
+        let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+        let (status, body_bytes) = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+            cli_get_bearer(info_url, ac.relay_token, "application/json", 65_536u64)
+        }?
+        let body = std.text.from_utf8_lossy(body_bytes.view_of())
+        if status < 200u16 || status >= 300u16 {
+            return .Err("could not verify agent session '${ac.sid}': HTTP $status")
+        }
+        let scope_s = ""
+        let name_s = ""
+        let expires_ms: u64 = 0u64
+        if (try std.json.Doc.parse_with(body, std.json.ParseOptions { max_depth: 16u64 })) is .Ok(jd) {
+            let r = jd.root()
+            scope_s = jdoc_str(r, "scope") ?? ""
+            name_s = jdoc_str(r, "name") ?? ""
+            expires_ms = jdoc_u64(r, "expires_ms") ?? 0u64
+        }
+        let sid = ac.sid.clone()
+        let mcp_url = "$base/agent/$sid/mcp"
+        cm_teardown_active(mut st, mut sc, room_shared)
+        st.mode = .RemoteTab {
+            base_url: move base,
+            mcp_url: move mcp_url,
+            sid: sid.clone(),
+            relay_token: ac.relay_token.clone(),
+            e2ee_key: .Some(ac.e2ee_key),
+            allow_http,
+            scope: scope_s.clone(),
+            name: name_s.clone(),
+            expires_ms,
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"connected\":true,\"mode\":\"remote_tab\",\"e2ee\":true,\"sid\":")
+        doc.push_json_str(mut out, sid)
+        out.push_str(",\"scope\":")
+        doc.push_json_str(mut out, scope_s)
+        out.push_str(",\"name\":")
+        doc.push_json_str(mut out, name_s)
+        out.push_str(",\"expires_ms\":")
+        out.push_u64(expires_ms)
+        out.push_byte('}')
+        let sj = std.bytes.Bytes.into_str_lossy(move out)
+        return .Ok(agent.format_mcp_tool_ok_structured(id_raw, sj, sj))
+    }
+
+    if crdt.parse_browser_key(code) is .Some(_) {
+        let base = if !url.is_empty() {
+            cm_strip_agent_suffix(url)
+        } else {
+            cli_strip_trailing_slashes(st.cfg.relay)
+        }
+        let allow_http = check_cli_bearer_url("$base/mcp", st.cfg.allow_insecure_http)?
+        let mcp_sid = ""
+        let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$CM_MCP_PROTO_VER\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bleed-cli\",\"version\":\"$VERSION\"}}}"
+        let (is_status, _) = cm_post_gateway(base, code, mut mcp_sid, init_req, allow_http)?
+        if is_status < 200u16 || is_status >= 300u16 {
+            return .Err("browser gateway initialize failed: HTTP $is_status")
+        }
+        let _ = cm_post_gateway(base, code, mut mcp_sid, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", allow_http)
+        let st_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"project_status\",\"arguments\":{}}}"
+        let (ps_status, ps_body) = cm_post_gateway(base, code, mut mcp_sid, st_req, allow_http)?
+        if ps_status < 200u16 || ps_status >= 300u16 {
+            return .Err("browser gateway project_status failed: HTTP $ps_status")
+        }
+        cm_teardown_active(mut st, mut sc, room_shared)
+        st.mode = .RemoteGateway {
+            base_url: move base,
+            bdk_code: code.clone(),
+            mcp_sid: move mcp_sid,
+            allow_http,
+        }
+        if !ps_body.trim().is_empty() && ps_body.trim().starts_with("{") {
+            return .Ok(cm_rewrite_jsonrpc_id(ps_body, id_raw))
+        }
+        let sj = "{\"connected\":true,\"mode\":\"remote_gateway\"}"
+        return .Ok(agent.format_mcp_tool_ok_structured(id_raw, sj, sj))
+    }
+
+    if code.starts_with("bda_") && !url.is_empty() {
+        let mcp_url = normalize_agent_endpoint(url, "/mcp")
+        let allow_http = check_cli_bearer_url(mcp_url, st.cfg.allow_insecure_http)?
+        let base = cm_strip_agent_suffix(url)
+        let sid = cm_extract_agent_sid(url)
+        cm_teardown_active(mut st, mut sc, room_shared)
+        st.mode = .RemoteTab {
+            base_url: move base,
+            mcp_url: mcp_url.clone(),
+            sid: sid.clone(),
+            relay_token: code.clone(),
+            e2ee_key: .None,
+            allow_http,
+            scope: "",
+            name: "",
+            expires_ms: 0u64,
+        }
+        let out = std.bytes.Bytes.with_capacity(192u64)
+        out.push_str("{\"connected\":true,\"mode\":\"remote_tab\",\"e2ee\":false,\"sid\":")
+        doc.push_json_str(mut out, sid)
+        out.push_str(",\"url\":")
+        doc.push_json_str(mut out, mcp_url)
+        out.push_byte('}')
+        let sj = std.bytes.Bytes.into_str_lossy(move out)
+        return .Ok(agent.format_mcp_tool_ok_structured(id_raw, sj, sj))
+    }
+
+    .Err("invalid connection code: expected a 'bdp_...' tab code, a 'bdk_...' browser key, or a legacy 'bda_...' token with 'url'")
+}
+
+// ---------------------------------------------------------------------------
+// MCP render image + `renderer` metadata injection
+// ---------------------------------------------------------------------------
+
+priv fn cm_patch_meta_json(meta_json: str, w: u32, h: u32, mime: str, renderer: str) -> str {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(meta_json, opts)) else {
+        return meta_json.clone()
+    }
+    let root = jd.root()
+    if !root.is_object() { return meta_json.clone() }
+    let out = std.bytes.Bytes.with_capacity(meta_json.len() + 96u64)
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "__bd_render" || k == "png_base64" || k == "data_base64" || k == "renderer" {
+            continue
+        }
+        if (k == "width" && w > 0u32) || (k == "height" && h > 0u32) || (k == "mime" && !mime.is_empty()) {
+            continue
+        }
+        if !first { out.push_byte(',') }
+        first = false
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        f.value.encode_into(mut out)
+    }
+    if w > 0u32 {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"width\":"); out.push_u64(w.to_u64())
+    }
+    if h > 0u32 {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"height\":"); out.push_u64(h.to_u64())
+    }
+    if !mime.is_empty() {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"mime\":"); doc.push_json_str(mut out, mime)
+    }
+    if !renderer.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"renderer\":"); doc.push_json_str(mut out, renderer)
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Injects an MCP `image` content block while preserving `structuredContent` / `marks[]`
+/// and recording `width`, `height`, `mime`, and `renderer` (`webgpu` | `webgl2` | `cpu`).
+priv fn cm_inject_mcp_render(
+    reply_json: str,
+    b64: str,
+    mime: str,
+    w: u32,
+    h: u32,
+    renderer: str,
+    override_meta_json: str,
+) -> str {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(reply_json, opts)) else { return reply_json.clone() }
+    let root = jd.root()
+    if !root.is_object() { return reply_json.clone() }
+    let .Some(res_n) = root.get("result") else { return reply_json.clone() }
+    if !res_n.is_object() { return reply_json.clone() }
+
+    let use_override = !override_meta_json.trim().is_empty()
+        && ((try std.json.Doc.parse_with(override_meta_json, opts)) is .Ok(_))
+    let patched_override = if use_override {
+        cm_patch_meta_json(override_meta_json, w, h, mime, renderer)
+    } else {
+        ""
+    }
+
+    let out = std.bytes.Bytes.with_capacity(sat_add_u64(reply_json.len(), sat_add_u64(b64.len(), 256u64)))
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let k = f.key_str()
+        if k == "__bd_render" { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        if k == "result" {
+            out.push_byte('{')
+            let rf = true
+            let saw_content = false
+            let rit = f.value.fields()
+            while rit.next(f.value) is .Some(sf) {
+                if !rf { out.push_byte(',') }
+                rf = false
+                let sk = sf.key_str()
+                doc.push_json_str(mut out, sk)
+                out.push_byte(':')
+                if sk == "content" && sf.value.is_array() {
+                    saw_content = true
+                    out.push_byte('[')
+                    let cf = true
+                    let patched_text = false
+                    let cit = sf.value.elems()
+                    while cit.next(sf.value) is .Some(el) {
+                        if !cf { out.push_byte(',') }
+                        cf = false
+                        if !patched_text && el.is_object() && (jdoc_str(el, "type") ?? "") == "text" {
+                            patched_text = true
+                            let orig_txt = jdoc_str(el, "text") ?? ""
+                            let new_txt = if use_override {
+                                patched_override.clone()
+                            } else if orig_txt.trim().starts_with("{") {
+                                cm_patch_meta_json(orig_txt, w, h, mime, renderer)
+                            } else {
+                                orig_txt
+                            }
+                            out.push_str("{\"type\":\"text\",\"text\":")
+                            doc.push_json_str(mut out, new_txt)
+                            out.push_byte('}')
+                        } else {
+                            el.encode_into(mut out)
+                        }
+                    }
+                    if !b64.is_empty() {
+                        if !cf { out.push_byte(',') }
+                        out.push_str("{\"type\":\"image\",\"data\":\"")
+                        out.push_str(b64)
+                        out.push_str("\",\"mimeType\":")
+                        doc.push_json_str(mut out, mime)
+                        out.push_byte('}')
+                    }
+                    out.push_byte(']')
+                } else if sk == "structuredContent" && sf.value.is_object() {
+                    if use_override {
+                        out.push_str(patched_override)
+                    } else {
+                        out.push_str(cm_patch_meta_json(sf.value.encode(), w, h, mime, renderer))
+                    }
+                } else {
+                    sf.value.encode_into(mut out)
+                }
+            }
+            if !saw_content && !b64.is_empty() {
+                if !rf { out.push_byte(',') }
+                out.push_str("\"content\":[{\"type\":\"image\",\"data\":\"")
+                out.push_str(b64)
+                out.push_str("\",\"mimeType\":")
+                doc.push_json_str(mut out, mime)
+                out.push_str("}]")
+            }
+            out.push_byte('}')
+        } else {
+            f.value.encode_into(mut out)
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ---------------------------------------------------------------------------
+// `project_*` tool dispatch
+// ---------------------------------------------------------------------------
+
+priv fn cm_format_status_json(
+    st: CmState,
+    sc: CrSidecar,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) -> str {
+    let rs = cl_room_status(room_shared)
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_byte('{')
+    match st.mode {
+        .Idle => {
+            out.push_str("\"mode\":\"idle\"")
+        }
+        .LocalFile { path, .. } => {
+            out.push_str("\"mode\":\"local_file\",\"path\":")
+            doc.push_json_str(mut out, path)
+            out.push_str(",\"doc_id\":")
+            doc.push_json_str(mut out, st.d.id)
+            out.push_str(",\"name\":")
+            doc.push_json_str(mut out, st.d.name)
+            out.push_str(",\"rev\":")
+            out.push_u64(st.d.rev)
+            out.push_str(",\"page_id\":")
+            doc.push_json_str(mut out, st.ctx.page_id.to_key())
+        }
+        .LocalDir { path } => {
+            out.push_str("\"mode\":\"local_dir\",\"path\":")
+            doc.push_json_str(mut out, path)
+            out.push_str(",\"doc_id\":")
+            doc.push_json_str(mut out, st.d.id)
+            out.push_str(",\"name\":")
+            doc.push_json_str(mut out, st.d.name)
+            out.push_str(",\"rev\":")
+            out.push_u64(st.d.rev)
+            out.push_str(",\"page_id\":")
+            doc.push_json_str(mut out, st.ctx.page_id.to_key())
+        }
+        .RemoteTab { sid, e2ee_key, scope, name, expires_ms, .. } => {
+            out.push_str("\"mode\":\"remote_tab\",\"e2ee\":")
+            out.push_str(if e2ee_key is .Some(_) { "true" } else { "false" })
+            out.push_str(",\"sid\":")
+            doc.push_json_str(mut out, sid)
+            out.push_str(",\"scope\":")
+            doc.push_json_str(mut out, scope)
+            out.push_str(",\"name\":")
+            doc.push_json_str(mut out, name)
+            out.push_str(",\"expires_ms\":")
+            out.push_u64(expires_ms)
+        }
+        .RemoteGateway { base_url, mcp_sid, .. } => {
+            out.push_str("\"mode\":\"remote_gateway\",\"relay\":")
+            doc.push_json_str(mut out, base_url)
+            out.push_str(",\"mcp_session_id\":")
+            doc.push_json_str(mut out, mcp_sid)
+        }
+    }
+    out.push_str(",\"renderer\":")
+    doc.push_json_str(mut out, cr_sidecar_status_tag(sc))
+    out.push_str(",\"fonts_loaded\":")
+    out.push_u64(st.fonts_loaded.to_u64())
+    out.push_str(",\"vibe_loaded\":")
+    out.push_str(if st.vibe_loaded { "true" } else { "false" })
+    out.push_str(",\"live_room\":")
+    if rs.active {
+        out.push_str("{\"url\":")
+        doc.push_json_str(mut out, rs.url)
+        out.push_str(",\"room_id\":")
+        doc.push_json_str(mut out, rs.room_id)
+        out.push_str(",\"peer_count\":")
+        out.push_u64(rs.peer_count.to_u64())
+        out.push_str(",\"connected\":")
+        out.push_str(if rs.connected { "true" } else { "false" })
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cm_handle_project_tool(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    room_cmd_ch: std.sync.Channel<ClRoomCmd>,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    tool_name: str,
+    args_raw: str,
+    line: str,
+    id_raw: str,
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let eff_args = if args_raw.trim().is_empty() { "{}" } else { args_raw.trim() }
+    let .Ok(ad) = (try std.json.Doc.parse_with(eff_args, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return agent.format_mcp_tool_err(id_raw, "Invalid JSON arguments for $tool_name")
+    }
+    let a = ad.root()
+    if !a.is_object() {
+        return agent.format_mcp_tool_err(id_raw, "Arguments for $tool_name must be a JSON object")
+    }
+
+    match tool_name {
+        "project_create" => {
+            if a.get("path") is .Some(pv) && !pv.is_null() {
+                let .Some(ps) = pv.as_str() else {
+                    return agent.format_mcp_tool_err(id_raw, "project_create 'path' must be a string")
+                }
+                if ps.trim().is_empty() {
+                    return agent.format_mcp_tool_err(id_raw, "project_create 'path' must not be empty")
+                }
+            }
+            let path_arg = (jdoc_str(a, "path") ?? "").trim().clone()
+            if (st.mode is .RemoteGateway { .. }) && path_arg.is_empty() {
+                return cm_forward_gateway(mut st, line, id_raw)
+            }
+            let name_arg = jdoc_str(a, "name") ?? ""
+            let fmt_arg = jdoc_str(a, "format") ?? "bleed"
+            let sample_arg = jdoc_str(a, "sample") ?? "empty"
+            let cr_res = cm_create_local_project_pinned(path_arg, name_arg, fmt_arg, sample_arg, st.cfg.projects_dir)
+            let (created_path, created_leaf, created_is_dir, created_doc, created_fd) = match move cr_res {
+                .Ok((cp, cl, cd_flag, cdoc, cfd)) => (move cp, move cl, cd_flag, move cdoc, move cfd),
+                .Err(e) => return agent.format_mcp_tool_err(id_raw, e),
+            }
+            cm_teardown_active(mut st, mut sc, room_shared)
+            let page_id = if !created_doc.pages.is_empty() { created_doc.pages[0u64] } else { geom.NodeId.none() }
+            let doc_id = created_doc.id.clone()
+            let dname = created_doc.name.clone()
+            let page_key = page_id.to_key()
+            st.d = move created_doc
+            st.store = photo.PhotoStore.new()
+            st.last_rules = st.sessions.rules_cfg.encode_json()
+            st.sessions.set_doc_scope(st.doc_gen, doc_id)
+            st.ctx.page_id = page_id
+            cm_set_pinned_dir(mut st, move created_fd)
+            let mode_s = if created_is_dir {
+                st.mode = .LocalDir { path: created_path.clone() }
+                "local_dir"
+            } else {
+                st.mode = .LocalFile { path: created_path.clone(), leaf: move created_leaf }
+                "local_file"
+            }
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"mode\":"); doc.push_json_str(mut out, mode_s)
+            out.push_str(",\"path\":"); doc.push_json_str(mut out, created_path)
+            out.push_str(",\"doc_id\":"); doc.push_json_str(mut out, doc_id)
+            out.push_str(",\"name\":"); doc.push_json_str(mut out, dname)
+            out.push_str(",\"page_id\":"); doc.push_json_str(mut out, page_key)
+            out.push_byte('}')
+            let sj = std.bytes.Bytes.into_str_lossy(move out)
+            agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+        }
+        "project_open" => {
+            let path_arg = (jdoc_str(a, "path") ?? "").trim().clone()
+            if !path_arg.is_empty() {
+                let (mode_s, doc_id, dname, page_key, rev) = match cm_open_local_path(mut st, mut sc, room_shared, path_arg) {
+                    .Ok(t) => move t,
+                    .Err(e) => return agent.format_mcp_tool_err(id_raw, e),
+                }
+                let out = std.bytes.Bytes.with_capacity(256u64)
+                out.push_str("{\"mode\":"); doc.push_json_str(mut out, mode_s)
+                out.push_str(",\"path\":"); doc.push_json_str(mut out, path_arg)
+                out.push_str(",\"doc_id\":"); doc.push_json_str(mut out, doc_id)
+                out.push_str(",\"name\":"); doc.push_json_str(mut out, dname)
+                out.push_str(",\"page_id\":"); doc.push_json_str(mut out, page_key)
+                out.push_str(",\"rev\":"); out.push_u64(rev)
+                out.push_byte('}')
+                let sj = std.bytes.Bytes.into_str_lossy(move out)
+                return agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+            }
+            if st.mode is .RemoteGateway { .. } {
+                return cm_forward_gateway(mut st, line, id_raw)
+            }
+            agent.format_mcp_tool_err(id_raw, "project_open requires 'path' to a local .bleed file or project directory (or pair a browser with project_connect first).")
+        }
+        "project_list" => {
+            let dir_arg = (jdoc_str(a, "dir") ?? "").trim().clone()
+            if (st.mode is .RemoteGateway { .. }) && dir_arg.is_empty() {
+                return cm_forward_gateway(mut st, line, id_raw)
+            }
+            let seen: Set<str> = Set.new()
+            let items: Vec<(str, str, str)> = []
+            if !dir_arg.is_empty() {
+                cm_collect_projects_in_dir(dir_arg, mut seen, mut items)
+            } else {
+                cm_collect_projects_in_dir(st.cfg.projects_dir, mut seen, mut items)
+                cm_collect_projects_in_dir(".", mut seen, mut items)
+            }
+            let out = std.bytes.Bytes.with_capacity(128u64 + items.len() * 96u64)
+            out.push_str("{\"count\":"); out.push_u64(items.len())
+            out.push_str(",\"projects\":[")
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let (nm, fp, fmt) = items[i]
+                out.push_str("{\"name\":"); doc.push_json_str(mut out, nm)
+                out.push_str(",\"path\":"); doc.push_json_str(mut out, fp)
+                out.push_str(",\"format\":"); doc.push_json_str(mut out, fmt)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            let sj = std.bytes.Bytes.into_str_lossy(move out)
+            agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+        }
+        "project_connect" => {
+            let code = jdoc_str(a, "code") ?? ""
+            let url = jdoc_str(a, "url") ?? ""
+            if code.trim().is_empty() {
+                return agent.format_mcp_tool_err(id_raw, "project_connect requires 'code'")
+            }
+            match cm_connect_code(mut st, mut sc, room_shared, code, url, id_raw) {
+                .Ok(reply) => reply,
+                .Err(e) => agent.format_mcp_tool_err(id_raw, e),
+            }
+        }
+        "project_share" => {
+            let (is_local_file, local_leaf) = match st.mode {
+                .LocalFile { leaf, .. } => (true, leaf.clone()),
+                .LocalDir { .. } => (false, ""),
+                .RemoteTab { .. } | .RemoteGateway { .. } => {
+                    let sj = "{\"already_live\":true,\"message\":\"This project is already open live in the browser.\"}"
+                    return agent.format_mcp_tool_ok_structured(id_raw, "This project is already open live in the browser.", sj)
+                }
+                .Idle => {
+                    return agent.format_mcp_tool_err(id_raw, "No project open. Call project_create or project_open first.")
+                }
+            }
+            cm_drain_room_into_state(mut st, mut sc, room_shared)
+            let mode_arg = std.text.ascii_lower_str((jdoc_str(a, "mode") ?? "auto").trim())
+            let open_b = cm_jdoc_bool(a, "open", false)
+            let keep_b = cm_jdoc_bool(a, "keep", false)
+            let relay_arg = (jdoc_str(a, "relay") ?? "").trim().clone()
+            let eff_relay = if relay_arg.is_empty() { st.cfg.relay.clone() } else { relay_arg }
+
+            if mode_arg == "live" {
+                let cur_rs = cl_room_status(room_shared)
+                let (url, room_id) = if cur_rs.active && !cur_rs.url.is_empty() {
+                    (cur_rs.url, cur_rs.room_id)
+                } else {
+                    let rcfg = match cl_make_room_config(eff_relay, st.cfg.allow_insecure_http, st.d.id, "Bleed MCP") {
+                        .Ok(c) => move c,
+                        .Err(e) => return agent.format_mcp_tool_err(id_raw, e),
+                    }
+                    let .Some(pfd) = std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .None) else {
+                        return agent.format_mcp_tool_err(id_raw, "missing pinned project directory")
+                    }
+                    let dup_res = cli_dup_dir_pinned(pfd)
+                    cm_set_pinned_dir(mut st, move pfd)
+                    let pinned = match move dup_res {
+                        .Ok((dup_fd, dev, ino)) => if is_local_file {
+                            ClPinnedTarget.BleedFile { dir: move dup_fd, dev, ino, leaf: move local_leaf }
+                        } else {
+                            ClPinnedTarget.ProjectDir { dir: move dup_fd, dev, ino }
+                        },
+                        .Err(e) => return agent.format_mcp_tool_err(id_raw, e),
+                    }
+                    let u = rcfg.share_url.clone()
+                    let rid = rcfg.room_id.clone()
+                    let bundle = cm_make_bundle(st)
+                    if cl_start_room(room_cmd_ch, room_shared, move rcfg, move pinned, st.d, st.assets, move bundle) is .Err(e) {
+                        return agent.format_mcp_tool_err(id_raw, e)
+                    }
+                    (u, rid)
+                }
+                if open_b {
+                    if cm_open_url_in_browser(url) is .Err(e) {
+                        std.sys.Stdio.eprintln("mcp warning: could not open browser: $e")
+                    }
+                }
+                let out = std.bytes.Bytes.with_capacity(256u64)
+                out.push_str("{\"mode\":\"live\",\"url\":"); doc.push_json_str(mut out, url)
+                out.push_str(",\"room_id\":"); doc.push_json_str(mut out, room_id)
+                out.push_str(",\"e2ee\":true}")
+                let sj = std.bytes.Bytes.into_str_lossy(move out)
+                return agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+            }
+
+            let sr = match cm_share_snapshot_or_drop(
+                st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json,
+                mode_arg, keep_b, eff_relay, st.cfg.allow_insecure_http,
+            ) {
+                .Ok(r) => move r,
+                .Err(e) => return agent.format_mcp_tool_err(id_raw, e),
+            }
+            if open_b {
+                if cm_open_url_in_browser(sr.url) is .Err(e) {
+                    std.sys.Stdio.eprintln("mcp warning: could not open browser: $e")
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(sr.url.len() + 192u64)
+            out.push_str("{\"mode\":"); doc.push_json_str(mut out, sr.mode)
+            out.push_str(",\"url\":"); doc.push_json_str(mut out, sr.url)
+            if sr.mode == "drop" {
+                out.push_str(",\"drop_id\":"); doc.push_json_str(mut out, sr.drop_id)
+                out.push_str(",\"bytes\":"); out.push_u64(sr.bytes)
+                out.push_str(",\"burn_after_read\":"); out.push_str(if sr.burn_after_read { "true" } else { "false" })
+                out.push_str(",\"expires_ms\":"); out.push_u64(sr.expires_ms)
+            } else {
+                out.push_str(",\"bytes\":0")
+            }
+            out.push_byte('}')
+            let sj = std.bytes.Bytes.into_str_lossy(move out)
+            agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+        }
+        "project_status" => {
+            if st.mode is .RemoteGateway { .. } {
+                return cm_forward_gateway(mut st, line, id_raw)
+            }
+            cm_drain_room_into_state(mut st, mut sc, room_shared)
+            let sj = cm_format_status_json(st, sc, room_shared)
+            agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+        }
+        "project_disconnect" => {
+            cm_teardown_active(mut st, mut sc, room_shared)
+            let sj = "{\"disconnected\":true,\"mode\":\"idle\"}"
+            agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+        }
+        _ => agent.format_mcp_tool_err(id_raw, "Unknown project tool: $tool_name"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-line MCP dispatch & main stdio loop
+// ---------------------------------------------------------------------------
+
+priv fn cm_extract_render_orig_args(tool_name: str, args_raw: str) -> str {
+    if tool_name == "exec" {
+        let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+        if (try std.json.Doc.parse_with(args_raw, opts)) is .Ok(jd) {
+            if jd.root().get("params") is .Some(pv) && pv.is_object() {
+                return pv.encode()
+            }
+        }
+        return "{}"
+    }
+    args_raw.clone()
+}
+
+priv fn cm_ensure_cpu_images(mut st: CmState) needs { std.sys.Fs, std.os.Libc } {
+    if st.images_loaded { return }
+    st.images = cli_bleed_decode_assets(st.assets.view_of(), st.d)
+    st.images_loaded = true
+}
+
+priv fn cm_map_remote_tab_reply(status: u16, body: str, id_raw: str) -> str {
+    let trimmed = body.trim()
+    if status == 202u16 || status == 204u16 || (status >= 200u16 && status < 300u16 && trimmed.is_empty()) {
+        if !id_raw.is_empty() {
+            format_jsonrpc_error(id_raw, -32603i64, "Empty reply from remote Bleed session")
+        } else {
+            ""
+        }
+    } else if status >= 200u16 && status < 300u16 {
+        trimmed.clone()
+    } else if !id_raw.is_empty() {
+        format_jsonrpc_error(id_raw, -32000i64, "Upstream HTTP $status")
+    } else {
+        ""
+    }
+}
+
+priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let (mcp_url, sid, relay_token, e2ee_key, allow_http) = match st.mode {
+        .RemoteTab { mcp_url, sid, relay_token, e2ee_key, allow_http, .. } => {
+            (mcp_url.clone(), sid.clone(), relay_token.clone(), e2ee_key, allow_http)
+        }
+        _ => return agent.format_mcp_tool_err(id_raw, "Not connected to a remote tab."),
+    }
+    let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
+    let res = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        match e2ee_key {
+            .Some(k) => cli_post_agent_e2ee(mcp_url, sid, "mcp", relay_token, k, line, "application/json, text/event-stream"),
+            .None => post_agent_json(mcp_url, relay_token, line, "application/json, text/event-stream"),
+        }
+    }
+    match move res {
+        .Ok((status, body)) => cm_map_remote_tab_reply(status, body, id_raw),
+        .Err(err) => {
+            if !id_raw.is_empty() {
+                format_jsonrpc_error(id_raw, -32000i64, "Upstream error: $err")
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+priv fn cm_handle_local_doc_call(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    cr_cmd_ch: std.sync.Channel<CrSrvCmd>,
+    cr_ready_ch: std.sync.Channel<CrSrvReady>,
+    cr_slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    tool_name: str,
+    args_raw: str,
+    line: str,
+    id_raw: str,
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    cm_drain_room_into_state(mut st, mut sc, room_shared)
+
+    st.ctx.doc_mutated = false
+    st.ctx.pending_render = .None
+    st.ctx.pending_assets.clear()
+    st.ctx.pending_font_loads.clear()
+    st.ctx.now_ms = wall_now_ms()
+
+    let reply = st.bridge.handle_json(
+        line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
+        mut st.snaps, mut st.catalog, mut st.sessions,
+    )
+    let newly_granted: Vec<str> = []
+    for i in 0u64..st.ctx.pending_assets.len() {
+        let pa = st.ctx.pending_assets[i]
+        if !pa.bytes.is_empty() && cl_is_canon_hex64(pa.hash) {
+            newly_granted.push(pa.hash.clone())
+        }
+    }
+    let added_assets = cli_bleed_merge_pending_assets(mut st.assets, st.ctx.pending_assets.view_of())
+    if added_assets { st.images_loaded = false }
+
+    if st.ctx.pending_render is .Some(rreq) && !reply.is_empty() {
+        let orig_args = cm_extract_render_orig_args(tool_name, args_raw)
+        let rendered_by_browser = false
+        let browser_failed_hard = false
+        if !(sc.mode is .Cpu) {
+            match cr_render_req(
+                mut sc, cr_cmd_ch, cr_ready_ch, cr_slot,
+                st.doc_gen, st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json,
+                rreq, orig_args, 0u32, false,
+            ) {
+                .Ok(rr) => {
+                    let override_meta = if rreq.kind == "specimen" { rr.meta_json } else { "" }
+                    reply = cm_inject_mcp_render(reply, rr.b64, rr.mime, rr.w, rr.h, rr.backend, override_meta)
+                    rendered_by_browser = true
+                }
+                .Err(err) => {
+                    if sc.mode is .Browser {
+                        reply = agent.format_mcp_tool_err(id_raw, "Browser renderer failed: $err")
+                        browser_failed_hard = true
+                    } else {
+                        std.sys.Stdio.eprintln("mcp render: browser sidecar unavailable ($err); falling back to cpu")
+                    }
+                }
+            }
+        }
+        if !rendered_by_browser && !browser_failed_hard {
+            if rreq.kind == "specimen" {
+                reply = cm_inject_mcp_render(reply, "", "", 0u32, 0u32, "cpu", "")
+            } else {
+                cm_ensure_cpu_images(mut st)
+                match fulfill_render_req(st.d, st.store, st.images, rreq) {
+                    .Ok(img) => {
+                        let b64 = std.enc.base64_str(img.bytes.view_of(), .Standard)
+                        reply = cm_inject_mcp_render(reply, b64, img.mime, img.w, img.h, "cpu", "")
+                    }
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("mcp render warning: $err")
+                    }
+                }
+            }
+        }
+    }
+
+    if st.ctx.doc_mutated || added_assets {
+        st.dirty = true
+        if cm_save_local(mut st, st.ctx.now_ms) is .Err(msg) {
+            std.sys.Stdio.eprintln("mcp save error: $msg")
+        }
+        if cl_room_status(room_shared).active {
+            if st.mode is .LocalFile { leaf, .. } {
+                if std.mem.replace<Option<std.os.DirFd>>(mut st.pinned_dir, .None) is .Some(pfd) {
+                    if cli_file_identity_at(pfd, leaf) is .Ok(.Some((ld, li))) {
+                        cl_sync_leaf_identity(room_shared, ld, li)
+                    }
+                    cm_set_pinned_dir(mut st, move pfd)
+                }
+            }
+            let bundle = cm_make_bundle(st)
+            cl_push_doc(room_shared, st.d, st.assets, newly_granted.view_of(), move bundle)
+        }
+    }
+    reply
+}
+
+priv fn cm_handle_line(
+    mut st: CmState,
+    mut sc: CrSidecar,
+    cr_cmd_ch: std.sync.Channel<CrSrvCmd>,
+    cr_ready_ch: std.sync.Channel<CrSrvReady>,
+    cr_slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    room_cmd_ch: std.sync.Channel<ClRoomCmd>,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+    line: str,
+) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(line, opts)) else {
+        return format_jsonrpc_error("null", -32700i64, "Parse error")
+    }
+    let root = jd.root()
+    if !root.is_object() {
+        return format_jsonrpc_error("null", -32600i64, "Invalid Request")
+    }
+    let id_raw = match root.get("id") {
+        .Some(iv) => if iv.is_null() { "" } else { iv.encode() },
+        .None => "",
+    }
+    let method = jdoc_str(root, "method") ?? ""
+
+    // Handle handshake, ping, tools/list (all 90 tools), and notifications locally in every mode.
+    if st.bridge.handle_meta_json(line) is .Some(meta_reply) {
+        return meta_reply
+    }
+
+    if method == "tools/call" {
+        let (tool_name, args_raw) = if root.get("params") is .Some(pn) && pn.is_object() {
+            let tn = jdoc_str(pn, "name") ?? ""
+            let ar = if pn.get("arguments") is .Some(av) && av.is_object() { av.encode() } else { "{}" }
+            (tn, ar)
+        } else {
+            ("", "{}")
+        }
+        if agent.is_project_tool(tool_name) {
+            return cm_handle_project_tool(mut st, mut sc, room_cmd_ch, room_shared, tool_name, args_raw, line, id_raw)
+        }
+        return match st.mode {
+            .Idle => agent.format_mcp_tool_err(id_raw, "No project open. Call project_create, project_open, or project_connect first."),
+            .LocalFile { .. } | .LocalDir { .. } => {
+                cm_handle_local_doc_call(mut st, mut sc, cr_cmd_ch, cr_ready_ch, cr_slot, room_shared, tool_name, args_raw, line, id_raw)
+            }
+            .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
+            .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
+        }
+    }
+
+    // Any other JSON-RPC method (e.g. resources/list, prompts/list, unknown).
+    match st.mode {
+        .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
+        .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
+        _ => st.bridge.handle_json(
+            line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
+            mut st.snaps, mut st.catalog, mut st.sessions,
+        ),
+    }
+}
+
+priv fn cm_run_mcp_loop(
+    cfg: CmConfig,
+    cr_cmd_ch: std.sync.Channel<CrSrvCmd>,
+    cr_ready_ch: std.sync.Channel<CrSrvReady>,
+    cr_slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    room_cmd_ch: std.sync.Channel<ClRoomCmd>,
+    room_shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
+) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let dist_dir = cm_find_dist(cfg.dist, cfg.argv0, cfg.home_dir)
+    let catalog = fonts.FontCatalog.new()
+    let sessions = agent.SessionStore.new()
+    let (fonts_loaded, vibe_loaded) = cm_load_fonts_from_dist(dist_dir, mut catalog, mut sessions)
+    let init_rules = sessions.rules_cfg.encode_json()
+    let sc = cr_sidecar_new(cfg.renderer, cfg.chrome, dist_dir, cfg.tmp_dir)
+    let st = CmState {
+        cfg: cfg.clone(),
+        dist_dir: move dist_dir,
+        fonts_loaded,
+        vibe_loaded,
+        mode: .Idle,
+        pinned_dir: .None,
+        doc_gen: 1u64,
+        dirty: false,
+        d: doc.Doc.new("idle", "Untitled", 1u64),
+        store: photo.PhotoStore.new(),
+        hist: crdt.History.new(),
+        snaps: crdt.SnapshotStore.new(),
+        catalog: move catalog,
+        sessions: move sessions,
+        bridge: agent.McpBridge.new_with_project_tools(true),
+        ctx: agent.AgentCtx {
+            page_id: geom.NodeId.none(),
+            scope: .Edit,
+            is_headless: true,
+            now_ms: wall_now_ms(),
+            agent_peer: 0x6d63_7001u64,
+            agent_name: "MCP",
+        },
+        assets: [],
+        fonts_v: [],
+        luts: [],
+        history: [],
+        thumbnail_png: [],
+        rules_json: "",
+        last_rules: move init_rules,
+        images: Map.new(),
+        images_loaded: false,
+    }
+    defer {
+        cm_teardown_active(mut st, mut sc, room_shared)
+        cm_state_close(move st)
+        cr_sidecar_shutdown(move sc)
+    }
+
+    // Apply optional initial target (--file, --dir, --code, or legacy --url --token).
+    if !cfg.file.is_empty() {
+        if cm_open_local_path(mut st, mut sc, room_shared, cfg.file) is .Err(e) {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1u8
+        }
+    } else if !cfg.dir.is_empty() {
+        if cm_open_local_path(mut st, mut sc, room_shared, cfg.dir) is .Err(e) {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1u8
+        }
+    } else if !cfg.code.is_empty() {
+        if cm_connect_code(mut st, mut sc, room_shared, cfg.code, cfg.url, "0") is .Err(e) {
+            std.sys.Stdio.eprintln("error: $e")
+            return 1u8
+        }
+    } else if !cfg.url.is_empty() {
+        let mcp_url = normalize_agent_endpoint(cfg.url, "/mcp")
+        let allow_http = match check_cli_bearer_url(mcp_url, cfg.allow_insecure_http) {
+            .Ok(v) => v,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                return 2u8
+            }
+        }
+        st.mode = .RemoteTab {
+            base_url: cm_strip_agent_suffix(cfg.url),
+            mcp_url: move mcp_url,
+            sid: cm_extract_agent_sid(cfg.url),
+            relay_token: cfg.token.clone(),
+            e2ee_key: .None,
+            allow_http,
+            scope: "",
+            name: "",
+            expires_ms: 0u64,
+        }
+    }
+
+    let reader = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_HTTP_BODY_BYTES))
+    loop {
+        let line_opt: Option<str> = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("mcp stdin error: $kind")
+                return 1u8
+            }
+            std.Malformed { .. } => {
+                if !write_stdout_line(format_jsonrpc_error("null", -32700i64, "Invalid UTF-8 on stdin")) {
+                    return 0u8
+                }
+                continue
+            }
+            std.io.TooLong { .. } => {
+                if !write_stdout_line(format_jsonrpc_error("null", -32600i64, "MCP message exceeds 36 MiB")) {
+                    return 0u8
+                }
+                continue
+            }
+        }
+        let .Some(raw_line) = line_opt else { return 0u8 }
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let reply = cm_handle_line(mut st, mut sc, cr_cmd_ch, cr_ready_ch, cr_slot, room_cmd_ch, room_shared, line)
+        if !reply.trim().is_empty() {
+            let out = compact_single_line_json(reply)
+            if !write_stdout_line(out) { return 0u8 }
+        }
+    }
+}
+
+/// Entry point for `bleed mcp` (project-less, `--file`, `--dir`, `--code`, and `--url --token`).
+priv fn cm_run_mcp(cfg: CmConfig) -> u8
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let cr_cmd_ch = std.sync.Channel.new<CrSrvCmd>(4u64)
+    let cr_ready_ch = std.sync.Channel.new<CrSrvReady>(4u64)
+    let cr_slot = std.sync.Shared.new_mutex<CrDocSlot>(CrDocSlot {})
+    let room_cmd_ch = std.sync.Channel.new<ClRoomCmd>(4u64)
+    let room_shared = std.sync.Shared.new_mutex<ClRoomShared>(ClRoomShared {})
+
+    let code = scope {
+        let t_render = fork {
+            cr_server_worker(cr_cmd_ch, cr_ready_ch, cr_slot)
+        }
+        let t_room = fork {
+            cl_room_worker(room_cmd_ch, room_shared)
+        }
+        let rc = cm_run_mcp_loop(cfg, cr_cmd_ch, cr_ready_ch, cr_slot, room_cmd_ch, room_shared)
+        cl_stop_room(room_shared)
+        cr_cmd_ch.close()
+        room_cmd_ch.close()
+        std.tasks.Task.join_ok<()>(move t_render)
+        std.tasks.Task.join_ok<()>(move t_room)
+        rc
+    }
+
+    std.sync.Channel.release(move cr_cmd_ch)
+    std.sync.Channel.close_drain(move cr_ready_ch) { move item => cr_drop_srv_ready(move item) }
+    std.sync.Shared.release_mutex(move cr_slot)
+    std.sync.Channel.close_drain(move room_cmd_ch) { move c => cl_drop_room_cmd(move c) }
+    std.sync.Shared.release_mutex(move room_shared)
+    code
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests (no `.Process` capability required)
+// ---------------------------------------------------------------------------
+
+test "cli_mcp URL helpers, SSE unwrap, render injection, and 90-tool bridge" {
+    assert cm_strip_agent_suffix("https://bleed.build/agent/abc123/mcp/") == "https://bleed.build"
+    assert cm_strip_agent_suffix("http://127.0.0.1:48995/mcp") == "http://127.0.0.1:48995"
+    assert cm_strip_agent_suffix("https://bleed.build///") == "https://bleed.build"
+    assert cm_extract_agent_sid("https://bleed.build/agent/sid_9/rpc") == "sid_9"
+    assert cm_unwrap_sse_json("event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1}\n\n") == "{\"jsonrpc\":\"2.0\",\"id\":1}"
+
+    let b = agent.McpBridge.new_with_project_tools(true)
+    assert b.tool_count() == 90u64
+
+    let raw = r#"{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"{\"width\":10,\"height\":20,\"marks\":[{\"n\":1}]}"}],"structuredContent":{"width":10,"height":20,"marks":[{"n":1}]}}}"#
+    let inj = cm_inject_mcp_render(raw, "iVBORw==", "image/png", 100u32, 200u32, "webgpu", "")
+    assert inj.contains("\"renderer\":\"webgpu\"")
+    assert inj.contains("\"marks\":[{\"n\":1}]")
+    assert inj.contains("\"width\":100")
+    assert inj.contains("\"type\":\"image\"")
+    assert inj.contains("\"data\":\"iVBORw==\"")
+    assert (try std.json.Doc.parse(inj)) is .Ok(_)
+}
+
+test "cli_mcp project create avoids overwrite and project list skips non-projects" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Live } {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
+        defer std.os.DirFd.close_quiet(move base)
+        let rand = std.sys.Random.bytes(8u64)?
+        let name = "bleed-cm-test-${std.enc.hex_str(rand.view_of())}"
+        base.mkdir_at_bytes(name, 448u32)?
+        defer base.remove_tree_at_bytes(name)?
+        let pdir = std.path.join(cli_expand_os_prefix(tmp), name)
+
+        let .Ok((p1, is_d1, _)) = cm_create_local_project("", "My Card", "bleed", "empty", pdir) else { assert false; return }
+        let .Ok((p2, is_d2, _)) = cm_create_local_project("", "My Card", "bleed", "empty", pdir) else { assert false; return }
+        let .Ok((p3, is_d3, _)) = cm_create_local_project("", "Folder Doc", "dir", "empty", pdir) else { assert false; return }
+        assert !is_d1 && p1.ends_with("/my-card.bleed")
+        assert !is_d2 && p2.ends_with("/my-card-2.bleed")
+        assert is_d3 && p3.ends_with("/folder-doc")
+
+        let .Ok(ofd) = cli_open_dir_nofollow("$pdir/not-a-project", true) else { assert false; return }
+        std.os.DirFd.close_quiet(move ofd)
+
+        // Finding #6: explicit paths must never overwrite existing files or directories (or `.`/`..`/`/`).
+        let .Ok(orig_bytes) = cli_read_file_nofollow(p1, MAX_BLEED_FILE_BYTES) else { assert false; return }
+        assert cm_create_local_project(p1, "Overwrite", "bleed", "showcase", pdir) is .Err(_)
+        assert cm_create_local_project("$pdir/my-card", "Overwrite", "bleed", "empty", pdir) is .Err(_)
+        assert cli_read_file_nofollow(p1, MAX_BLEED_FILE_BYTES) == .Ok(orig_bytes)
+        assert cm_create_local_project(p3, "Overwrite", "dir", "empty", pdir) is .Err(_)
+        assert cm_create_local_project("$p3///", "Overwrite", "dir", "empty", pdir) is .Err(_)
+        assert cm_create_local_project("$pdir/not-a-project", "X", "dir", "empty", pdir) is .Err(_)
+        assert cm_create_local_project(".", "X", "dir", "empty", pdir) is .Err(_)
+        assert cm_create_local_project("..", "X", "dir", "empty", pdir) is .Err(_)
+        assert cm_create_local_project("/", "X", "dir", "empty", pdir) is .Err(_)
+        let .Ok((p4, is_d4, _)) = cm_create_local_project("$pdir/trailing///", "Trail", "dir", "empty", pdir) else { assert false; return }
+        assert is_d4 && p4 == "$pdir/trailing"
+
+        // Generated-slug dir retries atomically on EEXIST.
+        let .Ok((p5, is_d5, _)) = cm_create_local_project("", "Folder Doc", "dir", "empty", pdir) else { assert false; return }
+        assert is_d5 && p5.ends_with("/folder-doc-2")
+
+        let seen: Set<str> = Set.new()
+        let items: Vec<(str, str, str)> = []
+        cm_collect_projects_in_dir(pdir, mut seen, mut items)
+        assert items.len() == 5u64
+    }
+
+    // Finding #1: cm_filter_live_assets / cm_filter_live_luts drop deleted/unreferenced media.
+    let live: Set<str> = Set.new()
+    let _ = live.insert("keep_hash")
+    let _ = live.insert("warm")
+    let fa = cm_filter_live_assets([
+        codec.BleedAssetBlob { hash: "keep_hash", ext: "png", mime: "image/png", bytes: [1u8] },
+        codec.BleedAssetBlob { hash: "dead_hash", ext: "png", mime: "image/png", bytes: [2u8] },
+        codec.BleedAssetBlob { hash: "", ext: "png", mime: "image/png", bytes: [3u8] },
+    ], live)
+    assert fa.len() == 1u64 && fa[0u64].hash == "keep_hash"
+    let fl = cm_filter_live_luts([
+        codec.VirtualFile { path: "luts/warm.cube", text: "ok" },
+        codec.VirtualFile { path: "luts/deleted.cube", text: "no" },
+    ], live)
+    assert fl.len() == 1u64 && fl[0u64].path == "luts/warm.cube"
+
+    // Finding #11: empty reply is an error for requests with an id, silent only for notifications.
+    assert cm_map_remote_tab_reply(200u16, "   ", "") == ""
+    let empty_err = cm_map_remote_tab_reply(200u16, "   ", "42")
+    assert empty_err.contains("-32603") && empty_err.contains("Empty reply from remote Bleed session")
+}

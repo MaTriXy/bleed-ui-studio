@@ -1,0 +1,608 @@
+/// Robust, deterministic 2D polygon boolean operations (Union, Subtract, Intersect, Exclude).
+/// Uses sweep-and-prune segment-intersection splitting, spatial-hash vertex welding,
+/// undirected edge deduplication, two-sided midpoint winding-number classification,
+/// and sharpest-left-turn directed-edge chaining.
+namespace vector
+
+priv const MAX_BOOL_SEGS: u64 = 16384u64
+priv const BO_NONE: u32 = 0xffff_ffffu32
+
+@derive(Eq, Show)
+priv struct BoSeg {
+    a: geom.Pt
+    b: geom.Pt
+    min_x: f64
+    max_x: f64
+    min_y: f64
+    max_y: f64
+    src: u8 // 0 = A, 1 = B
+}
+
+@derive(Copy, Eq, Show)
+priv struct BoEdge {
+    u: u32
+    v: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct BoUEdge {
+    u: u32
+    v: u32
+    min_x: f64
+    max_x: f64
+    min_y: f64
+    max_y: f64
+}
+
+@inline
+priv fn bo_eval_op(op: doc.BoolOp, in_a: bool, in_b: bool) -> bool {
+    match op {
+        .Union => in_a || in_b,
+        .Subtract => in_a && !in_b,
+        .Intersect => in_a && in_b,
+        .Exclude => in_a != in_b,
+    }
+}
+
+@inline
+priv fn bo_fill_test(wn: i32, rule: doc.FillRule) -> bool {
+    match rule {
+        .NonZero => wn != 0i32,
+        .EvenOdd => (wn % 2i32) != 0i32,
+    }
+}
+
+@overflow(wrap)
+@inline
+priv fn bo_cell_key(ix: i64, iy: i64) -> u64 {
+    let ux = ix.to_u64() * 0x9e37_79b9_7f4a_7c15u64
+    let uy = iy.to_u64() * 0xbf58_476d_1ce4_e5b9u64
+    ux ^ uy.rotate_left(27u64)
+}
+
+@inline
+priv fn bo_edge_key(u: u32, v: u32) -> u64 {
+    let lo = if u < v { u } else { v }
+    let hi = if u < v { v } else { u }
+    (lo.to_u64() << 32u64) | hi.to_u64()
+}
+
+/// Inserts `p` into the welded vertex pool, returning an existing vertex ID if within `snap_eps`.
+@overflow(wrap)
+priv fn bo_weld_pt(
+    mut verts: Vec<geom.Pt>,
+    mut grid: Map<u64, Vec<u32>>,
+    p: geom.Pt,
+    inv_cell: f64,
+    snap_sq: f64,
+) -> u32 {
+    let cx = std.f64.floor(p.x * inv_cell).to_i64()
+    let cy = std.f64.floor(p.y * inv_cell).to_i64()
+    let best_id = BO_NONE
+    let best_d2 = snap_sq
+    for dy in 0u64..3u64 {
+        let ny = cy + dy.to_i64() - 1i64
+        for dx in 0u64..3u64 {
+            let nx = cx + dx.to_i64() - 1i64
+            let key = bo_cell_key(nx, ny)
+            if grid.get_view(key) is .Some(bucket) {
+                for k in 0u64..bucket.len() {
+                    let id = bucket[k]
+                    let d2 = verts[id.to_u64()].dist_sq(p)
+                    if d2 <= best_d2 {
+                        best_d2 = d2
+                        best_id = id
+                    }
+                }
+            }
+        }
+    }
+    if best_id != BO_NONE { return best_id }
+    let id = verts.len().to_u32()
+    verts.push(p)
+    grid.push_entry(bo_cell_key(cx, cy), id)
+    id
+}
+
+priv fn bo_extract_rings(v: doc.VectorData, tol: f64) -> Vec<Vec<geom.Pt>> {
+    let out: Vec<Vec<geom.Pt>> = []
+    if v.verbs.len() == 0u64 { return out }
+    let polys = flatten(v, tol)
+    for i in 0u64..polys.len() {
+        if polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-14)
+            if r.len() >= 3u64 && std.f64.abs(ring_signed_area(r.view_of())) > 1.0e-9 {
+                out.push(move r)
+            }
+        }
+    }
+    out
+}
+
+priv fn bo_count_ring_segs(rings: [Vec<geom.Pt>]) -> u64 {
+    let c: u64 = 0u64
+    for i in 0u64..rings.len() { c += rings[i].len() }
+    c
+}
+
+priv fn bo_push_ring_segs(mut segs: Vec<BoSeg>, rings: [Vec<geom.Pt>], src: u8, eps_sq: f64) {
+    for ri in 0u64..rings.len() {
+        let n = rings[ri].len()
+        if segs.len() + n > MAX_BOOL_SEGS { return }
+        for i in 0u64..n {
+            let a = rings[ri][i]
+            let b = rings[ri][if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+            if a.dist_sq(b) <= eps_sq { continue }
+            segs.push(BoSeg {
+                a,
+                b,
+                min_x: geom.min_f64(a.x, b.x),
+                max_x: geom.max_f64(a.x, b.x),
+                min_y: geom.min_f64(a.y, b.y),
+                max_y: geom.max_f64(a.y, b.y),
+                src,
+            })
+        }
+    }
+}
+
+priv fn bo_try_project_split(mut ts: Vec<f64>, a: geom.Pt, b: geom.Pt, len_sq: f64, p: geom.Pt, eps_sq: f64, et: f64) {
+    let ab = b.sub(a)
+    let t = p.sub(a).dot(ab) / len_sq
+    if t <= et || t >= 1.0 - et { return }
+    let proj = a.add(ab.scale(t))
+    if proj.dist_sq(p) <= eps_sq {
+        ts.push(t)
+    }
+}
+
+/// Computes Dan Sunday winding number over an arbitrary list of closed-cycle directed welded edges.
+priv fn bo_edges_winding(verts: [geom.Pt], edges: [BoEdge], p: geom.Pt) -> i32 {
+    let wn: i32 = 0i32
+    for i in 0u64..edges.len() {
+        let e = edges[i]
+        let a = verts[e.u.to_u64()]
+        let b = verts[e.v.to_u64()]
+        if a.y <= p.y {
+            if b.y > p.y && vec_cross3(a, b, p) > 0.0 {
+                wn += 1i32
+            }
+        } else {
+            if b.y <= p.y && vec_cross3(a, b, p) < 0.0 {
+                wn -= 1i32
+            }
+        }
+    }
+    wn
+}
+
+/// Emits normalized (outer CW, hole CCW) rings of a single operand when the other is empty/disjoint.
+priv fn bo_emit_classified(mut b: PathBuilder, rings: [Vec<geom.Pt>], rule: doc.FillRule, eps: f64) {
+    let cls = classify_rings(rings, rule)
+    for i in 0u64..cls.len() {
+        if cls[i].role == 0u8 { continue }
+        let ori = orient_ring(rings[cls[i].orig_idx].view_of(), cls[i].role == 1u8)
+        let simp = simplify_collinear_ring(ori.view_of(), eps)
+        if simp.len() >= 3u64 {
+            pb_push_closed_ring(mut b, simp.view_of())
+        }
+    }
+}
+
+/// Chains kept directed edges (interior strictly on the left, `d.perp()`) into closed,
+/// non-crossing boundary rings using the sharpest-left-turn rule at pinch vertices.
+priv fn bo_chain_edges(verts: [geom.Pt], kept: [BoEdge], eps: f64) -> Vec<Vec<geom.Pt>> {
+    let loops: Vec<Vec<geom.Pt>> = []
+    let ne = kept.len()
+    if ne == 0u64 { return loops }
+    let nv = verts.len()
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(nv)
+    for _ in 0u64..nv {
+        let empty: Vec<u64> = []
+        adj.push(move empty)
+    }
+    for ei in 0u64..ne {
+        adj[kept[ei].u.to_u64()].push(ei)
+    }
+    let used: Vec<bool> = Vec.filled(ne, false)
+    let min_area = geom.max_f64(eps * eps * 4.0, 1.0e-9)
+
+    for start_ei in 0u64..ne {
+        if used[start_ei] { continue }
+        used[start_ei] = true
+        let start_u = kept[start_ei].u
+        let prev_u = start_u
+        let cur_v = kept[start_ei].v
+        let ring: Vec<geom.Pt> = [verts[start_u.to_u64()]]
+        let closed = false
+        let steps: u64 = 0u64
+        while steps <= ne {
+            steps += 1u64
+            if cur_v == start_u {
+                closed = true
+                break
+            }
+            ring.push(verts[cur_v.to_u64()])
+            let p_prev = verts[prev_u.to_u64()]
+            let p_cur = verts[cur_v.to_u64()]
+            let d_in = p_cur.sub(p_prev).norm()
+            let best_ei = ne
+            let best_turn = -100.0
+            let outs_len = adj[cur_v.to_u64()].len()
+            for k in 0u64..outs_len {
+                let ei = adj[cur_v.to_u64()][k]
+                if used[ei] { continue }
+                let w = kept[ei].v
+                let turn = if w == prev_u {
+                    -10.0
+                } else {
+                    let d_out = verts[w.to_u64()].sub(p_cur).norm()
+                    let ang = std.f64.atan2(d_in.cross(d_out), d_in.dot(d_out))
+                    if ang >= geom.PI - 1.0e-12 { -geom.PI } else { ang }
+                }
+                if turn > best_turn {
+                    best_turn = turn
+                    best_ei = ei
+                }
+            }
+            if best_ei == ne { break }
+            used[best_ei] = true
+            prev_u = cur_v
+            cur_v = kept[best_ei].v
+        }
+        if closed && ring.len() >= 3u64 {
+            let simp = simplify_collinear_ring(ring.view_of(), eps * 2.0)
+            if simp.len() >= 3u64 && std.f64.abs(ring_signed_area(simp.view_of())) > min_area {
+                loops.push(move simp)
+            }
+        }
+    }
+    loops
+}
+
+/// Computes the 2D boolean operation `op` (`Union`, `Subtract`, `Intersect`, `Exclude`)
+/// on `a` and `b`. Handles overlapping, disjoint, contained (proper holes), collinear/touching,
+/// concave, self-intersecting, and multi-contour shapes. Output uses `FillRule.NonZero`
+/// with outer rings CW (`area > 0`) and holes CCW (`area < 0`).
+pub fn boolean_op(a: doc.VectorData, b: doc.VectorData, op: doc.BoolOp, tol: f64) -> doc.VectorData {
+    let t = geom.clamp_f64(vec_norm_tol(tol), 1.0e-4, 100.0)
+    let rings_a = bo_extract_rings(a, t)
+    let rings_b = bo_extract_rings(b, t)
+
+    // Adaptively coarsen if an extremely dense path would exceed MAX_BOOL_SEGS.
+    let tries: u32 = 0u32
+    let cur_t = t
+    while bo_count_ring_segs(rings_a.view_of()) + bo_count_ring_segs(rings_b.view_of()) > MAX_BOOL_SEGS && tries < 6u32 {
+        cur_t = cur_t * 2.5
+        rings_a = bo_extract_rings(a, cur_t)
+        rings_b = bo_extract_rings(b, cur_t)
+        tries += 1u32
+    }
+
+    let empty_a = rings_a.len() == 0u64
+    let empty_b = rings_b.len() == 0u64
+    if empty_a && empty_b {
+        return doc.VectorData { bool_op: op }
+    }
+    if empty_a {
+        let pb = PathBuilder.with_fill_rule(.NonZero)
+        if op is .Union || op is .Exclude {
+            bo_emit_classified(mut pb, rings_b.view_of(), b.fill_rule, 1.0e-6)
+        }
+        let out = pb.build()
+        out.bool_op = op
+        return out
+    }
+    if empty_b {
+        let pb = PathBuilder.with_fill_rule(.NonZero)
+        if !(op is .Intersect) {
+            bo_emit_classified(mut pb, rings_a.view_of(), a.fill_rule, 1.0e-6)
+        }
+        let out = pb.build()
+        out.bool_op = op
+        return out
+    }
+
+    // Combined bounding box for scale-aware tolerance.
+    let bb_a = geom.Rect.empty()
+    for i in 0u64..rings_a.len() { bb_a = bb_a.union(ring_bbox(rings_a[i].view_of())) }
+    let bb_b = geom.Rect.empty()
+    for i in 0u64..rings_b.len() { bb_b = bb_b.union(ring_bbox(rings_b[i].view_of())) }
+    let bb = bb_a.union(bb_b)
+    let scale = geom.max_f64(1.0, geom.max_f64(bb.w, bb.h))
+    let eps = geom.clamp_f64(scale * 1.0e-8, 1.0e-9, 1.0e-5)
+    let eps_sq = eps * eps
+
+    // Fast path for strictly disjoint single-operand bounding boxes.
+    if !bb_a.expand(eps * 4.0).intersects(bb_b) && op is .Intersect {
+        return doc.VectorData { bool_op: op }
+    }
+
+    // 1. Collect all segments from A and B.
+    let segs: Vec<BoSeg> = Vec.with_capacity(bo_count_ring_segs(rings_a.view_of()) + bo_count_ring_segs(rings_b.view_of()))
+    bo_push_ring_segs(mut segs, rings_a.view_of(), 0u8, eps_sq)
+    bo_push_ring_segs(mut segs, rings_b.view_of(), 1u8, eps_sq)
+    let ns = segs.len()
+    if ns == 0u64 { return doc.VectorData { bool_op: op } }
+
+    // 2. Sweep-and-prune pairwise segment intersections (including collinear overlaps & T-junctions).
+    let order: Vec<u64> = Vec.with_capacity(ns)
+    let splits: Vec<Vec<f64>> = Vec.with_capacity(ns)
+    for i in 0u64..ns {
+        order.push(i)
+        let ts: Vec<f64> = [0.0, 1.0]
+        splits.push(move ts)
+    }
+    order.sort_by { i, j =>
+        let xi = segs[i].min_x
+        let xj = segs[j].min_x
+        if xi < xj { .Less } else if xi > xj { .Greater } else if i < j { .Less } else if i > j { .Greater } else { .Equal }
+    }
+
+    let pad = eps * 2.0
+    let snap_eps = eps * 2.0
+    let snap_sq = snap_eps * snap_eps
+    for oi in 0u64..ns {
+        let i = order[oi]
+        let s1 = segs[i]
+        let d1 = s1.b.sub(s1.a)
+        let l1_sq = d1.len_sq()
+        let l1 = std.f64.sqrt(l1_sq)
+        let et1 = snap_eps / geom.max_f64(l1, 1.0e-12)
+        for oj in (oi + 1u64)..ns {
+            let j = order[oj]
+            let s2 = segs[j]
+            if s2.min_x > s1.max_x + pad { break }
+            if s2.max_y < s1.min_y - pad || s2.min_y > s1.max_y + pad { continue }
+            let d2 = s2.b.sub(s2.a)
+            let l2_sq = d2.len_sq()
+            let l2 = std.f64.sqrt(l2_sq)
+            let et2 = snap_eps / geom.max_f64(l2, 1.0e-12)
+            let denom = d1.cross(d2)
+            if std.f64.abs(denom) > 1.0e-10 * l1 * l2 {
+                let r = s2.a.sub(s1.a)
+                let t1 = r.cross(d2) / denom
+                let t2 = r.cross(d1) / denom
+                if t1 >= -et1 && t1 <= 1.0 + et1 && t2 >= -et2 && t2 <= 1.0 + et2 {
+                    if t1 > et1 && t1 < 1.0 - et1 { splits[i].push(t1) }
+                    if t2 > et2 && t2 < 1.0 - et2 { splits[j].push(t2) }
+                }
+            }
+            // Endpoint-to-segment projection handles collinear overlaps and grazing T-junctions.
+            bo_try_project_split(mut splits[i], s1.a, s1.b, l1_sq, s2.a, snap_sq, et1)
+            bo_try_project_split(mut splits[i], s1.a, s1.b, l1_sq, s2.b, snap_sq, et1)
+            bo_try_project_split(mut splits[j], s2.a, s2.b, l2_sq, s1.a, snap_sq, et2)
+            bo_try_project_split(mut splits[j], s2.a, s2.b, l2_sq, s1.b, snap_sq, et2)
+        }
+    }
+
+    // 3. Emit welded elementary sub-segments for A and B, plus deduplicated undirected edge set.
+    let cell = geom.max_f64(snap_eps * 4.0, 1.0e-9)
+    let inv_cell = 1.0 / cell
+    let verts: Vec<geom.Pt> = Vec.with_capacity(ns * 2u64)
+    let grid: Map<u64, Vec<u32>> = Map.new()
+    let edges_a: Vec<BoEdge> = Vec.with_capacity(ns)
+    let edges_b: Vec<BoEdge> = Vec.with_capacity(ns)
+    let unique_edges: Vec<BoUEdge> = Vec.with_capacity(ns * 2u64)
+    let seen: Map<u64, bool> = Map.new()
+
+    for i in 0u64..ns {
+        let s = segs[i]
+        splits[i].sort()
+        let prev_id = bo_weld_pt(mut verts, mut grid, s.a, inv_cell, snap_sq)
+        let klen = splits[i].len()
+        let prev_t = 0.0
+        for k in 1u64..klen {
+            let tk = splits[i][k]
+            if tk - prev_t <= 1.0e-12 && k + 1u64 < klen { continue }
+            let p = if k + 1u64 == klen { s.b } else { s.a.lerp(s.b, tk) }
+            let cur_id = bo_weld_pt(mut verts, mut grid, p, inv_cell, snap_sq)
+            prev_t = tk
+            if cur_id == prev_id { continue }
+            if s.src == 0u8 {
+                edges_a.push(BoEdge { u: prev_id, v: cur_id })
+            } else {
+                edges_b.push(BoEdge { u: prev_id, v: cur_id })
+            }
+            let ek = bo_edge_key(prev_id, cur_id)
+            if !seen.contains(ek) {
+                seen.insert(ek, true)
+                let pu = verts[prev_id.to_u64()]
+                let pv = verts[cur_id.to_u64()]
+                unique_edges.push(BoUEdge {
+                    u: prev_id,
+                    v: cur_id,
+                    min_x: geom.min_f64(pu.x, pv.x),
+                    max_x: geom.max_f64(pu.x, pv.x),
+                    min_y: geom.min_f64(pu.y, pv.y),
+                    max_y: geom.max_f64(pu.y, pv.y),
+                })
+            }
+            prev_id = cur_id
+        }
+    }
+
+    // 4. Classify each unique elementary edge by probing strictly inside its left and right faces.
+    let nu = unique_edges.len()
+    let kept: Vec<BoEdge> = []
+    let min_h = scale * 1.0e-11
+    for i in 0u64..nu {
+        let e = unique_edges[i]
+        let pu = verts[e.u.to_u64()]
+        let pv = verts[e.v.to_u64()]
+        let d = pv.sub(pu)
+        let len = d.len()
+        if len <= 1.0e-12 { continue }
+        let mid = pu.mid(pv)
+        let n_left = geom.Pt.new(-d.y / len, d.x / len)
+
+        // Choose probe distance `h` strictly smaller than 1/4 the distance to any other edge.
+        let h = geom.min_f64(len * 0.1, geom.max_f64(scale * 1.0e-4, snap_eps * 16.0))
+        let search_r = h * 4.0
+        for j in 0u64..nu {
+            if j == i { continue }
+            let o = unique_edges[j]
+            if mid.x + search_r < o.min_x || mid.x - search_r > o.max_x
+                || mid.y + search_r < o.min_y || mid.y - search_r > o.max_y {
+                continue
+            }
+            let dist = mid.dist_to_segment(verts[o.u.to_u64()], verts[o.v.to_u64()])
+            if dist > min_h * 4.0 && dist < search_r {
+                search_r = dist
+                h = dist * 0.25
+            }
+        }
+        if h < min_h { h = min_h }
+
+        let p_left = mid.add(n_left.scale(h))
+        let p_right = mid.sub(n_left.scale(h))
+        let in_a_l = bo_fill_test(bo_edges_winding(verts.view_of(), edges_a.view_of(), p_left), a.fill_rule)
+        let in_b_l = bo_fill_test(bo_edges_winding(verts.view_of(), edges_b.view_of(), p_left), b.fill_rule)
+        let in_a_r = bo_fill_test(bo_edges_winding(verts.view_of(), edges_a.view_of(), p_right), a.fill_rule)
+        let in_b_r = bo_fill_test(bo_edges_winding(verts.view_of(), edges_b.view_of(), p_right), b.fill_rule)
+
+        let res_l = bo_eval_op(op, in_a_l, in_b_l)
+        let res_r = bo_eval_op(op, in_a_r, in_b_r)
+        if res_l && !res_r {
+            kept.push(BoEdge { u: e.u, v: e.v })
+        } else if res_r && !res_l {
+            kept.push(BoEdge { u: e.v, v: e.u })
+        }
+    }
+
+    // 5. Chain directed boundary edges into clean closed contours.
+    let loops = bo_chain_edges(verts.view_of(), kept.view_of(), snap_eps)
+    let pb = PathBuilder.with_fill_rule(.NonZero)
+    for i in 0u64..loops.len() {
+        pb_push_closed_ring(mut pb, loops[i].view_of())
+    }
+    let out = pb.build()
+    out.bool_op = op
+    out
+}
+
+/// Folds `boolean_op` left-to-right across `paths`.
+pub fn boolean_many(paths: [doc.VectorData], op: doc.BoolOp, tol: f64) -> doc.VectorData {
+    if paths.len() == 0u64 { return doc.VectorData { bool_op: op } }
+    let acc = paths[0u64].clone()
+    acc.bool_op = op
+    for i in 1u64..paths.len() {
+        acc = boolean_op(acc, paths[i], op, tol)
+    }
+    acc
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn bo_net_area(v: doc.VectorData) -> f64 {
+    let polys = flatten(v, 0.25)
+    let sum = 0.0
+    for i in 0u64..polys.len() {
+        sum += ring_signed_area(polys[i].pts.view_of())
+    }
+    sum
+}
+
+test "boolean ops: overlapping squares (all 4 ops)" {
+    let a = parse_svg_d("M0 0H100V100H0Z")
+    let b = parse_svg_d("M50 50H150V150H50Z")
+
+    let u = boolean_op(a, b, .Union, 0.25)
+    assert geom.approx_eq(bo_net_area(u), 17500.0, 1.0e-3)
+    assert point_in_path(u, geom.Pt.new(25.0, 25.0), 0.25)
+    assert point_in_path(u, geom.Pt.new(75.0, 75.0), 0.25)
+    assert point_in_path(u, geom.Pt.new(125.0, 125.0), 0.25)
+    assert !point_in_path(u, geom.Pt.new(125.0, 25.0), 0.25)
+
+    let inter = boolean_op(a, b, .Intersect, 0.25)
+    assert geom.approx_eq(bo_net_area(inter), 2500.0, 1.0e-3)
+    assert point_in_path(inter, geom.Pt.new(75.0, 75.0), 0.25)
+    assert !point_in_path(inter, geom.Pt.new(25.0, 25.0), 0.25)
+
+    let sub = boolean_op(a, b, .Subtract, 0.25)
+    assert geom.approx_eq(bo_net_area(sub), 7500.0, 1.0e-3)
+    assert point_in_path(sub, geom.Pt.new(25.0, 25.0), 0.25)
+    assert !point_in_path(sub, geom.Pt.new(75.0, 75.0), 0.25)
+
+    let ex = boolean_op(a, b, .Exclude, 0.25)
+    assert geom.approx_eq(bo_net_area(ex), 15000.0, 1.0e-3)
+    assert point_in_path(ex, geom.Pt.new(25.0, 25.0), 0.25)
+    assert point_in_path(ex, geom.Pt.new(125.0, 125.0), 0.25)
+    assert !point_in_path(ex, geom.Pt.new(75.0, 75.0), 0.25)
+    // Exclude produces 2 separate non-crossing L-shaped contours meeting at pinch vertices.
+    assert flatten(ex, 0.25).len() == 2u64
+}
+
+test "boolean ops: contained hole, disjoint, collinear, identical, concave, many" {
+    // Contained hole.
+    let outer = parse_svg_d("M0 0H100V100H0Z")
+    let inner = parse_svg_d("M20 20H80V80H20Z")
+    let frame = boolean_op(outer, inner, .Subtract, 0.25)
+    assert geom.approx_eq(bo_net_area(frame), 6400.0, 1.0e-3)
+    assert !point_in_path(frame, geom.Pt.new(50.0, 50.0), 0.25)
+    assert point_in_path(frame, geom.Pt.new(10.0, 50.0), 0.25)
+    assert flatten(frame, 0.25).len() == 2u64
+    // Triangulating the boolean result yields exact hole area too.
+    let mf = triangulate_fill(frame, 0.25, path_bounds(frame), 0.0)
+    assert geom.approx_eq(ts_mesh_area(mf), 6400.0, 1.0e-3)
+
+    let u_cont = boolean_op(outer, inner, .Union, 0.25)
+    assert geom.approx_eq(bo_net_area(u_cont), 10000.0, 1.0e-3)
+    let i_cont = boolean_op(outer, inner, .Intersect, 0.25)
+    assert geom.approx_eq(bo_net_area(i_cont), 3600.0, 1.0e-3)
+    let e_cont = boolean_op(outer, inner, .Exclude, 0.25)
+    assert geom.approx_eq(bo_net_area(e_cont), 6400.0, 1.0e-3)
+
+    // Disjoint squares.
+    let far = parse_svg_d("M200 0H250V50H200Z")
+    assert geom.approx_eq(bo_net_area(boolean_op(outer, far, .Union, 0.25)), 12500.0, 1.0e-3)
+    assert geom.approx_eq(bo_net_area(boolean_op(outer, far, .Subtract, 0.25)), 10000.0, 1.0e-3)
+    assert boolean_op(outer, far, .Intersect, 0.25).verbs.len() == 0u64
+    assert geom.approx_eq(bo_net_area(boolean_op(outer, far, .Exclude, 0.25)), 12500.0, 1.0e-3)
+
+    // Collinear edge-sharing adjacent squares merge cleanly into a single 4-vertex rect!
+    let adj = parse_svg_d("M100 0H200V100H100Z")
+    let merged = boolean_op(outer, adj, .Union, 0.25)
+    assert geom.approx_eq(bo_net_area(merged), 20000.0, 1.0e-3)
+    let mp = flatten(merged, 0.25)
+    assert mp.len() == 1u64 && mp[0u64].pts.len() == 4u64
+    assert boolean_op(outer, adj, .Intersect, 0.25).verbs.len() == 0u64
+
+    // Identical squares.
+    assert geom.approx_eq(bo_net_area(boolean_op(outer, outer, .Union, 0.25)), 10000.0, 1.0e-3)
+    assert geom.approx_eq(bo_net_area(boolean_op(outer, outer, .Intersect, 0.25)), 10000.0, 1.0e-3)
+    assert boolean_op(outer, outer, .Subtract, 0.25).verbs.len() == 0u64
+    assert boolean_op(outer, outer, .Exclude, 0.25).verbs.len() == 0u64
+
+    // Concave (L-shape) minus strip -> splits into 2 disjoint pieces.
+    let lshape = parse_svg_d("M0 0H100V40H40V100H0Z") // area = 4000 + 2400 = 6400
+    let cut = parse_svg_d("M0 40H100V60H0Z") // cuts 40x20 = 800
+    let split = boolean_op(lshape, cut, .Subtract, 0.25)
+    assert geom.approx_eq(bo_net_area(split), 5600.0, 1.0e-3)
+    assert flatten(split, 0.25).len() == 2u64
+
+    // boolean_many: punch two holes from outer square.
+    let h1 = parse_svg_d("M10 10H30V30H10Z")
+    let h2 = parse_svg_d("M60 60H90V90H60Z")
+    let punched = boolean_many([outer.clone(), move h1, move h2], .Subtract, 0.25)
+    assert geom.approx_eq(bo_net_area(punched), 10000.0 - 400.0 - 900.0, 1.0e-3)
+    assert !point_in_path(punched, geom.Pt.new(20.0, 20.0), 0.25)
+    assert !point_in_path(punched, geom.Pt.new(75.0, 75.0), 0.25)
+    assert point_in_path(punched, geom.Pt.new(50.0, 50.0), 0.25)
+
+    // Curved shapes: overlapping circles satisfy inclusion-exclusion across Union/Intersect/Subtract.
+    let c1 = shape_to_path(.Ellipse, 100.0, 100.0, geom.Radii.zero(), doc.ShapeGeom {})
+    let c2 = transform_path(c1, geom.Affine.translate(50.0, 0.0))
+    let cu = boolean_op(c1, c2, .Union, 0.25)
+    let ci = boolean_op(c1, c2, .Intersect, 0.25)
+    let cs = boolean_op(c1, c2, .Subtract, 0.25)
+    let ce = boolean_op(c1, c2, .Exclude, 0.25)
+    let c1_area = bo_net_area(c1)
+    assert geom.approx_eq(bo_net_area(cu) + bo_net_area(ci), 2.0 * c1_area, 1.0e-3)
+    assert geom.approx_eq(bo_net_area(cs) + bo_net_area(ci), c1_area, 1.0e-3)
+    assert geom.approx_eq(bo_net_area(ce), bo_net_area(cu) - bo_net_area(ci), 1.0e-3)
+    assert point_in_path(cs, geom.Pt.new(15.0, 50.0), 0.25)
+    assert !point_in_path(cs, geom.Pt.new(75.0, 50.0), 0.25)
+}

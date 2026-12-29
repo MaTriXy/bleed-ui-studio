@@ -1,0 +1,4528 @@
+/// Pure-Blood Figma `.fig` (Kiwi binary format) and Figma clipboard HTML importer.
+///
+/// Supports both modern ZIP-wrapped `.fig` archives (`canvas.fig`, `meta.json`, `images/<sha1>`)
+/// and bare `fig-kiwi` streams (including clipboard payloads). Chunk 0 (embedded Kiwi schema) and
+/// chunk 1 (root `Message`) accept both raw DEFLATE and RFC 8878 Zstandard (up to 64 MiB window).
+/// Decoding is strictly schema-driven (never hardcodes field tags or definition indices), skips
+/// unknown schema fields in place without allocating a generic DOM, and enforces strict bounds,
+/// array-length, and recursion-depth limits so malformed inputs always return `.Err`.
+namespace codec
+
+/// Raw embedded image/binary asset extracted from a `.fig` archive's `images/` directory.
+pub struct ImportedAsset {
+    pub hash: str
+    pub name: str
+    pub ext: str
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+/// Result of importing a `.fig` file or Figma clipboard payload.
+pub struct FigImportResult {
+    pub doc: doc.Doc
+    pub assets: Vec<ImportedAsset>
+    pub warnings: Vec<str>
+    pub node_count: u32
+}
+
+priv const FIG_MAX_SCHEMA_BYTES: u64 = 8_388_608u64
+priv const FIG_MAX_MSG_BYTES: u64 = 268_435_456u64
+priv const FIG_MAX_ZSTD_WINDOW: u64 = 67_108_864u64
+priv const FIG_MAX_ZSTD_PREALLOC: u64 = 16_777_216u64
+priv const FIG_MAX_ASSETS_TOTAL: u64 = 536_870_912u64
+priv const FIG_MAX_DEFS: u64 = 16_384u64
+priv const FIG_MAX_FIELDS_PER_DEF: u64 = 4_096u64
+priv const FIG_MAX_DEPTH: u32 = 64u32
+priv const FIG_MAX_ARRAY_LEN: u64 = 4_194_304u64
+priv const FIG_MAX_NODES: u64 = 500_000u64
+priv const FIG_MAX_BLOBS: u64 = 500_000u64
+priv const FIG_MAX_BLOB_TOTAL: u64 = 268_435_456u64
+priv const FIG_MAX_VERTS: u64 = 1_000_000u64
+priv const FIG_MAX_SKIP_STEPS: u64 = 2_000_000u64
+priv const FIG_MAX_GEOM_ITEMS: u64 = 4_000_000u64
+priv const FIG_ERR_GEOM_BUDGET: str = "Figma document geometry budget exceeded"
+priv const FIG_MAX_WARNINGS: u64 = 500u64
+priv const FIG_MAX_CLIPBOARD_B64: u64 = 67_108_864u64
+
+priv const FIG_KIND_ENUM: u8 = 0u8
+priv const FIG_KIND_STRUCT: u8 = 1u8
+priv const FIG_KIND_MESSAGE: u8 = 2u8
+
+priv const FIG_T_BOOL: i32 = -1i32
+priv const FIG_T_BYTE: i32 = -2i32
+priv const FIG_T_INT: i32 = -3i32
+priv const FIG_T_UINT: i32 = -4i32
+priv const FIG_T_FLOAT: i32 = -5i32
+priv const FIG_T_STRING: i32 = -6i32
+priv const FIG_T_INT64: i32 = -7i32
+priv const FIG_T_UINT64: i32 = -8i32
+
+// ---------------------------------------------------------------------------
+// Kiwi schema & wire primitives
+// ---------------------------------------------------------------------------
+
+priv struct FigKiwiField {
+    name: str
+    type_id: i32
+    is_array: bool
+    value: u32
+}
+
+priv struct FigKiwiDef {
+    name: str
+    kind: u8
+    fields: Vec<FigKiwiField>
+    by_tag: Map<u32, u64>
+}
+
+priv struct FigKiwiSchema {
+    defs: Vec<FigKiwiDef>
+    by_name: Map<str, u64>
+}
+
+priv fn fig_warn(mut warnings: Vec<str>, msg: str) {
+    if warnings.len() < FIG_MAX_WARNINGS {
+        warnings.push(msg.clone())
+    }
+}
+
+priv fn fig_finite_f32(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+priv fn fig_finite_f64(x: f64, fallback: f64) -> f64 {
+    if std.f64.is_finite(x) { x } else { fallback }
+}
+
+priv fn fig_is_kiwi_magic(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false }
+    data[0] == 'f' && data[1] == 'i' && data[2] == 'g' && data[3] == '-'
+        && data[4] == 'k' && data[5] == 'i' && data[6] == 'w' && data[7] == 'i'
+}
+
+priv fn fig_is_jam_magic(data: [u8]) -> bool {
+    if data.len() < 8u64 { return false }
+    data[0] == 'f' && data[1] == 'i' && data[2] == 'g' && data[3] == '-'
+        && data[4] == 'j' && data[5] == 'a' && data[6] == 'm' && data[7] == '.'
+}
+
+priv fn fig_is_zip_magic(data: [u8]) -> bool {
+    if data.len() < 4u64 { return false }
+    data[0] == 0x50u8 && data[1] == 0x4Bu8 && data[2] == 0x03u8 && data[3] == 0x04u8
+}
+
+priv fn fig_is_zstd_magic(data: [u8]) -> bool {
+    if data.len() < 4u64 { return false }
+    data[0] == 0x28u8 && data[1] == 0xB5u8 && data[2] == 0x2Fu8 && data[3] == 0xFDu8
+}
+
+priv fn fig_zip_opts() -> zip.Options {
+    zip.Options {
+        max_entries: 32_768u64,
+        max_archive_bytes: 536_870_912u64,
+        max_entry_bytes: 268_435_456u64,
+        max_inflated_bytes: 536_870_912u64,
+        max_inflate_bytes: 268_435_456u64,
+    }
+}
+
+priv fn fig_read_u8(data: [u8], mut pos: u64) -> Result<u8, str> {
+    if pos >= data.len() {
+        return .Err("Kiwi stream truncated (expected byte)")
+    }
+    let b = data[pos]
+    pos += 1u64
+    .Ok(b)
+}
+
+priv fn fig_read_var_uint(data: [u8], mut pos: u64) -> Result<u32, str> {
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    let n = data.len()
+    while shift < 35u32 {
+        if pos >= n {
+            return .Err("Kiwi varUint truncated")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if shift == 28u32 && b > 0x0Fu8 {
+            return .Err("Kiwi varUint overflow")
+        }
+        val = val | ((b & 0x7Fu8).to_u32() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(val)
+        }
+        shift += 7u32
+    }
+    .Err("Kiwi varUint overflow")
+}
+
+priv fn fig_read_var_int(data: [u8], mut pos: u64) -> Result<i32, str> {
+    let v = fig_read_var_uint(data, mut pos)?
+    let half = v >> 1u32
+    let bits = if (v & 1u32) != 0u32 { ~half } else { half }
+    .Ok(bits.to_i32())
+}
+
+/// Kiwi `readVarUint64`: LEB128 with a 9-byte cap where the 9th byte (shift == 56) carries all 8 bits.
+priv fn fig_read_var_uint64(data: [u8], mut pos: u64) -> Result<u64, str> {
+    let val: u64 = 0u64
+    let shift: u64 = 0u64
+    let n = data.len()
+    while shift <= 56u64 {
+        if pos >= n {
+            return .Err("Kiwi varUint64 truncated")
+        }
+        let b = data[pos]
+        pos += 1u64
+        if (b & 0x80u8) != 0u8 && shift < 56u64 {
+            val = val | ((b & 0x7Fu8).to_u64() << shift)
+            shift += 7u64
+        } else {
+            val = val | (b.to_u64() << shift)
+            return .Ok(val)
+        }
+    }
+    .Err("Kiwi varUint64 overflow")
+}
+
+priv fn fig_read_var_int64(data: [u8], mut pos: u64) -> Result<i64, str> {
+    let v = fig_read_var_uint64(data, mut pos)?
+    let half = v >> 1u64
+    let bits = if (v & 1u64) != 0u64 { ~half } else { half }
+    .Ok(bits.to_i64())
+}
+
+/// Kiwi rotated `varFloat`: single `0x00` byte encodes `0.0`; otherwise 4 LE bytes rotated left by 23.
+priv fn fig_read_var_float(data: [u8], mut pos: u64) -> Result<f32, str> {
+    let n = data.len()
+    if pos >= n {
+        return .Err("Kiwi varFloat truncated")
+    }
+    let first = data[pos]
+    pos += 1u64
+    if first == 0u8 {
+        return .Ok(0.0f32)
+    }
+    if n - pos < 3u64 {
+        return .Err("Kiwi varFloat truncated")
+    }
+    let b1 = data[pos]
+    let b2 = data[pos + 1u64]
+    let b3 = data[pos + 2u64]
+    pos += 3u64
+    let raw = first.to_u32()
+        | (b1.to_u32() << 8u32)
+        | (b2.to_u32() << 16u32)
+        | (b3.to_u32() << 24u32)
+    let bits = (raw << 23u32) | (raw >> 9u32)
+    .Ok(std.f32.from_bits(bits))
+}
+
+priv fn fig_read_string(data: [u8], mut pos: u64) -> Result<str, str> {
+    let n = data.len()
+    if pos >= n {
+        return .Err("Kiwi string truncated")
+    }
+    let nul = std.bytes.find_byte(data, pos, n, 0u8)
+    if nul >= n {
+        return .Err("Kiwi string missing NUL terminator")
+    }
+    let s = std.text.from_utf8_lossy(data[pos..nul])
+    pos = nul + 1u64
+    .Ok(move s)
+}
+
+priv fn fig_skip_string(data: [u8], mut pos: u64) -> Result<(), str> {
+    let n = data.len()
+    if pos >= n {
+        return .Err("Kiwi string truncated")
+    }
+    let nul = std.bytes.find_byte(data, pos, n, 0u8)
+    if nul >= n {
+        return .Err("Kiwi string missing NUL terminator")
+    }
+    pos = nul + 1u64
+    .Ok(())
+}
+
+priv fn fig_parse_schema(data: [u8]) -> Result<FigKiwiSchema, str> {
+    let pos: u64 = 0u64
+    let def_count = fig_read_var_uint(data, mut pos)?.to_u64()
+    if def_count > FIG_MAX_DEFS {
+        return .Err("Kiwi schema has too many definitions ($def_count)")
+    }
+    if def_count > data.len() - pos {
+        return .Err("Kiwi schema truncated (definition count exceeds bytes)")
+    }
+    let defs: Vec<FigKiwiDef> = Vec.with_capacity(def_count)
+    let by_name: Map<str, u64> = Map.new<str, u64>()
+    let di: u64 = 0u64
+    while di < def_count {
+        let name = fig_read_string(data, mut pos)?
+        let kind = fig_read_u8(data, mut pos)?
+        if kind > FIG_KIND_MESSAGE {
+            return .Err("Kiwi schema definition '$name' has invalid kind $kind")
+        }
+        let fcount = fig_read_var_uint(data, mut pos)?.to_u64()
+        if fcount > FIG_MAX_FIELDS_PER_DEF {
+            return .Err("Kiwi schema definition '$name' has too many fields ($fcount)")
+        }
+        if fcount > data.len() - pos {
+            return .Err("Kiwi schema definition '$name' truncated")
+        }
+        let fields: Vec<FigKiwiField> = Vec.with_capacity(fcount)
+        let by_tag: Map<u32, u64> = Map.new<u32, u64>()
+        let fi: u64 = 0u64
+        while fi < fcount {
+            let fname = fig_read_string(data, mut pos)?
+            let type_id = fig_read_var_int(data, mut pos)?
+            let arr_b = fig_read_u8(data, mut pos)?
+            if arr_b > 1u8 {
+                return .Err("Kiwi schema field '$name.$fname' has invalid is_array byte $arr_b")
+            }
+            let value = fig_read_var_uint(data, mut pos)?
+            if kind != FIG_KIND_ENUM {
+                if type_id < FIG_T_UINT64 {
+                    return .Err("Kiwi schema field '$name.$fname' has unknown built-in type $type_id")
+                }
+                if type_id >= 0i32 && type_id.to_u64() >= def_count {
+                    return .Err("Kiwi schema field '$name.$fname' references out-of-range type $type_id")
+                }
+            }
+            if kind == FIG_KIND_MESSAGE && value == 0u32 {
+                return .Err("Kiwi schema message field '$name.$fname' cannot have tag 0")
+            }
+            if kind == FIG_KIND_MESSAGE || kind == FIG_KIND_ENUM {
+                by_tag.insert(value, fi)
+            }
+            fields.push(FigKiwiField {
+                name: move fname,
+                type_id,
+                is_array: arr_b != 0u8,
+                value,
+            })
+            fi += 1u64
+        }
+        let key = name.clone()
+        by_name.insert(move key, di)
+        defs.push(FigKiwiDef { name: move name, kind, fields: move fields, by_tag: move by_tag })
+        di += 1u64
+    }
+    .Ok(FigKiwiSchema { defs: move defs, by_name: move by_name })
+}
+
+priv fn fig_skip_value(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<(), str> {
+    let budget: u64 = FIG_MAX_SKIP_STEPS
+    fig_skip_value_b(data, mut pos, schema, type_id, depth, mut budget)
+}
+
+priv fn fig_skip_value_b(
+    data: [u8],
+    mut pos: u64,
+    schema: FigKiwiSchema,
+    type_id: i32,
+    depth: u32,
+    mut budget: u64,
+) -> Result<(), str> {
+    if depth > FIG_MAX_DEPTH {
+        return .Err("Kiwi nesting depth limit exceeded")
+    }
+    if budget == 0u64 {
+        return .Err("Kiwi decode step budget exceeded")
+    }
+    budget -= 1u64
+    if type_id < 0i32 {
+        match type_id {
+            -1i32 | -2i32 => {
+                if pos >= data.len() { return .Err("Kiwi stream truncated") }
+                pos += 1u64
+            },
+            -3i32 | -4i32 => {
+                let _ = fig_read_var_uint(data, mut pos)?
+            },
+            -5i32 => {
+                let _ = fig_read_var_float(data, mut pos)?
+            },
+            -6i32 => {
+                fig_skip_string(data, mut pos)?
+            },
+            -7i32 | -8i32 => {
+                let _ = fig_read_var_uint64(data, mut pos)?
+            },
+            _ => return .Err("Kiwi unknown primitive type $type_id"),
+        }
+        return .Ok(())
+    }
+    let tid = type_id.to_u64()
+    if tid >= schema.defs.len() {
+        return .Err("Kiwi type index out of range: $type_id")
+    }
+    let kind = schema.defs[tid].kind
+    if kind == FIG_KIND_ENUM {
+        let _ = fig_read_var_uint(data, mut pos)?
+        return .Ok(())
+    }
+    if kind == FIG_KIND_STRUCT {
+        let nf = schema.defs[tid].fields.len()
+        if nf == 0u64 {
+            return .Err("Kiwi zero-field struct rejected")
+        }
+        let start_pos = pos
+        let fi: u64 = 0u64
+        while fi < nf {
+            let ft = schema.defs[tid].fields[fi].type_id
+            let fa = schema.defs[tid].fields[fi].is_array
+            fig_skip_field_raw_b(data, mut pos, schema, ft, fa, depth + 1u32, mut budget)?
+            fi += 1u64
+        }
+        if pos == start_pos {
+            return .Err("Kiwi zero-byte struct rejected")
+        }
+        return .Ok(())
+    }
+    // MESSAGE
+    loop {
+        let tag = fig_read_var_uint(data, mut pos)?
+        if tag == 0u32 { break }
+        let .Some(fi) = schema.defs[tid].by_tag.lookup(tag) else {
+            return .Err("Kiwi unknown field tag $tag in message '${schema.defs[tid].name}'")
+        }
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        fig_skip_field_raw_b(data, mut pos, schema, ft, fa, depth + 1u32, mut budget)?
+    }
+    .Ok(())
+}
+
+priv fn fig_skip_field_raw(
+    data: [u8],
+    mut pos: u64,
+    schema: FigKiwiSchema,
+    type_id: i32,
+    is_array: bool,
+    depth: u32,
+) -> Result<(), str> {
+    let budget: u64 = FIG_MAX_SKIP_STEPS
+    fig_skip_field_raw_b(data, mut pos, schema, type_id, is_array, depth, mut budget)
+}
+
+priv fn fig_skip_field_raw_b(
+    data: [u8],
+    mut pos: u64,
+    schema: FigKiwiSchema,
+    type_id: i32,
+    is_array: bool,
+    depth: u32,
+    mut budget: u64,
+) -> Result<(), str> {
+    if depth > FIG_MAX_DEPTH {
+        return .Err("Kiwi nesting depth limit exceeded")
+    }
+    if budget == 0u64 {
+        return .Err("Kiwi decode step budget exceeded")
+    }
+    budget -= 1u64
+    if !is_array {
+        return fig_skip_value_b(data, mut pos, schema, type_id, depth, mut budget)
+    }
+    let count = fig_read_var_uint(data, mut pos)?.to_u64()
+    if count == 0u64 { return .Ok(()) }
+    // Fast path for byte[] and bool[].
+    if type_id == FIG_T_BYTE || type_id == FIG_T_BOOL {
+        if count > data.len() - pos {
+            return .Err("Kiwi byte array truncated")
+        }
+        pos += count
+        return .Ok(())
+    }
+    if count > FIG_MAX_ARRAY_LEN {
+        return .Err("Kiwi array length exceeds limit ($count)")
+    }
+    // Every non-empty primitive, enum, message, and valid struct occupies at least 1 wire byte.
+    if count > data.len() - pos {
+        return .Err("Kiwi array truncated ($count elements)")
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let before = pos
+        fig_skip_value_b(data, mut pos, schema, type_id, depth + 1u32, mut budget)?
+        if pos == before {
+            return .Err("Kiwi zero-byte struct array rejected")
+        }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+priv fn fig_read_bool_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<bool>, str> {
+    if !is_array && (type_id == FIG_T_BOOL || type_id == FIG_T_BYTE) {
+        let b = fig_read_u8(data, mut pos)?
+        return .Ok(.Some(b != 0u8))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_f32_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<f32>, str> {
+    if !is_array && type_id == FIG_T_FLOAT {
+        let f = fig_read_var_float(data, mut pos)?
+        return .Ok(.Some(fig_finite_f32(f, 0.0f32)))
+    }
+    if !is_array && type_id == FIG_T_UINT {
+        let v = fig_read_var_uint(data, mut pos)?
+        return .Ok(.Some(v.to_f32()))
+    }
+    if !is_array && type_id == FIG_T_INT {
+        let v = fig_read_var_int(data, mut pos)?
+        return .Ok(.Some(v.to_f32()))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_u32_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<u32>, str> {
+    if !is_array && type_id == FIG_T_UINT {
+        return .Ok(.Some(fig_read_var_uint(data, mut pos)?))
+    }
+    if !is_array && type_id == FIG_T_INT {
+        let v = fig_read_var_int(data, mut pos)?
+        return .Ok(.Some(if v < 0i32 { 0u32 } else { v.to_u32() }))
+    }
+    if !is_array && type_id == FIG_T_BYTE {
+        return .Ok(.Some(fig_read_u8(data, mut pos)?.to_u32()))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_str_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<str>, str> {
+    if !is_array && type_id == FIG_T_STRING {
+        let s = fig_read_string(data, mut pos)?
+        return .Ok(.Some(move s))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_enum_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<str>, str> {
+    if !is_array && type_id >= 0i32 {
+        let tid = type_id.to_u64()
+        if tid < schema.defs.len() && schema.defs[tid].kind == FIG_KIND_ENUM {
+            let v = fig_read_var_uint(data, mut pos)?
+            if schema.defs[tid].by_tag.lookup(v) is .Some(fi) {
+                return .Ok(.Some(schema.defs[tid].fields[fi].name.clone()))
+            }
+            return .Ok(.Some(""))
+        }
+    }
+    if !is_array && type_id == FIG_T_STRING {
+        let s = fig_read_string(data, mut pos)?
+        return .Ok(.Some(move s))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_bytes_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, max_len: u64, depth: u32) -> Result<Option<Vec<u8>>, str> {
+    if is_array && type_id == FIG_T_BYTE {
+        let count = fig_read_var_uint(data, mut pos)?.to_u64()
+        if count > data.len() - pos {
+            return .Err("Kiwi byte[] truncated")
+        }
+        if count > max_len {
+            return .Err("Kiwi byte[] exceeds limit ($count)")
+        }
+        let out = Vec.zeroed_u8(count)
+        if count > 0u64 {
+            out.copy_from_slice(0u64, data, pos, count)
+        }
+        pos += count
+        return .Ok(.Some(move out))
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(.None)
+}
+
+priv fn fig_read_f64_array_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Vec<f64>, str> {
+    if is_array && type_id == FIG_T_FLOAT {
+        let count = fig_read_var_uint(data, mut pos)?.to_u64()
+        if count > data.len() - pos || count > 65_536u64 {
+            return .Err("Kiwi float[] truncated or too large ($count)")
+        }
+        let out: Vec<f64> = Vec.with_capacity(count)
+        let i: u64 = 0u64
+        while i < count {
+            let f = fig_read_var_float(data, mut pos)?
+            out.push(fig_finite_f32(f, 0.0f32).to_f64())
+            i += 1u64
+        }
+        return .Ok(move out)
+    }
+    fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+    .Ok(Vec.new<f64>())
+}
+
+// ---------------------------------------------------------------------------
+// Intermediate decoded Figma structures
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct FigGuid {
+    session: u32
+    local: u32
+}
+
+priv fn fig_guid_key(g: FigGuid) -> u64 {
+    (g.session.to_u64() << 32u64) | g.local.to_u64()
+}
+
+@derive(Copy)
+priv struct FigMatrix {
+    m00: f64
+    m01: f64
+    m02: f64
+    m10: f64
+    m11: f64
+    m12: f64
+}
+
+priv fn fig_matrix_identity() -> FigMatrix {
+    FigMatrix { m00: 1.0f64, m01: 0.0f64, m02: 0.0f64, m10: 0.0f64, m11: 1.0f64, m12: 0.0f64 }
+}
+
+priv struct FigNumber {
+    value: f64
+    units: str
+}
+
+@derive(Copy)
+priv struct FigArcData {
+    start_rad: f64
+    end_rad: f64
+    inner_radius: f64
+}
+
+@derive(Copy)
+priv struct FigPathRef {
+    has_blob: bool
+    commands_blob: u32
+    even_odd: bool
+}
+
+@derive(Copy)
+priv struct FigVecRef {
+    has_blob: bool
+    network_blob: u32
+    norm_x: f64
+    norm_y: f64
+}
+
+priv struct FigFontName {
+    family: str
+    style: str
+}
+
+priv struct FigPaintRaw {
+    kind_name: str
+    color: geom.Color
+    opacity: f32
+    visible: bool
+    blend_name: str
+    stops: Vec<doc.GradStop>
+    has_transform: bool
+    transform: FigMatrix
+    image_hash: str
+    scale_mode_name: str
+    rotation: f32
+    scale: f32
+    orig_w: u32
+    orig_h: u32
+}
+
+priv struct FigEffectRaw {
+    kind_name: str
+    color: geom.Color
+    ox: f64
+    oy: f64
+    radius: f64
+    spread: f64
+    visible: bool
+    blend_name: str
+    show_behind: bool
+}
+
+priv struct FigTextOverride {
+    style_id: u32
+    has_font: bool
+    font: FigFontName
+    has_font_size: bool
+    font_size: f64
+    has_line_height: bool
+    line_height: FigNumber
+    has_letter_spacing: bool
+    letter_spacing: FigNumber
+    has_decor: bool
+    decor_name: str
+    has_case: bool
+    case_name: str
+    has_color: bool
+    color: geom.Color
+}
+
+priv struct FigTextRaw {
+    characters: str
+    char_style_ids: Vec<u32>
+    overrides: Vec<FigTextOverride>
+}
+
+priv struct FigNodeRaw {
+    has_guid: bool
+    guid: FigGuid
+    removed: bool
+    has_parent: bool
+    parent_guid: FigGuid
+    position: str
+    node_type: str
+    name: str
+    visible: bool
+    locked: bool
+    opacity: f32
+    has_blend: bool
+    blend_name: str
+    size_x: f64
+    size_y: f64
+    transform: FigMatrix
+    internal_only: bool
+    is_state_group: bool
+    aspect_locked: bool
+
+    has_bg: bool
+    bg_color: geom.Color
+    bg_enabled: bool
+    bg_opacity: f32
+
+    has_frame_mask_disabled: bool
+    frame_mask_disabled: bool
+    is_mask: bool
+    mask_type: str
+
+    corner_radius: f64
+    has_radii_indep: bool
+    radii_indep: bool
+    has_r_tl: bool
+    r_tl: f64
+    has_r_tr: bool
+    r_tr: f64
+    has_r_br: bool
+    r_br: f64
+    has_r_bl: bool
+    r_bl: f64
+    corner_smoothing: f64
+
+    has_arc: bool
+    arc: FigArcData
+    has_count: bool
+    count: u32
+    has_star_inner: bool
+    star_inner: f64
+    bool_op_name: str
+
+    fills: Vec<FigPaintRaw>
+    strokes: Vec<FigPaintRaw>
+    stroke_weight: f64
+    border_indep: bool
+    border_top: f64
+    border_right: f64
+    border_bottom: f64
+    border_left: f64
+    stroke_align: str
+    stroke_cap: str
+    stroke_join: str
+    miter_limit: f64
+    dash: Vec<f64>
+    effects: Vec<FigEffectRaw>
+
+    fill_geom: Vec<FigPathRef>
+    vec_data: FigVecRef
+
+    has_text: bool
+    text_data: FigTextRaw
+    has_font: bool
+    font: FigFontName
+    has_font_size: bool
+    font_size: f64
+    has_line_height: bool
+    line_height: FigNumber
+    has_letter_spacing: bool
+    letter_spacing: FigNumber
+    para_spacing: f64
+    para_indent: f64
+    text_align_h: str
+    text_align_v: str
+    text_auto_resize: str
+    text_truncation: str
+    text_decor: str
+    text_case: str
+    max_lines: u32
+
+    has_symbol_id: bool
+    symbol_id: FigGuid
+
+    stack_mode: str
+    stack_wrap: str
+    has_stack_spacing: bool
+    stack_spacing: f64
+    has_stack_counter_spacing: bool
+    stack_counter_spacing: f64
+    pad_h: f64
+    pad_v: f64
+    has_pad_left: bool
+    pad_left: f64
+    has_pad_top: bool
+    pad_top: f64
+    has_pad_right: bool
+    pad_right: f64
+    has_pad_bottom: bool
+    pad_bottom: f64
+    stack_primary_align: str
+    stack_counter_align: str
+    stack_primary_sizing: str
+    stack_counter_sizing: str
+    stack_child_grow: f64
+    stack_child_align_self: str
+    stack_positioning: str
+    stack_reverse_z: bool
+    strokes_in_layout: bool
+    has_min_w: bool
+    min_w: f64
+    has_max_w: bool
+    max_w: f64
+    has_min_h: bool
+    min_h: f64
+    has_max_h: bool
+    max_h: f64
+
+    constraint_h: str
+    constraint_v: str
+    exports: Vec<doc.ExportSetting>
+}
+
+priv fn fig_node_raw_default() -> FigNodeRaw {
+    FigNodeRaw {
+        has_guid: false,
+        guid: FigGuid { session: 0u32, local: 0u32 },
+        removed: false,
+        has_parent: false,
+        parent_guid: FigGuid { session: 0u32, local: 0u32 },
+        position: "",
+        node_type: "",
+        name: "",
+        visible: true,
+        locked: false,
+        opacity: 1.0f32,
+        has_blend: false,
+        blend_name: "",
+        size_x: 0.0f64,
+        size_y: 0.0f64,
+        transform: fig_matrix_identity(),
+        internal_only: false,
+        is_state_group: false,
+        aspect_locked: false,
+        has_bg: false,
+        bg_color: geom.Color.rgb_u32(0x1e1e1eu32),
+        bg_enabled: true,
+        bg_opacity: 1.0f32,
+        has_frame_mask_disabled: false,
+        frame_mask_disabled: false,
+        is_mask: false,
+        mask_type: "",
+        corner_radius: 0.0f64,
+        has_radii_indep: false,
+        radii_indep: false,
+        has_r_tl: false, r_tl: 0.0f64,
+        has_r_tr: false, r_tr: 0.0f64,
+        has_r_br: false, r_br: 0.0f64,
+        has_r_bl: false, r_bl: 0.0f64,
+        corner_smoothing: 0.0f64,
+        has_arc: false,
+        arc: FigArcData { start_rad: 0.0f64, end_rad: geom.TAU, inner_radius: 0.0f64 },
+        has_count: false, count: 0u32,
+        has_star_inner: false, star_inner: 0.382f64,
+        bool_op_name: "",
+        fills: [],
+        strokes: [],
+        stroke_weight: 1.0f64,
+        border_indep: false,
+        border_top: 0.0f64, border_right: 0.0f64, border_bottom: 0.0f64, border_left: 0.0f64,
+        stroke_align: "",
+        stroke_cap: "",
+        stroke_join: "",
+        miter_limit: 4.0f64,
+        dash: [],
+        effects: [],
+        fill_geom: [],
+        vec_data: FigVecRef { has_blob: false, network_blob: 0u32, norm_x: 0.0f64, norm_y: 0.0f64 },
+        has_text: false,
+        text_data: FigTextRaw { characters: "", char_style_ids: [], overrides: [] },
+        has_font: false,
+        font: FigFontName { family: "Inter", style: "Regular" },
+        has_font_size: false, font_size: 12.0f64,
+        has_line_height: false, line_height: FigNumber { value: 0.0f64, units: "" },
+        has_letter_spacing: false, letter_spacing: FigNumber { value: 0.0f64, units: "" },
+        para_spacing: 0.0f64,
+        para_indent: 0.0f64,
+        text_align_h: "",
+        text_align_v: "",
+        text_auto_resize: "",
+        text_truncation: "",
+        text_decor: "",
+        text_case: "",
+        max_lines: 0u32,
+        has_symbol_id: false,
+        symbol_id: FigGuid { session: 0u32, local: 0u32 },
+        stack_mode: "",
+        stack_wrap: "",
+        has_stack_spacing: false, stack_spacing: 0.0f64,
+        has_stack_counter_spacing: false, stack_counter_spacing: 0.0f64,
+        pad_h: 0.0f64, pad_v: 0.0f64,
+        has_pad_left: false, pad_left: 0.0f64,
+        has_pad_top: false, pad_top: 0.0f64,
+        has_pad_right: false, pad_right: 0.0f64,
+        has_pad_bottom: false, pad_bottom: 0.0f64,
+        stack_primary_align: "",
+        stack_counter_align: "",
+        stack_primary_sizing: "",
+        stack_counter_sizing: "",
+        stack_child_grow: 0.0f64,
+        stack_child_align_self: "",
+        stack_positioning: "",
+        stack_reverse_z: false,
+        strokes_in_layout: false,
+        has_min_w: false, min_w: 0.0f64,
+        has_max_w: false, max_w: 0.0f64,
+        has_min_h: false, min_h: 0.0f64,
+        has_max_h: false, max_h: 0.0f64,
+        constraint_h: "",
+        constraint_v: "",
+        exports: [],
+    }
+}
+
+priv struct FigMessageRaw {
+    msg_type: str
+    paste_asset_type: str
+    nodes: Vec<FigNodeRaw>
+    blobs: Vec<Vec<u8>>
+}
+
+// ---------------------------------------------------------------------------
+// Schema-driven composite decoders (each handles both STRUCT and MESSAGE)
+// ---------------------------------------------------------------------------
+
+priv fn fig_is_composite(schema: FigKiwiSchema, type_id: i32) -> bool {
+    if type_id < 0i32 { return false }
+    let tid = type_id.to_u64()
+    if tid >= schema.defs.len() { return false }
+    let k = schema.defs[tid].kind
+    k == FIG_KIND_STRUCT || k == FIG_KIND_MESSAGE
+}
+
+/// Helper returning next field index for either STRUCT (sequential `iter`) or MESSAGE (tag-driven).
+/// Returns `.Ok(.None)` when done.
+priv fn fig_next_field(data: [u8], mut pos: u64, schema: FigKiwiSchema, tid: u64, mut iter: u64) -> Result<Option<u64>, str> {
+    let kind = schema.defs[tid].kind
+    if kind == FIG_KIND_STRUCT {
+        if iter >= schema.defs[tid].fields.len() {
+            return .Ok(.None)
+        }
+        let fi = iter
+        iter += 1u64
+        return .Ok(.Some(fi))
+    }
+    let tag = fig_read_var_uint(data, mut pos)?
+    if tag == 0u32 {
+        return .Ok(.None)
+    }
+    let .Some(fi) = schema.defs[tid].by_tag.lookup(tag) else {
+        return .Err("Kiwi unknown field tag $tag in '${schema.defs[tid].name}'")
+    }
+    .Ok(.Some(fi))
+}
+
+priv fn fig_decode_guid(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigGuid, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let g = FigGuid { session: 0u32, local: 0u32 }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(g)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "sessionID" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { g.session = v }
+        } else if fnm == "localID" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { g.local = v }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(g)
+}
+
+priv fn fig_decode_vec2(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<(f64, f64), str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let x: f64 = 0.0f64
+    let y: f64 = 0.0f64
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok((x, y))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "x" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { x = v.to_f64() }
+        } else if fnm == "y" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { y = v.to_f64() }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok((x, y))
+}
+
+priv fn fig_decode_matrix(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigMatrix, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let m = fig_matrix_identity()
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(m)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "m00" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m00 = v.to_f64() }
+        } else if fnm == "m01" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m01 = v.to_f64() }
+        } else if fnm == "m02" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m02 = v.to_f64() }
+        } else if fnm == "m10" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m10 = v.to_f64() }
+        } else if fnm == "m11" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m11 = v.to_f64() }
+        } else if fnm == "m12" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { m.m12 = v.to_f64() }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(m)
+}
+
+priv fn fig_decode_color(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<geom.Color, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let r: f32 = 0.0f32
+    let g: f32 = 0.0f32
+    let b: f32 = 0.0f32
+    let a: f32 = 1.0f32
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(geom.Color.new(r, g, b, a))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "r" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { r = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "g" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { g = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "b" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { b = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "a" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { a = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(geom.Color.new(r, g, b, a))
+}
+
+priv fn fig_decode_parent_index(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<(bool, FigGuid, str), str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let has_g = false
+    let g = FigGuid { session: 0u32, local: 0u32 }
+    let pstr: str = ""
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok((false, g, pstr))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "guid" && !fa {
+            g = fig_decode_guid(data, mut pos, schema, ft, depth + 1u32)?
+            has_g = true
+        } else if fnm == "position" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { pstr = move s }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok((has_g, g, move pstr))
+}
+
+priv fn fig_decode_number(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Option<FigNumber>, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    if !is_array && type_id == FIG_T_FLOAT {
+        let f = fig_finite_f32(fig_read_var_float(data, mut pos)?, 0.0f32)
+        return .Ok(.Some(FigNumber { value: f.to_f64(), units: "PIXELS" }))
+    }
+    if is_array || !fig_is_composite(schema, type_id) {
+        fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+        return .Ok(.None)
+    }
+    let out = FigNumber { value: 0.0f64, units: "PIXELS" }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "value" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { out.value = v.to_f64() }
+        } else if fnm == "units" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(u) { out.units = move u }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(.Some(move out))
+}
+
+priv fn fig_decode_font_name(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigFontName, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = FigFontName { family: "Inter", style: "Regular" }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "family" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                if !s.is_empty() { out.family = move s }
+            }
+        } else if fnm == "style" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { out.style = move s }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_arc_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigArcData, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = FigArcData { start_rad: 0.0f64, end_rad: geom.TAU, inner_radius: 0.0f64 }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "startingAngle" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { out.start_rad = v.to_f64() }
+        } else if fnm == "endingAngle" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { out.end_rad = v.to_f64() }
+        } else if fnm == "innerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { out.inner_radius = v.to_f64() }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(out)
+}
+
+priv fn fig_decode_color_stop(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<doc.GradStop, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let col = geom.Color.black()
+    let p: f32 = 0.0f32
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(doc.GradStop.new(p, col))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "color" && !fa {
+            col = fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?
+        } else if fnm == "position" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p = v }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(doc.GradStop.new(p, col))
+}
+
+priv fn fig_decode_image_ref(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<str, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let hash: str = ""
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(hash)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "hash" {
+            if fig_read_bytes_field(data, mut pos, schema, ft, fa, 128u64, depth + 1u32)? is .Some(bs) {
+                if !bs.is_empty() {
+                    hash = std.enc.hex_str(bs.view_of())
+                }
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move hash)
+}
+
+priv fn fig_decode_paint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigPaintRaw, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let p = FigPaintRaw {
+        kind_name: "SOLID",
+        color: geom.Color.black(),
+        opacity: 1.0f32,
+        visible: true,
+        blend_name: "NORMAL",
+        stops: [],
+        has_transform: false,
+        transform: fig_matrix_identity(),
+        image_hash: "",
+        scale_mode_name: "FILL",
+        rotation: 0.0f32,
+        scale: 1.0f32,
+        orig_w: 0u32,
+        orig_h: 0u32,
+    }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move p)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "type" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { p.kind_name = move s }
+        } else if fnm == "color" && !fa {
+            p.color = fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?
+        } else if fnm == "opacity" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.opacity = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "visible" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.visible = v }
+        } else if fnm == "blendMode" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { p.blend_name = move s }
+        } else if fnm == "stops" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > 4_096u64 {
+                return .Err("Kiwi gradient stops array truncated or too large")
+            }
+            let si: u64 = 0u64
+            while si < cnt {
+                let st = fig_decode_color_stop(data, mut pos, schema, ft, depth + 1u32)?
+                p.stops.push(st)
+                si += 1u64
+            }
+        } else if fnm == "transform" && !fa {
+            p.transform = fig_decode_matrix(data, mut pos, schema, ft, depth + 1u32)?
+            p.has_transform = true
+        } else if fnm == "image" && !fa {
+            p.image_hash = fig_decode_image_ref(data, mut pos, schema, ft, depth + 1u32)?
+        } else if fnm == "imageScaleMode" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { p.scale_mode_name = move s }
+        } else if fnm == "rotation" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.rotation = v }
+        } else if fnm == "scale" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                if v > 0.0f32 { p.scale = v }
+            }
+        } else if fnm == "originalImageWidth" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.orig_w = v }
+        } else if fnm == "originalImageHeight" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.orig_h = v }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move p)
+}
+
+priv fn fig_decode_paint_array(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Vec<FigPaintRaw>, str> {
+    if !is_array {
+        fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
+        return .Ok(Vec.new<FigPaintRaw>())
+    }
+    let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+    if cnt > data.len() - pos || cnt > 4_096u64 {
+        return .Err("Kiwi Paint[] truncated or too large ($cnt)")
+    }
+    let out: Vec<FigPaintRaw> = Vec.with_capacity(cnt)
+    let i: u64 = 0u64
+    while i < cnt {
+        let p = fig_decode_paint(data, mut pos, schema, type_id, depth + 1u32)?
+        out.push(move p)
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_effect(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigEffectRaw, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let e = FigEffectRaw {
+        kind_name: "",
+        color: geom.Color.new(0.0f32, 0.0f32, 0.0f32, 0.25f32),
+        ox: 0.0f64,
+        oy: 0.0f64,
+        radius: 0.0f64,
+        spread: 0.0f64,
+        visible: true,
+        blend_name: "NORMAL",
+        show_behind: false,
+    }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move e)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "type" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { e.kind_name = move s }
+        } else if fnm == "color" && !fa {
+            e.color = fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?
+        } else if fnm == "offset" && !fa {
+            let (ox, oy) = fig_decode_vec2(data, mut pos, schema, ft, depth + 1u32)?
+            e.ox = ox
+            e.oy = oy
+        } else if fnm == "radius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                e.radius = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }
+            }
+        } else if fnm == "spread" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { e.spread = v.to_f64() }
+        } else if fnm == "visible" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { e.visible = v }
+        } else if fnm == "blendMode" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { e.blend_name = move s }
+        } else if fnm == "showShadowBehindNode" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { e.show_behind = v }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move e)
+}
+
+priv fn fig_decode_path_ref(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigPathRef, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = FigPathRef { has_blob: false, commands_blob: 0u32, even_odd: false }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "commandsBlob" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                out.commands_blob = v
+                out.has_blob = true
+            }
+        } else if fnm == "windingRule" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                out.even_odd = s == "ODD" || s == "EVEN_ODD" || s == "EVENODD"
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_vector_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigVecRef, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = FigVecRef { has_blob: false, network_blob: 0u32, norm_x: 0.0f64, norm_y: 0.0f64 }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "vectorNetworkBlob" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                out.network_blob = v
+                out.has_blob = true
+            }
+        } else if fnm == "normalizedSize" && !fa {
+            let (nx, ny) = fig_decode_vec2(data, mut pos, schema, ft, depth + 1u32)?
+            out.norm_x = nx
+            out.norm_y = ny
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_text_override(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigTextOverride, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let ov = FigTextOverride {
+        style_id: 0u32,
+        has_font: false, font: FigFontName { family: "Inter", style: "Regular" },
+        has_font_size: false, font_size: 12.0f64,
+        has_line_height: false, line_height: FigNumber { value: 0.0f64, units: "" },
+        has_letter_spacing: false, letter_spacing: FigNumber { value: 0.0f64, units: "" },
+        has_decor: false, decor_name: "",
+        has_case: false, case_name: "",
+        has_color: false, color: geom.Color.white(),
+    }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move ov)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "styleID" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { ov.style_id = v }
+        } else if fnm == "fontName" && !fa {
+            ov.font = fig_decode_font_name(data, mut pos, schema, ft, depth + 1u32)?
+            ov.has_font = true
+        } else if fnm == "fontSize" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                if v > 0.0f32 { ov.font_size = v.to_f64(); ov.has_font_size = true }
+            }
+        } else if fnm == "lineHeight" {
+            if fig_decode_number(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(num) {
+                ov.line_height = move num
+                ov.has_line_height = true
+            }
+        } else if fnm == "letterSpacing" {
+            if fig_decode_number(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(num) {
+                ov.letter_spacing = move num
+                ov.has_letter_spacing = true
+            }
+        } else if fnm == "textDecoration" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                ov.decor_name = move s
+                ov.has_decor = true
+            }
+        } else if fnm == "textCase" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                ov.case_name = move s
+                ov.has_case = true
+            }
+        } else if fnm == "fillPaints" && fa {
+            let ps = fig_decode_paint_array(data, mut pos, schema, ft, fa, depth + 1u32)?
+            let pi: u64 = 0u64
+            while pi < ps.len() {
+                if ps[pi].visible && ps[pi].kind_name == "SOLID" {
+                    let c = ps[pi].color
+                    ov.color = c.with_alpha(c.a * ps[pi].opacity)
+                    ov.has_color = true
+                    break
+                }
+                pi += 1u64
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move ov)
+}
+
+priv fn fig_decode_text_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigTextRaw, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = FigTextRaw { characters: "", char_style_ids: [], overrides: [] }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "characters" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { out.characters = move s }
+        } else if fnm == "characterStyleIDs" && fa && (ft == FIG_T_UINT || ft == FIG_T_INT) {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > FIG_MAX_ARRAY_LEN {
+                return .Err("Kiwi characterStyleIDs truncated or too large")
+            }
+            let ids: Vec<u32> = Vec.with_capacity(cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                if ft == FIG_T_UINT {
+                    ids.push(fig_read_var_uint(data, mut pos)?)
+                } else {
+                    let v = fig_read_var_int(data, mut pos)?
+                    ids.push(if v < 0i32 { 0u32 } else { v.to_u32() })
+                }
+                i += 1u64
+            }
+            out.char_style_ids = move ids
+        } else if fnm == "styleOverrideTable" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > 16_384u64 {
+                return .Err("Kiwi styleOverrideTable truncated or too large")
+            }
+            let i: u64 = 0u64
+            while i < cnt {
+                let ov = fig_decode_text_override(data, mut pos, schema, ft, depth + 1u32)?
+                out.overrides.push(move ov)
+                i += 1u64
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_symbol_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<(bool, FigGuid), str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let has_id = false
+    let gid = FigGuid { session: 0u32, local: 0u32 }
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok((false, gid))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "symbolID" && !fa {
+            gid = fig_decode_guid(data, mut pos, schema, ft, depth + 1u32)?
+            has_id = true
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok((has_id, gid))
+}
+
+priv fn fig_decode_export_constraint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<(doc.ExportScaleKind, f64), str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let kind: doc.ExportScaleKind = .Scale
+    let val: f64 = 1.0f64
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok((kind, val))
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "type" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                if s == "CONTENT_WIDTH" || s == "WIDTH" { kind = .Width }
+                else if s == "CONTENT_HEIGHT" || s == "HEIGHT" { kind = .Height }
+                else { kind = .Scale }
+            }
+        } else if fnm == "value" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) {
+                if v > 0.0f32 { val = v.to_f64() }
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok((kind, val))
+}
+
+priv fn fig_decode_export_setting(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<doc.ExportSetting, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out = doc.ExportSetting {}
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "suffix" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { out.suffix = move s }
+        } else if fnm == "imageType" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) {
+                out.format = doc.ExportFormat.from_tag(s)
+            }
+        } else if fnm == "constraint" && !fa {
+            let (sk, sv) = fig_decode_export_constraint(data, mut pos, schema, ft, depth + 1u32)?
+            out.scale_kind = sk
+            out.value = sv
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigNodeRaw, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let nc = fig_node_raw_default()
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move nc)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    let nd = depth + 1u32
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+
+        if fnm == "guid" && !fa {
+            nc.guid = fig_decode_guid(data, mut pos, schema, ft, nd)?
+            nc.has_guid = true
+        } else if fnm == "phase" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) {
+                if s == "REMOVED" { nc.removed = true }
+            }
+        } else if fnm == "parentIndex" && !fa {
+            let (hg, pg, pstr) = fig_decode_parent_index(data, mut pos, schema, ft, nd)?
+            nc.has_parent = hg
+            nc.parent_guid = pg
+            nc.position = move pstr
+        } else if fnm == "type" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.node_type = move s }
+        } else if fnm == "name" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.name = move s }
+        } else if fnm == "visible" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.visible = v }
+        } else if fnm == "locked" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.locked = v }
+        } else if fnm == "opacity" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.opacity = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "blendMode" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) {
+                nc.blend_name = move s
+                nc.has_blend = true
+            }
+        } else if fnm == "size" && !fa {
+            let (sx, sy) = fig_decode_vec2(data, mut pos, schema, ft, nd)?
+            nc.size_x = if sx < 0.0f64 { 0.0f64 } else { sx }
+            nc.size_y = if sy < 0.0f64 { 0.0f64 } else { sy }
+        } else if fnm == "transform" && !fa {
+            nc.transform = fig_decode_matrix(data, mut pos, schema, ft, nd)?
+        } else if fnm == "internalOnly" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.internal_only = v }
+        } else if fnm == "isStateGroup" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.is_state_group = v }
+        } else if fnm == "proportionsConstrained" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.aspect_locked = v }
+        } else if fnm == "backgroundColor" && !fa {
+            nc.bg_color = fig_decode_color(data, mut pos, schema, ft, nd)?
+            nc.has_bg = true
+        } else if fnm == "backgroundEnabled" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.bg_enabled = v }
+        } else if fnm == "backgroundOpacity" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.bg_opacity = geom.clamp_f32(v, 0.0f32, 1.0f32) }
+        } else if fnm == "frameMaskDisabled" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) {
+                nc.frame_mask_disabled = v
+                nc.has_frame_mask_disabled = true
+            }
+        } else if fnm == "mask" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.is_mask = v }
+        } else if fnm == "maskType" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.mask_type = move s }
+        } else if fnm == "cornerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.corner_radius = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "rectangleCornerRadiiIndependent" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.radii_indep = v; nc.has_radii_indep = true }
+        } else if fnm == "rectangleTopLeftCornerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.r_tl = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_r_tl = true }
+        } else if fnm == "rectangleTopRightCornerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.r_tr = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_r_tr = true }
+        } else if fnm == "rectangleBottomRightCornerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.r_br = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_r_br = true }
+        } else if fnm == "rectangleBottomLeftCornerRadius" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.r_bl = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_r_bl = true }
+        } else if fnm == "cornerSmoothing" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.corner_smoothing = geom.clamp_f64(v.to_f64(), 0.0f64, 1.0f64) }
+        } else if fnm == "arcData" && !fa {
+            nc.arc = fig_decode_arc_data(data, mut pos, schema, ft, nd)?
+            nc.has_arc = true
+        } else if fnm == "count" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.count = v; nc.has_count = true }
+        } else if fnm == "starInnerScale" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.star_inner = v.to_f64(); nc.has_star_inner = true }
+        } else if fnm == "booleanOperation" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.bool_op_name = move s }
+        } else if fnm == "fillPaints" {
+            nc.fills = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd)?
+        } else if fnm == "strokePaints" {
+            nc.strokes = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd)?
+        } else if fnm == "strokeWeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stroke_weight = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "borderStrokeWeightsIndependent" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.border_indep = v }
+        } else if fnm == "borderTopWeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.border_top = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "borderRightWeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.border_right = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "borderBottomWeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.border_bottom = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "borderLeftWeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.border_left = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "strokeAlign" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stroke_align = move s }
+        } else if fnm == "strokeCap" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stroke_cap = move s }
+        } else if fnm == "strokeJoin" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stroke_join = move s }
+        } else if fnm == "miterLimit" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { if v > 0.0f32 { nc.miter_limit = v.to_f64() } }
+        } else if fnm == "dashPattern" {
+            nc.dash = fig_read_f64_array_field(data, mut pos, schema, ft, fa, nd)?
+        } else if fnm == "effects" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > 4_096u64 {
+                return .Err("Kiwi Effect[] truncated or too large ($cnt)")
+            }
+            let ei: u64 = 0u64
+            while ei < cnt {
+                let ef = fig_decode_effect(data, mut pos, schema, ft, nd)?
+                nc.effects.push(move ef)
+                ei += 1u64
+            }
+        } else if fnm == "fillGeometry" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > 65_536u64 {
+                return .Err("Kiwi fillGeometry[] truncated or too large ($cnt)")
+            }
+            let gi: u64 = 0u64
+            while gi < cnt {
+                let pr = fig_decode_path_ref(data, mut pos, schema, ft, nd)?
+                nc.fill_geom.push(move pr)
+                gi += 1u64
+            }
+        } else if fnm == "vectorData" && !fa {
+            nc.vec_data = fig_decode_vector_data(data, mut pos, schema, ft, nd)?
+        } else if fnm == "textData" && !fa {
+            nc.text_data = fig_decode_text_data(data, mut pos, schema, ft, nd)?
+            nc.has_text = true
+        } else if fnm == "fontName" && !fa {
+            nc.font = fig_decode_font_name(data, mut pos, schema, ft, nd)?
+            nc.has_font = true
+        } else if fnm == "fontSize" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) {
+                if v > 0.0f32 { nc.font_size = v.to_f64(); nc.has_font_size = true }
+            }
+        } else if fnm == "lineHeight" {
+            if fig_decode_number(data, mut pos, schema, ft, fa, nd)? is .Some(num) {
+                nc.line_height = move num
+                nc.has_line_height = true
+            }
+        } else if fnm == "letterSpacing" {
+            if fig_decode_number(data, mut pos, schema, ft, fa, nd)? is .Some(num) {
+                nc.letter_spacing = move num
+                nc.has_letter_spacing = true
+            }
+        } else if fnm == "paragraphSpacing" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.para_spacing = v.to_f64() }
+        } else if fnm == "paragraphIndent" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.para_indent = v.to_f64() }
+        } else if fnm == "textAlignHorizontal" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_align_h = move s }
+        } else if fnm == "textAlignVertical" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_align_v = move s }
+        } else if fnm == "textAutoResize" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_auto_resize = move s }
+        } else if fnm == "textTruncation" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_truncation = move s }
+        } else if fnm == "textDecoration" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_decor = move s }
+        } else if fnm == "textCase" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.text_case = move s }
+        } else if fnm == "maxLines" {
+            if fig_read_u32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.max_lines = v }
+        } else if fnm == "symbolData" && !fa {
+            let (hs, sg) = fig_decode_symbol_data(data, mut pos, schema, ft, nd)?
+            nc.has_symbol_id = hs
+            nc.symbol_id = sg
+        } else if fnm == "stackMode" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_mode = move s }
+        } else if fnm == "stackWrap" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_wrap = move s }
+        } else if fnm == "stackSpacing" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stack_spacing = v.to_f64(); nc.has_stack_spacing = true }
+        } else if fnm == "stackCounterSpacing" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stack_counter_spacing = v.to_f64(); nc.has_stack_counter_spacing = true }
+        } else if fnm == "stackHorizontalPadding" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_h = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "stackVerticalPadding" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_v = if v < 0.0f32 { 0.0f64 } else { v.to_f64() } }
+        } else if fnm == "stackPaddingLeft" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_left = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_pad_left = true }
+        } else if fnm == "stackPaddingTop" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_top = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_pad_top = true }
+        } else if fnm == "stackPaddingRight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_right = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_pad_right = true }
+        } else if fnm == "stackPaddingBottom" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.pad_bottom = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_pad_bottom = true }
+        } else if fnm == "stackPrimaryAlignItems" || fnm == "stackPrimaryAlign" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_primary_align = move s }
+        } else if fnm == "stackCounterAlignItems" || fnm == "stackCounterAlign" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_counter_align = move s }
+        } else if fnm == "stackPrimarySizing" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_primary_sizing = move s }
+        } else if fnm == "stackCounterSizing" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_counter_sizing = move s }
+        } else if fnm == "stackChildPrimaryGrow" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stack_child_grow = v.to_f64() }
+        } else if fnm == "stackChildAlignSelf" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_child_align_self = move s }
+        } else if fnm == "stackPositioning" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_positioning = move s }
+        } else if fnm == "stackReverseZIndex" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stack_reverse_z = v }
+        } else if fnm == "strokesIncludedInLayout" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.strokes_in_layout = v }
+        } else if fnm == "minWidth" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { if v >= 0.0f32 { nc.min_w = v.to_f64(); nc.has_min_w = true } }
+        } else if fnm == "maxWidth" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { if v >= 0.0f32 { nc.max_w = v.to_f64(); nc.has_max_w = true } }
+        } else if fnm == "minHeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { if v >= 0.0f32 { nc.min_h = v.to_f64(); nc.has_min_h = true } }
+        } else if fnm == "maxHeight" {
+            if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { if v >= 0.0f32 { nc.max_h = v.to_f64(); nc.has_max_h = true } }
+        } else if fnm == "horizontalConstraint" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.constraint_h = move s }
+        } else if fnm == "verticalConstraint" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.constraint_v = move s }
+        } else if fnm == "exportSettings" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > data.len() - pos || cnt > 1_024u64 {
+                return .Err("Kiwi exportSettings[] truncated or too large")
+            }
+            let xi: u64 = 0u64
+            while xi < cnt {
+                let es = fig_decode_export_setting(data, mut pos, schema, ft, nd)?
+                nc.exports.push(move es)
+                xi += 1u64
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, nd)?
+        }
+    }
+    .Ok(move nc)
+}
+
+priv fn fig_decode_blob(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, max_len: u64, depth: u32) -> Result<Vec<u8>, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let out: Vec<u8> = []
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move out)
+    }
+    let tid = type_id.to_u64()
+    let it: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let fnm: view str = schema.defs[tid].fields[fi].name
+        let ft = schema.defs[tid].fields[fi].type_id
+        let fa = schema.defs[tid].fields[fi].is_array
+        if fnm == "bytes" {
+            if fig_read_bytes_field(data, mut pos, schema, ft, fa, max_len, depth + 1u32)? is .Some(bs) {
+                out = move bs
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn fig_decode_message(data: [u8], schema: FigKiwiSchema) -> Result<FigMessageRaw, str> {
+    let .Some(msg_tid) = schema.by_name.lookup_str("Message") else {
+        return .Err("Kiwi schema is missing root 'Message' definition")
+    }
+    let mk = schema.defs[msg_tid].kind
+    if mk != FIG_KIND_MESSAGE && mk != FIG_KIND_STRUCT {
+        return .Err("Kiwi root 'Message' is not a message or struct")
+    }
+    let msg = FigMessageRaw { msg_type: "", paste_asset_type: "", nodes: [], blobs: [] }
+    let pos: u64 = 0u64
+    let it: u64 = 0u64
+    let blob_total: u64 = 0u64
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, msg_tid, mut it)? else { break }
+        let fnm: view str = schema.defs[msg_tid].fields[fi].name
+        let ft = schema.defs[msg_tid].fields[fi].type_id
+        let fa = schema.defs[msg_tid].fields[fi].is_array
+        if fnm == "type" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, 1u32)? is .Some(s) { msg.msg_type = move s }
+        } else if fnm == "pasteAssetType" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, 1u32)? is .Some(s) { msg.paste_asset_type = move s }
+        } else if fnm == "nodeChanges" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > FIG_MAX_NODES {
+                return .Err("Figma nodeChanges count exceeds limit ($cnt)")
+            }
+            if cnt > data.len() - pos {
+                return .Err("Figma nodeChanges array truncated")
+            }
+            msg.nodes.reserve(cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                let nc = fig_decode_node_change(data, mut pos, schema, ft, 1u32)?
+                msg.nodes.push(move nc)
+                i += 1u64
+            }
+        } else if fnm == "blobs" && fa {
+            let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+            if cnt > FIG_MAX_BLOBS {
+                return .Err("Figma blobs count exceeds limit ($cnt)")
+            }
+            if cnt > data.len() - pos {
+                return .Err("Figma blobs array truncated")
+            }
+            msg.blobs.reserve(cnt)
+            let i: u64 = 0u64
+            while i < cnt {
+                let rem_budget = FIG_MAX_BLOB_TOTAL - blob_total
+                let b = fig_decode_blob(data, mut pos, schema, ft, rem_budget, 1u32)?
+                blob_total += b.len()
+                msg.blobs.push(move b)
+                i += 1u64
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, ft, fa, 1u32)?
+        }
+    }
+    .Ok(move msg)
+}
+
+// ---------------------------------------------------------------------------
+// Binary path & vector-network blob decoders
+// ---------------------------------------------------------------------------
+
+priv fn fig_load_f32_le(blob: [u8], at: u64) -> f64 {
+    let f = std.f32.from_bits(std.bytes.load_u32_le(blob, at))
+    fig_finite_f32(f, 0.0f32).to_f64()
+}
+
+priv fn fig_charge_geom(mut used: u64, cost: u64) -> Result<(), str> {
+    if used >= FIG_MAX_GEOM_ITEMS || cost > FIG_MAX_GEOM_ITEMS - used {
+        return .Err(FIG_ERR_GEOM_BUDGET)
+    }
+    used += cost
+    .Ok(())
+}
+
+priv fn fig_decode_commands_blob(blob: [u8], mut out: doc.VectorData) -> Result<(), str> {
+    let used: u64 = 0u64
+    fig_decode_commands_blob_b(blob, mut out, mut used)
+}
+
+priv fn fig_decode_commands_blob_b(blob: [u8], mut out: doc.VectorData, mut geom_used: u64) -> Result<(), str> {
+    let pos: u64 = 0u64
+    let n = blob.len()
+    let has_open = false
+    while pos < n {
+        let op = blob[pos]
+        pos += 1u64
+        if op == 0u8 {
+            fig_charge_geom(mut geom_used, 1u64)?
+            // Close; glyph blobs may start with a leading 0 before the first moveTo.
+            if has_open {
+                out.verbs.push(doc.VERB_CLOSE)
+                out.closed = true
+                has_open = false
+            }
+        } else if op == 1u8 {
+            if n - pos < 8u64 { return .Err("commandsBlob moveTo truncated") }
+            fig_charge_geom(mut geom_used, 3u64)?
+            let x = fig_load_f32_le(blob, pos)
+            let y = fig_load_f32_le(blob, pos + 4u64)
+            pos += 8u64
+            out.verbs.push(doc.VERB_MOVE)
+            out.pts.push(geom.Pt.new(x, y))
+            has_open = true
+        } else if op == 2u8 {
+            if n - pos < 8u64 { return .Err("commandsBlob lineTo truncated") }
+            fig_charge_geom(mut geom_used, 3u64)?
+            let x = fig_load_f32_le(blob, pos)
+            let y = fig_load_f32_le(blob, pos + 4u64)
+            pos += 8u64
+            out.verbs.push(doc.VERB_LINE)
+            out.pts.push(geom.Pt.new(x, y))
+            has_open = true
+        } else if op == 3u8 {
+            if n - pos < 16u64 { return .Err("commandsBlob quadTo truncated") }
+            fig_charge_geom(mut geom_used, 5u64)?
+            let cx = fig_load_f32_le(blob, pos)
+            let cy = fig_load_f32_le(blob, pos + 4u64)
+            let x = fig_load_f32_le(blob, pos + 8u64)
+            let y = fig_load_f32_le(blob, pos + 12u64)
+            pos += 16u64
+            out.verbs.push(doc.VERB_QUAD)
+            out.pts.push(geom.Pt.new(cx, cy))
+            out.pts.push(geom.Pt.new(x, y))
+            has_open = true
+        } else if op == 4u8 {
+            if n - pos < 24u64 { return .Err("commandsBlob cubicTo truncated") }
+            fig_charge_geom(mut geom_used, 7u64)?
+            let c1x = fig_load_f32_le(blob, pos)
+            let c1y = fig_load_f32_le(blob, pos + 4u64)
+            let c2x = fig_load_f32_le(blob, pos + 8u64)
+            let c2y = fig_load_f32_le(blob, pos + 12u64)
+            let x = fig_load_f32_le(blob, pos + 16u64)
+            let y = fig_load_f32_le(blob, pos + 20u64)
+            pos += 24u64
+            out.verbs.push(doc.VERB_CUBIC)
+            out.pts.push(geom.Pt.new(c1x, c1y))
+            out.pts.push(geom.Pt.new(c2x, c2y))
+            out.pts.push(geom.Pt.new(x, y))
+            has_open = true
+        } else {
+            return .Err("commandsBlob unknown opcode $op")
+        }
+    }
+    .Ok(())
+}
+
+@derive(Copy)
+priv struct FigVnSeg {
+    start_v: u64
+    end_v: u64
+    tsx: f64
+    tsy: f64
+    tex: f64
+    tey: f64
+}
+
+priv fn fig_emit_vn_seg(mut out: doc.VectorData, verts: [geom.Pt], seg: FigVnSeg, forward: bool) {
+    let p0 = if forward { verts[seg.start_v] } else { verts[seg.end_v] }
+    let p1 = if forward { verts[seg.end_v] } else { verts[seg.start_v] }
+    let t0x = if forward { seg.tsx } else { seg.tex }
+    let t0y = if forward { seg.tsy } else { seg.tey }
+    let t1x = if forward { seg.tex } else { seg.tsx }
+    let t1y = if forward { seg.tey } else { seg.tsy }
+    if std.f64.abs(t0x) < 1.0e-7 && std.f64.abs(t0y) < 1.0e-7
+        && std.f64.abs(t1x) < 1.0e-7 && std.f64.abs(t1y) < 1.0e-7 {
+        out.verbs.push(doc.VERB_LINE)
+        out.pts.push(p1)
+    } else {
+        out.verbs.push(doc.VERB_CUBIC)
+        out.pts.push(geom.Pt.new(p0.x + t0x, p0.y + t0y))
+        out.pts.push(geom.Pt.new(p1.x + t1x, p1.y + t1y))
+        out.pts.push(p1)
+    }
+}
+
+priv fn fig_decode_vector_network_blob(blob: [u8], sx: f64, sy: f64, mut geom_used: u64) -> Result<doc.VectorData, str> {
+    let n = blob.len()
+    if n < 12u64 {
+        return .Err("vectorNetworkBlob header truncated")
+    }
+    let vcount = std.bytes.load_u32_le(blob, 0u64).to_u64()
+    let scount = std.bytes.load_u32_le(blob, 4u64).to_u64()
+    let rcount = std.bytes.load_u32_le(blob, 8u64).to_u64()
+    if vcount > FIG_MAX_VERTS || scount > FIG_MAX_VERTS || rcount > FIG_MAX_VERTS {
+        return .Err("vectorNetworkBlob element count exceeds limit")
+    }
+    fig_charge_geom(mut geom_used, vcount + scount + rcount)?
+    let pos: u64 = 12u64
+    if vcount > (n - pos) / 12u64 {
+        return .Err("vectorNetworkBlob vertices truncated")
+    }
+    let verts: Vec<geom.Pt> = Vec.with_capacity(vcount)
+    let vi: u64 = 0u64
+    while vi < vcount {
+        // u32 style_id, f32 x, f32 y
+        let x = fig_load_f32_le(blob, pos + 4u64) * sx
+        let y = fig_load_f32_le(blob, pos + 8u64) * sy
+        verts.push(geom.Pt.new(x, y))
+        pos += 12u64
+        vi += 1u64
+    }
+    if scount > (n - pos) / 28u64 {
+        return .Err("vectorNetworkBlob segments truncated")
+    }
+    let segs: Vec<FigVnSeg> = Vec.with_capacity(scount)
+    let si: u64 = 0u64
+    while si < scount {
+        // u32 style_id, u32 start_v, f32 tsx, f32 tsy, u32 end_v, f32 tex, f32 tey
+        let sv = std.bytes.load_u32_le(blob, pos + 4u64).to_u64()
+        let tsx = fig_load_f32_le(blob, pos + 8u64) * sx
+        let tsy = fig_load_f32_le(blob, pos + 12u64) * sy
+        let ev = std.bytes.load_u32_le(blob, pos + 16u64).to_u64()
+        let tex = fig_load_f32_le(blob, pos + 20u64) * sx
+        let tey = fig_load_f32_le(blob, pos + 24u64) * sy
+        if sv >= vcount || ev >= vcount {
+            return .Err("vectorNetworkBlob segment vertex index out of range")
+        }
+        segs.push(FigVnSeg { start_v: sv, end_v: ev, tsx, tsy, tex, tey })
+        pos += 28u64
+        si += 1u64
+    }
+
+    let out = doc.VectorData {}
+    let used = Vec.zeroed_u8(scount)
+    let ri: u64 = 0u64
+    while ri < rcount {
+        if n - pos < 8u64 {
+            return .Err("vectorNetworkBlob region truncated")
+        }
+        let style_and_wind = std.bytes.load_u32_le(blob, pos)
+        let lcount = std.bytes.load_u32_le(blob, pos + 4u64).to_u64()
+        pos += 8u64
+        if ri == 0u64 {
+            out.fill_rule = if (style_and_wind & 1u32) != 0u32 { .NonZero } else { .EvenOdd }
+        }
+        if lcount > (n - pos) / 4u64 {
+            return .Err("vectorNetworkBlob region loops truncated")
+        }
+        let li: u64 = 0u64
+        while li < lcount {
+            if n - pos < 4u64 { return .Err("vectorNetworkBlob loop header truncated") }
+            let lsegs = std.bytes.load_u32_le(blob, pos).to_u64()
+            pos += 4u64
+            if lsegs > (n - pos) / 4u64 { return .Err("vectorNetworkBlob loop indices truncated") }
+            fig_charge_geom(mut geom_used, 1u64 + lsegs)?
+            if lsegs > 0u64 {
+                let s0_idx = std.bytes.load_u32_le(blob, pos).to_u64()
+                if s0_idx >= scount { return .Err("vectorNetworkBlob loop segment out of range") }
+                let s0 = segs[s0_idx]
+                let cur_v = s0.start_v
+                if lsegs >= 2u64 {
+                    let s1_idx = std.bytes.load_u32_le(blob, pos + 4u64).to_u64()
+                    if s1_idx >= scount { return .Err("vectorNetworkBlob loop segment out of range") }
+                    let s1 = segs[s1_idx]
+                    if s0.end_v != s1.start_v && s0.end_v != s1.end_v
+                        && (s0.start_v == s1.start_v || s0.start_v == s1.end_v) {
+                        cur_v = s0.end_v
+                    }
+                }
+                out.verbs.push(doc.VERB_MOVE)
+                out.pts.push(verts[cur_v])
+                let k: u64 = 0u64
+                while k < lsegs {
+                    let sidx = std.bytes.load_u32_le(blob, pos + k * 4u64).to_u64()
+                    if sidx >= scount { return .Err("vectorNetworkBlob loop segment out of range") }
+                    let seg = segs[sidx]
+                    used[sidx] = 1u8
+                    if seg.start_v == cur_v {
+                        fig_emit_vn_seg(mut out, verts.view_of(), seg, true)
+                        cur_v = seg.end_v
+                    } else if seg.end_v == cur_v {
+                        fig_emit_vn_seg(mut out, verts.view_of(), seg, false)
+                        cur_v = seg.start_v
+                    } else {
+                        out.verbs.push(doc.VERB_MOVE)
+                        out.pts.push(verts[seg.start_v])
+                        fig_emit_vn_seg(mut out, verts.view_of(), seg, true)
+                        cur_v = seg.end_v
+                    }
+                    k += 1u64
+                }
+                out.verbs.push(doc.VERB_CLOSE)
+                out.closed = true
+            }
+            pos += lsegs * 4u64
+            li += 1u64
+        }
+        ri += 1u64
+    }
+
+    // Emit any remaining segments not covered by filled regions (open strokes / unregioned paths).
+    let has_chain = false
+    let chain_start: u64 = 0u64
+    let chain_cur: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < scount {
+        if used[ui] == 0u8 {
+            let seg = segs[ui]
+            if has_chain && seg.start_v == chain_cur {
+                fig_emit_vn_seg(mut out, verts.view_of(), seg, true)
+                chain_cur = seg.end_v
+            } else if has_chain && seg.end_v == chain_cur {
+                fig_emit_vn_seg(mut out, verts.view_of(), seg, false)
+                chain_cur = seg.start_v
+            } else {
+                if has_chain && chain_cur == chain_start {
+                    out.verbs.push(doc.VERB_CLOSE)
+                    out.closed = true
+                }
+                chain_start = seg.start_v
+                out.verbs.push(doc.VERB_MOVE)
+                out.pts.push(verts[chain_start])
+                fig_emit_vn_seg(mut out, verts.view_of(), seg, true)
+                chain_cur = seg.end_v
+                has_chain = true
+            }
+            if has_chain && chain_cur == chain_start {
+                out.verbs.push(doc.VERB_CLOSE)
+                out.closed = true
+                has_chain = false
+            }
+        }
+        ui += 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Figma -> doc.Doc mapping helpers
+// ---------------------------------------------------------------------------
+
+priv fn fig_map_blend(name: str, mut warnings: Vec<str>) -> doc.BlendMode {
+    match name {
+        "" | "NORMAL" => .Normal,
+        "PASS_THROUGH" => .PassThrough,
+        "DARKEN" => .Darken,
+        "MULTIPLY" => .Multiply,
+        "LINEAR_BURN" => .LinearBurn,
+        "COLOR_BURN" => .ColorBurn,
+        "LIGHTEN" => .Lighten,
+        "SCREEN" => .Screen,
+        "LINEAR_DODGE" | "PLUS_LIGHTER" => .LinearDodge,
+        "COLOR_DODGE" => .ColorDodge,
+        "OVERLAY" => .Overlay,
+        "SOFT_LIGHT" => .SoftLight,
+        "HARD_LIGHT" => .HardLight,
+        "DIFFERENCE" => .Difference,
+        "EXCLUSION" => .Exclusion,
+        "HUE" => .Hue,
+        "SATURATION" => .Saturation,
+        "COLOR" => .Color,
+        "LUMINOSITY" => .Luminosity,
+        _ => {
+            fig_warn(mut warnings, "fig.unknown_blend_mode: unknown blend mode '$name', using Normal")
+            .Normal
+        },
+    }
+}
+
+priv fn fig_map_paint(
+    raw: FigPaintRaw,
+    id: u32,
+    asset_dims: Map<str, (u32, u32)>,
+    has_bundle: bool,
+    mut warnings: Vec<str>,
+) -> Option<doc.Paint> {
+    let blend = fig_map_blend(raw.blend_name, mut warnings)
+    let p = doc.Paint {
+        id,
+        visible: raw.visible,
+        opacity: raw.opacity,
+        blend,
+        color: raw.color,
+    }
+    let kn: view str = raw.kind_name
+    if kn == "SOLID" || kn == "" {
+        p.kind = .Solid
+        return .Some(move p)
+    }
+    if kn == "GRADIENT_LINEAR" || kn == "GRADIENT_RADIAL" || kn == "GRADIENT_ANGULAR" || kn == "GRADIENT_DIAMOND" {
+        p.kind = if kn == "GRADIENT_LINEAR" {
+            .Linear
+        } else if kn == "GRADIENT_RADIAL" {
+            .Radial
+        } else if kn == "GRADIENT_ANGULAR" {
+            .Angular
+        } else {
+            .Diamond
+        }
+        p.stops = raw.stops.clone()
+        if !p.stops.is_empty() {
+            p.color = p.stops[0u64].color
+        }
+        // Figma's gradient transform maps normalized box space -> gradient space;
+        // invert it to place the canonical gradient handles back in normalized box space.
+        let (h0, h1, h2) = if p.kind is .Linear {
+            (geom.Pt.new(0.0f64, 0.5f64), geom.Pt.new(1.0f64, 0.5f64), geom.Pt.new(0.0f64, 1.0f64))
+        } else {
+            (geom.Pt.new(0.5f64, 0.5f64), geom.Pt.new(1.0f64, 0.5f64), geom.Pt.new(0.5f64, 1.0f64))
+        }
+        if raw.has_transform {
+            let m = geom.Affine {
+                a: raw.transform.m00,
+                b: raw.transform.m10,
+                c: raw.transform.m01,
+                d: raw.transform.m11,
+                tx: raw.transform.m02,
+                ty: raw.transform.m12,
+            }
+            if m.invert() is .Some(inv) {
+                let q0 = inv.apply(h0)
+                let q1 = inv.apply(h1)
+                let q2 = inv.apply(h2)
+                p.p0 = geom.Pt.new(fig_finite_f64(q0.x, h0.x), fig_finite_f64(q0.y, h0.y))
+                p.p1 = geom.Pt.new(fig_finite_f64(q1.x, h1.x), fig_finite_f64(q1.y, h1.y))
+                p.p2 = geom.Pt.new(fig_finite_f64(q2.x, h2.x), fig_finite_f64(q2.y, h2.y))
+            } else {
+                p.p0 = h0; p.p1 = h1; p.p2 = h2
+            }
+        } else {
+            p.p0 = h0; p.p1 = h1; p.p2 = h2
+        }
+        return .Some(move p)
+    }
+    if kn == "IMAGE" {
+        p.kind = .Image
+        p.color = geom.Color.white()
+        p.asset_hash = raw.image_hash.clone()
+        let aw = raw.orig_w
+        let ah = raw.orig_h
+        if !raw.image_hash.is_empty() {
+            if asset_dims.lookup_str(raw.image_hash) is .Some((dw, dh)) {
+                if dw > 0u32 && dh > 0u32 { aw = dw; ah = dh }
+            } else if !has_bundle {
+                fig_warn(mut warnings, "fig.clipboard_missing_image: image '${raw.image_hash}' is not bundled in bare payload")
+            } else {
+                fig_warn(mut warnings, "fig.missing_image: image 'images/${raw.image_hash}' not found in archive")
+            }
+        }
+        p.asset_w = aw
+        p.asset_h = ah
+        p.scale_mode = match raw.scale_mode_name {
+            "FIT" => .Fit,
+            "CROP" => .Crop,
+            "TILE" => .Tile,
+            "STRETCH" => .Stretch,
+            _ => .Fill,
+        }
+        if p.scale_mode is .Crop && raw.has_transform {
+            let cw = geom.clamp_f64(std.f64.abs(raw.transform.m00), 0.001f64, 1.0f64)
+            let ch = geom.clamp_f64(std.f64.abs(raw.transform.m11), 0.001f64, 1.0f64)
+            let cx = geom.clamp_f64(raw.transform.m02, 0.0f64, 1.0f64)
+            let cy = geom.clamp_f64(raw.transform.m12, 0.0f64, 1.0f64)
+            p.crop = geom.Rect.new(cx, cy, cw, ch)
+        }
+        p.img_rot_deg = raw.rotation
+        p.tile_scale = raw.scale
+        return .Some(move p)
+    }
+    fig_warn(mut warnings, "fig.unsupported_paint: skipped unsupported paint type '${raw.kind_name}'")
+    .None
+}
+
+priv fn fig_map_effect(raw: FigEffectRaw, id: u32, mut warnings: Vec<str>) -> Option<doc.Effect> {
+    let kind: doc.EffectKind = match raw.kind_name {
+        "DROP_SHADOW" => .DropShadow,
+        "INNER_SHADOW" => .InnerShadow,
+        "FOREGROUND_BLUR" | "LAYER_BLUR" => .LayerBlur,
+        "BACKGROUND_BLUR" => .BackgroundBlur,
+        "GRAIN" | "NOISE" => .Noise,
+        _ => {
+            if !raw.kind_name.is_empty() {
+                fig_warn(mut warnings, "fig.unsupported_effect: skipped effect '${raw.kind_name}'")
+            }
+            return .None
+        },
+    }
+    let blend = fig_map_blend(raw.blend_name, mut warnings)
+    .Some(doc.Effect {
+        id,
+        kind,
+        visible: raw.visible,
+        color: raw.color,
+        x: raw.ox,
+        y: raw.oy,
+        radius: raw.radius,
+        spread: raw.spread,
+        blend,
+        show_behind: raw.show_behind,
+    })
+}
+
+priv fn fig_parse_font_style(style: str) -> (u16, bool) {
+    let lo = std.text.ascii_lower_str(style)
+    let italic = std.text.contains(lo, "italic") || std.text.contains(lo, "oblique")
+    let weight: u16 = if std.text.contains(lo, "thin") || std.text.contains(lo, "hairline") {
+        100u16
+    } else if std.text.contains(lo, "extralight") || std.text.contains(lo, "extra light")
+        || std.text.contains(lo, "ultralight") || std.text.contains(lo, "ultra light") {
+        200u16
+    } else if std.text.contains(lo, "light") {
+        300u16
+    } else if std.text.contains(lo, "medium") {
+        500u16
+    } else if std.text.contains(lo, "semibold") || std.text.contains(lo, "semi bold")
+        || std.text.contains(lo, "demibold") || std.text.contains(lo, "demi bold") {
+        600u16
+    } else if std.text.contains(lo, "extrabold") || std.text.contains(lo, "extra bold")
+        || std.text.contains(lo, "ultrabold") || std.text.contains(lo, "ultra bold") {
+        800u16
+    } else if std.text.contains(lo, "black") || std.text.contains(lo, "heavy") {
+        900u16
+    } else if std.text.contains(lo, "bold") {
+        700u16
+    } else {
+        400u16
+    }
+    (weight, italic)
+}
+
+priv fn fig_apply_line_height(mut st: doc.TextStyle, num: FigNumber) {
+    if num.units == "PIXELS" {
+        if num.value > 0.0f64 {
+            st.line_height = num.value
+            st.line_height_auto = false
+            st.line_height_pct = false
+        } else {
+            st.line_height_auto = true
+        }
+    } else if num.units == "PERCENT" {
+        if num.value > 0.0f64 {
+            st.line_height = num.value
+            st.line_height_auto = false
+            st.line_height_pct = true
+        } else {
+            st.line_height_auto = true
+        }
+    } else if num.units == "RAW" {
+        if num.value > 0.0f64 {
+            st.line_height = num.value * 100.0f64
+            st.line_height_auto = false
+            st.line_height_pct = true
+        } else {
+            st.line_height_auto = true
+        }
+    } else {
+        st.line_height_auto = true
+    }
+}
+
+priv fn fig_apply_letter_spacing(mut st: doc.TextStyle, num: FigNumber) {
+    st.letter_spacing = num.value
+    st.letter_spacing_pct = num.units == "PERCENT"
+}
+
+priv fn fig_map_text_decor(name: str) -> doc.TextDecor {
+    match name {
+        "UNDERLINE" => .Underline,
+        "STRIKETHROUGH" => .Strikethrough,
+        _ => .None,
+    }
+}
+
+priv fn fig_map_text_case(name: str) -> doc.TextCase {
+    match name {
+        "UPPER" => .Upper,
+        "LOWER" => .Lower,
+        "TITLE" => .Title,
+        "SMALL_CAPS" | "SMALL_CAPS_FORCED" => .SmallCaps,
+        _ => .Original,
+    }
+}
+
+priv fn fig_build_text_spans(content: str, base: doc.TextStyle, raw: FigTextRaw) -> Vec<doc.TextSpan> {
+    let spans: Vec<doc.TextSpan> = []
+    if raw.char_style_ids.is_empty() || raw.overrides.is_empty() || content.is_empty() {
+        return spans
+    }
+    // Map each UTF-16 code-unit index to its UTF-8 byte offset so spans never split a scalar.
+    let u16_to_u8: Vec<u32> = []
+    let bytes = std.bytes.of_str(content)
+    let blen = bytes.len()
+    let bi: u64 = 0u64
+    while bi < blen {
+        let step = match try std.bytes.utf8_step(bytes.view_of(), bi) {
+            .Ok(s) => if s == 0u64 || s > blen - bi { 1u64 } else { s },
+            .Err(_) => 1u64,
+        }
+        u16_to_u8.push(bi.to_u32())
+        // 4-byte UTF-8 scalar = UTF-16 surrogate pair (2 code units).
+        if step == 4u64 {
+            u16_to_u8.push(bi.to_u32())
+        }
+        bi += step
+    }
+    u16_to_u8.push(blen.to_u32())
+
+    let ov_map: Map<u32, u64> = Map.new<u32, u64>()
+    let oi: u64 = 0u64
+    while oi < raw.overrides.len() {
+        ov_map.insert(raw.overrides[oi].style_id, oi)
+        oi += 1u64
+    }
+
+    let max_u16 = u16_to_u8.len() - 1u64
+    let nids = if raw.char_style_ids.len() < max_u16 { raw.char_style_ids.len() } else { max_u16 }
+    let i: u64 = 0u64
+    while i < nids {
+        let sid = raw.char_style_ids[i]
+        let j = i + 1u64
+        while j < nids && raw.char_style_ids[j] == sid {
+            j += 1u64
+        }
+        if sid != 0u32 {
+            if ov_map.lookup(sid) is .Some(idx) {
+                let b0 = u16_to_u8[i]
+                let b1 = u16_to_u8[j]
+                if b1 > b0 {
+                    let st = base.clone()
+                    if raw.overrides[idx].has_font {
+                        st.font_family = raw.overrides[idx].font.family.clone()
+                        let (fw, fi) = fig_parse_font_style(raw.overrides[idx].font.style)
+                        st.font_weight = fw
+                        st.italic = fi
+                    }
+                    if raw.overrides[idx].has_font_size {
+                        st.font_size = raw.overrides[idx].font_size
+                    }
+                    if raw.overrides[idx].has_line_height {
+                        fig_apply_line_height(mut st, raw.overrides[idx].line_height)
+                    }
+                    if raw.overrides[idx].has_letter_spacing {
+                        fig_apply_letter_spacing(mut st, raw.overrides[idx].letter_spacing)
+                    }
+                    if raw.overrides[idx].has_decor {
+                        st.decor = fig_map_text_decor(raw.overrides[idx].decor_name)
+                    }
+                    if raw.overrides[idx].has_case {
+                        st.text_case = fig_map_text_case(raw.overrides[idx].case_name)
+                    }
+                    if raw.overrides[idx].has_color {
+                        st.color = raw.overrides[idx].color
+                        st.has_color = true
+                    }
+                    spans.push(doc.TextSpan { start: b0, end: b1, style: move st })
+                }
+            }
+        }
+        i = j
+    }
+    spans
+}
+
+/// Decomposes Figma's top-left-origin 2x3 affine matrix into `(x, y, rot_deg, flip_x, flip_y)`
+/// matching `geom.Affine.from_box` (which rotates and flips around the box center `(x + w/2, y + h/2)`).
+priv fn fig_decompose_transform(m: FigMatrix, w: f64, h: f64) -> (f64, f64, f64, bool, bool) {
+    let a = fig_finite_f64(m.m00, 1.0f64)
+    let b = fig_finite_f64(m.m10, 0.0f64)
+    let c = fig_finite_f64(m.m01, 0.0f64)
+    let d = fig_finite_f64(m.m11, 1.0f64)
+    let tx = fig_finite_f64(m.m02, 0.0f64)
+    let ty = fig_finite_f64(m.m12, 0.0f64)
+
+    if std.f64.abs(a - 1.0f64) < 1.0e-6 && std.f64.abs(d - 1.0f64) < 1.0e-6
+        && std.f64.abs(b) < 1.0e-6 && std.f64.abs(c) < 1.0e-6 {
+        return (tx, ty, 0.0f64, false, false)
+    }
+
+    let det = a * d - b * c
+    let flip_x = false
+    let flip_y = false
+    let rot_rad = if det < 0.0f64 {
+        if d < 0.0f64 && a >= 0.0f64 {
+            flip_y = true
+            std.f64.atan2(b, a)
+        } else {
+            flip_x = true
+            std.f64.atan2(-b, -a)
+        }
+    } else {
+        std.f64.atan2(b, a)
+    }
+    let rot_deg = geom.norm_deg(rot_rad * geom.RAD_TO_DEG)
+    let rot_clean = if std.f64.abs(rot_deg) < 1.0e-5 { 0.0f64 } else { rot_deg }
+    let hx = w * 0.5f64
+    let hy = h * 0.5f64
+    let cx = a * hx + c * hy + tx
+    let cy = b * hx + d * hy + ty
+    (cx - hx, cy - hy, rot_clean, flip_x, flip_y)
+}
+
+priv fn fig_build_vector_payload(
+    nc: FigNodeRaw,
+    blobs: [Vec<u8>],
+    mut geom_used: u64,
+    mut warnings: Vec<str>,
+) -> Result<Option<doc.VectorData>, str> {
+    if nc.vec_data.has_blob {
+        let bi = nc.vec_data.network_blob.to_u64()
+        if bi < blobs.len() {
+            fig_charge_geom(mut geom_used, 1u64)?
+            let sx = if nc.vec_data.norm_x > 1.0e-6 && nc.size_x > 0.0f64 { nc.size_x / nc.vec_data.norm_x } else { 1.0f64 }
+            let sy = if nc.vec_data.norm_y > 1.0e-6 && nc.size_y > 0.0f64 { nc.size_y / nc.vec_data.norm_y } else { 1.0f64 }
+            match fig_decode_vector_network_blob(blobs[bi].view_of(), sx, sy, mut geom_used) {
+                .Ok(vd) => {
+                    fig_charge_geom(mut geom_used, vd.verbs.len() + vd.pts.len() * 2u64)?
+                    if !vd.verbs.is_empty() {
+                        return .Ok(.Some(move vd))
+                    }
+                },
+                .Err(err) => {
+                    if err == FIG_ERR_GEOM_BUDGET { return .Err(err) }
+                    fig_warn(mut warnings, "fig.bad_vector_network: '${nc.name}': $err; falling back to fillGeometry")
+                },
+            }
+        }
+    }
+    if !nc.fill_geom.is_empty() {
+        let vd = doc.VectorData {}
+        let ok_any = false
+        let i: u64 = 0u64
+        while i < nc.fill_geom.len() {
+            if nc.fill_geom[i].has_blob {
+                let bi = nc.fill_geom[i].commands_blob.to_u64()
+                if bi < blobs.len() {
+                    fig_charge_geom(mut geom_used, 1u64)?
+                    if !ok_any && nc.fill_geom[i].even_odd {
+                        vd.fill_rule = .EvenOdd
+                    }
+                    match fig_decode_commands_blob_b(blobs[bi].view_of(), mut vd, mut geom_used) {
+                        .Ok(_) => { ok_any = true },
+                        .Err(err) => {
+                            if err == FIG_ERR_GEOM_BUDGET { return .Err(err) }
+                            fig_warn(mut warnings, "fig.bad_commands_blob: '${nc.name}': $err")
+                        },
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if ok_any && !vd.verbs.is_empty() {
+            return .Ok(.Some(move vd))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn fig_map_layout(nc: FigNodeRaw, parent_stack: str) -> doc.LayoutProps {
+    let lp = doc.LayoutProps {}
+    let sm: view str = nc.stack_mode
+    if sm == "HORIZONTAL" {
+        lp.mode = if nc.stack_wrap == "WRAP" { .Wrap } else { .Horizontal }
+    } else if sm == "VERTICAL" {
+        lp.mode = .Vertical
+    } else if sm == "GRID" {
+        lp.mode = .Grid
+    } else {
+        lp.mode = .Free
+    }
+    if nc.has_stack_spacing {
+        lp.gap = nc.stack_spacing
+    } else if !(lp.mode is .Free) {
+        lp.gap = 0.0f64
+    }
+    if nc.has_stack_counter_spacing {
+        lp.cross_gap = nc.stack_counter_spacing
+    } else if !(lp.mode is .Free) {
+        lp.cross_gap = 0.0f64
+    }
+    let pl = if nc.has_pad_left { nc.pad_left } else { nc.pad_h }
+    let pr = if nc.has_pad_right { nc.pad_right } else { nc.pad_h }
+    let pt = if nc.has_pad_top { nc.pad_top } else { nc.pad_v }
+    let pb = if nc.has_pad_bottom { nc.pad_bottom } else { nc.pad_v }
+    lp.pad = geom.Insets { top: pt, right: pr, bottom: pb, left: pl }
+
+    lp.align_main = match nc.stack_primary_align {
+        "CENTER" => .Center,
+        "MAX" => .End,
+        "SPACE_BETWEEN" => .SpaceBetween,
+        "SPACE_AROUND" => .SpaceAround,
+        "SPACE_EVENLY" => .SpaceEvenly,
+        _ => .Start,
+    }
+    if lp.align_main is .SpaceBetween {
+        lp.gap_auto = true
+    }
+    lp.align_cross = match nc.stack_counter_align {
+        "CENTER" => .Center,
+        "MAX" => .End,
+        "STRETCH" => .Stretch,
+        "BASELINE" => .Baseline,
+        _ => .Start,
+    }
+
+    let pri_hug = nc.stack_primary_sizing == "RESIZE_TO_FIT" || nc.stack_primary_sizing == "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"
+    let ctr_hug = nc.stack_counter_sizing == "RESIZE_TO_FIT" || nc.stack_counter_sizing == "RESIZE_TO_FIT_WITH_IMPLICIT_SIZE"
+    if lp.mode is .Horizontal || lp.mode is .Wrap {
+        if pri_hug { lp.sizing_w = .Hug }
+        if ctr_hug { lp.sizing_h = .Hug }
+    } else if lp.mode is .Vertical {
+        if pri_hug { lp.sizing_h = .Hug }
+        if ctr_hug { lp.sizing_w = .Hug }
+    }
+
+    // Child sizing inside an Auto Layout parent.
+    if parent_stack == "HORIZONTAL" {
+        if nc.stack_child_grow > 0.0f64 { lp.sizing_w = .Fill }
+        if nc.stack_child_align_self == "STRETCH" { lp.sizing_h = .Fill }
+    } else if parent_stack == "VERTICAL" {
+        if nc.stack_child_grow > 0.0f64 { lp.sizing_h = .Fill }
+        if nc.stack_child_align_self == "STRETCH" { lp.sizing_w = .Fill }
+    }
+
+    lp.abs_in_flow = nc.stack_positioning == "ABSOLUTE"
+    lp.first_on_top = nc.stack_reverse_z
+    lp.strokes_included = nc.strokes_in_layout
+    lp.has_min_w = nc.has_min_w; lp.min_w = nc.min_w
+    lp.has_max_w = nc.has_max_w; lp.max_w = nc.max_w
+    lp.has_min_h = nc.has_min_h; lp.min_h = nc.min_h
+    lp.has_max_h = nc.has_max_h; lp.max_h = nc.max_h
+
+    lp.constraint_h = match nc.constraint_h {
+        "CENTER" => .Center,
+        "MAX" | "RIGHT" => .Right,
+        "STRETCH" | "LEFT_RIGHT" => .LeftRight,
+        "SCALE" => .Scale,
+        _ => .Left,
+    }
+    lp.constraint_v = match nc.constraint_v {
+        "CENTER" => .Center,
+        "MAX" | "BOTTOM" => .Bottom,
+        "STRETCH" | "TOP_BOTTOM" => .TopBottom,
+        "SCALE" => .Scale,
+        _ => .Top,
+    }
+    lp
+}
+
+priv fn fig_classify_kind(nc: FigNodeRaw, has_children: bool) -> (Option<doc.NodeKind>, bool) {
+    match nc.node_type {
+        "DOCUMENT" => (.None, false),
+        "VARIABLE" | "VARIABLE_SET" | "STYLE" => (.None, false),
+        "CANVAS" => (.Some(.Page), false),
+        "FRAME" => (.Some(if nc.is_state_group { .ComponentSet } else { .Frame }), false),
+        "COMPONENT_SET" => (.Some(.ComponentSet), false),
+        "SECTION" => (.Some(.Section), false),
+        "GROUP" => (.Some(.Group), false),
+        "RECTANGLE" | "ROUNDED_RECTANGLE" => (.Some(.Rect), false),
+        "ELLIPSE" => (.Some(.Ellipse), false),
+        "REGULAR_POLYGON" => (.Some(.Polygon), false),
+        "STAR" => (.Some(.Star), false),
+        "LINE" => (.Some(.Line), false),
+        "VECTOR" => (.Some(.Vector), false),
+        "BOOLEAN_OPERATION" => (.Some(.Boolean), false),
+        "TEXT" => (.Some(.Text), false),
+        "SYMBOL" | "COMPONENT" => (.Some(.Component), false),
+        "INSTANCE" => (.Some(.Instance), false),
+        "SLICE" => (.Some(.Slice), false),
+        _ => {
+            if has_children {
+                (.Some(.Frame), true)
+            } else if !nc.fill_geom.is_empty() || nc.vec_data.has_blob {
+                (.Some(.Vector), true)
+            } else if !nc.fills.is_empty() && (nc.size_x > 0.0f64 || nc.size_y > 0.0f64) {
+                (.Some(.Frame), true)
+            } else {
+                (.None, true)
+            }
+        },
+    }
+}
+
+priv fn fig_convert_node(
+    nc: FigNodeRaw,
+    id: geom.NodeId,
+    kind_in: doc.NodeKind,
+    parent_stack: str,
+    blobs: [Vec<u8>],
+    guid_to_id: Map<u64, geom.NodeId>,
+    asset_dims: Map<str, (u32, u32)>,
+    has_bundle: bool,
+    mut d: doc.Doc,
+    mut geom_used: u64,
+    mut warnings: Vec<str>,
+) -> Result<doc.Node, str> {
+    let kind = kind_in
+    let comp_id = geom.NodeId.none()
+    if kind is .Instance && nc.has_symbol_id {
+        let sk = fig_guid_key(nc.symbol_id)
+        if guid_to_id.lookup(sk) is .Some(cid) {
+            comp_id = cid
+        } else {
+            kind = .Frame
+            fig_warn(mut warnings, "fig.detached_instance: instance '${nc.name}' missing symbol ${nc.symbol_id.session}:${nc.symbol_id.local}; detached to Frame")
+        }
+    }
+
+    let nm = if nc.name.is_empty() { kind.label() } else { nc.name.clone() }
+    let node = doc.Node.new(id, kind, nm)
+    node.component_id = comp_id
+    node.visible = nc.visible
+    node.locked = nc.locked
+    node.opacity = nc.opacity
+    node.aspect_locked = nc.aspect_locked
+    if nc.has_blend {
+        node.blend = fig_map_blend(nc.blend_name, mut warnings)
+    }
+
+    if kind is .Page {
+        node.expanded = true
+        if nc.has_bg {
+            node.page_bg = nc.bg_color.with_alpha(nc.bg_color.a * nc.bg_opacity)
+        }
+        node.page_bg_visible = nc.bg_enabled
+        return .Ok(move node)
+    }
+
+    let (x, y, rot, fx, fy) = fig_decompose_transform(nc.transform, nc.size_x, nc.size_y)
+    node.x = x
+    node.y = y
+    node.w = nc.size_x
+    node.h = nc.size_y
+    node.rotation = rot
+    node.flip_x = fx
+    node.flip_y = fy
+
+    if kind is .Frame || kind is .Component || kind is .ComponentSet || kind is .Instance {
+        if nc.has_frame_mask_disabled {
+            node.clip_content = !nc.frame_mask_disabled
+        } else {
+            node.clip_content = true
+        }
+    } else {
+        node.clip_content = false
+    }
+
+    if nc.is_mask {
+        node.mask = match nc.mask_type {
+            "ALPHA" => .Alpha,
+            "LUMINANCE" => .Luminance,
+            _ => .Vector,
+        }
+    }
+
+    // Corner radii + smoothing.
+    let use_indep = if nc.has_radii_indep { nc.radii_indep } else { nc.has_r_tl || nc.has_r_tr || nc.has_r_br || nc.has_r_bl }
+    if use_indep {
+        let base_r = nc.corner_radius
+        node.radii = geom.Radii {
+            tl: if nc.has_r_tl { nc.r_tl } else { base_r },
+            tr: if nc.has_r_tr { nc.r_tr } else { base_r },
+            br: if nc.has_r_br { nc.r_br } else { base_r },
+            bl: if nc.has_r_bl { nc.r_bl } else { base_r },
+            smoothing: nc.corner_smoothing,
+        }
+    } else {
+        node.radii = geom.Radii {
+            tl: nc.corner_radius,
+            tr: nc.corner_radius,
+            br: nc.corner_radius,
+            bl: nc.corner_radius,
+            smoothing: nc.corner_smoothing,
+        }
+    }
+
+    // Fills (with legacy frame backgroundColor fallback when fillPaints is absent).
+    let fi: u64 = 0u64
+    while fi < nc.fills.len() {
+        let pid = d.alloc_local_id()
+        if fig_map_paint(nc.fills[fi], pid, asset_dims, has_bundle, mut warnings) is .Some(p) {
+            node.fills.push(move p)
+        }
+        fi += 1u64
+    }
+    if node.fills.is_empty() && nc.has_bg && nc.bg_enabled && kind.is_frame_like() {
+        let bgp = doc.Paint.solid(nc.bg_color)
+        bgp.id = d.alloc_local_id()
+        bgp.opacity = nc.bg_opacity
+        node.fills.push(move bgp)
+    }
+
+    // Strokes.
+    if !nc.strokes.is_empty() {
+        let align: doc.StrokeAlign = match nc.stroke_align {
+            "INSIDE" => .Inside,
+            "OUTSIDE" => .Outside,
+            _ => .Center,
+        }
+        let cap: doc.StrokeCap = match nc.stroke_cap {
+            "ROUND" => .Round,
+            "SQUARE" => .Square,
+            "LINE_ARROW" | "ARROW_LINES" => .Arrow,
+            "TRIANGLE_ARROW" | "ARROW_EQUILATERAL" | "TRIANGLE_FILLED" => .Triangle,
+            "CIRCLE_FILLED" => .Circle,
+            "DIAMOND_FILLED" => .Diamond,
+            _ => .None,
+        }
+        let join: doc.StrokeJoin = match nc.stroke_join {
+            "ROUND" => .Round,
+            "BEVEL" => .Bevel,
+            _ => .Miter,
+        }
+        let sides = if nc.border_indep {
+            geom.Insets { top: nc.border_top, right: nc.border_right, bottom: nc.border_bottom, left: nc.border_left }
+        } else {
+            geom.Insets.all(nc.stroke_weight)
+        }
+        let si: u64 = 0u64
+        while si < nc.strokes.len() {
+            let pid = d.alloc_local_id()
+            if fig_map_paint(nc.strokes[si], pid, asset_dims, has_bundle, mut warnings) is .Some(sp) {
+                node.strokes.push(doc.Stroke {
+                    paint: move sp,
+                    weight: nc.stroke_weight,
+                    sides,
+                    per_side: nc.border_indep,
+                    align,
+                    cap_start: cap,
+                    cap_end: cap,
+                    join,
+                    miter_limit: nc.miter_limit,
+                    dash: nc.dash.clone(),
+                    dash_offset: 0.0f64,
+                })
+            }
+            si += 1u64
+        }
+    }
+
+    // Effects.
+    let ei: u64 = 0u64
+    while ei < nc.effects.len() {
+        let eid = d.alloc_local_id()
+        if fig_map_effect(nc.effects[ei], eid, mut warnings) is .Some(ef) {
+            node.effects.push(ef)
+        }
+        ei += 1u64
+    }
+
+    // Layout & constraints.
+    node.layout = fig_map_layout(nc, parent_stack)
+
+    // Shape-specific geometry.
+    if kind is .Ellipse && nc.has_arc {
+        let start_deg = nc.arc.start_rad * geom.RAD_TO_DEG
+        let sweep_deg = (nc.arc.end_rad - nc.arc.start_rad) * geom.RAD_TO_DEG
+        let sweep_clean = if std.f64.abs(sweep_deg) >= 359.999f64 { 360.0f64 } else { sweep_deg }
+        node.shape.arc_start = fig_finite_f64(start_deg, 0.0f64)
+        node.shape.arc_sweep = fig_finite_f64(sweep_clean, 360.0f64)
+        node.shape.arc_inner = geom.clamp_f64(fig_finite_f64(nc.arc.inner_radius, 0.0f64), 0.0f64, 0.99f64)
+    } else if kind is .Polygon {
+        let c = if nc.has_count { nc.count } else { 3u32 }
+        node.shape.point_count = if c < 3u32 { 3u32 } else if c > 60u32 { 60u32 } else { c }
+    } else if kind is .Star {
+        let c = if nc.has_count { nc.count } else { 5u32 }
+        node.shape.point_count = if c < 3u32 { 3u32 } else if c > 60u32 { 60u32 } else { c }
+        if nc.has_star_inner {
+            node.shape.star_ratio = geom.clamp_f64(nc.star_inner, 0.05f64, 0.99f64)
+        }
+    }
+
+    // Vector / Boolean payload.
+    if kind is .Vector || kind is .Boolean {
+        let bop: doc.BoolOp = match nc.bool_op_name {
+            "SUBTRACT" => .Subtract,
+            "INTERSECT" => .Intersect,
+            "XOR" | "EXCLUDE" => .Exclude,
+            _ => .Union,
+        }
+        if fig_build_vector_payload(nc, blobs, mut geom_used, mut warnings)? is .Some(vd) {
+            vd.bool_op = bop
+            node.vector = .Some(move vd)
+        } else if kind is .Boolean {
+            node.vector = .Some(doc.VectorData { bool_op: bop })
+        }
+    }
+
+    // Text payload.
+    if kind is .Text {
+        let st = doc.TextStyle {}
+        if nc.has_font {
+            st.font_family = nc.font.family.clone()
+            let (fw, fital) = fig_parse_font_style(nc.font.style)
+            st.font_weight = fw
+            st.italic = fital
+        }
+        st.font_size = if nc.has_font_size { nc.font_size } else { 12.0f64 }
+        if nc.has_line_height {
+            fig_apply_line_height(mut st, nc.line_height)
+        }
+        if nc.has_letter_spacing {
+            fig_apply_letter_spacing(mut st, nc.letter_spacing)
+        }
+        st.para_spacing = nc.para_spacing
+        st.para_indent = nc.para_indent
+        st.decor = fig_map_text_decor(nc.text_decor)
+        st.text_case = fig_map_text_case(nc.text_case)
+        // Mirror first visible solid fill as the base text color if present.
+        let tfi: u64 = 0u64
+        while tfi < node.fills.len() {
+            if node.fills[tfi].visible && node.fills[tfi].kind is .Solid {
+                let c = node.fills[tfi].color
+                st.color = c.with_alpha(c.a * node.fills[tfi].opacity)
+                st.has_color = true
+                break
+            }
+            tfi += 1u64
+        }
+        let content = if nc.has_text { nc.text_data.characters.clone() } else { "" }
+        let spans = if nc.has_text { fig_build_text_spans(content, st, nc.text_data) } else { Vec.new<doc.TextSpan>() }
+        let ah: doc.TextAlignH = match nc.text_align_h {
+            "CENTER" => .Center,
+            "RIGHT" => .Right,
+            "JUSTIFIED" => .Justify,
+            _ => .Left,
+        }
+        let av: doc.TextAlignV = match nc.text_align_v {
+            "CENTER" => .Middle,
+            "BOTTOM" => .Bottom,
+            _ => .Top,
+        }
+        let ar: doc.TextAutoResize = if nc.text_truncation == "ENDING" {
+            .Truncate
+        } else {
+            match nc.text_auto_resize {
+                "WIDTH_AND_HEIGHT" => .WidthAndHeight,
+                "HEIGHT" => .Height,
+                "TRUNCATE" => .Truncate,
+                "NONE" => .Fixed,
+                _ => .Fixed,
+            }
+        }
+        node.text = .Some(doc.TextData {
+            content: move content,
+            style: move st,
+            spans: move spans,
+            align_h: ah,
+            align_v: av,
+            auto_resize: ar,
+            max_lines: nc.max_lines,
+        })
+    }
+
+    if !nc.exports.is_empty() {
+        node.exports = nc.exports.clone()
+    }
+    .Ok(move node)
+}
+
+priv fn fig_pos_lt(nodes: [FigNodeRaw], ia: u64, ib: u64) -> bool {
+    let pa: view str = nodes[ia].position
+    let pb: view str = nodes[ib].position
+    let la = pa.len()
+    let lb = pb.len()
+    let lim = if la < lb { la } else { lb }
+    let k: u64 = 0u64
+    while k < lim {
+        let ba = std.text.byte(pa, k)
+        let bb = std.text.byte(pb, k)
+        if ba != bb { return ba < bb }
+        k += 1u64
+    }
+    if la != lb { return la < lb }
+    ia < ib
+}
+
+priv fn fig_sort_indices_by_pos(mut idxs: Vec<u64>, nodes: [FigNodeRaw]) {
+    let n = idxs.len()
+    if n <= 1u64 { return }
+    let gap = n / 2u64
+    while gap > 0u64 {
+        let i = gap
+        while i < n {
+            let tmp = idxs[i]
+            let j = i
+            while j >= gap && fig_pos_lt(nodes, tmp, idxs[j - gap]) {
+                idxs[j] = idxs[j - gap]
+                j -= gap
+            }
+            idxs[j] = tmp
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Checks whether node `idx` sits inside an `internalOnly` canvas, and whether it is (or is inside) a `SYMBOL`.
+/// Returns `(in_internal, in_symbol, has_cycle)`.
+priv fn fig_ancestry_info(
+    nodes: [FigNodeRaw],
+    guid_to_raw: Map<u64, u64>,
+    internal_canvases: Set<u64>,
+    start_idx: u64,
+) -> (bool, bool, bool) {
+    let cur = start_idx
+    let in_symbol = nodes[cur].node_type == "SYMBOL" || nodes[cur].node_type == "COMPONENT"
+    let steps: u32 = 0u32
+    while steps < 256u32 {
+        if !nodes[cur].has_parent {
+            return (false, in_symbol, false)
+        }
+        let pk = fig_guid_key(nodes[cur].parent_guid)
+        if internal_canvases.contains(pk) {
+            return (true, in_symbol, false)
+        }
+        let .Some(pi) = guid_to_raw.lookup(pk) else {
+            return (false, in_symbol, false)
+        }
+        if pi == start_idx {
+            return (false, in_symbol, true)
+        }
+        if nodes[pi].node_type == "SYMBOL" || nodes[pi].node_type == "COMPONENT" {
+            in_symbol = true
+        }
+        if nodes[pi].node_type == "CANVAS" || nodes[pi].node_type == "DOCUMENT" {
+            return (nodes[pi].internal_only, in_symbol, false)
+        }
+        cur = pi
+        steps += 1u32
+    }
+    (false, in_symbol, true)
+}
+
+priv fn fig_build_doc(
+    msg: FigMessageRaw,
+    doc_name: str,
+    peer_id: u64,
+    asset_dims: Map<str, (u32, u32)>,
+    has_bundle: bool,
+    mut warnings: Vec<str>,
+) -> Result<doc.Doc, str> {
+    let d = doc.Doc.empty("fig-import", doc_name, peer_id)
+    let n = msg.nodes.len()
+    let guid_to_raw: Map<u64, u64> = Map.new<u64, u64>()
+    let doc_guids: Set<u64> = []
+    let internal_canvases: Set<u64> = []
+    let has_child_set: Set<u64> = []
+
+    let i: u64 = 0u64
+    while i < n {
+        if !msg.nodes[i].removed && msg.nodes[i].has_guid {
+            let k = fig_guid_key(msg.nodes[i].guid)
+            guid_to_raw.insert(k, i)
+            if msg.nodes[i].node_type == "DOCUMENT" {
+                doc_guids.insert(k)
+            } else if msg.nodes[i].node_type == "CANVAS" && msg.nodes[i].internal_only {
+                internal_canvases.insert(k)
+            }
+            if msg.nodes[i].has_parent {
+                has_child_set.insert(fig_guid_key(msg.nodes[i].parent_guid))
+            }
+        }
+        i += 1u64
+    }
+
+    // Pass 1: decide which nodes to keep and allocate NodeIds.
+    let kept_kind: Vec<Option<doc.NodeKind>> = Vec.with_capacity(n)
+    let kept_id: Vec<geom.NodeId> = Vec.with_capacity(n)
+    let is_internal_sym: Vec<u8> = Vec.zeroed_u8(n)
+    let is_cyclic: Vec<u8> = Vec.zeroed_u8(n)
+    let guid_to_id: Map<u64, geom.NodeId> = Map.new<u64, geom.NodeId>()
+    let page_raw_idxs: Vec<u64> = []
+
+    let i1: u64 = 0u64
+    while i1 < n {
+        let keep: Option<doc.NodeKind> = .None
+        if !msg.nodes[i1].removed {
+            let gk = if msg.nodes[i1].has_guid { fig_guid_key(msg.nodes[i1].guid) } else { 0u64 }
+            // Skip duplicate earlier entry for the same GUID (last NodeChange wins).
+            let is_latest = !msg.nodes[i1].has_guid || guid_to_raw.lookup(gk) == .Some(i1)
+            if is_latest {
+                let has_kids = msg.nodes[i1].has_guid && has_child_set.contains(gk)
+                let (ko, is_unknown) = fig_classify_kind(msg.nodes[i1], has_kids)
+                if ko is .Some(k) {
+                    if k is .Page && msg.nodes[i1].internal_only {
+                        // Hide internalOnly canvas from visible pages; keep its SYMBOLs below.
+                    } else {
+                        let (in_int, in_sym, cyc) = fig_ancestry_info(msg.nodes.view_of(), guid_to_raw, internal_canvases, i1)
+                        if cyc { is_cyclic[i1] = 1u8 }
+                        if in_int && !in_sym {
+                            // Drop non-symbol nodes living inside an internalOnly canvas.
+                        } else {
+                            if in_int && in_sym { is_internal_sym[i1] = 1u8 }
+                            if is_unknown {
+                                fig_warn(mut warnings, "fig.unknown_node_type: mapped '${msg.nodes[i1].node_type}' ('${msg.nodes[i1].name}') as ${k.label()}")
+                            }
+                            keep = .Some(k)
+                        }
+                    }
+                } else if is_unknown && !msg.nodes[i1].node_type.is_empty() {
+                    fig_warn(mut warnings, "fig.dropped_node: skipped unsupported node type '${msg.nodes[i1].node_type}' ('${msg.nodes[i1].name}')")
+                }
+            }
+        }
+        if keep is .Some(k) {
+            let nid = d.alloc_id()
+            if msg.nodes[i1].has_guid {
+                guid_to_id.insert(fig_guid_key(msg.nodes[i1].guid), nid)
+            }
+            if k is .Page {
+                page_raw_idxs.push(i1)
+            }
+            kept_id.push(nid)
+        } else {
+            kept_id.push(geom.NodeId.none())
+        }
+        kept_kind.push(keep)
+        i1 += 1u64
+    }
+
+    // Sort visible pages by Figma's raw byte-order position string.
+    fig_sort_indices_by_pos(mut page_raw_idxs, msg.nodes.view_of())
+    let page_rank: Map<u64, u64> = Map.new<u64, u64>()
+    let fallback_page = geom.NodeId.none()
+    if !page_raw_idxs.is_empty() {
+        let pr: u64 = 0u64
+        while pr < page_raw_idxs.len() {
+            page_rank.insert(page_raw_idxs[pr], pr)
+            pr += 1u64
+        }
+        fallback_page = kept_id[page_raw_idxs[0u64]]
+    } else {
+        fallback_page = d.add_page("Page 1")
+    }
+
+    // Pass 2: resolve parent NodeIds and group sibling raw indices for deterministic position sorting.
+    let resolved_parent: Vec<geom.NodeId> = Vec.with_capacity(n)
+    let parent_buckets: Map<geom.NodeId, u64> = Map.new<geom.NodeId, u64>()
+    let bucket_lists: Vec<Vec<u64>> = []
+
+    let i2: u64 = 0u64
+    while i2 < n {
+        let pid = geom.NodeId.none()
+        if kept_kind[i2] is .Some(k) && !(k is .Page) {
+            if is_cyclic[i2] != 0u8 {
+                pid = fallback_page
+                fig_warn(mut warnings, "fig.parent_cycle: broke parent cycle on '${msg.nodes[i2].name}'")
+            } else if msg.nodes[i2].has_parent {
+                let pk = fig_guid_key(msg.nodes[i2].parent_guid)
+                if guid_to_id.lookup(pk) is .Some(found) {
+                    pid = found
+                } else if is_internal_sym[i2] != 0u8 && internal_canvases.contains(pk) {
+                    // Keep internal-canvas SYMBOL indexed in doc.nodes without attaching to a visible page.
+                    pid = geom.NodeId.none()
+                } else if doc_guids.contains(pk) {
+                    pid = fallback_page
+                } else {
+                    pid = fallback_page
+                    fig_warn(mut warnings, "fig.orphan_node: '${msg.nodes[i2].name}' parent ${msg.nodes[i2].parent_guid.session}:${msg.nodes[i2].parent_guid.local} missing; attached to first page")
+                }
+            } else {
+                pid = fallback_page
+            }
+            if pid.is_some() {
+                if parent_buckets.lookup(pid) is .Some(bi) {
+                    bucket_lists[bi].push(i2)
+                } else {
+                    let bi = bucket_lists.len()
+                    let v: Vec<u64> = [i2]
+                    bucket_lists.push(move v)
+                    parent_buckets.insert(pid, bi)
+                }
+            }
+        }
+        resolved_parent.push(pid)
+        i2 += 1u64
+    }
+
+    let order_rank: Vec<u64> = Vec.filled(n, 0u64)
+    let bi: u64 = 0u64
+    while bi < bucket_lists.len() {
+        let list = std.mem.replace(mut bucket_lists[bi], Vec.new<u64>())
+        fig_sort_indices_by_pos(mut list, msg.nodes.view_of())
+        let r: u64 = 0u64
+        while r < list.len() {
+            order_rank[list[r]] = r
+            r += 1u64
+        }
+        bi += 1u64
+    }
+
+    // Pass 3: materialize doc.Node entries and rebuild the tree once.
+    let geom_used: u64 = 0u64
+    let i3: u64 = 0u64
+    while i3 < n {
+        if kept_kind[i3] is .Some(k) {
+            let parent_stack: str = ""
+            if msg.nodes[i3].has_parent {
+                let pk = fig_guid_key(msg.nodes[i3].parent_guid)
+                if guid_to_raw.lookup(pk) is .Some(pri) {
+                    parent_stack = msg.nodes[pri].stack_mode.clone()
+                }
+            }
+            let node = fig_convert_node(
+                msg.nodes[i3],
+                kept_id[i3],
+                k,
+                parent_stack,
+                msg.blobs.view_of(),
+                guid_to_id,
+                asset_dims,
+                has_bundle,
+                mut d,
+                mut geom_used,
+                mut warnings,
+            )?
+            if k is .Page {
+                let pr = if page_rank.lookup(i3) is .Some(v) { v } else { 0u64 }
+                node.order_key = geom.frac_for_index(pr)
+            } else {
+                node.parent = resolved_parent[i3]
+                node.order_key = geom.frac_for_index(order_rank[i3])
+            }
+            d.nodes.push(move node)
+        }
+        i3 += 1u64
+    }
+
+    d.rebuild_tree()
+    .Ok(move d)
+}
+
+// ---------------------------------------------------------------------------
+// Framing, decompression, ZIP & metadata helpers
+// ---------------------------------------------------------------------------
+
+priv fn fig_decompress_chunk(chunk: [u8], max_out: u64, label: str) -> Result<Vec<u8>, str> {
+    if chunk.is_empty() {
+        return .Err("Figma $label chunk is empty")
+    }
+    if fig_is_zstd_magic(chunk) {
+        let hdr = match try std.compress.zstd.inspect_frame_header(chunk) {
+            .Ok(h) => h,
+            .Err(_) => return .Err("Figma $label chunk has invalid zstd frame header"),
+        }
+        if hdr.window > FIG_MAX_ZSTD_WINDOW {
+            return .Err("Figma $label zstd window exceeds 64 MiB limit")
+        }
+        let prealloc: u64 = 0u64
+        if hdr.content_size is .Some(cs) {
+            if cs > max_out {
+                return .Err("Figma $label zstd payload exceeds size limit ($cs)")
+            }
+            let cap_by_in = if chunk.len() > FIG_MAX_ZSTD_PREALLOC / 16u64 {
+                FIG_MAX_ZSTD_PREALLOC
+            } else {
+                chunk.len() * 16u64 + 4096u64
+            }
+            prealloc = if cs < cap_by_in { cs } else { cap_by_in }
+            if prealloc > FIG_MAX_ZSTD_PREALLOC { prealloc = FIG_MAX_ZSTD_PREALLOC }
+        }
+        let opts = std.compress.zstd.DecodeOptions.strict_window(max_out, FIG_MAX_ZSTD_WINDOW)
+        let dec = std.compress.zstd.Decoder.with_options(opts)
+        let out = if prealloc > 0u64 { Vec.with_capacity_u8(prealloc) } else { Vec.new<u8>() }
+        match try dec.push(chunk, mut out) {
+            .Ok(_) => {},
+            .Err(_) => return .Err("Figma $label zstd decompression failed"),
+        }
+        match try std.compress.zstd.Decoder.finish(move dec, mut out) {
+            .Ok(_) => {},
+            .Err(_) => return .Err("Figma $label zstd stream truncated or corrupt"),
+        }
+        return .Ok(move out)
+    }
+    match try std.compress.deflate.inflate_raw(chunk, max_out) {
+        .Ok(v) => .Ok(move v),
+        .Err(_) => .Err("Figma $label DEFLATE decompression failed"),
+    }
+}
+
+priv fn fig_parse_kiwi_stream(data: [u8], mut warnings: Vec<str>) -> Result<FigMessageRaw, str> {
+    if fig_is_jam_magic(data) {
+        return .Err("FigJam (fig-jam.) files are not supported")
+    }
+    if !fig_is_kiwi_magic(data) {
+        return .Err("Not a valid fig-kiwi stream (bad magic)")
+    }
+    let n = data.len()
+    if n < 12u64 {
+        return .Err("fig-kiwi header truncated")
+    }
+    let _version = std.bytes.load_u32_le(data, 8u64)
+    let pos: u64 = 12u64
+    let chunks: Vec<(u64, u64)> = []
+    while pos < n {
+        if n - pos < 4u64 {
+            return .Err("fig-kiwi chunk length truncated")
+        }
+        let clen = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if clen > n - pos {
+            return .Err("fig-kiwi chunk payload truncated")
+        }
+        chunks.push((pos, clen))
+        pos += clen
+        if chunks.len() > 64u64 {
+            return .Err("fig-kiwi has too many chunks")
+        }
+    }
+    if chunks.len() < 2u64 {
+        return .Err("fig-kiwi stream requires at least 2 chunks (schema and data)")
+    }
+    if chunks.len() > 2u64 {
+        let extra = chunks.len() - 2u64
+        fig_warn(mut warnings, "fig.extra_chunk: ignored $extra trailing chunk(s)")
+    }
+    let (s_off, s_len) = chunks[0u64]
+    let (d_off, d_len) = chunks[1u64]
+    let schema_bytes = fig_decompress_chunk(data[s_off..(s_off + s_len)], FIG_MAX_SCHEMA_BYTES, "schema")?
+    let schema = fig_parse_schema(schema_bytes.view_of())?
+    let msg_bytes = fig_decompress_chunk(data[d_off..(d_off + d_len)], FIG_MAX_MSG_BYTES, "data")?
+    fig_decode_message(msg_bytes.view_of(), schema)
+}
+
+priv fn fig_strip_ext(file_name: str) -> str {
+    let trimmed = std.text.trim(file_name)
+    if trimmed.is_empty() { return "Imported Figma" }
+    let n = trimmed.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = std.text.byte(trimmed, i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+        i += 1u64
+    }
+    let base = trimmed[start..n].clone()
+    let bl = base.len()
+    if bl > 4u64 && std.text.byte(base, bl - 4u64) == '.' {
+        let b1 = std.text.ascii_lower(std.text.byte(base, bl - 3u64))
+        let b2 = std.text.ascii_lower(std.text.byte(base, bl - 2u64))
+        let b3 = std.text.ascii_lower(std.text.byte(base, bl - 1u64))
+        if b1 == 'f' && b2 == 'i' && b3 == 'g' {
+            return base[0u64..(bl - 4u64)].clone()
+        }
+    }
+    if base.is_empty() { "Imported Figma" } else { base }
+}
+
+priv fn fig_is_safe_image_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = std.text.byte(name, i)
+        if b == 0u8 || b == '/' || b == '\\' || b == ':' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn fig_sniff_image(bytes: [u8]) -> (str, str, u32, u32) {
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: 16_384u64 }
+    if image.probe(bytes, caps) is .Some(hdr) {
+        let ext = match hdr.format {
+            .Png => "png",
+            .Jpeg => "jpg",
+            .Gif => "gif",
+            .Webp => "webp",
+            .Bmp => "bmp",
+            .Qoi => "qoi",
+            .Ppm => "ppm",
+        }
+        return (ext, hdr.format.mime(), hdr.w, hdr.h)
+    }
+    // Fallback magic sniff for images exceeding probe limits or quirky headers.
+    let n = bytes.len()
+    if n >= 8u64 && bytes[0] == 0x89u8 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G' {
+        return ("png", "image/png", 0u32, 0u32)
+    }
+    if n >= 3u64 && bytes[0] == 0xFFu8 && bytes[1] == 0xD8u8 && bytes[2] == 0xFFu8 {
+        return ("jpg", "image/jpeg", 0u32, 0u32)
+    }
+    if n >= 12u64 && bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+        && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P' {
+        return ("webp", "image/webp", 0u32, 0u32)
+    }
+    if n >= 6u64 && bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8' {
+        return ("gif", "image/gif", 0u32, 0u32)
+    }
+    ("bin", "application/octet-stream", 0u32, 0u32)
+}
+
+priv fn fig_parse_meta_name(meta_bytes: [u8]) -> str {
+    let cur = std.json.Cursor.new(meta_bytes)
+    match try cur.opt_str("file_name") {
+        .Ok(opt) => match opt {
+            .Some(s) => std.text.trim(s),
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+priv fn fig_decode_b64_clean(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() || raw.len() > FIG_MAX_CLIPBOARD_B64 {
+        return .None
+    }
+    let has_ws = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            has_ws = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_ws {
+        if (try std.enc.base64_decode_vec(raw, .Standard)) is .Ok(v) {
+            return .Some(move v)
+        }
+        if (raw.len() & 3u64) != 0u64 {
+            if (try std.enc.base64_decode_vec(raw, .StandardNoPad)) is .Ok(v) {
+                return .Some(move v)
+            }
+        }
+        return .None
+    }
+    let clean = Vec.with_capacity_u8(raw.len())
+    let j: u64 = 0u64
+    while j < raw.len() {
+        let b = raw[j]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            clean.push_byte(b)
+        }
+        j += 1u64
+    }
+    if clean.is_empty() { return .None }
+    if (try std.enc.base64_decode_vec(clean.view_of(), .Standard)) is .Ok(v) {
+        return .Some(move v)
+    }
+    if (clean.len() & 3u64) != 0u64 {
+        if (try std.enc.base64_decode_vec(clean.view_of(), .StandardNoPad)) is .Ok(v) {
+            return .Some(move v)
+        }
+    }
+    .None
+}
+
+priv fn fig_extract_marker(bytes: [u8], open_comment: [u8], open_tag: [u8], close_tag: [u8]) -> Option<Vec<u8>> {
+    let n = bytes.len()
+    let from_comment = false
+    let start: u64 = n
+    let cpos = std.bytes.find(bytes, 0u64, n, open_comment)
+    if cpos < n {
+        start = cpos + open_comment.len()
+        from_comment = true
+    } else {
+        let tpos = std.bytes.find(bytes, 0u64, n, open_tag)
+        if tpos < n {
+            start = tpos + open_tag.len()
+        } else {
+            return .None
+        }
+    }
+    let end = std.bytes.find(bytes, start, n, close_tag)
+    if end >= n {
+        if !from_comment { return .None }
+        let arrow = std.bytes.of_str("-->")
+        end = std.bytes.find(bytes, start, n, arrow.view_of())
+        if end >= n { return .None }
+    }
+    fig_decode_b64_clean(bytes[start..end])
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `data` is a bare `fig-kiwi` or `fig-jam.` stream, or a ZIP containing `canvas.fig`.
+pub fn is_fig_bytes(data: [u8]) -> bool {
+    if fig_is_kiwi_magic(data) || fig_is_jam_magic(data) {
+        return true
+    }
+    if fig_is_zip_magic(data) {
+        if (try zip.Archive.from_bytes_with(data, fig_zip_opts())) is .Ok(arch) {
+            return arch.find("canvas.fig") is .Some(_)
+        }
+    }
+    false
+}
+
+/// Imports a ZIP-wrapped `.fig` archive or bare `fig-kiwi` payload into a `doc.Doc` plus extracted assets.
+/// Never traps on corrupt or truncated input.
+pub fn import_fig(data: [u8], file_name: str, peer_id: u64) -> Result<FigImportResult, str> {
+    let warnings: Vec<str> = []
+    let assets: Vec<ImportedAsset> = []
+    let asset_metas: Vec<doc.AssetMeta> = []
+    let asset_dims: Map<str, (u32, u32)> = Map.new<str, (u32, u32)>()
+    let doc_name = fig_strip_ext(file_name)
+    let has_bundle = false
+
+    let msg = if fig_is_zip_magic(data) {
+        has_bundle = true
+        let opts = fig_zip_opts()
+        let arch = match try zip.Archive.from_bytes_with(data, opts) {
+            .Ok(a) => a,
+            .Err(_) => return .Err("Failed to open .fig ZIP archive"),
+        }
+        let canvas_bytes = match try arch.bytes("canvas.fig", opts) {
+            .Ok(b) => b,
+            .Err(_) => return .Err(".fig ZIP archive is missing canvas.fig"),
+        }
+        if arch.find("meta.json") is .Some(mi) {
+            if (try arch.bytes_at(mi, opts)) is .Ok(mb) {
+                let mn = fig_parse_meta_name(mb.view_of())
+                if !mn.is_empty() {
+                    doc_name = move mn
+                }
+            }
+        }
+        // Extract entries under images/.
+        let entries = arch.entries()
+        let total_asset_bytes: u64 = 0u64
+        let ei: u64 = 0u64
+        while ei < entries.len() {
+            let path: view str = entries[ei].path
+            if std.text.starts_with(path, "images/") && !std.text.ends_with(path, "/") {
+                let hash = path[7u64..path.len()].clone()
+                if fig_is_safe_image_name(hash) {
+                    if entries[ei].uncompressed_size <= FIG_MAX_ASSETS_TOTAL - total_asset_bytes {
+                        match try arch.bytes_at(ei, opts) {
+                            .Ok(ib) => {
+                                if ib.len() <= FIG_MAX_ASSETS_TOTAL - total_asset_bytes {
+                                    total_asset_bytes += ib.len()
+                                    let (ext, mime, iw, ih) = fig_sniff_image(ib.view_of())
+                                    let aname = "${hash}.${ext}"
+                                    let blen = ib.len()
+                                    asset_dims.insert(hash.clone(), (iw, ih))
+                                    asset_metas.push(doc.AssetMeta {
+                                        hash: hash.clone(),
+                                        name: aname.clone(),
+                                        mime: mime.clone(),
+                                        ext: ext.clone(),
+                                        width: iw,
+                                        height: ih,
+                                        bytes_len: blen,
+                                    })
+                                    assets.push(ImportedAsset {
+                                        hash: move hash,
+                                        name: move aname,
+                                        ext: move ext,
+                                        mime: move mime,
+                                        bytes: move ib,
+                                    })
+                                } else {
+                                    fig_warn(mut warnings, "fig.asset_budget: skipped '$path' (total asset limit reached)")
+                                }
+                            },
+                            .Err(_) => {
+                                fig_warn(mut warnings, "fig.asset_read_failed: could not extract '$path'")
+                            },
+                        }
+                    } else {
+                        fig_warn(mut warnings, "fig.asset_budget: skipped '$path' (total asset limit reached)")
+                    }
+                } else {
+                    fig_warn(mut warnings, "fig.unsafe_asset_path: skipped '$path'")
+                }
+            }
+            ei += 1u64
+        }
+        fig_parse_kiwi_stream(canvas_bytes.view_of(), mut warnings)?
+    } else if fig_is_kiwi_magic(data) || fig_is_jam_magic(data) {
+        fig_parse_kiwi_stream(data, mut warnings)?
+    } else {
+        return .Err("Not a valid .fig file (expected fig-kiwi stream or ZIP container)")
+    }
+
+    if msg.paste_asset_type == "STYLE_PROPERTIES" {
+        fig_warn(mut warnings, "fig.style_properties: payload contains copied style properties")
+    }
+
+    let d = fig_build_doc(msg, doc_name, peer_id, asset_dims, has_bundle, mut warnings)?
+    let ai: u64 = 0u64
+    while ai < asset_metas.len() {
+        let meta = std.mem.replace(mut asset_metas[ai], doc.AssetMeta { hash: "", name: "" })
+        d.put_asset(move meta)
+        ai += 1u64
+    }
+    let node_count = d.live_count().to_u32()
+    .Ok(FigImportResult {
+        doc: move d,
+        assets: move assets,
+        warnings: move warnings,
+        node_count,
+    })
+}
+
+/// Extracts and Base64-decodes a Figma clipboard `<!--(figma)...(/figma)-->` (or `<!--(figma)...-->`) payload from HTML.
+pub fn extract_figma_clipboard(html: str) -> Option<Vec<u8>> {
+    if html.is_empty() { return .None }
+    let bytes = std.bytes.of_str(html)
+    let oc = std.bytes.of_str("<!--(figma)")
+    let ot = std.bytes.of_str("(figma)")
+    let ct = std.bytes.of_str("(/figma)")
+    fig_extract_marker(bytes.view_of(), oc.view_of(), ot.view_of(), ct.view_of())
+}
+
+/// Extracts and imports a Figma clipboard HTML snippet into a `doc.Doc`.
+pub fn import_figma_clipboard(html: str, peer_id: u64) -> Result<FigImportResult, str> {
+    let bytes = std.bytes.of_str(html)
+    let mc = std.bytes.of_str("<!--(figmeta)")
+    let mt = std.bytes.of_str("(figmeta)")
+    let me = std.bytes.of_str("(/figmeta)")
+    if fig_extract_marker(bytes.view_of(), mc.view_of(), mt.view_of(), me.view_of()) is .Some(meta_raw) {
+        let cur = std.json.Cursor.new(meta_raw.view_of())
+        if (try cur.opt_str("dataType")) is .Ok(opt_dt) {
+            if opt_dt is .Some(dt) {
+                if !dt.is_empty() && dt != "scene" {
+                    return .Err("Unsupported Figma clipboard dataType: '$dt'")
+                }
+            }
+        }
+    }
+    let .Some(payload) = extract_figma_clipboard(html) else {
+        return .Err("No valid Figma clipboard payload found")
+    }
+    import_fig(payload.view_of(), "Figma Paste", peer_id)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn fig_test_put_var_uint(mut out: Vec<u8>, v_in: u32) {
+    let v = v_in
+    loop {
+        let b = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+priv fn fig_test_put_var_int(mut out: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    let zz = (u << 1u32) ^ (if v < 0i32 { 0xFFFF_FFFFu32 } else { 0u32 })
+    fig_test_put_var_uint(mut out, zz)
+}
+
+priv fn fig_test_put_var_float(mut out: Vec<u8>, f: f32) {
+    let bits = std.f32.to_bits(f)
+    let rot = (bits >> 23u32) | (bits << 9u32)
+    if (rot & 0xFFu32) == 0u32 {
+        out.push_byte(0u8)
+    } else {
+        out.push_u32_le(rot)
+    }
+}
+
+priv fn fig_test_put_str(mut out: Vec<u8>, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn fig_test_put_field(mut out: Vec<u8>, name: str, type_id: i32, is_arr: bool, val: u32) {
+    fig_test_put_str(mut out, name)
+    fig_test_put_var_int(mut out, type_id)
+    out.push_byte(if is_arr { 1u8 } else { 0u8 })
+    fig_test_put_var_uint(mut out, val)
+}
+
+priv fn fig_test_put_def_hdr(mut out: Vec<u8>, name: str, kind: u8, fcount: u32) {
+    fig_test_put_str(mut out, name)
+    out.push_byte(kind)
+    fig_test_put_var_uint(mut out, fcount)
+}
+
+priv fn fig_test_wrap_kiwi(schema: [u8], msg: [u8], use_zstd: bool) -> Vec<u8> {
+    let c0 = std.compress.deflate.deflate(schema)
+    let c1 = if use_zstd {
+        std.compress.zstd.compress(msg)
+    } else {
+        std.compress.deflate.deflate(msg)
+    }
+    let out: Vec<u8> = []
+    out.push_str("fig-kiwi")
+    out.push_u32_le(106u32)
+    out.push_u32_le(c0.len().to_u32())
+    out.push_bytes(c0.view_of())
+    out.push_u32_le(c1.len().to_u32())
+    out.push_bytes(c1.view_of())
+    out
+}
+
+priv fn fig_test_build_sample(use_zstd: bool, img_hash: [u8]) -> Vec<u8> {
+    // Build a compact Kiwi schema with 30 definitions:
+    //  0: MessageType (ENUM)
+    //  1: NodeType (ENUM)
+    //  2: PaintType (ENUM)
+    //  3: BlendMode (ENUM)
+    //  4: StackMode (ENUM)
+    //  5: StackAlign (ENUM)
+    //  6: NumberUnits (ENUM)
+    //  7: TextAlignH (ENUM)
+    //  8: TextDecor (ENUM)
+    //  9: EffectType (ENUM)
+    // 10: StrokeAlign (ENUM)
+    // 11: GUID (STRUCT)
+    // 12: ParentIndex (STRUCT)
+    // 13: Vector (STRUCT)
+    // 14: Matrix (STRUCT)
+    // 15: Color (STRUCT)
+    // 16: ColorStop (STRUCT)
+    // 17: Image (MESSAGE)
+    // 18: Paint (MESSAGE)
+    // 19: Effect (MESSAGE)
+    // 20: Number (STRUCT)
+    // 21: FontName (STRUCT)
+    // 22: TextData (MESSAGE)
+    // 23: Path (MESSAGE)
+    // 24: VectorData (MESSAGE)
+    // 25: ArcData (STRUCT)
+    // 26: SymbolData (MESSAGE)
+    // 27: Blob (MESSAGE)
+    // 28: NodeChange (MESSAGE)
+    // 29: Message (MESSAGE)
+    let sc: Vec<u8> = []
+    fig_test_put_var_uint(mut sc, 30u32)
+
+    // 0: MessageType
+    fig_test_put_def_hdr(mut sc, "MessageType", 0u8, 1u32)
+    fig_test_put_field(mut sc, "NODE_CHANGES", 0i32, false, 1u32)
+    // 1: NodeType
+    fig_test_put_def_hdr(mut sc, "NodeType", 0u8, 9u32)
+    fig_test_put_field(mut sc, "DOCUMENT", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "CANVAS", 0i32, false, 2u32)
+    fig_test_put_field(mut sc, "FRAME", 0i32, false, 3u32)
+    fig_test_put_field(mut sc, "ROUNDED_RECTANGLE", 0i32, false, 4u32)
+    fig_test_put_field(mut sc, "TEXT", 0i32, false, 5u32)
+    fig_test_put_field(mut sc, "VECTOR", 0i32, false, 6u32)
+    fig_test_put_field(mut sc, "ELLIPSE", 0i32, false, 7u32)
+    fig_test_put_field(mut sc, "SYMBOL", 0i32, false, 8u32)
+    fig_test_put_field(mut sc, "INSTANCE", 0i32, false, 9u32)
+    // 2: PaintType
+    fig_test_put_def_hdr(mut sc, "PaintType", 0u8, 3u32)
+    fig_test_put_field(mut sc, "SOLID", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "GRADIENT_LINEAR", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "IMAGE", 0i32, false, 2u32)
+    // 3: BlendMode
+    fig_test_put_def_hdr(mut sc, "BlendMode", 0u8, 2u32)
+    fig_test_put_field(mut sc, "NORMAL", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "MULTIPLY", 0i32, false, 2u32)
+    // 4: StackMode
+    fig_test_put_def_hdr(mut sc, "StackMode", 0u8, 2u32)
+    fig_test_put_field(mut sc, "NONE", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "HORIZONTAL", 0i32, false, 1u32)
+    // 5: StackAlign
+    fig_test_put_def_hdr(mut sc, "StackAlign", 0u8, 2u32)
+    fig_test_put_field(mut sc, "MIN", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "CENTER", 0i32, false, 1u32)
+    // 6: NumberUnits
+    fig_test_put_def_hdr(mut sc, "NumberUnits", 0u8, 2u32)
+    fig_test_put_field(mut sc, "PIXELS", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "PERCENT", 0i32, false, 2u32)
+    // 7: TextAlignH
+    fig_test_put_def_hdr(mut sc, "TextAlignH", 0u8, 2u32)
+    fig_test_put_field(mut sc, "LEFT", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "CENTER", 0i32, false, 1u32)
+    // 8: TextDecor
+    fig_test_put_def_hdr(mut sc, "TextDecor", 0u8, 2u32)
+    fig_test_put_field(mut sc, "NONE", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "UNDERLINE", 0i32, false, 1u32)
+    // 9: EffectType
+    fig_test_put_def_hdr(mut sc, "EffectType", 0u8, 1u32)
+    fig_test_put_field(mut sc, "DROP_SHADOW", 0i32, false, 1u32)
+    // 10: StrokeAlign
+    fig_test_put_def_hdr(mut sc, "StrokeAlign", 0u8, 2u32)
+    fig_test_put_field(mut sc, "CENTER", 0i32, false, 0u32)
+    fig_test_put_field(mut sc, "INSIDE", 0i32, false, 1u32)
+    // 11: GUID
+    fig_test_put_def_hdr(mut sc, "GUID", 1u8, 2u32)
+    fig_test_put_field(mut sc, "sessionID", -4i32, false, 1u32)
+    fig_test_put_field(mut sc, "localID", -4i32, false, 2u32)
+    // 12: ParentIndex
+    fig_test_put_def_hdr(mut sc, "ParentIndex", 1u8, 2u32)
+    fig_test_put_field(mut sc, "guid", 11i32, false, 1u32)
+    fig_test_put_field(mut sc, "position", -6i32, false, 2u32)
+    // 13: Vector
+    fig_test_put_def_hdr(mut sc, "Vector", 1u8, 2u32)
+    fig_test_put_field(mut sc, "x", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "y", -5i32, false, 2u32)
+    // 14: Matrix
+    fig_test_put_def_hdr(mut sc, "Matrix", 1u8, 6u32)
+    fig_test_put_field(mut sc, "m00", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "m01", -5i32, false, 2u32)
+    fig_test_put_field(mut sc, "m02", -5i32, false, 3u32)
+    fig_test_put_field(mut sc, "m10", -5i32, false, 4u32)
+    fig_test_put_field(mut sc, "m11", -5i32, false, 5u32)
+    fig_test_put_field(mut sc, "m12", -5i32, false, 6u32)
+    // 15: Color
+    fig_test_put_def_hdr(mut sc, "Color", 1u8, 4u32)
+    fig_test_put_field(mut sc, "r", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "g", -5i32, false, 2u32)
+    fig_test_put_field(mut sc, "b", -5i32, false, 3u32)
+    fig_test_put_field(mut sc, "a", -5i32, false, 4u32)
+    // 16: ColorStop
+    fig_test_put_def_hdr(mut sc, "ColorStop", 1u8, 2u32)
+    fig_test_put_field(mut sc, "color", 15i32, false, 1u32)
+    fig_test_put_field(mut sc, "position", -5i32, false, 2u32)
+    // 17: Image
+    fig_test_put_def_hdr(mut sc, "Image", 2u8, 1u32)
+    fig_test_put_field(mut sc, "hash", -2i32, true, 1u32)
+    // 18: Paint
+    fig_test_put_def_hdr(mut sc, "Paint", 2u8, 6u32)
+    fig_test_put_field(mut sc, "type", 2i32, false, 1u32)
+    fig_test_put_field(mut sc, "color", 15i32, false, 2u32)
+    fig_test_put_field(mut sc, "opacity", -5i32, false, 3u32)
+    fig_test_put_field(mut sc, "visible", -1i32, false, 4u32)
+    fig_test_put_field(mut sc, "stops", 16i32, true, 5u32)
+    fig_test_put_field(mut sc, "image", 17i32, false, 6u32)
+    // 19: Effect
+    fig_test_put_def_hdr(mut sc, "Effect", 2u8, 4u32)
+    fig_test_put_field(mut sc, "type", 9i32, false, 1u32)
+    fig_test_put_field(mut sc, "offset", 13i32, false, 2u32)
+    fig_test_put_field(mut sc, "radius", -5i32, false, 3u32)
+    fig_test_put_field(mut sc, "spread", -5i32, false, 4u32)
+    // 20: Number
+    fig_test_put_def_hdr(mut sc, "Number", 1u8, 2u32)
+    fig_test_put_field(mut sc, "value", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "units", 6i32, false, 2u32)
+    // 21: FontName
+    fig_test_put_def_hdr(mut sc, "FontName", 1u8, 3u32)
+    fig_test_put_field(mut sc, "family", -6i32, false, 1u32)
+    fig_test_put_field(mut sc, "style", -6i32, false, 2u32)
+    fig_test_put_field(mut sc, "postscript", -6i32, false, 3u32)
+    // 22: TextData
+    fig_test_put_def_hdr(mut sc, "TextData", 2u8, 1u32)
+    fig_test_put_field(mut sc, "characters", -6i32, false, 1u32)
+    // 23: Path
+    fig_test_put_def_hdr(mut sc, "Path", 2u8, 1u32)
+    fig_test_put_field(mut sc, "commandsBlob", -4i32, false, 1u32)
+    // 24: VectorData
+    fig_test_put_def_hdr(mut sc, "VectorData", 2u8, 2u32)
+    fig_test_put_field(mut sc, "vectorNetworkBlob", -4i32, false, 1u32)
+    fig_test_put_field(mut sc, "normalizedSize", 13i32, false, 2u32)
+    // 25: ArcData
+    fig_test_put_def_hdr(mut sc, "ArcData", 1u8, 3u32)
+    fig_test_put_field(mut sc, "startingAngle", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "endingAngle", -5i32, false, 2u32)
+    fig_test_put_field(mut sc, "innerRadius", -5i32, false, 3u32)
+    // 26: SymbolData
+    fig_test_put_def_hdr(mut sc, "SymbolData", 2u8, 1u32)
+    fig_test_put_field(mut sc, "symbolID", 11i32, false, 1u32)
+    // 27: Blob
+    fig_test_put_def_hdr(mut sc, "Blob", 2u8, 1u32)
+    fig_test_put_field(mut sc, "bytes", -2i32, true, 1u32)
+    // 28: NodeChange (30 fields, incl. unknown future field tag 99!)
+    fig_test_put_def_hdr(mut sc, "NodeChange", 2u8, 30u32)
+    fig_test_put_field(mut sc, "guid", 11i32, false, 1u32)
+    fig_test_put_field(mut sc, "parentIndex", 12i32, false, 2u32)
+    fig_test_put_field(mut sc, "type", 1i32, false, 3u32)
+    fig_test_put_field(mut sc, "name", -6i32, false, 4u32)
+    fig_test_put_field(mut sc, "size", 13i32, false, 5u32)
+    fig_test_put_field(mut sc, "transform", 14i32, false, 6u32)
+    fig_test_put_field(mut sc, "fillPaints", 18i32, true, 7u32)
+    fig_test_put_field(mut sc, "strokePaints", 18i32, true, 8u32)
+    fig_test_put_field(mut sc, "strokeWeight", -5i32, false, 9u32)
+    fig_test_put_field(mut sc, "strokeAlign", 10i32, false, 10u32)
+    fig_test_put_field(mut sc, "dashPattern", -5i32, true, 11u32)
+    fig_test_put_field(mut sc, "cornerRadius", -5i32, false, 12u32)
+    fig_test_put_field(mut sc, "cornerSmoothing", -5i32, false, 13u32)
+    fig_test_put_field(mut sc, "opacity", -5i32, false, 14u32)
+    fig_test_put_field(mut sc, "blendMode", 3i32, false, 15u32)
+    fig_test_put_field(mut sc, "effects", 19i32, true, 16u32)
+    fig_test_put_field(mut sc, "backgroundColor", 15i32, false, 17u32)
+    fig_test_put_field(mut sc, "internalOnly", -1i32, false, 18u32)
+    fig_test_put_field(mut sc, "stackMode", 4i32, false, 19u32)
+    fig_test_put_field(mut sc, "stackSpacing", -5i32, false, 20u32)
+    fig_test_put_field(mut sc, "stackHorizontalPadding", -5i32, false, 21u32)
+    fig_test_put_field(mut sc, "stackCounterAlignItems", 5i32, false, 22u32)
+    fig_test_put_field(mut sc, "textData", 22i32, false, 23u32)
+    fig_test_put_field(mut sc, "fontName", 21i32, false, 24u32)
+    fig_test_put_field(mut sc, "fontSize", -5i32, false, 25u32)
+    fig_test_put_field(mut sc, "lineHeight", 20i32, false, 26u32)
+    fig_test_put_field(mut sc, "textAlignHorizontal", 7i32, false, 27u32)
+    fig_test_put_field(mut sc, "textDecoration", 8i32, false, 28u32)
+    fig_test_put_field(mut sc, "vectorData", 24i32, false, 29u32)
+    fig_test_put_field(mut sc, "futureUnknownField", -6i32, true, 99u32)
+    // 29: Message (with unknown tag 47 placed before nodeChanges)
+    fig_test_put_def_hdr(mut sc, "Message", 2u8, 4u32)
+    fig_test_put_field(mut sc, "type", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "nodeChanges", 28i32, true, 4u32)
+    fig_test_put_field(mut sc, "blobs", 27i32, true, 5u32)
+    fig_test_put_field(mut sc, "originFileKey", -6i32, false, 47u32)
+
+    // Build a triangle vectorNetworkBlob (3 verts, 3 segs, 1 region with 1 loop).
+    let vn: Vec<u8> = []
+    vn.push_u32_le(3u32); vn.push_u32_le(3u32); vn.push_u32_le(1u32)
+    // Vertices in 10x10 normalized space (scaled to 20x20 on node).
+    vn.push_u32_le(0u32); vn.push_u32_le(std.f32.to_bits(0.0f32)); vn.push_u32_le(std.f32.to_bits(0.0f32))
+    vn.push_u32_le(0u32); vn.push_u32_le(std.f32.to_bits(10.0f32)); vn.push_u32_le(std.f32.to_bits(0.0f32))
+    vn.push_u32_le(0u32); vn.push_u32_le(std.f32.to_bits(5.0f32)); vn.push_u32_le(std.f32.to_bits(10.0f32))
+    // Segments (0->1, 1->2, 2->0) with zero tangents.
+    let pairs: [(u32, u32); 3] = [(0u32, 1u32), (1u32, 2u32), (2u32, 0u32)]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let (sv, ev) = pairs[pi]
+        vn.push_u32_le(0u32); vn.push_u32_le(sv); vn.push_u32_le(0u32); vn.push_u32_le(0u32)
+        vn.push_u32_le(ev); vn.push_u32_le(0u32); vn.push_u32_le(0u32)
+        pi += 1u64
+    }
+    // Region: winding=0 (EvenOdd), 1 loop, 3 segs [0,1,2].
+    vn.push_u32_le(0u32); vn.push_u32_le(1u32)
+    vn.push_u32_le(3u32); vn.push_u32_le(0u32); vn.push_u32_le(1u32); vn.push_u32_le(2u32)
+
+    // Encode Message
+    let m: Vec<u8> = []
+    // tag 47: originFileKey (out of order!)
+    fig_test_put_var_uint(mut m, 47u32); fig_test_put_str(mut m, "abc123")
+    // tag 1: type = NODE_CHANGES (1)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32)
+    // tag 4: nodeChanges (7 nodes: DOC, CANVAS, internal CANVAS, FRAME, TEXT(pos "~"), RECT(pos "!"), VECTOR(pos "M"))
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_var_uint(mut m, 7u32)
+
+    // 0: DOCUMENT 0:0
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 1: CANVAS 0:1 "Main"
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_str(mut m, "!")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Main")
+    fig_test_put_var_uint(mut m, 17u32)
+    fig_test_put_var_float(mut m, 0.25f32); fig_test_put_var_float(mut m, 0.5f32); fig_test_put_var_float(mut m, 0.75f32); fig_test_put_var_float(mut m, 1.0f32)
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 2: internalOnly CANVAS 0:2 (must be hidden from doc.pages)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_str(mut m, "\"")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 18u32); m.push_byte(1u8)
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 3: FRAME 1:10 "Card" (320x200 at 10,20, auto-layout H, gap 12, pad_h 16, drop shadow, unknown field)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 10u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "!")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 3u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Card")
+    fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_float(mut m, 320.0f32); fig_test_put_var_float(mut m, 200.0f32)
+    fig_test_put_var_uint(mut m, 6u32)
+    fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 10.0f32)
+    fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 20.0f32)
+    // fillPaints: [SOLID (1, 0, 0, 1)]
+    fig_test_put_var_uint(mut m, 7u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 1.0f32)
+    fig_test_put_var_uint(mut m, 0u32) // end Paint
+    // effects: [DROP_SHADOW offset (0, 4) radius 12 spread 2]
+    fig_test_put_var_uint(mut m, 16u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 4.0f32)
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_float(mut m, 12.0f32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_var_float(mut m, 2.0f32)
+    fig_test_put_var_uint(mut m, 0u32) // end Effect
+    // Auto layout
+    fig_test_put_var_uint(mut m, 19u32); fig_test_put_var_uint(mut m, 1u32) // HORIZONTAL
+    fig_test_put_var_uint(mut m, 20u32); fig_test_put_var_float(mut m, 12.0f32)
+    fig_test_put_var_uint(mut m, 21u32); fig_test_put_var_float(mut m, 16.0f32)
+    fig_test_put_var_uint(mut m, 22u32); fig_test_put_var_uint(mut m, 1u32) // CENTER
+    // Unknown field tag 99: string[] ["skip", "me"]
+    fig_test_put_var_uint(mut m, 99u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_str(mut m, "skip"); fig_test_put_str(mut m, "me")
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 4: TEXT 1:12 "Title" (position "~" -> should sort LAST among Card's 3 children!)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 12u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 10u32); fig_test_put_str(mut m, "~")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 5u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Title")
+    fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_float(mut m, 120.0f32); fig_test_put_var_float(mut m, 28.0f32)
+    fig_test_put_var_uint(mut m, 23u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "Hello Blood")
+    fig_test_put_var_uint(mut m, 0u32) // end TextData
+    fig_test_put_var_uint(mut m, 24u32)
+    fig_test_put_str(mut m, "Inter"); fig_test_put_str(mut m, "Bold Italic"); fig_test_put_str(mut m, "Inter-BoldItalic")
+    fig_test_put_var_uint(mut m, 25u32); fig_test_put_var_float(mut m, 24.0f32)
+    fig_test_put_var_uint(mut m, 26u32); fig_test_put_var_float(mut m, 32.0f32); fig_test_put_var_uint(mut m, 1u32) // 32px
+    fig_test_put_var_uint(mut m, 27u32); fig_test_put_var_uint(mut m, 1u32) // CENTER
+    fig_test_put_var_uint(mut m, 28u32); fig_test_put_var_uint(mut m, 1u32) // UNDERLINE
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 5: ROUNDED_RECTANGLE 1:11 "Badge" (position "!" -> should sort FIRST!)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 11u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 10u32); fig_test_put_str(mut m, "!")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 4u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Badge")
+    fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_float(mut m, 64.0f32); fig_test_put_var_float(mut m, 32.0f32)
+    // fillPaints: IMAGE if img_hash non-empty, else GRADIENT_LINEAR
+    fig_test_put_var_uint(mut m, 7u32); fig_test_put_var_uint(mut m, 1u32)
+    if !img_hash.is_empty() {
+        fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 2u32) // IMAGE
+        fig_test_put_var_uint(mut m, 6u32)
+        fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, img_hash.len().to_u32())
+        m.push_bytes(img_hash)
+        fig_test_put_var_uint(mut m, 0u32) // end Image
+    } else {
+        fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32) // GRADIENT_LINEAR
+        fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_uint(mut m, 2u32)
+        fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 0.0f32)
+        fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32)
+    }
+    fig_test_put_var_uint(mut m, 0u32) // end Paint
+    // strokePaints: [SOLID white], weight 2, INSIDE, dash [4, 2]
+    fig_test_put_var_uint(mut m, 8u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 1.0f32)
+    fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 9u32); fig_test_put_var_float(mut m, 2.0f32)
+    fig_test_put_var_uint(mut m, 10u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 11u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_float(mut m, 4.0f32); fig_test_put_var_float(mut m, 2.0f32)
+    fig_test_put_var_uint(mut m, 12u32); fig_test_put_var_float(mut m, 8.0f32)
+    fig_test_put_var_uint(mut m, 13u32); fig_test_put_var_float(mut m, 0.6f32)
+    fig_test_put_var_uint(mut m, 14u32); fig_test_put_var_float(mut m, 0.5f32)
+    fig_test_put_var_uint(mut m, 15u32); fig_test_put_var_uint(mut m, 2u32) // MULTIPLY
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // 6: VECTOR 1:13 "Tri" (position "M" -> middle child, 20x20, vectorNetworkBlob=0)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 13u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 10u32); fig_test_put_str(mut m, "M")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 6u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Tri")
+    fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_float(mut m, 20.0f32); fig_test_put_var_float(mut m, 20.0f32)
+    fig_test_put_var_uint(mut m, 29u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_float(mut m, 10.0f32); fig_test_put_var_float(mut m, 10.0f32)
+    fig_test_put_var_uint(mut m, 0u32) // end VectorData
+    fig_test_put_var_uint(mut m, 0u32)
+
+    // tag 5: blobs = [vn]
+    fig_test_put_var_uint(mut m, 5u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, vn.len().to_u32())
+    m.push_bytes(vn.view_of())
+    fig_test_put_var_uint(mut m, 0u32) // end Blob
+
+    fig_test_put_var_uint(mut m, 0u32) // end Message
+    fig_test_wrap_kiwi(sc.view_of(), m.view_of(), use_zstd)
+}
+
+test "fig kiwi primitives: varFloat, zigzag varInt, 9-byte varUint64, transform, commandsBlob" {
+    let buf: Vec<u8> = []
+    fig_test_put_var_float(mut buf, 0.0f32)
+    assert buf.len() == 1u64 && buf[0u64] == 0u8
+    fig_test_put_var_float(mut buf, 1.0f32)
+    fig_test_put_var_float(mut buf, -1.0f32)
+    fig_test_put_var_float(mut buf, 123.5f32)
+    fig_test_put_var_int(mut buf, 0i32)
+    fig_test_put_var_int(mut buf, -1i32)
+    fig_test_put_var_int(mut buf, -8i32)
+    fig_test_put_var_int(mut buf, 300i32)
+    // 9-byte varUint64 encoding 0xFFFF_FFFF_FFFF_FFFF (8x 0xFF + 9th byte 0xFF)
+    let k: u64 = 0u64
+    while k < 9u64 { buf.push_byte(0xFFu8); k += 1u64 }
+    // varInt64 encoding -1 (zigzag 1)
+    buf.push_byte(1u8)
+
+    let pos: u64 = 0u64
+    let v = buf.view_of()
+    assert fig_read_var_float(v, mut pos) == .Ok(0.0f32)
+    assert fig_read_var_float(v, mut pos) == .Ok(1.0f32)
+    assert fig_read_var_float(v, mut pos) == .Ok(-1.0f32)
+    assert fig_read_var_float(v, mut pos) == .Ok(123.5f32)
+    assert fig_read_var_int(v, mut pos) == .Ok(0i32)
+    assert fig_read_var_int(v, mut pos) == .Ok(-1i32)
+    assert fig_read_var_int(v, mut pos) == .Ok(-8i32)
+    assert fig_read_var_int(v, mut pos) == .Ok(300i32)
+    assert fig_read_var_uint64(v, mut pos) == .Ok(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert fig_read_var_int64(v, mut pos) == .Ok(-1i64)
+    assert pos == buf.len()
+
+    // Transform round-trip with geom.Affine.from_box (90 deg rotation + flip_x).
+    let src = geom.Affine.from_box(40.0f64, 60.0f64, 100.0f64, 50.0f64, 90.0f64, true, false)
+    let fm = FigMatrix { m00: src.a, m01: src.c, m02: src.tx, m10: src.b, m11: src.d, m12: src.ty }
+    let (dx, dy, drot, dfx, dfy) = fig_decompose_transform(fm, 100.0f64, 50.0f64)
+    let rt = geom.Affine.from_box(dx, dy, 100.0f64, 50.0f64, drot, dfx, dfy)
+    assert geom.approx_eq(rt.a, src.a, 1.0e-5) && geom.approx_eq(rt.b, src.b, 1.0e-5)
+    assert geom.approx_eq(rt.c, src.c, 1.0e-5) && geom.approx_eq(rt.d, src.d, 1.0e-5)
+    assert geom.approx_eq(rt.tx, src.tx, 1.0e-5) && geom.approx_eq(rt.ty, src.ty, 1.0e-5)
+
+    // commandsBlob with leading close (0), moveTo, lineTo, close.
+    let cb: Vec<u8> = []
+    cb.push_byte(0u8)
+    cb.push_byte(1u8); cb.push_u32_le(std.f32.to_bits(1.0f32)); cb.push_u32_le(std.f32.to_bits(2.0f32))
+    cb.push_byte(2u8); cb.push_u32_le(std.f32.to_bits(5.0f32)); cb.push_u32_le(std.f32.to_bits(6.0f32))
+    cb.push_byte(0u8)
+    let vd = doc.VectorData {}
+    assert fig_decode_commands_blob(cb.view_of(), mut vd) is .Ok(_)
+    assert vd.verbs.len() == 3u64 && vd.closed && vd.pts.len() == 2u64
+}
+
+test "fig import: bare fig-kiwi (deflate and zstd), FRAME, ROUNDED_RECTANGLE, TEXT, VECTOR, order" {
+    let no_hash: [u8; 0] = []
+    let mode: u64 = 0u64
+    while mode < 2u64 {
+        let raw = fig_test_build_sample(mode == 1u64, no_hash)
+        assert is_fig_bytes(raw.view_of())
+        let .Ok(imp) = import_fig(raw.view_of(), "demo.fig", 3u64) else { assert false; return }
+        assert imp.doc.name == "demo"
+        assert imp.doc.pages.len() == 1u64 // internalOnly canvas hidden
+        assert imp.node_count == 5u32 // Page + Card + Badge + Tri + Title
+        let .Some(page) = imp.doc.get_cloned(imp.doc.pages[0u64]) else { assert false; return }
+        assert page.name == "Main"
+        assert std.f32.abs(page.page_bg.r - 0.25f32) < 1.0e-5f32
+        assert std.f32.abs(page.page_bg.g - 0.5f32) < 1.0e-5f32
+        assert page.children.len() == 1u64
+
+        let .Some(card) = imp.doc.get_cloned(page.children[0u64]) else { assert false; return }
+        assert card.kind is .Frame && card.name == "Card"
+        assert card.x == 10.0f64 && card.y == 20.0f64 && card.w == 320.0f64 && card.h == 200.0f64
+        assert card.fills.len() == 1u64 && card.fills[0u64].kind is .Solid && card.fills[0u64].color.r == 1.0f32
+        assert card.effects.len() == 1u64 && card.effects[0u64].kind is .DropShadow && card.effects[0u64].radius == 12.0f64
+        assert card.layout.mode is .Horizontal && card.layout.gap == 12.0f64
+        assert card.layout.pad.left == 16.0f64 && card.layout.pad.right == 16.0f64
+        assert card.layout.align_cross is .Center
+        assert card.children.len() == 3u64
+
+        // Sorted by raw position: "!" (Badge), "M" (Tri), "~" (Title).
+        let .Some(badge) = imp.doc.get_cloned(card.children[0u64]) else { assert false; return }
+        assert badge.kind is .Rect && badge.name == "Badge"
+        assert badge.radii.tl == 8.0f64 && geom.approx_eq(badge.radii.smoothing, 0.6f64, 1.0e-4)
+        assert badge.opacity == 0.5f32 && badge.blend is .Multiply
+        assert badge.fills.len() == 1u64 && badge.fills[0u64].kind is .Linear && badge.fills[0u64].stops.len() == 2u64
+        assert badge.strokes.len() == 1u64 && badge.strokes[0u64].weight == 2.0f64
+        assert badge.strokes[0u64].align is .Inside && badge.strokes[0u64].dash.len() == 2u64
+
+        let .Some(tri) = imp.doc.get_cloned(card.children[1u64]) else { assert false; return }
+        assert tri.kind is .Vector && tri.name == "Tri"
+        let .Some(tvd) = tri.vector else { assert false; return }
+        assert tvd.closed && tvd.fill_rule is .EvenOdd && tvd.verbs.len() == 5u64
+        assert geom.approx_eq(tvd.pts[1u64].x, 20.0f64, 1.0e-5) // scaled 10 -> 20
+
+        let .Some(title) = imp.doc.get_cloned(card.children[2u64]) else { assert false; return }
+        assert title.kind is .Text && title.name == "Title"
+        let .Some(td) = title.text else { assert false; return }
+        assert td.content == "Hello Blood"
+        assert td.style.font_family == "Inter" && td.style.font_weight == 700u16 && td.style.italic
+        assert td.style.font_size == 24.0f64 && !td.style.line_height_auto && td.style.line_height == 32.0f64
+        assert td.align_h is .Center && td.style.decor is .Underline
+        mode += 1u64
+    }
+}
+
+test "fig import: ZIP container with meta.json and images/<40-hex>, plus clipboard HTML" {
+    let fake_png: Vec<u8> = [0x89u8, 'P', 'N', 'G', 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8, 0u8, 0u8, 0u8]
+    let sha = std.crypto.sha1(fake_png.view_of())
+    let hex = std.enc.hex_str(sha)
+    assert hex.len() == 40u64
+    let canvas = fig_test_build_sample(true, sha)
+
+    let arch = zip.Archive.new()
+    let _ = arch.put("canvas.fig", canvas.view_of(), .Stored)?
+    let meta = std.bytes.of_str("{\"file_name\":\"Brand Kit\"}")
+    let _ = arch.put("meta.json", meta.view_of(), .Deflated)?
+    let _ = arch.put("images/$hex", fake_png.view_of(), .Stored)?
+    let zbytes = arch.to_bytes()
+
+    assert is_fig_bytes(zbytes.view_of())
+    let .Ok(imp) = import_fig(zbytes.view_of(), "fallback.fig", 9u64) else { assert false; return }
+    assert imp.doc.name == "Brand Kit"
+    assert imp.assets.len() == 1u64
+    assert imp.assets[0u64].hash == hex && imp.assets[0u64].ext == "png" && imp.assets[0u64].mime == "image/png"
+    assert imp.doc.assets.contains_str(hex)
+    let .Some(zp) = imp.doc.get_cloned(imp.doc.pages[0u64]) else { assert false; return }
+    let .Some(zc) = imp.doc.get_cloned(zp.children[0u64]) else { assert false; return }
+    let .Some(zb) = imp.doc.get_cloned(zc.children[0u64]) else { assert false; return }
+    assert zb.fills.len() == 1u64 && zb.fills[0u64].kind is .Image && zb.fills[0u64].asset_hash == hex
+
+    // Non-fig ZIP must return false from is_fig_bytes.
+    let other = zip.Archive.new()
+    let _ = other.put("hello.txt", meta.view_of(), .Stored)?
+    let obytes = other.to_bytes()
+    assert !is_fig_bytes(obytes.view_of())
+
+    // Clipboard extraction & import.
+    let no_hash: [u8; 0] = []
+    let bare = fig_test_build_sample(false, no_hash)
+    let b64 = std.enc.base64_str(bare.view_of(), .Standard)
+    let meta_json = std.bytes.of_str("{\"fileKey\":\"k\",\"pasteID\":1,\"dataType\":\"scene\"}")
+    let mb64 = std.enc.base64_str(meta_json.view_of(), .Standard)
+    let html = "<span data-metadata=\"<!--(figmeta)$mb64(/figmeta)-->\"></span><span data-buffer=\"<!--(figma) \n $b64 \n (/figma)-->\"></span>"
+    let .Some(extracted) = extract_figma_clipboard(html) else { assert false; return }
+    assert std.bytes.eq(extracted.view_of(), bare.view_of())
+    let .Ok(cimp) = import_figma_clipboard(html, 5u64) else { assert false; return }
+    assert cimp.node_count == 5u32
+
+    // Shorthand <!--(figma)...--> without (/figma).
+    let short_html = "<!--(figma)$b64-->"
+    assert extract_figma_clipboard(short_html) is .Some(_)
+
+    // Non-scene figmeta rejected; invalid/missing clipboard returns None/Err.
+    let bad_meta = std.bytes.of_str("{\"dataType\":\"other\"}")
+    let bmb64 = std.enc.base64_str(bad_meta.view_of(), .Standard)
+    let bad_html = "<!--(figmeta)$bmb64(/figmeta)--><!--(figma)$b64(/figma)-->"
+    assert import_figma_clipboard(bad_html, 5u64) is .Err(_)
+    assert extract_figma_clipboard("<p>hello</p>") is .None
+    assert extract_figma_clipboard("<!--(figma)!!!not-base64!!!(/figma)-->") is .None
+}
+
+test "fig import: FigJam and corrupt inputs return Err without trapping" {
+    let empty: [u8; 0] = []
+    assert !is_fig_bytes(empty)
+    assert import_fig(empty, "e.fig", 1u64) is .Err(_)
+
+    let jam = std.bytes.of_str("fig-jam.\x01\x00\x00\x00")
+    assert is_fig_bytes(jam.view_of())
+    assert import_fig(jam.view_of(), "board.jam", 1u64) is .Err(_)
+
+    // Truncated valid fig-kiwi stream.
+    let no_hash: [u8; 0] = []
+    let valid = fig_test_build_sample(true, no_hash)
+    let cut: u64 = 0u64
+    while cut < valid.len() {
+        assert import_fig(valid.view_of()[0u64..cut], "t.fig", 1u64) is .Err(_)
+        cut += 23u64
+    }
+
+    // Corrupt schema with out-of-range type_id.
+    let bad_sc: Vec<u8> = []
+    fig_test_put_var_uint(mut bad_sc, 1u32)
+    fig_test_put_def_hdr(mut bad_sc, "Message", 2u8, 1u32)
+    fig_test_put_field(mut bad_sc, "x", 99i32, false, 1u32)
+    let empty_msg: [u8; 1] = [0u8]
+    let bad1 = fig_test_wrap_kiwi(bad_sc.view_of(), empty_msg, false)
+    assert import_fig(bad1.view_of(), "b1.fig", 1u64) is .Err(_)
+
+    // Recursive struct must hit depth limit and return Err, never stack-overflow.
+    let rec_sc: Vec<u8> = []
+    fig_test_put_var_uint(mut rec_sc, 2u32)
+    fig_test_put_def_hdr(mut rec_sc, "Loop", 1u8, 1u32)
+    fig_test_put_field(mut rec_sc, "self", 0i32, false, 1u32)
+    fig_test_put_def_hdr(mut rec_sc, "Message", 2u8, 1u32)
+    fig_test_put_field(mut rec_sc, "loop", 0i32, false, 1u32)
+    let rec_msg: [u8; 2] = [1u8, 0u8]
+    let bad2 = fig_test_wrap_kiwi(rec_sc.view_of(), rec_msg, false)
+    assert import_fig(bad2.view_of(), "b2.fig", 1u64) is .Err(_)
+
+    // Unknown message field tag not in schema.
+    let ok_sc: Vec<u8> = []
+    fig_test_put_var_uint(mut ok_sc, 1u32)
+    fig_test_put_def_hdr(mut ok_sc, "Message", 2u8, 0u32)
+    let unk_msg: [u8; 2] = [7u8, 0u8]
+    let bad3 = fig_test_wrap_kiwi(ok_sc.view_of(), unk_msg, false)
+    assert import_fig(bad3.view_of(), "b3.fig", 1u64) is .Err(_)
+
+    // M4: exponential zero-field struct DAG (S0={}, S_k={S_{k-1}, S_{k-1}}) must fail fast.
+    let bomb_sc: Vec<u8> = []
+    fig_test_put_var_uint(mut bomb_sc, 32u32)
+    fig_test_put_def_hdr(mut bomb_sc, "S0", 1u8, 0u32)
+    for k in 1u32..31u32 {
+        fig_test_put_def_hdr(mut bomb_sc, "S$k", 1u8, 2u32)
+        let prev = (k - 1u32).to_i32()
+        fig_test_put_field(mut bomb_sc, "a", prev, false, 1u32)
+        fig_test_put_field(mut bomb_sc, "b", prev, false, 2u32)
+    }
+    fig_test_put_def_hdr(mut bomb_sc, "Message", 2u8, 1u32)
+    fig_test_put_field(mut bomb_sc, "x", 30i32, false, 1u32)
+    let bomb_msg: [u8; 2] = [1u8, 0u8]
+    let bad_bomb = fig_test_wrap_kiwi(bomb_sc.view_of(), bomb_msg, false)
+    assert import_fig(bad_bomb.view_of(), "bomb.fig", 1u64) is .Err(_)
+
+    // M4: document-wide geometry budget rejects repeated commandsBlob expansion.
+    let g_used: u64 = FIG_MAX_GEOM_ITEMS - 2u64
+    let g_vd = doc.VectorData {}
+    let g_blob: [u8; 9] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert fig_decode_commands_blob_b(g_blob, mut g_vd, mut g_used) is .Err(_)
+}
+
+test "fig import: symbol/instance, ellipse arcData, 4-corner radii, mask, boolean, constraints" {
+    let sc: Vec<u8> = []
+    fig_test_put_var_uint(mut sc, 9u32)
+    // 0: NodeType
+    fig_test_put_def_hdr(mut sc, "NodeType", 0u8, 6u32)
+    fig_test_put_field(mut sc, "CANVAS", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "SYMBOL", 0i32, false, 2u32)
+    fig_test_put_field(mut sc, "INSTANCE", 0i32, false, 3u32)
+    fig_test_put_field(mut sc, "ELLIPSE", 0i32, false, 4u32)
+    fig_test_put_field(mut sc, "RECTANGLE", 0i32, false, 5u32)
+    fig_test_put_field(mut sc, "BOOLEAN_OPERATION", 0i32, false, 6u32)
+    // 1: BoolOp
+    fig_test_put_def_hdr(mut sc, "BoolOp", 0u8, 1u32)
+    fig_test_put_field(mut sc, "SUBTRACT", 0i32, false, 1u32)
+    // 2: Constraint
+    fig_test_put_def_hdr(mut sc, "Constraint", 0u8, 2u32)
+    fig_test_put_field(mut sc, "STRETCH", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "MAX", 0i32, false, 2u32)
+    // 3: GUID
+    fig_test_put_def_hdr(mut sc, "GUID", 1u8, 2u32)
+    fig_test_put_field(mut sc, "sessionID", -4i32, false, 1u32)
+    fig_test_put_field(mut sc, "localID", -4i32, false, 2u32)
+    // 4: ParentIndex
+    fig_test_put_def_hdr(mut sc, "ParentIndex", 1u8, 2u32)
+    fig_test_put_field(mut sc, "guid", 3i32, false, 1u32)
+    fig_test_put_field(mut sc, "position", -6i32, false, 2u32)
+    // 5: ArcData
+    fig_test_put_def_hdr(mut sc, "ArcData", 1u8, 3u32)
+    fig_test_put_field(mut sc, "startingAngle", -5i32, false, 1u32)
+    fig_test_put_field(mut sc, "endingAngle", -5i32, false, 2u32)
+    fig_test_put_field(mut sc, "innerRadius", -5i32, false, 3u32)
+    // 6: SymbolData
+    fig_test_put_def_hdr(mut sc, "SymbolData", 2u8, 1u32)
+    fig_test_put_field(mut sc, "symbolID", 3i32, false, 1u32)
+    // 7: NodeChange
+    fig_test_put_def_hdr(mut sc, "NodeChange", 2u8, 16u32)
+    fig_test_put_field(mut sc, "guid", 3i32, false, 1u32)
+    fig_test_put_field(mut sc, "parentIndex", 4i32, false, 2u32)
+    fig_test_put_field(mut sc, "type", 0i32, false, 3u32)
+    fig_test_put_field(mut sc, "name", -6i32, false, 4u32)
+    fig_test_put_field(mut sc, "internalOnly", -1i32, false, 5u32)
+    fig_test_put_field(mut sc, "symbolData", 6i32, false, 6u32)
+    fig_test_put_field(mut sc, "arcData", 5i32, false, 7u32)
+    fig_test_put_field(mut sc, "frameMaskDisabled", -1i32, false, 8u32)
+    fig_test_put_field(mut sc, "mask", -1i32, false, 9u32)
+    fig_test_put_field(mut sc, "booleanOperation", 1i32, false, 10u32)
+    fig_test_put_field(mut sc, "horizontalConstraint", 2i32, false, 11u32)
+    fig_test_put_field(mut sc, "verticalConstraint", 2i32, false, 12u32)
+    fig_test_put_field(mut sc, "cornerRadius", -5i32, false, 13u32)
+    fig_test_put_field(mut sc, "rectangleCornerRadiiIndependent", -1i32, false, 14u32)
+    fig_test_put_field(mut sc, "rectangleTopLeftCornerRadius", -5i32, false, 15u32)
+    fig_test_put_field(mut sc, "rectangleBottomRightCornerRadius", -5i32, false, 16u32)
+    // 8: Message
+    fig_test_put_def_hdr(mut sc, "Message", 2u8, 1u32)
+    fig_test_put_field(mut sc, "nodeChanges", 7i32, true, 1u32)
+
+    let m: Vec<u8> = []
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 7u32)
+    // CANVAS 0:1
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 0u32)
+    // internalOnly CANVAS 0:2
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 5u32); m.push_byte(1u8)
+    fig_test_put_var_uint(mut m, 0u32)
+    // SYMBOL 2:1 inside internalOnly 0:2
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 2u32); fig_test_put_str(mut m, "!")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 4u32); fig_test_put_str(mut m, "Btn")
+    fig_test_put_var_uint(mut m, 0u32)
+    // INSTANCE 1:1 -> 2:1, frameMaskDisabled=true (pos "a")
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "a")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 3u32)
+    fig_test_put_var_uint(mut m, 6u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 8u32); m.push_byte(1u8)
+    fig_test_put_var_uint(mut m, 0u32)
+    // ELLIPSE 1:2 with half-donut arcData (0..PI, inner 0.5) (pos "b")
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "b")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 4u32)
+    fig_test_put_var_uint(mut m, 7u32); fig_test_put_var_float(mut m, 0.0f32); fig_test_put_var_float(mut m, 3.1415927f32); fig_test_put_var_float(mut m, 0.5f32)
+    fig_test_put_var_uint(mut m, 0u32)
+    // RECTANGLE 1:3 mask=true, indep radii tl=4 br=12, constraints STRETCH/MAX (pos "c")
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 3u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "c")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 5u32)
+    fig_test_put_var_uint(mut m, 9u32); m.push_byte(1u8)
+    fig_test_put_var_uint(mut m, 11u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 12u32); fig_test_put_var_uint(mut m, 2u32)
+    fig_test_put_var_uint(mut m, 14u32); m.push_byte(1u8)
+    fig_test_put_var_uint(mut m, 15u32); fig_test_put_var_float(mut m, 4.0f32)
+    fig_test_put_var_uint(mut m, 16u32); fig_test_put_var_float(mut m, 12.0f32)
+    fig_test_put_var_uint(mut m, 0u32)
+    // BOOLEAN_OPERATION 1:4 SUBTRACT (pos "d")
+    fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_var_uint(mut m, 4u32)
+    fig_test_put_var_uint(mut m, 2u32); fig_test_put_var_uint(mut m, 0u32); fig_test_put_var_uint(mut m, 1u32); fig_test_put_str(mut m, "d")
+    fig_test_put_var_uint(mut m, 3u32); fig_test_put_var_uint(mut m, 6u32)
+    fig_test_put_var_uint(mut m, 10u32); fig_test_put_var_uint(mut m, 1u32)
+    fig_test_put_var_uint(mut m, 0u32)
+    fig_test_put_var_uint(mut m, 0u32)
+
+    let raw = fig_test_wrap_kiwi(sc.view_of(), m.view_of(), false)
+    let .Ok(imp) = import_fig(raw.view_of(), "shapes.fig", 1u64) else { assert false; return }
+    assert imp.doc.pages.len() == 1u64
+    let .Some(pg) = imp.doc.get_cloned(imp.doc.pages[0u64]) else { assert false; return }
+    assert pg.children.len() == 4u64
+    let .Some(inst) = imp.doc.get_cloned(pg.children[0u64]) else { assert false; return }
+    assert inst.kind is .Instance && !inst.clip_content && imp.doc.contains(inst.component_id)
+    let .Some(ell) = imp.doc.get_cloned(pg.children[1u64]) else { assert false; return }
+    assert ell.kind is .Ellipse && geom.approx_eq(ell.shape.arc_sweep, 180.0f64, 1.0e-3) && geom.approx_eq(ell.shape.arc_inner, 0.5f64, 1.0e-5)
+    let .Some(rc) = imp.doc.get_cloned(pg.children[2u64]) else { assert false; return }
+    assert rc.mask is .Vector && rc.radii.tl == 4.0f64 && rc.radii.tr == 0.0f64 && rc.radii.br == 12.0f64
+    assert rc.layout.constraint_h is .LeftRight && rc.layout.constraint_v is .Bottom
+    let .Some(bo) = imp.doc.get_cloned(pg.children[3u64]) else { assert false; return }
+    assert bo.kind is .Boolean
+    let .Some(bvd) = bo.vector else { assert false; return }
+    assert bvd.bool_op is .Subtract
+}

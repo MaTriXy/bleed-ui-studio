@@ -1,0 +1,886 @@
+/// Per-frame BDRF v1 `OV_*` canvas overlay encoder (selection, handles, size pills,
+/// frame titles, layout grids, ruler guides, smart guides, Alt-measures, auto-layout hints,
+/// prototype noodles, vector editing, crop/gradient/transform gizmos, comments, SoM, peers, brush/loupe).
+namespace scene
+
+priv const OV_MAX_FRAME_TITLES: u64 = 256u64
+priv const OV_MAX_TITLE_SCAN: u64 = 8192u64
+priv const OV_MAX_GRID_FRAMES: u64 = 256u64
+priv const OV_MAX_PROTO_SCAN: u64 = 4096u64
+priv const OV_MAX_SEL_BOXES: u64 = 512u64
+
+// Additional exact canvas palette colors from docs/specs/design-system.md §3 (ABGR LE).
+priv const OV_TITLE_DARK_ABGR: u32 = 0x8cffffffu32     // rgba(255,255,255,0.55)
+priv const OV_TITLE_DARK_HOV_ABGR: u32 = 0xe6ffffffu32 // rgba(255,255,255,0.90)
+priv const OV_TITLE_DARK_SEL_ABGR: u32 = 0xff787bfbu32 // #fb7b78
+priv const OV_TITLE_LIGHT_ABGR: u32 = 0x99000000u32    // rgba(0,0,0,0.60)
+priv const OV_TITLE_LIGHT_HOV_ABGR: u32 = 0xe6000000u32 // rgba(0,0,0,0.90)
+priv const OV_TITLE_LIGHT_SEL_ABGR: u32 = 0xff2418b7u32 // #b71824
+priv const OV_AUTO_PAD_ABGR: u32 = 0x331673f9u32       // rgba(249,115,22,0.20)
+priv const OV_AUTO_GAP_ABGR: u32 = 0x33c83effu32       // rgba(255,62,200,0.20)
+priv const OV_CROP_DIM_ABGR: u32 = 0x8c000000u32       // rgba(0,0,0,0.55)
+
+/// Remote collaborator or AI agent cursor + selection overlay.
+@derive(Eq, Show)
+pub struct PeerOverlay {
+    pub name: str = ""
+    pub color_abgr: u32 = 0xff3126e1u32
+    pub is_agent: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub visible: bool = true
+    pub selection: Vec<geom.NodeId> = []
+}
+
+/// Complete per-frame UI state consumed by `encode_overlays`.
+pub struct OverlayInput {
+    pub selection: Vec<geom.NodeId> = []
+    pub hovered: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub marquee: Option<geom.Rect> = .None
+    pub snap: SnapResult = SnapResult {}
+    pub measures: Vec<MeasureLine> = []
+    pub show_layout_grids: bool = false
+    pub show_proto: bool = false
+    pub show_comments: bool = false
+    pub show_resolved_comments: bool = false
+    pub active_comment: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub proto_drag: Option<(geom.Pt, geom.Pt)> = .None
+    pub vector_edit_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub vector_anchors: Vec<vector.Anchor> = []
+    pub vector_sel_idx: i32 = -1i32
+    pub preview_poly: Vec<geom.Pt> = []
+    pub preview_poly_closed: bool = false
+    pub preview_poly_dashed: bool = false
+    pub grad_edit: Option<(geom.Pt, geom.Pt, geom.Pt)> = .None
+    pub crop_box: Option<(geom.Rect, geom.Rect)> = .None
+    pub transform_quad: Option<[geom.Pt; 4]> = .None
+    pub brush_cursor: Option<(geom.Pt, f64, f32, f32, f32)> = .None
+    pub clone_src: Option<geom.Pt> = .None
+    pub eyedrop: Option<(geom.Pt, geom.Color)> = .None
+    pub peers: Vec<PeerOverlay> = []
+    pub som: Vec<SomMark> = []
+    pub is_dragging: bool = false
+    pub show_auto_layout_hints: bool = false
+    pub active_guide_id: u32 = 0u32
+    pub dark_theme: bool = true
+    pub hide_selection_chrome: bool = false
+    /// Code mode: selections keep their outline and size, without resize or radius handles.
+    pub read_only: bool = false
+}
+
+/// Whether light titles read best on the page. The page color belongs to the document, so the UI
+/// theme has no say. A hidden or see-through page shows the white checkerboard behind it.
+pub fn page_is_dark(bg: geom.Color, visible: bool) -> bool {
+    if !visible { return false }
+    bg.over_srgb(geom.Color.white()).luminance() < 0.35
+}
+
+@inline
+priv fn ov_push_line(mut fb: FrameBuf, x0: f64, y0: f64, x1: f64, y1: f64, width_px: f32, color: u32, flags: u32) {
+    fb.push_ov(
+        OV_LINE, flags, color, 0u32,
+        x0.to_f32(), y0.to_f32(), x1.to_f32(), y1.to_f32(),
+        width_px, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 0u32, 0u32,
+    )
+}
+
+@inline
+priv fn ov_push_obb(mut fb: FrameBuf, c: [geom.Pt; 4], width_x10: u32, color: u32, flags: u32) {
+    fb.push_ov(
+        OV_OBB, flags, color, 0u32,
+        c[0u64].x.to_f32(), c[0u64].y.to_f32(),
+        c[1u64].x.to_f32(), c[1u64].y.to_f32(),
+        c[2u64].x.to_f32(), c[2u64].y.to_f32(),
+        c[3u64].x.to_f32(), c[3u64].y.to_f32(),
+        0u32, 0u32, width_x10, 0u32,
+    )
+}
+
+@inline
+priv fn ov_push_handle(mut fb: FrameBuf, p: geom.Pt, size_px: f32, rot_rad: f32, stroke: u32, fill: u32, flags: u32) {
+    fb.push_ov(
+        OV_HANDLE, flags, stroke, fill,
+        p.x.to_f32(), p.y.to_f32(), size_px, rot_rad,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, 0u32, 0u32,
+    )
+}
+
+@inline
+priv fn ov_push_pill(mut fb: FrameBuf, x: f64, y: f64, off_y_px: f32, bg: u32, fg: u32, flags: u32, label: str) {
+    if label.len() == 0u64 { return }
+    let (so, sl) = fb.push_str(label)
+    fb.push_ov(
+        OV_PILL, flags, bg, fg,
+        x.to_f32(), y.to_f32(), off_y_px, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        so, sl, 0u32, 0u32,
+    )
+}
+
+@inline
+priv fn ov_push_auto_pad(mut fb: FrameBuf, r: geom.Rect, is_gap: bool) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let (fill, bar, u0) = if is_gap {
+        (OV_AUTO_GAP_ABGR, CV_GUIDE_ABGR, 1u32)
+    } else {
+        (OV_AUTO_PAD_ABGR, CV_MEASURE_ABGR, 0u32)
+    }
+    fb.push_ov(
+        OV_AUTO_PAD, OVF_HATCHED, fill, bar,
+        r.x.to_f32(), r.y.to_f32(), r.w.to_f32(), r.h.to_f32(),
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0u32, 0u32, u0, 0u32,
+    )
+}
+
+priv fn ov_emit_frame_title(
+    n: doc.Node,
+    vis: geom.Rect,
+    z: f64,
+    is_sel: bool,
+    is_hov: bool,
+    dark_page: bool,
+    mut fb: FrameBuf,
+) -> bool {
+    if !n.kind.is_frame_like() || n.name.len() == 0u64 { return false }
+    let wb = n.world_bounds
+    if !wb.is_valid() || wb.w * z < 12.0 { return false }
+    let title_pad = 24.0 / z
+    if wb.right() < vis.x || wb.x > vis.right() || wb.y < vis.y - title_pad || wb.y - title_pad > vis.bottom() {
+        return false
+    }
+    let is_comp = n.kind.is_component_like()
+    let flags = (if is_comp { OVF_COMPONENT } else { 0u32 })
+        | (if is_sel { OVF_SELECTED } else { 0u32 })
+        | (if is_hov { OVF_HOVERED } else { 0u32 })
+    let col = if is_comp {
+        CV_COMP_ABGR
+    } else if is_sel {
+        if dark_page { OV_TITLE_DARK_SEL_ABGR } else { OV_TITLE_LIGHT_SEL_ABGR }
+    } else if is_hov {
+        if dark_page { OV_TITLE_DARK_HOV_ABGR } else { OV_TITLE_LIGHT_HOV_ABGR }
+    } else {
+        if dark_page { OV_TITLE_DARK_ABGR } else { OV_TITLE_LIGHT_ABGR }
+    }
+    let (so, sl) = fb.push_str(n.name)
+    fb.push_ov(
+        OV_FRAME_TITLE, flags, col, 0u32,
+        wb.x.to_f32(), wb.y.to_f32(), wb.w.to_f32(), 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 0.0f32,
+        so, sl, 0u32, 0u32,
+    )
+    true
+}
+
+priv fn ov_emit_grids_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    vis: geom.Rect,
+    depth: u32,
+    mut emitted: u64,
+    mut scanned: u64,
+    mut fb: FrameBuf,
+) {
+    if depth > 8u32 || emitted >= OV_MAX_GRID_FRAMES || scanned >= OV_MAX_TITLE_SCAN { return }
+    let .Some(ni) = d.idx_of(id) else { return }
+    scanned += 1u64
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible || !n.kind.is_frame_like() { return }
+    let wb = n.world_bounds
+    if !wb.is_valid() || !wb.intersects(vis) { return }
+    if n.grids.len() > 0u64 && n.world_xf.is_axis_aligned() {
+        for i in 0u64..n.grids.len() {
+            let g = n.grids[i]
+            if !g.visible { continue }
+            let gk = match g.kind { .Grid => 0u32, .Columns => 1u32, .Rows => 2u32 }
+            let ga = match g.align { .Stretch => 0u32, .Min => 1u32, .Center => 2u32, .Max => 3u32 }
+            let u1 = (g.count & 0xffffu32) | (ga << 16u32)
+            fb.push_ov(
+                OV_LAYOUT_GRID, 0u32, g.color.to_abgr_u32(), 0u32,
+                wb.x.to_f32(), wb.y.to_f32(), wb.w.to_f32(), wb.h.to_f32(),
+                g.size.to_f32(), g.gutter.to_f32(), g.offset.to_f32(), 0.0f32,
+                0u32, 0u32, gk, u1,
+            )
+            emitted += 1u64
+            if emitted >= OV_MAX_GRID_FRAMES { return }
+        }
+    }
+    for k in 0u64..n.children.len() {
+        if emitted >= OV_MAX_GRID_FRAMES || scanned >= OV_MAX_TITLE_SCAN { break }
+        ov_emit_grids_rec(d, n.children[k], vis, depth + 1u32, mut emitted, mut scanned, mut fb)
+    }
+}
+
+priv fn ov_emit_proto_rec(
+    d: doc.Doc,
+    id: geom.NodeId,
+    sel: [geom.NodeId],
+    depth: u32,
+    mut scanned: u64,
+    mut fb: FrameBuf,
+) {
+    if depth > 32u32 || scanned >= OV_MAX_PROTO_SCAN { return }
+    let .Some(ni) = d.idx_of(id) else { return }
+    scanned += 1u64
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible { return }
+    if n.interactions.len() > 0u64 && n.world_bounds.is_valid() {
+        let sb = n.world_bounds
+        let src_sel = ht_id_in(sel, id)
+        for i in 0u64..n.interactions.len() {
+            let tgt = n.interactions[i].target
+            if tgt.is_none() { continue }
+            let .Some(ti) = d.idx_of(tgt) else { continue }
+            if d.nodes[ti].deleted || !d.nodes[ti].visible { continue }
+            let tb = d.nodes[ti].world_bounds
+            if !tb.is_valid() { continue }
+            let active = src_sel || ht_id_in(sel, tgt)
+            let alpha = if active { 1.0f32 } else { 0.4f32 }
+            let (x0, x1) = if tb.cx() >= sb.cx() { (sb.right(), tb.x) } else { (sb.x, tb.right()) }
+            fb.push_ov(
+                OV_NOODLE, if active { OVF_SELECTED } else { 0u32 }, CV_SELECT_ABGR, 0u32,
+                x0.to_f32(), sb.cy().to_f32(), x1.to_f32(), tb.cy().to_f32(),
+                2.0f32, alpha, 0.0f32, 0.0f32,
+                0u32, 0u32, 0u32, 0u32,
+            )
+        }
+    }
+    for k in 0u64..n.children.len() {
+        if scanned >= OV_MAX_PROTO_SCAN { break }
+        ov_emit_proto_rec(d, n.children[k], sel, depth + 1u32, mut scanned, mut fb)
+    }
+}
+
+priv fn ov_emit_auto_layout_hints(d: doc.Doc, ni: u64, mut fb: FrameBuf) {
+    let n = d.nodes[ni]
+    if n.layout.mode is .Free || !n.world_xf.is_axis_aligned() { return }
+    let wb = n.world_bounds
+    if !wb.is_valid() || wb.w <= 0.0 || wb.h <= 0.0 { return }
+    let p = n.layout.pad
+    let pt = geom.clamp_f64(p.top, 0.0, wb.h)
+    let pb = geom.clamp_f64(p.bottom, 0.0, wb.h)
+    let pl = geom.clamp_f64(p.left, 0.0, wb.w)
+    let pr = geom.clamp_f64(p.right, 0.0, wb.w)
+    if pt > 0.5 { ov_push_auto_pad(mut fb, geom.Rect.new(wb.x, wb.y, wb.w, pt), false) }
+    if pb > 0.5 { ov_push_auto_pad(mut fb, geom.Rect.new(wb.x, wb.bottom() - pb, wb.w, pb), false) }
+    let mid_h = geom.max_f64(0.0, wb.h - pt - pb)
+    if pl > 0.5 && mid_h > 0.5 { ov_push_auto_pad(mut fb, geom.Rect.new(wb.x, wb.y + pt, pl, mid_h), false) }
+    if pr > 0.5 && mid_h > 0.5 { ov_push_auto_pad(mut fb, geom.Rect.new(wb.right() - pr, wb.y + pt, pr, mid_h), false) }
+
+    let is_h = n.layout.mode is .Horizontal
+    let is_v = n.layout.mode is .Vertical
+    if !is_h && !is_v { return }
+    let flow: Vec<geom.Rect> = []
+    for k in 0u64..n.children.len() {
+        if flow.len() >= 128u64 { break }
+        if d.idx_of(n.children[k]) is .Some(ci) {
+            let cn = d.nodes[ci]
+            if !cn.deleted && cn.visible && !cn.layout.abs_in_flow && cn.world_bounds.is_valid() {
+                flow.push(cn.world_bounds)
+            }
+        }
+    }
+    if flow.len() < 2u64 { return }
+    for i in 0u64..(flow.len() - 1u64) {
+        let a = flow[i]
+        let b = flow[i + 1u64]
+        if is_h && b.x > a.right() + 0.5 {
+            ov_push_auto_pad(mut fb, geom.Rect.new(a.right(), wb.y + pt, b.x - a.right(), geom.max_f64(1.0, mid_h)), true)
+        } else if is_v && b.y > a.bottom() + 0.5 {
+            let mid_w = geom.max_f64(1.0, wb.w - pl - pr)
+            ov_push_auto_pad(mut fb, geom.Rect.new(wb.x + pl, a.bottom(), mid_w, b.y - a.bottom()), true)
+        }
+    }
+}
+
+priv fn ov_emit_vector_seg(mut fb: FrameBuf, vxf: geom.Affine, a: vector.Anchor, b: vector.Anchor) {
+    let p0 = vxf.apply(a.pos)
+    let p3 = vxf.apply(b.pos)
+    if a.has_out || b.has_in {
+        let c1 = if a.has_out { vxf.apply(a.out_h) } else { p0 }
+        let c2 = if b.has_in { vxf.apply(b.in_h) } else { p3 }
+        fb.push_ov(
+            OV_BEZIER_SEG, 0u32, CV_SELECT_ABGR, 0u32,
+            p0.x.to_f32(), p0.y.to_f32(), c1.x.to_f32(), c1.y.to_f32(),
+            c2.x.to_f32(), c2.y.to_f32(), p3.x.to_f32(), p3.y.to_f32(),
+            0u32, 0u32, 10u32, 0u32,
+        )
+    } else {
+        ov_push_line(mut fb, p0.x, p0.y, p3.x, p3.y, 1.0f32, CV_SELECT_ABGR, 0u32)
+    }
+}
+
+priv fn ov_emit_vector_edit(d: doc.Doc, inp: OverlayInput, mut fb: FrameBuf) {
+    let an = inp.vector_anchors.len()
+    if an == 0u64 { return }
+    let vxf = if inp.vector_edit_id.is_some() {
+        match d.idx_of(inp.vector_edit_id) {
+            .Some(ni) => if !d.nodes[ni].deleted { d.nodes[ni].world_xf } else { geom.Affine.identity() },
+            .None => geom.Affine.identity(),
+        }
+    } else {
+        geom.Affine.identity()
+    }
+
+    // Segments per contour
+    let c_start: u64 = 0u64
+    for i in 0u64..an {
+        let cur = inp.vector_anchors[i]
+        let is_last = i + 1u64 == an || inp.vector_anchors[i + 1u64].contour != cur.contour
+        if !is_last {
+            ov_emit_vector_seg(mut fb, vxf, cur, inp.vector_anchors[i + 1u64])
+        } else {
+            if cur.closed && i > c_start {
+                ov_emit_vector_seg(mut fb, vxf, cur, inp.vector_anchors[c_start])
+            }
+            c_start = i + 1u64
+        }
+    }
+
+    // Bezier tangent handles (5 px square, 1 px line) for selected & neighboring anchors
+    for i in 0u64..an {
+        let a = inp.vector_anchors[i]
+        let show_h = if inp.vector_sel_idx < 0i32 {
+            true
+        } else {
+            let si = inp.vector_sel_idx.to_u64()
+            i == si || (si > 0u64 && i == si - 1u64) || (i > 0u64 && i - 1u64 == si)
+        }
+        if !show_h { continue }
+        let p = vxf.apply(a.pos)
+        if a.has_in {
+            let hp = vxf.apply(a.in_h)
+            ov_push_line(mut fb, p.x, p.y, hp.x, hp.y, 1.0f32, CV_SELECT_ABGR, 0u32)
+            ov_push_handle(mut fb, hp, 5.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, 0u32)
+        }
+        if a.has_out {
+            let hp = vxf.apply(a.out_h)
+            ov_push_line(mut fb, p.x, p.y, hp.x, hp.y, 1.0f32, CV_SELECT_ABGR, 0u32)
+            ov_push_handle(mut fb, hp, 5.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, 0u32)
+        }
+    }
+
+    // Anchor points (7 px round; selected is solid #e12631)
+    for i in 0u64..an {
+        let p = vxf.apply(inp.vector_anchors[i].pos)
+        let is_sel = inp.vector_sel_idx >= 0i32 && i == inp.vector_sel_idx.to_u64()
+        let fl = OVF_ROUND | (if is_sel { OVF_SELECTED | OVF_FILLED } else { 0u32 })
+        let fill = if is_sel { CV_SELECT_ABGR } else { CV_WHITE_ABGR }
+        ov_push_handle(mut fb, p, 7.0f32, 0.0f32, CV_SELECT_ABGR, fill, fl)
+    }
+}
+
+/// Clears `fb`'s overlay plane (preserving sealed scene strings) and emits all crisp `OV_*` commands.
+pub fn encode_overlays(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    cam: Camera,
+    inp: OverlayInput,
+    mut fb: FrameBuf,
+) {
+    fb.clear_overlays()
+    let z = cam_safe_zoom(cam)
+    let vis = cam.visible_world_rect()
+    let sel = inp.selection.view_of()
+
+    if d.idx_of(page_id) is .Some(pi) && !d.nodes[pi].deleted {
+        let clen = d.nodes[pi].children.len()
+        let dark_page = page_is_dark(d.nodes[pi].page_bg, d.nodes[pi].page_bg_visible)
+
+        // 1. Layout grids
+        if inp.show_layout_grids {
+            let g_emit: u64 = 0u64
+            let g_scan: u64 = 0u64
+            for k in 0u64..clen {
+                if g_emit >= OV_MAX_GRID_FRAMES || g_scan >= OV_MAX_TITLE_SCAN { break }
+                ov_emit_grids_rec(d, d.nodes[pi].children[k], vis, 0u32, mut g_emit, mut g_scan, mut fb)
+            }
+        }
+
+        // 2. Ruler guides
+        for i in 0u64..d.nodes[pi].guides.len() {
+            let g = d.nodes[pi].guides[i]
+            if !std.f64.is_finite(g.pos) { continue }
+            let is_sel = inp.active_guide_id != 0u32 && g.id == inp.active_guide_id
+            let col = if is_sel { CV_SELECT_ABGR } else { CV_GUIDE_ABGR }
+            fb.push_ov(
+                OV_RULER_GUIDE, if is_sel { OVF_SELECTED } else { 0u32 }, col, 0u32,
+                g.pos.to_f32(), 0.0f32, 0.0f32, 0.0f32,
+                0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0u32, 0u32, if g.vertical { 1u32 } else { 0u32 }, 0u32,
+            )
+        }
+
+        // 3. Visible top-level frame/section/component titles (capped for 100k-node speed)
+        let t_emit: u64 = 0u64
+        let t_scan = if clen < OV_MAX_TITLE_SCAN { clen } else { OV_MAX_TITLE_SCAN }
+        for k in 0u64..t_scan {
+            if t_emit >= OV_MAX_FRAME_TITLES { break }
+            let cid = d.nodes[pi].children[k]
+            let .Some(ci) = d.idx_of(cid) else { continue }
+            let cn = d.nodes[ci]
+            if cn.deleted || !cn.visible || !cn.kind.is_frame_like() { continue }
+            if ov_emit_frame_title(cn, vis, z, ht_id_in(sel, cid), cid == inp.hovered, dark_page, mut fb) {
+                t_emit += 1u64
+            }
+            if cn.kind is .Section && cn.world_bounds.intersects(vis) {
+                for j in 0u64..cn.children.len() {
+                    if t_emit >= OV_MAX_FRAME_TITLES { break }
+                    let gcid = cn.children[j]
+                    let .Some(gci) = d.idx_of(gcid) else { continue }
+                    let gn = d.nodes[gci]
+                    if gn.deleted || !gn.visible || !gn.kind.is_frame_like() { continue }
+                    if ov_emit_frame_title(gn, vis, z, ht_id_in(sel, gcid), gcid == inp.hovered, dark_page, mut fb) {
+                        t_emit += 1u64
+                    }
+                }
+            }
+        }
+
+        // 4. Prototype noodles
+        if inp.show_proto {
+            let p_scan: u64 = 0u64
+            for k in 0u64..clen {
+                if p_scan >= OV_MAX_PROTO_SCAN { break }
+                ov_emit_proto_rec(d, d.nodes[pi].children[k], sel, 0u32, mut p_scan, mut fb)
+            }
+        }
+    }
+
+    if inp.proto_drag is .Some((pa, pb)) {
+        fb.push_ov(
+            OV_NOODLE, OVF_SELECTED, CV_SELECT_ABGR, 0u32,
+            pa.x.to_f32(), pa.y.to_f32(), pb.x.to_f32(), pb.y.to_f32(),
+            2.0f32, 1.0f32, 0.0f32, 0.0f32,
+            0u32, 0u32, 0u32, 0u32,
+        )
+    }
+
+    // 5. Peer selections (1 px box, no handles); shown even when the peer's pointer is off-canvas.
+    for pi in 0u64..inp.peers.len() {
+        let peer = inp.peers[pi]
+        let pmax = if peer.selection.len() < 64u64 { peer.selection.len() } else { 64u64 }
+        for si in 0u64..pmax {
+            if d.idx_of(peer.selection[si]) is .Some(ni) && !d.nodes[ni].deleted {
+                let n = d.nodes[ni]
+                if n.world_bounds.intersects(vis) {
+                    ov_push_obb(mut fb, n.world_xf.box_corners(n.w, n.h), 10u32, peer.color_abgr, 0u32)
+                }
+            }
+        }
+    }
+
+    // 6. Hover outline (2 px, no handles)
+    if !inp.hide_selection_chrome && !inp.is_dragging && inp.hovered.is_some() && !ht_id_in(sel, inp.hovered) {
+        if d.idx_of(inp.hovered) is .Some(hi) && !d.nodes[hi].deleted && !(d.nodes[hi].kind is .Page) {
+            let hn = d.nodes[hi]
+            let is_comp = d.is_inside_component(inp.hovered)
+            let col = if is_comp { CV_COMP_ABGR } else { CV_SELECT_ABGR }
+            let fl = OVF_HOVERED | (if is_comp { OVF_COMPONENT } else { 0u32 })
+            if hn.kind is .Line || hn.kind is .Arrow {
+                let p0 = hn.world_xf.apply(geom.Pt.zero())
+                let p1 = hn.world_xf.apply(geom.Pt.new(hn.w, hn.h))
+                ov_push_line(mut fb, p0.x, p0.y, p1.x, p1.y, 2.0f32, col, fl)
+            } else {
+                ov_push_obb(mut fb, hn.world_xf.box_corners(hn.w, hn.h), 20u32, col, fl)
+            }
+        }
+    }
+
+    // 7. Selection chrome (OBB, handles, radius dots, auto-layout hints, size pill, ruler span)
+    if !inp.hide_selection_chrome && sel.len() > 0u64 {
+        let live: Vec<u64> = []
+        let union_bb = geom.Rect.empty()
+        let all_comp = true
+        for i in 0u64..sel.len() {
+            if d.idx_of(sel[i]) is .Some(ni) && !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) {
+                if live.len() < OV_MAX_SEL_BOXES { live.push(ni) }
+                union_bb = union_bb.union(d.nodes[ni].world_bounds)
+                if all_comp && !d.is_inside_component(sel[i]) { all_comp = false }
+            }
+        }
+
+        if union_bb.is_valid() {
+            fb.push_ov(
+                OV_RULER_SPAN, 0u32, CV_SELECT_ABGR, 0u32,
+                union_bb.x.to_f32(), union_bb.right().to_f32(),
+                union_bb.y.to_f32(), union_bb.bottom().to_f32(),
+                0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0u32, 0u32, 0u32, 0u32,
+            )
+        }
+
+        let col = if all_comp { CV_COMP_ABGR } else { CV_SELECT_ABGR }
+        let cfl = OVF_SELECTED | (if all_comp { OVF_COMPONENT } else { 0u32 })
+
+        if live.len() == 1u64 {
+            let ni = live[0u64]
+            let n = d.nodes[ni]
+            if inp.show_auto_layout_hints && !inp.is_dragging {
+                ov_emit_auto_layout_hints(d, ni, mut fb)
+            }
+            let is_line = n.kind is .Line || n.kind is .Arrow
+            let editing_vec = inp.vector_edit_id.is_some() && inp.vector_edit_id == n.id
+            if is_line {
+                let p0 = n.world_xf.apply(geom.Pt.zero())
+                let p1 = n.world_xf.apply(geom.Pt.new(n.w, n.h))
+                ov_push_line(mut fb, p0.x, p0.y, p1.x, p1.y, 1.0f32, col, cfl)
+                if !inp.is_dragging && !n.locked && !inp.read_only {
+                    ov_push_handle(mut fb, p0, 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                    ov_push_handle(mut fb, p1, 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                }
+            } else if !editing_vec {
+                let corners = n.world_xf.box_corners(n.w, n.h)
+                ov_push_obb(mut fb, corners, 10u32, col, cfl)
+                if !inp.is_dragging && !n.locked && !inp.read_only {
+                    let rot_rad = (n.world_xf.rotation_deg() * geom.DEG_TO_RAD).to_f32()
+                    let sx = geom.max_f64(n.world_xf.scale_x(), 1.0e-6)
+                    let sy = geom.max_f64(n.world_xf.scale_y(), 1.0e-6)
+                    let sw = geom.max_f64(0.0, n.w) * sx * z
+                    let sh = geom.max_f64(0.0, n.h) * sy * z
+
+                    for ci in 0u64..4u64 {
+                        ov_push_handle(mut fb, corners[ci], 8.0f32, rot_rad, col, CV_WHITE_ABGR, cfl)
+                    }
+                    if sw > 48.0 {
+                        ov_push_handle(mut fb, corners[0u64].mid(corners[1u64]), 8.0f32, rot_rad, col, CV_WHITE_ABGR, cfl)
+                        ov_push_handle(mut fb, corners[2u64].mid(corners[3u64]), 8.0f32, rot_rad, col, CV_WHITE_ABGR, cfl)
+                    }
+                    if sh > 48.0 {
+                        if !inp.show_proto {
+                            ov_push_handle(mut fb, corners[1u64].mid(corners[2u64]), 8.0f32, rot_rad, col, CV_WHITE_ABGR, cfl)
+                        }
+                        ov_push_handle(mut fb, corners[3u64].mid(corners[0u64]), 8.0f32, rot_rad, col, CV_WHITE_ABGR, cfl)
+                    }
+                    if ht_supports_radius(n.kind) && sw > 48.0 && sh > 48.0 {
+                        for ci in 0u32..4u32 {
+                            let lp = ht_radius_dot_local(n.w, n.h, n.radii, sx, sy, z, ci)
+                            ov_push_handle(mut fb, n.world_xf.apply(lp), 6.0f32, 0.0f32, col, CV_WHITE_ABGR, OVF_ROUND)
+                        }
+                    }
+                    if inp.show_proto {
+                        let port = n.world_xf.apply(geom.Pt.new(n.w, n.h * 0.5))
+                        ov_push_handle(mut fb, port, 10.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, OVF_ROUND | OVF_SELECTED)
+                    }
+                }
+                if union_bb.is_valid() {
+                    let lbl = "${geom.fmt_num(n.w, 1u32)} × ${geom.fmt_num(n.h, 1u32)}"
+                    ov_push_pill(mut fb, union_bb.cx(), union_bb.bottom(), 6.0f32, col, CV_WHITE_ABGR, cfl, lbl)
+                }
+            }
+        } else if live.len() >= 2u64 && union_bb.is_valid() {
+            for i in 0u64..live.len() {
+                let n = d.nodes[live[i]]
+                if n.world_bounds.intersects(vis) {
+                    ov_push_obb(mut fb, n.world_xf.box_corners(n.w, n.h), 10u32, col, cfl)
+                }
+            }
+            fb.push_ov(
+                OV_RECT, cfl, col, 0u32,
+                union_bb.x.to_f32(), union_bb.y.to_f32(), union_bb.w.to_f32(), union_bb.h.to_f32(),
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0u32, 0u32, 0u32, 0u32,
+            )
+            if !inp.is_dragging && !inp.read_only {
+                let x0 = union_bb.x; let y0 = union_bb.y
+                let x1 = union_bb.right(); let y1 = union_bb.bottom()
+                let mx = union_bb.cx(); let my = union_bb.cy()
+                ov_push_handle(mut fb, geom.Pt.new(x0, y0), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                ov_push_handle(mut fb, geom.Pt.new(x1, y0), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                ov_push_handle(mut fb, geom.Pt.new(x1, y1), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                ov_push_handle(mut fb, geom.Pt.new(x0, y1), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                if union_bb.w * z > 48.0 {
+                    ov_push_handle(mut fb, geom.Pt.new(mx, y0), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                    ov_push_handle(mut fb, geom.Pt.new(mx, y1), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                }
+                if union_bb.h * z > 48.0 {
+                    ov_push_handle(mut fb, geom.Pt.new(x1, my), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                    ov_push_handle(mut fb, geom.Pt.new(x0, my), 8.0f32, 0.0f32, col, CV_WHITE_ABGR, cfl)
+                }
+                if inp.show_auto_layout_hints && sel.len() <= 64u64 {
+                    let gaps = detect_equal_gaps(d, sel)
+                    for gi in 0u64..gaps.len() {
+                        ov_push_auto_pad(mut fb, gaps[gi].0, true)
+                    }
+                }
+            }
+            let lbl = "${geom.fmt_num(union_bb.w, 1u32)} × ${geom.fmt_num(union_bb.h, 1u32)}"
+            ov_push_pill(mut fb, union_bb.cx(), union_bb.bottom(), 6.0f32, col, CV_WHITE_ABGR, cfl, lbl)
+        }
+    }
+
+    // 8. Marquee rectangle
+    if inp.marquee is .Some(mr_in) {
+        let mr = mr_in.normalize()
+        if mr.is_valid() && !mr.is_empty() {
+            fb.push_ov(
+                OV_RECT, 0u32, CV_SELECT_ABGR, CV_MARQUEE_FILL_ABGR,
+                mr.x.to_f32(), mr.y.to_f32(), mr.w.to_f32(), mr.h.to_f32(),
+                1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                0u32, 0u32, 0u32, 0u32,
+            )
+        }
+    }
+
+    // 9. Smart guides, snap marks, and spacing badges
+    for i in 0u64..inp.snap.guides.len() {
+        let g = inp.snap.guides[i]
+        ov_push_line(mut fb, g.x0, g.y0, g.x1, g.y1, 1.0f32, CV_GUIDE_ABGR, 0u32)
+    }
+    for i in 0u64..inp.snap.marks.len() {
+        let m = inp.snap.marks[i]
+        fb.push_ov(
+            OV_GUIDE_X, 0u32, CV_GUIDE_ABGR, 0u32,
+            m.x.to_f32(), m.y.to_f32(), 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0u32, 0u32, 0u32, 0u32,
+        )
+    }
+    for i in 0u64..inp.snap.badges.len() {
+        let b = inp.snap.badges[i]
+        ov_push_pill(mut fb, b.x, b.y, 0.0f32, CV_GUIDE_PILL_ABGR, CV_WHITE_ABGR, 0u32, b.label)
+    }
+
+    // 10. Alt-measure lines & pills
+    for i in 0u64..inp.measures.len() {
+        let m = inp.measures[i]
+        let fl = if m.dashed { OVF_DASHED } else { 0u32 }
+        ov_push_line(mut fb, m.x0, m.y0, m.x1, m.y1, 1.0f32, CV_MEASURE_ABGR, fl)
+        if m.label.len() > 0u64 {
+            ov_push_pill(mut fb, (m.x0 + m.x1) * 0.5, (m.y0 + m.y1) * 0.5, 0.0f32, CV_MEASURE_PILL_ABGR, CV_WHITE_ABGR, 0u32, m.label)
+        }
+    }
+
+    // 11. Vector editing anchors & Bezier handles
+    ov_emit_vector_edit(d, inp, mut fb)
+
+    // 12. Preview polyline (pen/pencil/lasso)
+    if inp.preview_poly.len() >= 2u64 {
+        let pn = inp.preview_poly.len()
+        let buf = Vec.with_capacity_u8(pn * 8u64)
+        for i in 0u64..pn {
+            push_f32(mut buf, inp.preview_poly[i].x.to_f32())
+            push_f32(mut buf, inp.preview_poly[i].y.to_f32())
+        }
+        let (so, sl) = fb.push_bytes(buf.view_of())
+        let fl = (if inp.preview_poly_closed { OVF_CLOSED } else { 0u32 })
+            | (if inp.preview_poly_dashed { OVF_DASHED } else { 0u32 })
+        fb.push_ov(
+            OV_POLYLINE, fl, CV_SELECT_ABGR, 0u32,
+            1.5f32, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            so, sl, 0u32, 0u32,
+        )
+    }
+
+    // 13. Gradient handles, crop box, perspective/free-transform quad
+    if inp.grad_edit is .Some((p0, p1, p2)) {
+        ov_push_line(mut fb, p0.x, p0.y, p1.x, p1.y, 1.5f32, CV_WHITE_ABGR, 0u32)
+        ov_push_line(mut fb, p0.x, p0.y, p2.x, p2.y, 1.0f32, CV_SELECT_ABGR, OVF_DASHED)
+        ov_push_handle(mut fb, p0, 10.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, OVF_ROUND)
+        ov_push_handle(mut fb, p1, 10.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, OVF_ROUND)
+        ov_push_handle(mut fb, p2, 8.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, OVF_ROUND)
+    }
+
+    if inp.crop_box is .Some((crop, outer)) {
+        fb.push_ov(
+            OV_CROP_BOX, 0u32, CV_WHITE_ABGR, OV_CROP_DIM_ABGR,
+            crop.x.to_f32(), crop.y.to_f32(), crop.w.to_f32(), crop.h.to_f32(),
+            outer.x.to_f32(), outer.y.to_f32(), outer.w.to_f32(), outer.h.to_f32(),
+            0u32, 0u32, 0u32, 0u32,
+        )
+    }
+
+    if inp.transform_quad is .Some(q) {
+        ov_push_obb(mut fb, q, 10u32, CV_SELECT_ABGR, OVF_SELECTED)
+        for i in 0u64..4u64 {
+            ov_push_handle(mut fb, q[i], 8.0f32, 0.0f32, CV_SELECT_ABGR, CV_WHITE_ABGR, OVF_SELECTED)
+        }
+    }
+
+    // 14. Comment pins
+    if inp.show_comments {
+        for i in 0u64..d.comments.len() {
+            let cm = d.comments[i]
+            if cm.deleted || cm.page_id != page_id { continue }
+            if cm.resolved && !inp.show_resolved_comments { continue }
+            let is_sel = inp.active_comment.is_some() && cm.id == inp.active_comment
+            let fl = (if is_sel { OVF_SELECTED } else { 0u32 })
+                | (if cm.is_agent { OVF_AGENT } else { 0u32 })
+            let col = if is_sel { CV_SELECT_ABGR } else { 0u32 }
+            let (so, sl) = fb.push_str(cm.author)
+            fb.push_ov(
+                OV_COMMENT_PIN, fl, col, 0u32,
+                cm.x.to_f32(), cm.y.to_f32(), cm.w.to_f32(), cm.h.to_f32(),
+                0.0f32, 0.0f32, 0.0f32, 0.0f32,
+                so, sl, cm.num, 0u32,
+            )
+        }
+    }
+
+    // 15. Agent Set-of-Marks badges
+    for i in 0u64..inp.som.len() {
+        let sm = inp.som[i]
+        fb.push_ov(
+            OV_SOM_BADGE, 0u32, CV_SELECT_ABGR, CV_WHITE_ABGR,
+            sm.bounds.x.to_f32(), sm.bounds.y.to_f32(),
+            sm.bounds.w.to_f32(), sm.bounds.h.to_f32(),
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0u32, 0u32, sm.index, 0u32,
+        )
+    }
+
+    // 16. Clone source, brush ring, peer cursors, eyedropper loupe
+    if inp.clone_src is .Some(cp) {
+        fb.push_ov(
+            OV_CROSSHAIR, 0u32, CV_WHITE_ABGR, CV_BLACK_ABGR,
+            cp.x.to_f32(), cp.y.to_f32(), 12.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            0u32, 0u32, 0u32, 0u32,
+        )
+    }
+
+    if inp.brush_cursor is .Some((bp, radius, hardness, angle, roundness)) {
+        fb.push_ov(
+            OV_BRUSH_RING, 0u32, CV_WHITE_ABGR, CV_BLACK_ABGR,
+            bp.x.to_f32(), bp.y.to_f32(), radius.to_f32(), hardness,
+            angle, roundness, 0.0f32, 0.0f32,
+            0u32, 0u32, 0u32, 0u32,
+        )
+    }
+
+    for i in 0u64..inp.peers.len() {
+        let peer = inp.peers[i]
+        if !peer.visible { continue }
+        let (so, sl) = fb.push_str(peer.name)
+        let fl = if peer.is_agent { OVF_AGENT } else { 0u32 }
+        fb.push_ov(
+            OV_CURSOR, fl, peer.color_abgr, CV_WHITE_ABGR,
+            peer.x.to_f32(), peer.y.to_f32(), 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            so, sl, 0u32, 0u32,
+        )
+    }
+
+    if inp.eyedrop is .Some((sp, col)) {
+        let hex = col.to_css_hex()
+        let (so, sl) = fb.push_str(hex)
+        fb.push_ov(
+            OV_EYEDROP_LOUPE, OVF_SCREEN_SPACE, col.to_abgr_u32(), 0u32,
+            sp.x.to_f32(), sp.y.to_f32(), 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 0.0f32,
+            so, sl, 0u32, 0u32,
+        )
+    }
+}
+
+test "encode_overlays preserves scene strings, emits exact strides & caps offscreen titles" {
+    let d = doc.Doc.new("o1", "Overlay", 1u64)
+    let page = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let .Some(pi) = d.idx_of(page) else { assert false; return }
+    d.nodes[pi].guides.push(doc.Guide { id: 7u32, vertical: true, pos: 120.0 })
+
+    let fr = doc.Node.new(none, .Frame, "Hero")
+    fr.x = 0.0; fr.y = 0.0; fr.w = 200.0; fr.h = 100.0
+    fr.fills.push(doc.Paint.solid(geom.Color.white()))
+    fr.grids.push(doc.LayoutGrid {})
+    fr.layout.mode = .Horizontal
+    fr.layout.pad = geom.Insets.all(16.0)
+    let fid = d.add_node(page, move fr)
+
+    let tx = doc.Node.new(none, .Text, "Label")
+    tx.x = 16.0; tx.y = 16.0; tx.w = 80.0; tx.h = 20.0
+    tx.text = .Some(doc.TextData { content: "Hi" })
+    let tid = d.add_node(fid, move tx)
+
+    // Offscreen frame title must be skipped
+    let far = doc.Node.new(none, .Frame, "FarAway")
+    far.x = 50000.0; far.y = 50000.0; far.w = 200.0; far.h = 100.0
+    let _ = d.add_node(page, move far)
+
+    d.comments.push(doc.Comment { id: d.alloc_id(), page_id: page, num: 1u32, x: 50.0, y: 50.0, author: "RV", text: "Nice" })
+
+    let fb = FrameBuf.new()
+    encode_page(d, page, EncodeOpts {}, mut fb)
+    let sealed = fb.scene_str_end
+    assert sealed > 0u64
+
+    let cam = Camera.new()
+    cam.x = 100.0; cam.y = 50.0; cam.zoom = 1.0
+
+    let inp = OverlayInput {
+        selection: [fid],
+        hovered: tid,
+        marquee: .Some(geom.Rect.new(10.0, 10.0, 50.0, 40.0)),
+        measures: compute_alt_measures(geom.Rect.new(0.0, 0.0, 20.0, 20.0), geom.Rect.new(50.0, 0.0, 20.0, 20.0)),
+        show_layout_grids: true,
+        show_comments: true,
+        show_auto_layout_hints: true,
+        active_guide_id: 7u32,
+        peers: [PeerOverlay { name: "Bot", color_abgr: 0xff00ff00u32, is_agent: true, x: 40.0, y: 40.0, visible: true }],
+        eyedrop: .Some((geom.Pt.new(100.0, 100.0), geom.Color.rgb_u32(0xe12631u32))),
+        preview_poly: [geom.Pt.new(0.0, 0.0), geom.Pt.new(10.0, 10.0), geom.Pt.new(20.0, 0.0)],
+        preview_poly_closed: true,
+    }
+    encode_overlays(d, page, cam, inp, mut fb)
+    assert fb.overlays.len() % STRIDE_OVERLAY == 0u64
+    assert fb.ov_count() > 10u32
+    assert fb.strings.len() > sealed
+
+    let titles = 0u32; let has_pill = false; let has_span = false; let has_cursor = false
+    let has_loupe = false; let has_grid = false; let has_pin = false; let has_poly = false
+    for i in 0u64..fb.ov_count().to_u64() {
+        let k = read_u32_le(fb.overlays, i * STRIDE_OVERLAY)
+        if k == OV_FRAME_TITLE { titles += 1u32 }
+        if k == OV_PILL { has_pill = true }
+        if k == OV_RULER_SPAN { has_span = true }
+        if k == OV_CURSOR { has_cursor = true }
+        if k == OV_EYEDROP_LOUPE { has_loupe = true }
+        if k == OV_LAYOUT_GRID { has_grid = true }
+        if k == OV_COMMENT_PIN { has_pin = true }
+        if k == OV_POLYLINE { has_poly = true }
+    }
+    assert titles == 1u32
+    assert has_pill && has_span && has_cursor && has_loupe && has_grid && has_pin && has_poly
+
+    // Read-only keeps the outline and the size pill, and drops every handle.
+    let handles = 0u32
+    encode_overlays(d, page, cam, OverlayInput { selection: [fid], read_only: true }, mut fb)
+    for i in 0u64..fb.ov_count().to_u64() {
+        if read_u32_le(fb.overlays, i * STRIDE_OVERLAY) == OV_HANDLE { handles += 1u32 }
+    }
+    assert handles == 0u32 && fb.ov_count() > 2u32
+    encode_overlays(d, page, cam, OverlayInput { selection: [fid] }, mut fb)
+    for i in 0u64..fb.ov_count().to_u64() {
+        if read_u32_le(fb.overlays, i * STRIDE_OVERLAY) == OV_HANDLE { handles += 1u32 }
+    }
+    assert handles >= 8u32
+
+    // Remote peer selection stays visible when the peer's pointer is off-canvas (no cursor arrow).
+    let peer_col = 0xff146e55u32
+    encode_overlays(d, page, cam, OverlayInput {
+        peers: [PeerOverlay { name: "Ada", color_abgr: peer_col, visible: false, selection: [fid] }],
+    }, mut fb)
+    let peer_obbs = 0u32
+    let peer_cursors = 0u32
+    for i in 0u64..fb.ov_count().to_u64() {
+        let off = i * STRIDE_OVERLAY
+        let k = read_u32_le(fb.overlays, off)
+        if k == OV_OBB && read_u32_le(fb.overlays, off + 8u64) == peer_col { peer_obbs += 1u32 }
+        if k == OV_CURSOR { peer_cursors += 1u32 }
+    }
+    assert peer_obbs == 1u32 && peer_cursors == 0u32
+
+    // Titles pick their palette from the page, whatever the UI theme is.
+    assert page_is_dark(geom.Color.rgb_u32(0x1e1e1eu32), true)
+    assert !page_is_dark(geom.Color.rgb_u32(0xf5f5f5u32), true)
+    assert !page_is_dark(geom.Color.rgb_u32(0x1e1e1eu32), false)
+
+    // Re-encoding empty overlays truncates strings back to sealed scene_str_end (no leak!)
+    encode_overlays(d, geom.NodeId.none(), cam, OverlayInput {}, mut fb)
+    assert fb.ov_count() == 0u32
+    assert fb.strings.len() == sealed
+}

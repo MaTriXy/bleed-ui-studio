@@ -1,0 +1,2226 @@
+/// Pure-Blood 2D fill triangulation (Eberly/earcut with hole bridging & AA fringe),
+/// stroke tessellation (dashes, joins, 7 end caps, inside/center/outside align, AA fringe),
+/// and stroke expansion ("Outline stroke").
+namespace vector
+
+priv const EC_NONE: u64 = 0xffff_ffff_ffff_ffffu64
+priv const MAX_DASH_POLYS: u64 = 16384u64
+priv const MAX_EC_SPLIT_DEPTH: u32 = 24u32
+
+/// Indexed 2D triangle mesh with normalized UVs and per-vertex anti-aliasing coverage (`0..=1`).
+@derive(Eq, Show)
+pub struct Mesh {
+    pub pts: Vec<geom.Pt>
+    pub uvs: Vec<geom.Pt>
+    pub cov: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+pub fn Mesh.new() -> Mesh {
+    Mesh { pts: [], uvs: [], cov: [], indices: [] }
+}
+
+pub fn Mesh.is_empty(m: Mesh) -> bool { m.indices.len() == 0u64 }
+
+pub fn Mesh.tri_count(m: Mesh) -> u64 { m.indices.len() / 3u64 }
+
+// ---------------------------------------------------------------------------
+// Mesh emission helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ts_uv(p: geom.Pt, bb: geom.Rect) -> geom.Pt {
+    let u = if bb.w > 1.0e-9 { (p.x - bb.x) / bb.w } else { 0.0 }
+    let v = if bb.h > 1.0e-9 { (p.y - bb.y) / bb.h } else { 0.0 }
+    geom.Pt.new(u, v)
+}
+
+@inline
+priv fn ts_push_vert(mut m: Mesh, p: geom.Pt, bb: geom.Rect, cov: f32) -> u32 {
+    let ix = m.pts.len().to_u32()
+    m.pts.push(p)
+    m.uvs.push(ts_uv(p, bb))
+    m.cov.push(cov)
+    ix
+}
+
+@inline
+priv fn ts_push_tri(mut m: Mesh, a: u32, b: u32, c: u32) {
+    if a == b || b == c || c == a { return }
+    m.indices.push(a)
+    m.indices.push(b)
+    m.indices.push(c)
+}
+
+@inline
+priv fn ts_push_quad(mut m: Mesh, a: u32, b: u32, c: u32, d: u32) {
+    ts_push_tri(mut m, a, b, c)
+    ts_push_tri(mut m, a, c, d)
+}
+
+/// Emits an AA fringe quad along edge `a -> b` (`cov = 1`) extruded by outward unit normal `n` by `aa` (`cov = 0`).
+priv fn ts_push_aa_edge(mut m: Mesh, bb: geom.Rect, a: geom.Pt, b: geom.Pt, n: geom.Pt, aa: f64) {
+    if aa <= 0.0 || a.dist_sq(b) <= 1.0e-18 { return }
+    let ia = ts_push_vert(mut m, a, bb, 1.0f32)
+    let ib = ts_push_vert(mut m, b, bb, 1.0f32)
+    let oa = ts_push_vert(mut m, a.add(n.scale(aa)), bb, 0.0f32)
+    let ob = ts_push_vert(mut m, b.add(n.scale(aa)), bb, 0.0f32)
+    ts_push_quad(mut m, ia, ib, ob, oa)
+}
+
+/// Emits a mitered AA fringe strip around an oriented closed boundary ring.
+/// Convention: outer rings have `area > 0`, holes have `area < 0`, so `(dy, -dx)` always points outward (into empty space).
+priv fn ts_emit_ring_aa(mut m: Mesh, ring: [geom.Pt], inner_vis: [u32], bb: geom.Rect, aa: f64) {
+    let n = ring.len()
+    if n < 3u64 || aa <= 0.0 { return }
+    let outer_vis: Vec<u32> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let prev = ring[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+        let p = ring[i]
+        let next = ring[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let t0 = p.sub(prev).norm()
+        let t1 = next.sub(p).norm()
+        let n0 = geom.Pt.new(t0.y, -t0.x)
+        let n1 = geom.Pt.new(t1.y, -t1.x)
+        let bis = n0.add(n1)
+        let bl = bis.len()
+        let off = if bl > 1.0e-6 {
+            let u = bis.scale(1.0 / bl)
+            let cos_h = u.dot(n0)
+            let scale = if cos_h > 0.5 { 1.0 / cos_h } else { 2.0 }
+            u.scale(aa * scale)
+        } else {
+            n0.scale(aa)
+        }
+        outer_vis.push(ts_push_vert(mut m, p.add(off), bb, 0.0f32))
+    }
+    for i in 0u64..n {
+        let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        ts_push_quad(mut m, inner_vis[i], outer_vis[i], outer_vis[j], inner_vis[j])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Index-based Eberly / Mapbox earcut triangulator (area > 0 = outer ring)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct EarNode {
+    x: f64
+    y: f64
+    vi: u32
+    prev: u64
+    next: u64
+    steiner: bool
+}
+
+priv fn ec_insert_node(mut nodes: Vec<EarNode>, vi: u32, x: f64, y: f64, last: u64) -> u64 {
+    let id = nodes.len()
+    if last == EC_NONE {
+        nodes.push(EarNode { x, y, vi, prev: id, next: id, steiner: false })
+    } else {
+        let ln = nodes[last].next
+        nodes.push(EarNode { x, y, vi, prev: last, next: ln, steiner: false })
+        nodes[ln].prev = id
+        nodes[last].next = id
+    }
+    id
+}
+
+priv fn ec_remove_node(mut nodes: Vec<EarNode>, p: u64) {
+    let pr = nodes[p].prev
+    let nx = nodes[p].next
+    nodes[nx].prev = pr
+    nodes[pr].next = nx
+}
+
+@inline
+priv fn ec_equals(nodes: [EarNode], a: u64, b: u64) -> bool {
+    nodes[a].x == nodes[b].x && nodes[a].y == nodes[b].y
+}
+
+/// Twice the signed area of triangle `(p, q, r)`. Positive = convex turn for `area > 0` outer ring.
+@inline
+priv fn ec_area(nodes: [EarNode], p: u64, q: u64, r: u64) -> f64 {
+    let np = nodes[p]
+    let nq = nodes[q]
+    let nr = nodes[r]
+    (nq.x - np.x) * (nr.y - np.y) - (nq.y - np.y) * (nr.x - np.x)
+}
+
+@inline
+priv fn ec_pt_in_tri(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64, px: f64, py: f64) -> bool {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax) >= 0.0
+        && (cx - bx) * (py - by) - (cy - by) * (px - bx) >= 0.0
+        && (ax - cx) * (py - cy) - (ay - cy) * (px - cx) >= 0.0
+}
+
+@inline
+priv fn ec_sign(v: f64) -> i32 {
+    if v > 0.0 { 1i32 } else if v < 0.0 { -1i32 } else { 0i32 }
+}
+
+@inline
+priv fn ec_on_seg(nodes: [EarNode], p: u64, q: u64, r: u64) -> bool {
+    let np = nodes[p]
+    let nq = nodes[q]
+    let nr = nodes[r]
+    nq.x <= geom.max_f64(np.x, nr.x) && nq.x >= geom.min_f64(np.x, nr.x)
+        && nq.y <= geom.max_f64(np.y, nr.y) && nq.y >= geom.min_f64(np.y, nr.y)
+}
+
+priv fn ec_intersects(nodes: [EarNode], p1: u64, q1: u64, p2: u64, q2: u64) -> bool {
+    let o1 = ec_sign(ec_area(nodes, p1, q1, p2))
+    let o2 = ec_sign(ec_area(nodes, p1, q1, q2))
+    let o3 = ec_sign(ec_area(nodes, p2, q2, p1))
+    let o4 = ec_sign(ec_area(nodes, p2, q2, q1))
+    if o1 != o2 && o3 != o4 { return true }
+    if o1 == 0i32 && ec_on_seg(nodes, p1, p2, q1) { return true }
+    if o2 == 0i32 && ec_on_seg(nodes, p1, q2, q1) { return true }
+    if o3 == 0i32 && ec_on_seg(nodes, p2, p1, q2) { return true }
+    if o4 == 0i32 && ec_on_seg(nodes, p2, q1, q2) { return true }
+    false
+}
+
+/// Checks whether diagonal `a -> b` enters the interior cone at `a` (for `area > 0` orientation).
+priv fn ec_locally_inside(nodes: [EarNode], a: u64, b: u64) -> bool {
+    let ap = nodes[a].prev
+    let an = nodes[a].next
+    if ec_area(nodes, ap, a, an) > 0.0 {
+        ec_area(nodes, ap, a, b) >= 0.0 && ec_area(nodes, a, an, b) >= 0.0
+    } else {
+        ec_area(nodes, ap, a, b) > 0.0 || ec_area(nodes, a, an, b) > 0.0
+    }
+}
+
+priv fn ec_sector_contains_sector(nodes: [EarNode], m: u64, p: u64) -> bool {
+    ec_area(nodes, nodes[m].prev, m, nodes[p].prev) > 0.0
+        && ec_area(nodes, nodes[p].next, m, nodes[m].next) > 0.0
+}
+
+priv fn ec_intersects_polygon(nodes: [EarNode], a: u64, b: u64) -> bool {
+    let p = a
+    let guard = nodes.len() + 2u64
+    let steps: u64 = 0u64
+    while steps < guard {
+        steps += 1u64
+        let pn = nodes[p].next
+        if nodes[p].vi != nodes[a].vi && nodes[pn].vi != nodes[a].vi
+            && nodes[p].vi != nodes[b].vi && nodes[pn].vi != nodes[b].vi
+            && !ec_equals(nodes, p, a) && !ec_equals(nodes, pn, a)
+            && !ec_equals(nodes, p, b) && !ec_equals(nodes, pn, b)
+            && ec_intersects(nodes, p, pn, a, b) {
+            return true
+        }
+        p = pn
+        if p == a { break }
+    }
+    false
+}
+
+priv fn ec_middle_inside(nodes: [EarNode], a: u64, b: u64) -> bool {
+    let px = (nodes[a].x + nodes[b].x) * 0.5
+    let py = (nodes[a].y + nodes[b].y) * 0.5
+    let inside = false
+    let p = a
+    let guard = nodes.len() + 2u64
+    let steps: u64 = 0u64
+    while steps < guard {
+        steps += 1u64
+        let pn = nodes[p].next
+        let np = nodes[p]
+        let nn = nodes[pn]
+        if ((np.y > py) != (nn.y > py)) && nn.y != np.y {
+            let x_int = (nn.x - np.x) * (py - np.y) / (nn.y - np.y) + np.x
+            if px < x_int { inside = !inside }
+        }
+        p = pn
+        if p == a { break }
+    }
+    inside
+}
+
+priv fn ec_is_valid_diagonal(nodes: [EarNode], a: u64, b: u64) -> bool {
+    if nodes[nodes[a].next].vi == nodes[b].vi || nodes[nodes[a].prev].vi == nodes[b].vi {
+        return false
+    }
+    if ec_intersects_polygon(nodes, a, b) { return false }
+    let ok1 = ec_locally_inside(nodes, a, b) && ec_locally_inside(nodes, b, a)
+        && ec_middle_inside(nodes, a, b)
+        && (ec_area(nodes, nodes[a].prev, a, nodes[b].prev) != 0.0
+            || ec_area(nodes, a, nodes[b].prev, b) != 0.0)
+    if ok1 { return true }
+    ec_equals(nodes, a, b)
+        && ec_area(nodes, nodes[a].prev, a, nodes[a].next) < 0.0
+        && ec_area(nodes, nodes[b].prev, b, nodes[b].next) < 0.0
+}
+
+priv fn ec_ring_len(nodes: [EarNode], start: u64) -> u64 {
+    if start == EC_NONE { return 0u64 }
+    let p = start
+    let c: u64 = 0u64
+    let guard = nodes.len() + 2u64
+    while c < guard {
+        c += 1u64
+        p = nodes[p].next
+        if p == start { break }
+    }
+    c
+}
+
+/// Eliminates duplicate and strictly collinear points in `[start..end]`.
+priv fn ec_filter_points(mut nodes: Vec<EarNode>, start: u64, end_in: u64) -> u64 {
+    if start == EC_NONE { return EC_NONE }
+    let end = if end_in == EC_NONE { start } else { end_in }
+    let p = start
+    let guard = nodes.len() * 2u64 + 8u64
+    let steps: u64 = 0u64
+    while steps < guard {
+        steps += 1u64
+        let again = false
+        let pn = nodes[p].next
+        let pp = nodes[p].prev
+        if !nodes[p].steiner && (ec_equals(nodes.view_of(), p, pn) || std.f64.abs(ec_area(nodes.view_of(), pp, p, pn)) <= 1.0e-12) {
+            ec_remove_node(mut nodes, p)
+            p = pp
+            end = pp
+            if p == nodes[p].next { break }
+            again = true
+        } else {
+            p = pn
+        }
+        if !again && p == end { break }
+    }
+    end
+}
+
+/// Links two polygon vertices `a` and `b` with a zero-width bridge, returning the new `b2` node.
+priv fn ec_split_polygon(mut nodes: Vec<EarNode>, a: u64, b: u64) -> u64 {
+    let na = nodes[a]
+    let nb = nodes[b]
+    let a2 = nodes.len()
+    nodes.push(EarNode { x: na.x, y: na.y, vi: na.vi, prev: a2, next: a2, steiner: false })
+    let b2 = nodes.len()
+    nodes.push(EarNode { x: nb.x, y: nb.y, vi: nb.vi, prev: b2, next: b2, steiner: false })
+    let an = nodes[a].next
+    let bp = nodes[b].prev
+    nodes[a].next = b
+    nodes[b].prev = a
+    nodes[a2].next = an
+    nodes[an].prev = a2
+    nodes[b2].next = a2
+    nodes[a2].prev = b2
+    nodes[bp].next = b2
+    nodes[b2].prev = bp
+    b2
+}
+
+priv fn ec_get_leftmost(nodes: [EarNode], start: u64) -> u64 {
+    let p = start
+    let best = start
+    let guard = nodes.len() + 2u64
+    let steps: u64 = 0u64
+    while steps < guard {
+        steps += 1u64
+        if nodes[p].x < nodes[best].x || (nodes[p].x == nodes[best].x && nodes[p].y < nodes[best].y) {
+            best = p
+        }
+        p = nodes[p].next
+        if p == start { break }
+    }
+    best
+}
+
+/// David Eberly's algorithm for finding a mutually visible bridge vertex on `outer`
+/// from a hole's leftmost vertex `hole`.
+priv fn ec_find_hole_bridge(nodes: [EarNode], hole: u64, outer: u64) -> u64 {
+    let hx = nodes[hole].x
+    let hy = nodes[hole].y
+    let qx = std.f64.NEG_INFINITY
+    let m = EC_NONE
+    let p = outer
+    let guard = nodes.len() + 2u64
+    let steps: u64 = 0u64
+
+    // Find closest outer edge intersected by horizontal ray shooting left from `hole`.
+    while steps < guard {
+        steps += 1u64
+        let pn = nodes[p].next
+        let np = nodes[p]
+        let nn = nodes[pn]
+        if hy <= np.y && hy >= nn.y && nn.y != np.y {
+            let x = np.x + (hy - np.y) * (nn.x - np.x) / (nn.y - np.y)
+            if x <= hx && x > qx {
+                qx = x
+                m = if np.x < nn.x { p } else { pn }
+                if x == hx { return m }
+            }
+        }
+        p = pn
+        if p == outer { break }
+    }
+
+    if m == EC_NONE {
+        // Robustness fallback (e.g., hole touching/grazing outer boundary): pick nearest outer vertex.
+        let best = outer
+        let best_d = std.f64.INFINITY
+        let q = outer
+        let s2: u64 = 0u64
+        while s2 < guard {
+            s2 += 1u64
+            let dx = nodes[q].x - hx
+            let dy = nodes[q].y - hy
+            let d = dx * dx + dy * dy
+            if d < best_d { best_d = d; best = q }
+            q = nodes[q].next
+            if q == outer { break }
+        }
+        return best
+    }
+
+    // Check reflex vertices of outer ring inside triangle (hole, (qx, hy), m).
+    let stop = m
+    let mx = nodes[m].x
+    let my = nodes[m].y
+    let tan_min = std.f64.INFINITY
+    p = m
+    steps = 0u64
+    while steps < guard {
+        steps += 1u64
+        let np = nodes[p]
+        if hx >= np.x && np.x >= mx && hx != np.x {
+            let in_tri = if hy < my {
+                ec_pt_in_tri(hx, hy, mx, my, qx, hy, np.x, np.y)
+            } else {
+                ec_pt_in_tri(hx, hy, qx, hy, mx, my, np.x, np.y)
+            }
+            if in_tri {
+                let tan = std.f64.abs(hy - np.y) / (hx - np.x)
+                if ec_locally_inside(nodes, p, hole)
+                    && (tan < tan_min || (tan == tan_min && (np.x > nodes[m].x || (np.x == nodes[m].x && ec_sector_contains_sector(nodes, m, p))))) {
+                    m = p
+                    tan_min = tan
+                }
+            }
+        }
+        p = nodes[p].next
+        if p == stop { break }
+    }
+    m
+}
+
+priv fn ec_eliminate_hole(mut nodes: Vec<EarNode>, hole: u64, outer: u64) -> u64 {
+    let bridge = ec_find_hole_bridge(nodes.view_of(), hole, outer)
+    if bridge == EC_NONE { return outer }
+    let bridge_rev = ec_split_polygon(mut nodes, bridge, hole)
+    let _ = ec_filter_points(mut nodes, bridge_rev, nodes[bridge_rev].next)
+    ec_filter_points(mut nodes, bridge, nodes[bridge].next)
+}
+
+priv fn ec_is_ear(nodes: [EarNode], ear: u64) -> bool {
+    let a = nodes[ear].prev
+    let b = ear
+    let c = nodes[ear].next
+    if ec_area(nodes, a, b, c) <= 0.0 { return false }
+    let na = nodes[a]
+    let nb = nodes[b]
+    let nc = nodes[c]
+    let x0 = geom.min_f64(na.x, geom.min_f64(nb.x, nc.x))
+    let y0 = geom.min_f64(na.y, geom.min_f64(nb.y, nc.y))
+    let x1 = geom.max_f64(na.x, geom.max_f64(nb.x, nc.x))
+    let y1 = geom.max_f64(na.y, geom.max_f64(nb.y, nc.y))
+
+    let p = nodes[c].next
+    let guard = nodes.len() + 2u64
+    let steps: u64 = 0u64
+    while p != a && steps < guard {
+        steps += 1u64
+        let np = nodes[p]
+        if np.x >= x0 && np.x <= x1 && np.y >= y0 && np.y <= y1 {
+            if ec_area(nodes, np.prev, p, np.next) <= 0.0 {
+                if (np.x == na.x && np.y == na.y) || (np.x == nc.x && np.y == nc.y) {
+                    // Bridge duplicate at `a` or `c`: allowed unless its edge lies strictly inside.
+                    p = np.next
+                    continue
+                }
+                if np.x == nb.x && np.y == nb.y {
+                    // Pinch duplicate at `b`: reject if either incident edge enters open wedge (b->c, b->a).
+                    let pp = np.prev
+                    let pn = np.next
+                    if (ec_area(nodes, b, c, pp) > 0.0 && ec_area(nodes, a, b, pp) > 0.0)
+                        || (ec_area(nodes, b, c, pn) > 0.0 && ec_area(nodes, a, b, pn) > 0.0) {
+                        return false
+                    }
+                    p = np.next
+                    continue
+                }
+                if ec_pt_in_tri(na.x, na.y, nb.x, nb.y, nc.x, nc.y, np.x, np.y) {
+                    return false
+                }
+            }
+        }
+        p = np.next
+    }
+    true
+}
+
+priv fn ec_cure_local_intersections(mut nodes: Vec<EarNode>, start_in: u64, mut indices: Vec<u32>) -> u64 {
+    let start = start_in
+    let p = start
+    let guard = nodes.len() * 2u64 + 8u64
+    let steps: u64 = 0u64
+    while steps < guard {
+        steps += 1u64
+        let a = nodes[p].prev
+        let pn = nodes[p].next
+        let b = nodes[pn].next
+        if a == pn || p == b { break }
+        if !ec_equals(nodes.view_of(), a, b)
+            && ec_intersects(nodes.view_of(), a, p, pn, b)
+            && ec_locally_inside(nodes.view_of(), a, b)
+            && ec_locally_inside(nodes.view_of(), b, a) {
+            let va = nodes[a].vi
+            let vp = nodes[p].vi
+            let vb = nodes[b].vi
+            if va != vp && vp != vb && vb != va {
+                indices.push(va)
+                indices.push(vp)
+                indices.push(vb)
+            }
+            ec_remove_node(mut nodes, p)
+            ec_remove_node(mut nodes, pn)
+            p = b
+            start = b
+        }
+        p = nodes[p].next
+        if p == start { break }
+    }
+    ec_filter_points(mut nodes, p, EC_NONE)
+}
+
+/// Guaranteed-terminating fallback for degenerate / self-intersecting leftover loops.
+priv fn ec_fallback_clip(mut nodes: Vec<EarNode>, start: u64, mut indices: Vec<u32>) {
+    if start == EC_NONE { return }
+    let cur = start
+    let rem = ec_ring_len(nodes.view_of(), cur)
+    let guard = rem + 2u64
+    let iter: u64 = 0u64
+    while rem >= 3u64 && iter < guard {
+        iter += 1u64
+        let best = cur
+        let best_score = std.f64.NEG_INFINITY
+        let p = cur
+        for _ in 0u64..rem {
+            let ar = ec_area(nodes.view_of(), nodes[p].prev, p, nodes[p].next)
+            // Prefer positive-area (convex) corners, otherwise smallest-magnitude leftover.
+            let score = if ar > 1.0e-12 { ar } else { -1.0e30 - std.f64.abs(ar) }
+            if score > best_score {
+                best_score = score
+                best = p
+            }
+            p = nodes[p].next
+        }
+        let pr = nodes[best].prev
+        let nx = nodes[best].next
+        if std.f64.abs(ec_area(nodes.view_of(), pr, best, nx)) > 1.0e-12 {
+            let va = nodes[pr].vi
+            let vb = nodes[best].vi
+            let vc = nodes[nx].vi
+            if va != vb && vb != vc && vc != va {
+                indices.push(va)
+                indices.push(vb)
+                indices.push(vc)
+            }
+        }
+        ec_remove_node(mut nodes, best)
+        cur = nx
+        rem -= 1u64
+    }
+}
+
+priv fn ec_split_earcut(mut nodes: Vec<EarNode>, start: u64, mut indices: Vec<u32>, depth: u32, mut budget: u64) {
+    if depth >= MAX_EC_SPLIT_DEPTH || budget == 0u64 {
+        ec_fallback_clip(mut nodes, start, mut indices)
+        return
+    }
+    let total = ec_ring_len(nodes.view_of(), start)
+    if total < 3u64 { return }
+    let a = start
+    for _ in 0u64..total {
+        let b = nodes[nodes[a].next].next
+        let inner_steps: u64 = 0u64
+        while b != nodes[a].prev && inner_steps < total {
+            inner_steps += 1u64
+            if budget == 0u64 {
+                ec_fallback_clip(mut nodes, start, mut indices)
+                return
+            }
+            budget -= 1u64
+            if nodes[a].vi != nodes[b].vi && ec_is_valid_diagonal(nodes.view_of(), a, b) {
+                let c = ec_split_polygon(mut nodes, a, b)
+                let fa = ec_filter_points(mut nodes, a, nodes[a].next)
+                let fc = ec_filter_points(mut nodes, c, nodes[c].next)
+                let la = ec_ring_len(nodes.view_of(), fa)
+                let lc = ec_ring_len(nodes.view_of(), fc)
+                if la < total && lc < total {
+                    ec_earcut_linked(mut nodes, fa, mut indices, 0u32, depth + 1u32, mut budget)
+                    ec_earcut_linked(mut nodes, fc, mut indices, 0u32, depth + 1u32, mut budget)
+                } else {
+                    ec_fallback_clip(mut nodes, fa, mut indices)
+                    ec_fallback_clip(mut nodes, fc, mut indices)
+                }
+                return
+            }
+            b = nodes[b].next
+        }
+        a = nodes[a].next
+    }
+    ec_fallback_clip(mut nodes, start, mut indices)
+}
+
+priv fn ec_earcut_linked(mut nodes: Vec<EarNode>, ear_in: u64, mut indices: Vec<u32>, pass: u32, depth: u32, mut budget: u64) {
+    if ear_in == EC_NONE { return }
+    let ear = ear_in
+    let stop = ear
+    while nodes[ear].prev != nodes[ear].next {
+        if budget == 0u64 {
+            ec_fallback_clip(mut nodes, ear, mut indices)
+            return
+        }
+        budget -= 1u64
+        let prev = nodes[ear].prev
+        let next = nodes[ear].next
+        if ec_is_ear(nodes.view_of(), ear) {
+            let va = nodes[prev].vi
+            let vb = nodes[ear].vi
+            let vc = nodes[next].vi
+            if va != vb && vb != vc && vc != va {
+                indices.push(va)
+                indices.push(vb)
+                indices.push(vc)
+            }
+            ec_remove_node(mut nodes, ear)
+            ear = nodes[next].next
+            stop = nodes[next].next
+            continue
+        }
+        ear = next
+        if ear == stop {
+            if pass == 0u32 {
+                let f = ec_filter_points(mut nodes, ear, EC_NONE)
+                ec_earcut_linked(mut nodes, f, mut indices, 1u32, depth, mut budget)
+            } else if pass == 1u32 {
+                let c = ec_cure_local_intersections(mut nodes, ec_filter_points(mut nodes, ear, EC_NONE), mut indices)
+                ec_earcut_linked(mut nodes, c, mut indices, 2u32, depth, mut budget)
+            } else if pass == 2u32 {
+                ec_split_earcut(mut nodes, ear, mut indices, depth, mut budget)
+            } else {
+                ec_fallback_clip(mut nodes, ear, mut indices)
+            }
+            break
+        }
+    }
+}
+
+priv fn ec_build_linked_ring(mut nodes: Vec<EarNode>, ring: [geom.Pt], vis: [u32]) -> u64 {
+    let last = EC_NONE
+    for i in 0u64..ring.len() {
+        last = ec_insert_node(mut nodes, vis[i], ring[i].x, ring[i].y, last)
+    }
+    if last != EC_NONE && ec_equals(nodes.view_of(), last, nodes[last].next) {
+        let nx = nodes[last].next
+        ec_remove_node(mut nodes, last)
+        last = nx
+    }
+    last
+}
+
+/// Resolves self-intersecting or mutually crossing/overlapping closed rings into clean,
+/// non-crossing boundary rings (outer `area > 0`, holes `area < 0`, ready for `FillRule.NonZero`)
+/// according to `rule`. Returns `.None` when no interior segment splits are found (fast path)
+/// or when segment count exceeds `MAX_BOOL_SEGS`.
+priv fn ts_resolve_intersections(rings: [Vec<geom.Pt>], rule: doc.FillRule) -> Option<Vec<Vec<geom.Pt>>> {
+    let total_segs = bo_count_ring_segs(rings)
+    if total_segs == 0u64 || total_segs > MAX_BOOL_SEGS { return .None }
+    let rbb = geom.Rect.empty()
+    for i in 0u64..rings.len() { rbb = rbb.union(ring_bbox(rings[i].view_of())) }
+    if !rbb.is_valid() { return .None }
+    let scale = geom.max_f64(1.0, geom.max_f64(rbb.w, rbb.h))
+    let eps = geom.clamp_f64(scale * 1.0e-8, 1.0e-9, 1.0e-5)
+    let eps_sq = eps * eps
+
+    let segs: Vec<BoSeg> = Vec.with_capacity(total_segs)
+    bo_push_ring_segs(mut segs, rings, 0u8, eps_sq)
+    let ns = segs.len()
+    if ns == 0u64 { return .None }
+
+    let order: Vec<u64> = Vec.with_capacity(ns)
+    let splits: Vec<Vec<f64>> = Vec.with_capacity(ns)
+    for i in 0u64..ns {
+        order.push(i)
+        let ts: Vec<f64> = [0.0, 1.0]
+        splits.push(move ts)
+    }
+    order.sort_by { i, j =>
+        let xi = segs[i].min_x
+        let xj = segs[j].min_x
+        if xi < xj { .Less } else if xi > xj { .Greater } else if i < j { .Less } else if i > j { .Greater } else { .Equal }
+    }
+
+    let pad = eps * 2.0
+    let snap_eps = eps * 2.0
+    let snap_sq = snap_eps * snap_eps
+    let has_crossing = false
+    for oi in 0u64..ns {
+        let i = order[oi]
+        let s1 = segs[i]
+        let d1 = s1.b.sub(s1.a)
+        let l1_sq = d1.len_sq()
+        let l1 = std.f64.sqrt(l1_sq)
+        let et1 = snap_eps / geom.max_f64(l1, 1.0e-12)
+        for oj in (oi + 1u64)..ns {
+            let j = order[oj]
+            let s2 = segs[j]
+            if s2.min_x > s1.max_x + pad { break }
+            if s2.max_y < s1.min_y - pad || s2.min_y > s1.max_y + pad { continue }
+            let d2 = s2.b.sub(s2.a)
+            let l2_sq = d2.len_sq()
+            let l2 = std.f64.sqrt(l2_sq)
+            let et2 = snap_eps / geom.max_f64(l2, 1.0e-12)
+            let denom = d1.cross(d2)
+            if std.f64.abs(denom) > 1.0e-10 * l1 * l2 {
+                let r = s2.a.sub(s1.a)
+                let t1 = r.cross(d2) / denom
+                let t2 = r.cross(d1) / denom
+                if t1 >= -et1 && t1 <= 1.0 + et1 && t2 >= -et2 && t2 <= 1.0 + et2 {
+                    if t1 > et1 && t1 < 1.0 - et1 { splits[i].push(t1); has_crossing = true }
+                    if t2 > et2 && t2 < 1.0 - et2 { splits[j].push(t2); has_crossing = true }
+                }
+            }
+            let bi = splits[i].len()
+            let bj = splits[j].len()
+            bo_try_project_split(mut splits[i], s1.a, s1.b, l1_sq, s2.a, snap_sq, et1)
+            bo_try_project_split(mut splits[i], s1.a, s1.b, l1_sq, s2.b, snap_sq, et1)
+            bo_try_project_split(mut splits[j], s2.a, s2.b, l2_sq, s1.a, snap_sq, et2)
+            bo_try_project_split(mut splits[j], s2.a, s2.b, l2_sq, s1.b, snap_sq, et2)
+            if splits[i].len() > bi || splits[j].len() > bj { has_crossing = true }
+        }
+    }
+    if !has_crossing { return .None }
+
+    let cell = geom.max_f64(snap_eps * 4.0, 1.0e-9)
+    let inv_cell = 1.0 / cell
+    let verts: Vec<geom.Pt> = Vec.with_capacity(ns * 2u64)
+    let grid: Map<u64, Vec<u32>> = Map.new()
+    let edges: Vec<BoEdge> = Vec.with_capacity(ns * 2u64)
+    let unique_edges: Vec<BoUEdge> = Vec.with_capacity(ns * 2u64)
+    let seen: Map<u64, bool> = Map.new()
+
+    for i in 0u64..ns {
+        let s = segs[i]
+        splits[i].sort()
+        let prev_id = bo_weld_pt(mut verts, mut grid, s.a, inv_cell, snap_sq)
+        let klen = splits[i].len()
+        let prev_t = 0.0
+        for k in 1u64..klen {
+            let tk = splits[i][k]
+            if tk - prev_t <= 1.0e-12 && k + 1u64 < klen { continue }
+            let p = if k + 1u64 == klen { s.b } else { s.a.lerp(s.b, tk) }
+            let cur_id = bo_weld_pt(mut verts, mut grid, p, inv_cell, snap_sq)
+            prev_t = tk
+            if cur_id == prev_id { continue }
+            edges.push(BoEdge { u: prev_id, v: cur_id })
+            let ek = bo_edge_key(prev_id, cur_id)
+            if !seen.contains(ek) {
+                seen.insert(ek, true)
+                let pu = verts[prev_id.to_u64()]
+                let pv = verts[cur_id.to_u64()]
+                unique_edges.push(BoUEdge {
+                    u: prev_id,
+                    v: cur_id,
+                    min_x: geom.min_f64(pu.x, pv.x),
+                    max_x: geom.max_f64(pu.x, pv.x),
+                    min_y: geom.min_f64(pu.y, pv.y),
+                    max_y: geom.max_f64(pu.y, pv.y),
+                })
+            }
+            prev_id = cur_id
+        }
+    }
+
+    let nu = unique_edges.len()
+    let kept: Vec<BoEdge> = []
+    let min_h = scale * 1.0e-11
+    for i in 0u64..nu {
+        let e = unique_edges[i]
+        let pu = verts[e.u.to_u64()]
+        let pv = verts[e.v.to_u64()]
+        let d = pv.sub(pu)
+        let len = d.len()
+        if len <= 1.0e-12 { continue }
+        let mid = pu.mid(pv)
+        let n_left = geom.Pt.new(-d.y / len, d.x / len)
+        let h = geom.min_f64(len * 0.1, geom.max_f64(scale * 1.0e-4, snap_eps * 16.0))
+        let search_r = h * 4.0
+        for j in 0u64..nu {
+            if j == i { continue }
+            let o = unique_edges[j]
+            if mid.x + search_r < o.min_x || mid.x - search_r > o.max_x
+                || mid.y + search_r < o.min_y || mid.y - search_r > o.max_y {
+                continue
+            }
+            let dist = mid.dist_to_segment(verts[o.u.to_u64()], verts[o.v.to_u64()])
+            if dist > min_h * 4.0 && dist < search_r {
+                search_r = dist
+                h = dist * 0.25
+            }
+        }
+        if h < min_h { h = min_h }
+        let in_l = bo_fill_test(bo_edges_winding(verts.view_of(), edges.view_of(), mid.add(n_left.scale(h))), rule)
+        let in_r = bo_fill_test(bo_edges_winding(verts.view_of(), edges.view_of(), mid.sub(n_left.scale(h))), rule)
+        if in_l && !in_r {
+            kept.push(BoEdge { u: e.u, v: e.v })
+        } else if in_r && !in_l {
+            kept.push(BoEdge { u: e.v, v: e.u })
+        }
+    }
+
+    let loops = bo_chain_edges(verts.view_of(), kept.view_of(), snap_eps)
+    .Some(move loops)
+}
+
+/// Triangulates the filled interior of `v` with normalized UVs inside `bounds` and an optional
+/// outward `aa_px` anti-aliasing fringe (`cov: 1.0 -> 0.0`). Respects `NonZero` and `EvenOdd`,
+/// including on self-intersecting single contours and overlapping multi-contour paths.
+pub fn triangulate_fill(v: doc.VectorData, tol: f64, bounds: geom.Rect, aa_px: f64) -> Mesh {
+    let mesh = Mesh.new()
+    if v.verbs.len() == 0u64 { return mesh }
+    let bb = if bounds.is_valid() { bounds } else { path_bounds(v) }
+    if !bb.is_valid() { return mesh }
+    let aa = if std.f64.is_finite(aa_px) && aa_px > 0.0 { aa_px } else { 0.0 }
+
+    let polys = flatten(v, tol)
+    let rings: Vec<Vec<geom.Pt>> = []
+    for i in 0u64..polys.len() {
+        if polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-14)
+            if r.len() >= 3u64 {
+                // Keep zero-signed-area self-intersecting loops (e.g. symmetric figure-8/bowtie);
+                // classify_rings drops genuinely degenerate zero-area simple rings.
+                let rb = ring_bbox(r.view_of())
+                if rb.w > 1.0e-6 && rb.h > 1.0e-6 {
+                    rings.push(move r)
+                }
+            }
+        }
+    }
+    if rings.len() == 0u64 { return mesh }
+
+    let eff_rule = v.fill_rule
+    if ts_resolve_intersections(rings.view_of(), v.fill_rule) is .Some(resolved) {
+        rings = resolved.clone()
+        if rings.len() == 0u64 { return mesh }
+        eff_rule = .NonZero
+    }
+
+    let cls = classify_rings(rings.view_of(), eff_rule)
+    let nc = cls.len()
+    for oi in 0u64..nc {
+        if cls[oi].role != 1u8 { continue }
+        let outer = orient_ring(rings[cls[oi].orig_idx].view_of(), true)
+        let outer_vis: Vec<u32> = Vec.with_capacity(outer.len())
+        for k in 0u64..outer.len() {
+            outer_vis.push(ts_push_vert(mut mesh, outer[k], bb, 1.0f32))
+        }
+        if aa > 0.0 {
+            ts_emit_ring_aa(mut mesh, outer.view_of(), outer_vis.view_of(), bb, aa)
+        }
+
+        // Gather holes belonging to this outer ring.
+        let hole_starts: Vec<u64> = []
+        let nodes: Vec<EarNode> = Vec.with_capacity(outer.len() * 2u64)
+        let outer_node = ec_build_linked_ring(mut nodes, outer.view_of(), outer_vis.view_of())
+        if outer_node == EC_NONE { continue }
+
+        for hi in (oi + 1u64)..nc {
+            if cls[hi].role == 2u8 && cls[hi].owner == oi {
+                let hole = orient_ring(rings[cls[hi].orig_idx].view_of(), false)
+                let hole_vis: Vec<u32> = Vec.with_capacity(hole.len())
+                for k in 0u64..hole.len() {
+                    hole_vis.push(ts_push_vert(mut mesh, hole[k], bb, 1.0f32))
+                }
+                if aa > 0.0 {
+                    ts_emit_ring_aa(mut mesh, hole.view_of(), hole_vis.view_of(), bb, aa)
+                }
+                let hn = ec_build_linked_ring(mut nodes, hole.view_of(), hole_vis.view_of())
+                if hn != EC_NONE {
+                    if hn == nodes[hn].next { nodes[hn].steiner = true }
+                    hole_starts.push(ec_get_leftmost(nodes.view_of(), hn))
+                }
+            }
+        }
+
+        if hole_starts.len() > 0u64 {
+            // Sort holes left-to-right by leftmost vertex (Eberly/earcut order).
+            hole_starts.sort_by { a, b =>
+                let ax = nodes[a].x
+                let bx = nodes[b].x
+                if ax < bx { .Less }
+                else if ax > bx { .Greater }
+                else if nodes[a].y < nodes[b].y { .Less }
+                else if nodes[a].y > nodes[b].y { .Greater }
+                else { .Equal }
+            }
+            for k in 0u64..hole_starts.len() {
+                outer_node = ec_eliminate_hole(mut nodes, hole_starts[k], outer_node)
+            }
+        }
+
+        let n_total = nodes.len()
+        let budget = if n_total > 4096u64 { n_total * 2048u64 } else { n_total * n_total * 4u64 + 256u64 }
+        let start = ec_filter_points(mut nodes, outer_node, EC_NONE)
+        ec_earcut_linked(mut nodes, start, mut mesh.indices, 0u32, 0u32, mut budget)
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Stroke dashing
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct DashRun {
+    pts: Vec<geom.Pt>
+    at_start: bool
+    at_end: bool
+}
+
+priv fn st_normalize_dash(dash: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if dash.len() == 0u64 { return out }
+    let sum = 0.0
+    for i in 0u64..dash.len() {
+        let d = dash[i]
+        if !std.f64.is_finite(d) || d < 0.0 { return [] }
+        sum += d
+        out.push(d)
+    }
+    if sum <= 1.0e-9 { return [] }
+    if out.len() % 2u64 == 1u64 {
+        let orig = out.len()
+        for i in 0u64..orig {
+            let v = out[i]
+            out.push(v)
+        }
+    }
+    out
+}
+
+priv fn st_dash_polyline(pts: [geom.Pt], closed: bool, pat: [f64], dash_offset: f64) -> Vec<DashRun> {
+    let runs: Vec<DashRun> = []
+    let n = pts.len()
+    if n < 2u64 || pat.len() == 0u64 { return runs }
+    let total_pat = 0.0
+    for i in 0u64..pat.len() { total_pat += pat[i] }
+    if total_pat <= 1.0e-9 { return runs }
+
+    let off = std.f64.rem_euclid(geom.finite_or(dash_offset, 0.0), total_pat)
+    let pi: u64 = 0u64
+    let rem = pat[0u64]
+    let skip = off
+    while skip > rem && pi + 1u64 < pat.len() {
+        skip -= rem
+        pi += 1u64
+        rem = pat[pi]
+    }
+    rem = geom.max_f64(0.0, rem - skip)
+    let draw = (pi % 2u64) == 0u64
+
+    let cur_run: Vec<geom.Pt> = []
+    let cur_at_start = false
+    if draw && rem > 1.0e-9 {
+        cur_run.push(pts[0u64])
+        cur_at_start = !closed
+    }
+    let started_on = draw && rem > 1.0e-9
+
+    let seg_count = if closed { n } else { n - 1u64 }
+    let max_iters = MAX_DASH_POLYS * 4u64
+    let iters: u64 = 0u64
+    for si in 0u64..seg_count {
+        let a = pts[si]
+        let b = pts[if si + 1u64 < n { si + 1u64 } else { 0u64 }]
+        let seg_len = a.dist(b)
+        if seg_len <= 1.0e-12 { continue }
+        let dist = 0.0
+        while dist < seg_len && runs.len() < MAX_DASH_POLYS && iters < max_iters {
+            iters += 1u64
+            let left = seg_len - dist
+            if rem <= 1.0e-12 {
+                if draw && cur_run.len() >= 1u64 {
+                    let taken = std.mem.replace(mut cur_run, [])
+                    runs.push(DashRun { pts: move taken, at_start: cur_at_start, at_end: false })
+                    cur_at_start = false
+                }
+                pi = (pi + 1u64) % pat.len()
+                rem = pat[pi]
+                draw = (pi % 2u64) == 0u64
+                if draw {
+                    let p = a.lerp(b, dist / seg_len)
+                    cur_run.push(p)
+                }
+                continue
+            }
+            if rem >= left {
+                if draw {
+                    if cur_run.len() == 0u64 {
+                        cur_run.push(a.lerp(b, dist / seg_len))
+                    }
+                    cur_run.push(b)
+                }
+                rem -= left
+                dist = seg_len
+            } else {
+                dist += rem
+                let p = a.lerp(b, dist / seg_len)
+                if draw {
+                    if cur_run.len() == 0u64 {
+                        cur_run.push(a.lerp(b, (dist - rem) / seg_len))
+                    }
+                    cur_run.push(p)
+                    let taken = std.mem.replace(mut cur_run, [])
+                    runs.push(DashRun { pts: move taken, at_start: cur_at_start, at_end: false })
+                    cur_at_start = false
+                }
+                pi = (pi + 1u64) % pat.len()
+                rem = pat[pi]
+                draw = (pi % 2u64) == 0u64
+                if draw {
+                    cur_run.push(p)
+                }
+            }
+        }
+        if runs.len() >= MAX_DASH_POLYS || iters >= max_iters { break }
+    }
+
+    let ended_on = draw && cur_run.len() >= 2u64
+    if cur_run.len() >= 2u64 {
+        let taken = std.mem.replace(mut cur_run, [])
+        runs.push(DashRun { pts: move taken, at_start: cur_at_start, at_end: !closed })
+    }
+
+    // Merge wrapping dash across vertex 0 on closed contours.
+    if closed && started_on && ended_on && runs.len() >= 2u64 {
+        let last_i = runs.len() - 1u64
+        let merged: Vec<geom.Pt> = Vec.with_capacity(runs[last_i].pts.len() + runs[0u64].pts.len())
+        for i in 0u64..runs[last_i].pts.len() { merged.push(runs[last_i].pts[i]) }
+        for i in 1u64..runs[0u64].pts.len() { merged.push(runs[0u64].pts[i]) }
+        runs[0u64].pts = move merged
+        runs.truncate(last_i)
+    }
+    runs
+}
+
+priv fn st_internal_dash_cap(c: doc.StrokeCap) -> doc.StrokeCap {
+    match c {
+        .Round => .Round,
+        .Square => .Square,
+        _ => .None,
+    }
+}
+
+priv fn st_is_marker_cap(c: doc.StrokeCap) -> bool {
+    match c {
+        .Arrow | .Triangle | .Circle | .Diamond => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stroke joins & end caps
+// ---------------------------------------------------------------------------
+
+priv fn st_emit_outer_join(
+    mut m: Mesh,
+    bb: geom.Rect,
+    p: geom.Pt,
+    u0: geom.Pt,
+    u1: geom.Pt,
+    r: f64,
+    join: doc.StrokeJoin,
+    ml: f64,
+    tol: f64,
+    aa: f64,
+) {
+    if r <= 1.0e-9 {
+        if aa > 0.0 {
+            let ip = ts_push_vert(mut m, p, bb, 1.0f32)
+            let o0 = ts_push_vert(mut m, p.add(u0.scale(aa)), bb, 0.0f32)
+            let o1 = ts_push_vert(mut m, p.add(u1.scale(aa)), bb, 0.0f32)
+            ts_push_tri(mut m, ip, o0, o1)
+        }
+        return
+    }
+    let p0 = p.add(u0.scale(r))
+    let p1 = p.add(u1.scale(r))
+    let vp = ts_push_vert(mut m, p, bb, 1.0f32)
+    match join {
+        .Bevel => {
+            let v0 = ts_push_vert(mut m, p0, bb, 1.0f32)
+            let v1 = ts_push_vert(mut m, p1, bb, 1.0f32)
+            ts_push_tri(mut m, vp, v0, v1)
+            if aa > 0.0 {
+                let nb = u0.add(u1).norm()
+                let n_out = if nb.len_sq() > 0.5 { nb } else { u0 }
+                ts_push_aa_edge(mut m, bb, p0, p1, n_out, aa)
+            }
+        },
+        .Miter => {
+            let bis = u0.add(u1)
+            let bl = bis.len()
+            if bl > 1.0e-9 {
+                let um = bis.scale(1.0 / bl)
+                let cos_h = um.dot(u0)
+                if cos_h > 1.0e-6 && 1.0 / cos_h <= ml {
+                    let pm = p.add(um.scale(r / cos_h))
+                    let v0 = ts_push_vert(mut m, p0, bb, 1.0f32)
+                    let vm = ts_push_vert(mut m, pm, bb, 1.0f32)
+                    let v1 = ts_push_vert(mut m, p1, bb, 1.0f32)
+                    ts_push_tri(mut m, vp, v0, vm)
+                    ts_push_tri(mut m, vp, vm, v1)
+                    if aa > 0.0 {
+                        let o0 = ts_push_vert(mut m, p0.add(u0.scale(aa)), bb, 0.0f32)
+                        let om_scale = geom.min_f64(1.0 / cos_h, 2.0)
+                        let om = ts_push_vert(mut m, pm.add(um.scale(aa * om_scale)), bb, 0.0f32)
+                        let o1 = ts_push_vert(mut m, p1.add(u1.scale(aa)), bb, 0.0f32)
+                        ts_push_quad(mut m, v0, vm, om, o0)
+                        ts_push_quad(mut m, vm, v1, o1, om)
+                    }
+                    return
+                }
+            }
+            let v0 = ts_push_vert(mut m, p0, bb, 1.0f32)
+            let v1 = ts_push_vert(mut m, p1, bb, 1.0f32)
+            ts_push_tri(mut m, vp, v0, v1)
+            if aa > 0.0 {
+                let nb = u0.add(u1).norm()
+                let n_out = if nb.len_sq() > 0.5 { nb } else { u0 }
+                ts_push_aa_edge(mut m, bb, p0, p1, n_out, aa)
+            }
+        },
+        .Round => {
+            let a0 = std.f64.atan2(u0.y, u0.x)
+            let da = std.f64.atan2(u0.cross(u1), u0.dot(u1))
+            let steps = arc_step_count(r, std.f64.abs(da), tol, 1u64, 64u64)
+            let prev_v = ts_push_vert(mut m, p0, bb, 1.0f32)
+            let prev_o = if aa > 0.0 { ts_push_vert(mut m, p.add(u0.scale(r + aa)), bb, 0.0f32) } else { 0u32 }
+            for s in 1u64..(steps + 1u64) {
+                let ang = a0 + da * (s.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                let u = geom.Pt.new(cs, sn)
+                let cur_v = ts_push_vert(mut m, p.add(u.scale(r)), bb, 1.0f32)
+                ts_push_tri(mut m, vp, prev_v, cur_v)
+                if aa > 0.0 {
+                    let cur_o = ts_push_vert(mut m, p.add(u.scale(r + aa)), bb, 0.0f32)
+                    ts_push_quad(mut m, prev_v, cur_v, cur_o, prev_o)
+                    prev_o = cur_o
+                }
+                prev_v = cur_v
+            }
+        },
+    }
+}
+
+priv fn st_emit_disk(mut m: Mesh, bb: geom.Rect, c: geom.Pt, r: f64, tol: f64, aa: f64) {
+    if r <= 1.0e-9 { return }
+    let steps = arc_step_count(r, geom.TAU, tol, 12u64, 64u64)
+    let vc = ts_push_vert(mut m, c, bb, 1.0f32)
+    let ring: Vec<u32> = Vec.with_capacity(steps)
+    let outer: Vec<u32> = if aa > 0.0 { Vec.with_capacity(steps) } else { [] }
+    for i in 0u64..steps {
+        let ang = geom.TAU * (i.to_f64() / steps.to_f64())
+        let (sn, cs) = std.f64.sin_cos(ang)
+        ring.push(ts_push_vert(mut m, geom.Pt.new(c.x + cs * r, c.y + sn * r), bb, 1.0f32))
+        if aa > 0.0 {
+            outer.push(ts_push_vert(mut m, geom.Pt.new(c.x + cs * (r + aa), c.y + sn * (r + aa)), bb, 0.0f32))
+        }
+    }
+    for i in 0u64..steps {
+        let j = if i + 1u64 < steps { i + 1u64 } else { 0u64 }
+        ts_push_tri(mut m, vc, ring[i], ring[j])
+        if aa > 0.0 {
+            ts_push_quad(mut m, ring[i], outer[i], outer[j], ring[j])
+        }
+    }
+}
+
+/// Emits an end cap at `p` pointing outward along unit `dir`, with stroke half-width `hw`.
+priv fn st_emit_cap(mut m: Mesh, bb: geom.Rect, p: geom.Pt, dir: geom.Pt, hw: f64, cap: doc.StrokeCap, tol: f64, aa: f64) {
+    let perp = geom.Pt.new(-dir.y, dir.x)
+    let weight = hw * 2.0
+    match cap {
+        .None => {
+            if aa > 0.0 {
+                ts_push_aa_edge(mut m, bb, p.sub(perp.scale(hw)), p.add(perp.scale(hw)), dir, aa)
+            }
+        },
+        .Square => {
+            let a = p.sub(perp.scale(hw))
+            let b = p.add(perp.scale(hw))
+            let c = b.add(dir.scale(hw))
+            let d = a.add(dir.scale(hw))
+            let va = ts_push_vert(mut m, a, bb, 1.0f32)
+            let vb = ts_push_vert(mut m, b, bb, 1.0f32)
+            let vc = ts_push_vert(mut m, c, bb, 1.0f32)
+            let vd = ts_push_vert(mut m, d, bb, 1.0f32)
+            ts_push_quad(mut m, va, vd, vc, vb)
+            if aa > 0.0 {
+                ts_push_aa_edge(mut m, bb, a, d, perp.scale(-1.0), aa)
+                ts_push_aa_edge(mut m, bb, d, c, dir, aa)
+                ts_push_aa_edge(mut m, bb, c, b, perp, aa)
+            }
+        },
+        .Round => {
+            let steps = arc_step_count(hw, geom.PI, tol, 6u64, 48u64)
+            let base_ang = std.f64.atan2(dir.y, dir.x) - geom.PI * 0.5
+            let vp = ts_push_vert(mut m, p, bb, 1.0f32)
+            let (s0, c0) = std.f64.sin_cos(base_ang)
+            let prev_v = ts_push_vert(mut m, geom.Pt.new(p.x + c0 * hw, p.y + s0 * hw), bb, 1.0f32)
+            let prev_o = if aa > 0.0 {
+                ts_push_vert(mut m, geom.Pt.new(p.x + c0 * (hw + aa), p.y + s0 * (hw + aa)), bb, 0.0f32)
+            } else { 0u32 }
+            for i in 1u64..(steps + 1u64) {
+                let ang = base_ang + geom.PI * (i.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                let cur_v = ts_push_vert(mut m, geom.Pt.new(p.x + cs * hw, p.y + sn * hw), bb, 1.0f32)
+                ts_push_tri(mut m, vp, prev_v, cur_v)
+                if aa > 0.0 {
+                    let cur_o = ts_push_vert(mut m, geom.Pt.new(p.x + cs * (hw + aa), p.y + sn * (hw + aa)), bb, 0.0f32)
+                    ts_push_quad(mut m, prev_v, cur_v, cur_o, prev_o)
+                    prev_o = cur_o
+                }
+                prev_v = cur_v
+            }
+        },
+        .Arrow => {
+            // Crisp 45-degree open chevron ("Line arrow") of thickness `weight`.
+            let wing_len = weight * 3.0
+            let inv_s2 = 0.7071067811865476
+            let tip_out = p.add(dir.scale(hw * 1.4142135623730951))
+            let tip_in = p.sub(dir.scale(hw * 1.4142135623730951))
+            // Wing 1 (+perp side)
+            let d1 = dir.scale(-inv_s2).add(perp.scale(inv_s2))
+            let n1 = dir.scale(inv_s2).add(perp.scale(inv_s2))
+            let w1_out = p.add(d1.scale(wing_len)).add(n1.scale(hw))
+            let w1_in = p.add(d1.scale(wing_len)).sub(n1.scale(hw))
+            let v_to = ts_push_vert(mut m, tip_out, bb, 1.0f32)
+            let v_ti = ts_push_vert(mut m, tip_in, bb, 1.0f32)
+            let v_1o = ts_push_vert(mut m, w1_out, bb, 1.0f32)
+            let v_1i = ts_push_vert(mut m, w1_in, bb, 1.0f32)
+            ts_push_quad(mut m, v_to, v_1o, v_1i, v_ti)
+            // Wing 2 (-perp side)
+            let d2 = dir.scale(-inv_s2).sub(perp.scale(inv_s2))
+            let n2 = dir.scale(inv_s2).sub(perp.scale(inv_s2))
+            let w2_out = p.add(d2.scale(wing_len)).add(n2.scale(hw))
+            let w2_in = p.add(d2.scale(wing_len)).sub(n2.scale(hw))
+            let v_2o = ts_push_vert(mut m, w2_out, bb, 1.0f32)
+            let v_2i = ts_push_vert(mut m, w2_in, bb, 1.0f32)
+            ts_push_quad(mut m, v_to, v_ti, v_2i, v_2o)
+            if aa > 0.0 {
+                ts_push_aa_edge(mut m, bb, tip_out, w1_out, n1, aa)
+                ts_push_aa_edge(mut m, bb, w1_out, w1_in, d1, aa)
+                ts_push_aa_edge(mut m, bb, w1_in, tip_in, n1.scale(-1.0), aa)
+                ts_push_aa_edge(mut m, bb, w2_out, tip_out, n2, aa)
+                ts_push_aa_edge(mut m, bb, w2_in, w2_out, d2, aa)
+                ts_push_aa_edge(mut m, bb, tip_in, w2_in, n2.scale(-1.0), aa)
+            }
+        },
+        .Triangle => {
+            let len = weight * 3.0
+            let half_w = weight * 2.0
+            let tip = p.add(dir.scale(len))
+            let bl = p.add(perp.scale(half_w))
+            let br = p.sub(perp.scale(half_w))
+            let vt = ts_push_vert(mut m, tip, bb, 1.0f32)
+            let vl = ts_push_vert(mut m, bl, bb, 1.0f32)
+            let vr = ts_push_vert(mut m, br, bb, 1.0f32)
+            ts_push_tri(mut m, vr, vt, vl)
+            if aa > 0.0 {
+                let e_r = tip.sub(br).norm()
+                let e_l = bl.sub(tip).norm()
+                ts_push_aa_edge(mut m, bb, br, tip, geom.Pt.new(e_r.y, -e_r.x), aa)
+                ts_push_aa_edge(mut m, bb, tip, bl, geom.Pt.new(e_l.y, -e_l.x), aa)
+                ts_push_aa_edge(mut m, bb, bl, br, dir.scale(-1.0), aa)
+            }
+        },
+        .Circle => {
+            st_emit_disk(mut m, bb, p, weight * 1.5, tol, aa)
+        },
+        .Diamond => {
+            let r = weight * 1.75
+            let pf = p.add(dir.scale(r))
+            let pl = p.add(perp.scale(r))
+            let pb = p.sub(dir.scale(r))
+            let pr = p.sub(perp.scale(r))
+            let vf = ts_push_vert(mut m, pf, bb, 1.0f32)
+            let vl = ts_push_vert(mut m, pl, bb, 1.0f32)
+            let vb = ts_push_vert(mut m, pb, bb, 1.0f32)
+            let vr = ts_push_vert(mut m, pr, bb, 1.0f32)
+            ts_push_quad(mut m, vr, vf, vl, vb)
+            if aa > 0.0 {
+                let inv_s2 = 0.7071067811865476
+                ts_push_aa_edge(mut m, bb, pr, pf, dir.sub(perp).scale(inv_s2), aa)
+                ts_push_aa_edge(mut m, bb, pf, pl, dir.add(perp).scale(inv_s2), aa)
+                ts_push_aa_edge(mut m, bb, pl, pb, perp.sub(dir).scale(inv_s2), aa)
+                ts_push_aa_edge(mut m, bb, pb, pr, dir.add(perp).scale(-inv_s2), aa)
+            }
+        },
+    }
+}
+
+priv fn st_emit_dot(mut m: Mesh, bb: geom.Rect, p: geom.Pt, hw: f64, cap: doc.StrokeCap, tol: f64, aa: f64) {
+    match cap {
+        .Round => st_emit_disk(mut m, bb, p, hw, tol, aa),
+        .Circle => st_emit_disk(mut m, bb, p, hw * 3.0, tol, aa),
+        .Square => {
+            let a = geom.Pt.new(p.x - hw, p.y - hw)
+            let b = geom.Pt.new(p.x + hw, p.y - hw)
+            let c = geom.Pt.new(p.x + hw, p.y + hw)
+            let d = geom.Pt.new(p.x - hw, p.y + hw)
+            let va = ts_push_vert(mut m, a, bb, 1.0f32)
+            let vb = ts_push_vert(mut m, b, bb, 1.0f32)
+            let vc = ts_push_vert(mut m, c, bb, 1.0f32)
+            let vd = ts_push_vert(mut m, d, bb, 1.0f32)
+            ts_push_quad(mut m, va, vb, vc, vd)
+        },
+        .Diamond => st_emit_cap(mut m, bb, p, geom.Pt.new(1.0, 0.0), hw, .Diamond, tol, aa),
+        _ => {},
+    }
+}
+
+/// Tessellates one clean polyline with asymmetric `(d_left, d_right)` offsets:
+/// `d_left` along `n_in = (-ty, tx)`, `d_right` along `n_out = (ty, -tx)`.
+priv fn st_stroke_poly(
+    mut m: Mesh,
+    bb: geom.Rect,
+    pts: [geom.Pt],
+    closed: bool,
+    d_left: f64,
+    d_right: f64,
+    cap_start: doc.StrokeCap,
+    cap_end: doc.StrokeCap,
+    join: doc.StrokeJoin,
+    ml: f64,
+    tol: f64,
+    aa: f64,
+) {
+    let n = pts.len()
+    let hw = (d_left + d_right) * 0.5
+    if n == 0u64 { return }
+    if n == 1u64 {
+        st_emit_dot(mut m, bb, pts[0u64], hw, cap_start, tol, aa)
+        return
+    }
+    let seg_n = if closed { n } else { n - 1u64 }
+    let tang: Vec<geom.Pt> = Vec.with_capacity(seg_n)
+    let lens: Vec<f64> = Vec.with_capacity(seg_n)
+    for i in 0u64..seg_n {
+        let a = pts[i]
+        let b = pts[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let e = b.sub(a)
+        let l = e.len()
+        lens.push(l)
+        tang.push(if l > 1.0e-12 { e.scale(1.0 / l) } else { geom.Pt.new(1.0, 0.0) })
+    }
+
+    // Per-segment quad endpoints (adjusted for clean non-overlapping inner miters when they fit).
+    let s_left: Vec<geom.Pt> = Vec.with_capacity(seg_n)
+    let s_right: Vec<geom.Pt> = Vec.with_capacity(seg_n)
+    let e_left: Vec<geom.Pt> = Vec.with_capacity(seg_n)
+    let e_right: Vec<geom.Pt> = Vec.with_capacity(seg_n)
+    for i in 0u64..seg_n {
+        let a = pts[i]
+        let b = pts[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+        let t = tang[i]
+        let nl = geom.Pt.new(-t.y, t.x)
+        let nr = geom.Pt.new(t.y, -t.x)
+        s_left.push(a.add(nl.scale(d_left)))
+        s_right.push(a.add(nr.scale(d_right)))
+        e_left.push(b.add(nl.scale(d_left)))
+        e_right.push(b.add(nr.scale(d_right)))
+    }
+
+    let join_count = if closed { seg_n } else { seg_n - 1u64 }
+    for ji in 0u64..join_count {
+        let i0 = ji
+        let i1 = if ji + 1u64 < seg_n { ji + 1u64 } else { 0u64 }
+        let p = pts[if ji + 1u64 < n { ji + 1u64 } else { 0u64 }]
+        let t0 = tang[i0]
+        let t1 = tang[i1]
+        let l0 = lens[i0]
+        let l1 = lens[i1]
+        let cr = t0.cross(t1)
+        if std.f64.abs(cr) <= 1.0e-7 {
+            if t0.dot(t1) < 0.0 && join is .Round {
+                st_emit_cap(mut m, bb, p, t0, hw, .Round, tol, aa)
+            }
+            continue
+        }
+        let nl0 = geom.Pt.new(-t0.y, t0.x)
+        let nl1 = geom.Pt.new(-t1.y, t1.x)
+        let nr0 = geom.Pt.new(t0.y, -t0.x)
+        let nr1 = geom.Pt.new(t1.y, -t1.x)
+        if cr > 0.0 {
+            // Turning left (toward nl): outer is right, inner is left.
+            st_emit_outer_join(mut m, bb, p, nr0, nr1, d_right, join, ml, tol, aa)
+            if d_left > 1.0e-9 {
+                let bis = nl0.add(nl1)
+                let bl = bis.len()
+                if bl > 1.0e-6 {
+                    let um = bis.scale(1.0 / bl)
+                    let cos_h = um.dot(nl0)
+                    if cos_h > 0.05 {
+                        let sin_h = std.f64.sqrt(geom.max_f64(0.0, 1.0 - cos_h * cos_h))
+                        let shift = d_left * (sin_h / cos_h)
+                        if shift <= 0.49 * geom.min_f64(l0, l1) {
+                            let mi = p.add(um.scale(d_left / cos_h))
+                            e_left[i0] = mi
+                            s_left[i1] = mi
+                            if d_right > 1.0e-9 {
+                                // Fill the two wedges between the pulled-back inner miter and p.
+                                let vmi = ts_push_vert(mut m, mi, bb, 1.0f32)
+                                let vp = ts_push_vert(mut m, p, bb, 1.0f32)
+                                let vr0 = ts_push_vert(mut m, p.add(nr0.scale(d_right)), bb, 1.0f32)
+                                let vr1 = ts_push_vert(mut m, p.add(nr1.scale(d_right)), bb, 1.0f32)
+                                ts_push_tri(mut m, vmi, vr0, vp)
+                                ts_push_tri(mut m, vmi, vp, vr1)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Turning right (toward nr): outer is left, inner is right.
+            st_emit_outer_join(mut m, bb, p, nl0, nl1, d_left, join, ml, tol, aa)
+            if d_right > 1.0e-9 {
+                let bis = nr0.add(nr1)
+                let bl = bis.len()
+                if bl > 1.0e-6 {
+                    let um = bis.scale(1.0 / bl)
+                    let cos_h = um.dot(nr0)
+                    if cos_h > 0.05 {
+                        let sin_h = std.f64.sqrt(geom.max_f64(0.0, 1.0 - cos_h * cos_h))
+                        let shift = d_right * (sin_h / cos_h)
+                        if shift <= 0.49 * geom.min_f64(l0, l1) {
+                            let mi = p.add(um.scale(d_right / cos_h))
+                            e_right[i0] = mi
+                            s_right[i1] = mi
+                            if d_left > 1.0e-9 {
+                                let vmi = ts_push_vert(mut m, mi, bb, 1.0f32)
+                                let vp = ts_push_vert(mut m, p, bb, 1.0f32)
+                                let vl0 = ts_push_vert(mut m, p.add(nl0.scale(d_left)), bb, 1.0f32)
+                                let vl1 = ts_push_vert(mut m, p.add(nl1.scale(d_left)), bb, 1.0f32)
+                                ts_push_tri(mut m, vmi, vp, vl0)
+                                ts_push_tri(mut m, vmi, vl1, vp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Emit segment quads + side AA fringes.
+    for i in 0u64..seg_n {
+        if lens[i] <= 1.0e-12 { continue }
+        let al = s_left[i]
+        let ar = s_right[i]
+        let bl = e_left[i]
+        let br = e_right[i]
+        let var = ts_push_vert(mut m, ar, bb, 1.0f32)
+        let vbr = ts_push_vert(mut m, br, bb, 1.0f32)
+        let vbl = ts_push_vert(mut m, bl, bb, 1.0f32)
+        let val = ts_push_vert(mut m, al, bb, 1.0f32)
+        ts_push_quad(mut m, var, vbr, vbl, val)
+        if aa > 0.0 {
+            let t = tang[i]
+            let nl = geom.Pt.new(-t.y, t.x)
+            let nr = geom.Pt.new(t.y, -t.x)
+            ts_push_aa_edge(mut m, bb, ar, br, nr, aa)
+            ts_push_aa_edge(mut m, bb, bl, al, nl, aa)
+        }
+    }
+
+    if !closed {
+        // Center cap on the actual stroked midline (handles dashed aligned closed contours too).
+        let mid_shift = (d_left - d_right) * 0.5
+        let t_s = tang[0u64]
+        let nl_s = geom.Pt.new(-t_s.y, t_s.x)
+        let p_s = pts[0u64].add(nl_s.scale(mid_shift))
+        st_emit_cap(mut m, bb, p_s, t_s.scale(-1.0), hw, cap_start, tol, aa)
+
+        let t_e = tang[seg_n - 1u64]
+        let nl_e = geom.Pt.new(-t_e.y, t_e.x)
+        let p_e = pts[n - 1u64].add(nl_e.scale(mid_shift))
+        st_emit_cap(mut m, bb, p_e, t_e, hw, cap_end, tol, aa)
+    }
+}
+
+/// Tessellates the stroke of `v` with dashes, miter/round/bevel joins, all 7 `doc.StrokeCap`
+/// styles, inside/center/outside alignment (for closed contours), and optional `aa_px` fringe.
+pub fn tessellate_stroke(
+    v: doc.VectorData,
+    weight: f64,
+    align: doc.StrokeAlign,
+    cap_start: doc.StrokeCap,
+    cap_end: doc.StrokeCap,
+    join: doc.StrokeJoin,
+    miter_limit: f64,
+    dash: [f64],
+    dash_offset: f64,
+    tol: f64,
+    aa_px: f64,
+) -> Mesh {
+    let mesh = Mesh.new()
+    if !std.f64.is_finite(weight) || weight <= 1.0e-9 || v.verbs.len() == 0u64 {
+        return mesh
+    }
+    let t = vec_norm_tol(tol)
+    let ml = if std.f64.is_finite(miter_limit) && miter_limit >= 1.0 { miter_limit } else { 4.0 }
+    let aa = if std.f64.is_finite(aa_px) && aa_px > 0.0 { aa_px } else { 0.0 }
+    let raw_bb = path_bounds(v)
+    if !raw_bb.is_valid() { return mesh }
+    let bb = raw_bb.expand(weight * 3.5 + aa)
+    let hw = weight * 0.5
+    let pat = st_normalize_dash(dash)
+    let is_dashed = pat.len() > 0u64
+
+    let polys = flatten(v, t)
+    // Collect closed rings so inside/outside alignment respects outer-vs-hole nesting.
+    let closed_rings: Vec<Vec<geom.Pt>> = []
+    let closed_poly_idx: Vec<u64> = []
+    for i in 0u64..polys.len() {
+        if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-12)
+            if r.len() >= 3u64 {
+                closed_rings.push(move r)
+                closed_poly_idx.push(i)
+            }
+        }
+    }
+    // Map each closed ring to `want_pos` (true = outer, false = hole) so `n_in` always points into fill.
+    let want_pos_map: Vec<bool> = Vec.filled(closed_rings.len(), true)
+    if closed_rings.len() > 0u64 && !(align is .Center) {
+        let cls = classify_rings(closed_rings.view_of(), v.fill_rule)
+        for i in 0u64..cls.len() {
+            if cls[i].role == 2u8 {
+                want_pos_map[cls[i].orig_idx] = false
+            }
+        }
+    }
+
+    let ci: u64 = 0u64
+    for i in 0u64..polys.len() {
+        let is_closed_ring = ci < closed_poly_idx.len() && closed_poly_idx[ci] == i
+        if is_closed_ring {
+            let ring = orient_ring(closed_rings[ci].view_of(), want_pos_map[ci])
+            ci += 1u64
+            let (dl, dr) = match align {
+                .Inside => (weight, 0.0f64),
+                .Center => (hw, hw),
+                .Outside => (0.0f64, weight),
+            }
+            if is_dashed {
+                let runs = st_dash_polyline(ring.view_of(), true, pat.view_of(), dash_offset)
+                let icap = st_internal_dash_cap(cap_start)
+                for ri in 0u64..runs.len() {
+                    let rp = clean_open_poly(runs[ri].pts.view_of(), 1.0e-12)
+                    st_stroke_poly(mut mesh, bb, rp.view_of(), false, dl, dr, icap, icap, join, ml, t, aa)
+                }
+            } else {
+                st_stroke_poly(mut mesh, bb, ring.view_of(), true, dl, dr, .None, .None, join, ml, t, aa)
+            }
+        } else {
+            let op = clean_open_poly(polys[i].pts.view_of(), 1.0e-12)
+            if op.len() == 0u64 { continue }
+            if is_dashed && op.len() >= 2u64 {
+                let runs = st_dash_polyline(op.view_of(), false, pat.view_of(), dash_offset)
+                let ic_s = st_internal_dash_cap(cap_start)
+                let ic_e = st_internal_dash_cap(cap_end)
+                let saw_start = false
+                let saw_end = false
+                for ri in 0u64..runs.len() {
+                    let rp = clean_open_poly(runs[ri].pts.view_of(), 1.0e-12)
+                    if runs[ri].at_start { saw_start = true }
+                    if runs[ri].at_end { saw_end = true }
+                    let cs = if runs[ri].at_start { cap_start } else { ic_s }
+                    let ce = if runs[ri].at_end { cap_end } else { ic_e }
+                    st_stroke_poly(mut mesh, bb, rp.view_of(), false, hw, hw, cs, ce, join, ml, t, aa)
+                }
+                // Keep marker caps visible even when a dash gap lands on an endpoint.
+                if !saw_start && st_is_marker_cap(cap_start) {
+                    let ds = op[0u64].sub(op[1u64]).norm()
+                    st_emit_cap(mut mesh, bb, op[0u64], ds, hw, cap_start, t, aa)
+                }
+                if !saw_end && st_is_marker_cap(cap_end) {
+                    let on = op.len()
+                    let de = op[on - 1u64].sub(op[on - 2u64]).norm()
+                    st_emit_cap(mut mesh, bb, op[on - 1u64], de, hw, cap_end, t, aa)
+                }
+            } else {
+                st_stroke_poly(mut mesh, bb, op.view_of(), false, hw, hw, cap_start, cap_end, join, ml, t, aa)
+            }
+        }
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Expand stroke ("Outline stroke")
+// ---------------------------------------------------------------------------
+
+/// Appends cap outline points going from the right side (`p - perp*hw`) around the tip
+/// (along outward unit `dir`) to the left side (`p + perp*hw`).
+priv fn ex_append_cap(mut out: Vec<geom.Pt>, p: geom.Pt, dir: geom.Pt, hw: f64, cap: doc.StrokeCap, tol: f64) {
+    let perp = geom.Pt.new(-dir.y, dir.x)
+    let weight = hw * 2.0
+    match cap {
+        .None => {},
+        .Square => {
+            out.push(p.sub(perp.scale(hw)).add(dir.scale(hw)))
+            out.push(p.add(perp.scale(hw)).add(dir.scale(hw)))
+        },
+        .Round => {
+            let steps = arc_step_count(hw, geom.PI, tol, 6u64, 48u64)
+            let base_ang = std.f64.atan2(dir.y, dir.x) - geom.PI * 0.5
+            for i in 1u64..steps {
+                let ang = base_ang + geom.PI * (i.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                out.push(geom.Pt.new(p.x + cs * hw, p.y + sn * hw))
+            }
+        },
+        .Triangle => {
+            let len = weight * 3.0
+            let half_w = weight * 2.0
+            out.push(p.sub(perp.scale(half_w)))
+            out.push(p.add(dir.scale(len)))
+            out.push(p.add(perp.scale(half_w)))
+        },
+        .Arrow => {
+            let wing_len = weight * 3.0
+            let inv_s2 = 0.7071067811865476
+            let d1 = dir.scale(-inv_s2).add(perp.scale(inv_s2))
+            let n1 = dir.scale(inv_s2).add(perp.scale(inv_s2))
+            let d2 = dir.scale(-inv_s2).sub(perp.scale(inv_s2))
+            let n2 = dir.scale(inv_s2).sub(perp.scale(inv_s2))
+            out.push(p.add(d2.scale(wing_len)).sub(n2.scale(hw)))
+            out.push(p.add(d2.scale(wing_len)).add(n2.scale(hw)))
+            out.push(p.add(dir.scale(hw * 1.4142135623730951)))
+            out.push(p.add(d1.scale(wing_len)).add(n1.scale(hw)))
+            out.push(p.add(d1.scale(wing_len)).sub(n1.scale(hw)))
+        },
+        .Circle => {
+            let r = weight * 1.5
+            let steps = arc_step_count(r, geom.TAU, tol, 12u64, 48u64)
+            let base_ang = std.f64.atan2(dir.y, dir.x)
+            let alpha = std.f64.asin(geom.clamp_f64(hw / r, 0.0, 0.99))
+            let a0 = base_ang - (geom.PI - alpha)
+            let sweep = geom.TAU - 2.0 * alpha
+            for i in 0u64..(steps + 1u64) {
+                let ang = a0 + sweep * (i.to_f64() / steps.to_f64())
+                let (sn, cs) = std.f64.sin_cos(ang)
+                out.push(geom.Pt.new(p.x + cs * r, p.y + sn * r))
+            }
+        },
+        .Diamond => {
+            let r = weight * 1.75
+            out.push(p.sub(perp.scale(r)))
+            out.push(p.add(dir.scale(r)))
+            out.push(p.add(perp.scale(r)))
+        },
+    }
+}
+
+/// Converts a centered stroke of `v` into a closed, filled outline `doc.VectorData` ("Outline stroke").
+pub fn expand_stroke(v: doc.VectorData, weight: f64, cap: doc.StrokeCap, join: doc.StrokeJoin, miter_limit: f64) -> doc.VectorData {
+    expand_stroke_aligned(v, weight, .Center, cap, join, miter_limit)
+}
+
+/// Converts a stroke of `v` with `align` (Inside/Center/Outside for closed contours, centered for open
+/// contours) into a closed, filled outline `doc.VectorData`. Respects outer-vs-hole ring nesting.
+pub fn expand_stroke_aligned(
+    v: doc.VectorData,
+    weight: f64,
+    align: doc.StrokeAlign,
+    cap: doc.StrokeCap,
+    join: doc.StrokeJoin,
+    miter_limit: f64,
+) -> doc.VectorData {
+    let b = PathBuilder.with_fill_rule(.NonZero)
+    if !std.f64.is_finite(weight) || weight <= 1.0e-9 || v.verbs.len() == 0u64 {
+        return b.build()
+    }
+    let hw = weight * 0.5
+    let tol = geom.clamp_f64(hw * 0.05, 0.05, 0.25)
+    let ml = if std.f64.is_finite(miter_limit) && miter_limit >= 1.0 { miter_limit } else { 4.0 }
+    let polys = flatten(v, tol)
+
+    let closed_rings: Vec<Vec<geom.Pt>> = []
+    let closed_poly_idx: Vec<u64> = []
+    for i in 0u64..polys.len() {
+        if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            let r = clean_closed_ring(polys[i].pts.view_of(), 1.0e-12)
+            if r.len() >= 3u64 {
+                closed_rings.push(move r)
+                closed_poly_idx.push(i)
+            }
+        }
+    }
+    let is_outer_map: Vec<bool> = Vec.filled(closed_rings.len(), true)
+    if closed_rings.len() > 0u64 && !(align is .Center) {
+        let cls = classify_rings(closed_rings.view_of(), v.fill_rule)
+        for i in 0u64..cls.len() {
+            if cls[i].role == 2u8 {
+                is_outer_map[cls[i].orig_idx] = false
+            }
+        }
+    }
+
+    let ci: u64 = 0u64
+    for i in 0u64..polys.len() {
+        let is_closed_ring = ci < closed_poly_idx.len() && closed_poly_idx[ci] == i
+        if is_closed_ring {
+            let cw = orient_ring(closed_rings[ci].view_of(), true)
+            let is_outer = is_outer_map[ci]
+            ci += 1u64
+            let (d_out, d_in) = match align {
+                .Center => (hw, hw),
+                .Inside => if is_outer { (0.0f64, weight) } else { (weight, 0.0f64) },
+                .Outside => if is_outer { (weight, 0.0f64) } else { (0.0f64, weight) },
+            }
+            let orig_area = ring_signed_area(cw.view_of())
+            if d_out <= 1.0e-12 {
+                if orig_area > 1.0e-6 {
+                    let so = simplify_collinear_ring(cw.view_of(), 1.0e-6)
+                    pb_push_closed_ring(mut b, so.view_of())
+                }
+            } else {
+                let outer = offset_closed_ring_pts(cw.view_of(), d_out, join, ml, tol)
+                if outer.len() >= 3u64 && ring_signed_area(outer.view_of()) > 1.0e-6 {
+                    let so = simplify_collinear_ring(outer.view_of(), 1.0e-6)
+                    pb_push_closed_ring(mut b, so.view_of())
+                }
+            }
+            if d_in <= 1.0e-12 {
+                if orig_area > 1.0e-6 {
+                    let si = simplify_collinear_ring(cw.view_of(), 1.0e-6)
+                    let hole = orient_ring(si.view_of(), false)
+                    pb_push_closed_ring(mut b, hole.view_of())
+                }
+            } else {
+                let rbb = ring_bbox(cw.view_of())
+                if 2.0 * d_in < geom.min_f64(rbb.w, rbb.h) - 1.0e-9 {
+                    let inner = offset_closed_ring_pts(cw.view_of(), -d_in, join, ml, tol)
+                    let ia = ring_signed_area(inner.view_of())
+                    if inner.len() >= 3u64 && ia > 1.0e-6 && ia < orig_area {
+                        let si = simplify_collinear_ring(inner.view_of(), 1.0e-6)
+                        let hole = orient_ring(si.view_of(), false)
+                        pb_push_closed_ring(mut b, hole.view_of())
+                    }
+                }
+            }
+        } else if polys[i].closed && polys[i].pts.len() >= 3u64 {
+            continue
+        } else {
+            let op = clean_open_poly(polys[i].pts.view_of(), 1.0e-12)
+            if op.len() == 0u64 { continue }
+            if op.len() == 1u64 {
+                let p = op[0u64]
+                if cap is .Round || cap is .Circle {
+                    let r = if cap is .Circle { weight * 1.5 } else { hw }
+                    let p0 = geom.Pt.new(p.x + r, p.y)
+                    b.move_to(p0.x, p0.y)
+                    pb_elliptical_arc(mut b, p.x, p.y, r, r, 0.0, 0.0, geom.TAU, .Some(p0))
+                    b.close()
+                } else if cap is .Square {
+                    b.move_to(p.x - hw, p.y - hw)
+                    b.line_to(p.x + hw, p.y - hw)
+                    b.line_to(p.x + hw, p.y + hw)
+                    b.line_to(p.x - hw, p.y + hw)
+                    b.close()
+                }
+                continue
+            }
+            let right = offset_open_poly_pts(op.view_of(), hw, join, ml, tol)
+            let rev = op.clone()
+            rev.reverse()
+            let left_back = offset_open_poly_pts(rev.view_of(), hw, join, ml, tol)
+
+            let outline: Vec<geom.Pt> = Vec.with_capacity(right.len() + left_back.len() + 32u64)
+            for k in 0u64..right.len() { outline.push(right[k]) }
+            let n = op.len()
+            let dir_end = op[n - 1u64].sub(op[n - 2u64]).norm()
+            ex_append_cap(mut outline, op[n - 1u64], dir_end, hw, cap, tol)
+            for k in 0u64..left_back.len() { outline.push(left_back[k]) }
+            let dir_start = op[0u64].sub(op[1u64]).norm()
+            ex_append_cap(mut outline, op[0u64], dir_start, hw, cap, tol)
+
+            let cleaned = simplify_collinear_ring(outline.view_of(), 1.0e-6)
+            if cleaned.len() >= 3u64 && std.f64.abs(ring_signed_area(cleaned.view_of())) > 1.0e-6 {
+                let cw = orient_ring(cleaned.view_of(), true)
+                pb_push_closed_ring(mut b, cw.view_of())
+            }
+        }
+    }
+    b.build()
+}
+
+@derive(Copy)
+priv struct TsPathSeg {
+    kind: u8
+    c1: geom.Pt
+    c2: geom.Pt
+    end: geom.Pt
+}
+
+priv fn ts_emit_fillet_corner(
+    mut b: PathBuilder,
+    prev: geom.Pt,
+    v: geom.Pt,
+    next: geom.Pt,
+    r: f64,
+    is_first: bool,
+) {
+    let e1 = prev.sub(v)
+    let e2 = next.sub(v)
+    let l1 = e1.len()
+    let l2 = e2.len()
+    if l1 <= 1.0e-9 || l2 <= 1.0e-9 {
+        if is_first { b.move_to(v.x, v.y) } else { b.line_to(v.x, v.y) }
+        return
+    }
+    let u = e1.scale(1.0 / l1)
+    let w = e2.scale(1.0 / l2)
+    let cos_a = geom.clamp_f64(u.dot(w), -1.0, 1.0)
+    let half = 0.5 * std.f64.acos(cos_a)
+    let tan_h = std.f64.tan(half)
+    if tan_h <= 1.0e-4 || half >= geom.PI * 0.4999 {
+        if is_first { b.move_to(v.x, v.y) } else { b.line_to(v.x, v.y) }
+        return
+    }
+    let d = geom.min_f64(r / tan_h, 0.5 * geom.min_f64(l1, l2))
+    let sweep = geom.PI - 2.0 * half
+    // Skip negligible fillets (e.g. dense chords of already-flattened curves in boolean output).
+    let sag = d * std.f64.tan(sweep * 0.25)
+    if d <= 1.0e-4 || sag < 0.05 {
+        if is_first { b.move_to(v.x, v.y) } else { b.line_to(v.x, v.y) }
+        return
+    }
+    let re = d * tan_h
+    let t1 = v.add(u.scale(d))
+    let t2 = v.add(w.scale(d))
+    if is_first { b.move_to(t1.x, t1.y) } else { b.line_to(t1.x, t1.y) }
+    if sweep <= geom.PI * 0.5 + 1.0e-6 {
+        let k = re * (4.0 / 3.0) * std.f64.tan(sweep * 0.25)
+        let c1 = t1.sub(u.scale(k))
+        let c2 = t2.sub(w.scale(k))
+        b.cubic_to(c1.x, c1.y, c2.x, c2.y, t2.x, t2.y)
+    } else {
+        let bis = u.add(w).norm()
+        let sin_h = std.f64.sin(half)
+        let center = v.add(bis.scale(re / sin_h))
+        let a0 = std.f64.atan2(t1.y - center.y, t1.x - center.x)
+        let da = svg_vec_angle(t1.x - center.x, t1.y - center.y, t2.x - center.x, t2.y - center.y)
+        pb_elliptical_arc(mut b, center.x, center.y, re, re, 0.0, a0, da, .Some(t2))
+    }
+}
+
+priv fn ts_flush_rounded_subpath(
+    mut b: PathBuilder,
+    start: geom.Pt,
+    segs_in: [TsPathSeg],
+    closed: bool,
+    r: f64,
+) {
+    if segs_in.len() == 0u64 {
+        b.move_to(start.x, start.y)
+        if closed { b.close() }
+        return
+    }
+    let segs: Vec<TsPathSeg> = Vec.with_capacity(segs_in.len() + 1u64)
+    let all_lines = true
+    for i in 0u64..segs_in.len() {
+        let s = segs_in[i]
+        if s.kind != doc.VERB_LINE { all_lines = false }
+        segs.push(s)
+    }
+    if closed {
+        let last_end = segs[segs.len() - 1u64].end
+        if last_end.dist(start) > 1.0e-6 {
+            segs.push(TsPathSeg { kind: doc.VERB_LINE, c1: start, c2: start, end: start })
+        }
+    }
+    if all_lines {
+        if closed {
+            let raw: Vec<geom.Pt> = Vec.with_capacity(segs.len())
+            raw.push(start)
+            for i in 0u64..(segs.len() - 1u64) {
+                raw.push(segs[i].end)
+            }
+            let cl = clean_closed_ring(raw.view_of(), 1.0e-12)
+            let verts = simplify_collinear_ring(cl.view_of(), 1.0e-6)
+            let n = verts.len()
+            if n < 3u64 {
+                if n > 0u64 { pb_push_closed_ring(mut b, verts.view_of()) }
+                return
+            }
+            for i in 0u64..n {
+                let prev = verts[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
+                let next = verts[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
+                ts_emit_fillet_corner(mut b, prev, verts[i], next, r, i == 0u64)
+            }
+            b.close()
+        } else {
+            let raw: Vec<geom.Pt> = Vec.with_capacity(segs.len() + 1u64)
+            raw.push(start)
+            for i in 0u64..segs.len() { raw.push(segs[i].end) }
+            let verts = clean_open_poly(raw.view_of(), 1.0e-12)
+            let n = verts.len()
+            if n == 0u64 { return }
+            b.move_to(verts[0u64].x, verts[0u64].y)
+            if n >= 3u64 {
+                for i in 1u64..(n - 1u64) {
+                    ts_emit_fillet_corner(mut b, verts[i - 1u64], verts[i], verts[i + 1u64], r, false)
+                }
+            }
+            if n >= 2u64 {
+                b.line_to(verts[n - 1u64].x, verts[n - 1u64].y)
+            }
+        }
+        return
+    }
+
+    // Mixed line/curve subpath: fillet only sharp corners where two line segments meet.
+    let m = segs.len()
+    for k in 0u64..m {
+        let p_cur = if k == 0u64 { start } else { segs[k - 1u64].end }
+        let s_cur = segs[k]
+        if k == 0u64 && !closed {
+            b.move_to(p_cur.x, p_cur.y)
+        } else {
+            let pk = if k == 0u64 { m - 1u64 } else { k - 1u64 }
+            let s_prev = segs[pk]
+            if s_prev.kind == doc.VERB_LINE && s_cur.kind == doc.VERB_LINE {
+                let p_prev = if pk == 0u64 { start } else { segs[pk - 1u64].end }
+                ts_emit_fillet_corner(mut b, p_prev, p_cur, s_cur.end, r, k == 0u64)
+            } else if k == 0u64 {
+                b.move_to(p_cur.x, p_cur.y)
+            } else if s_prev.kind == doc.VERB_LINE {
+                b.line_to(p_cur.x, p_cur.y)
+            }
+        }
+        if s_cur.kind == doc.VERB_QUAD {
+            b.quad_to(s_cur.c1.x, s_cur.c1.y, s_cur.end.x, s_cur.end.y)
+        } else if s_cur.kind == doc.VERB_CUBIC {
+            b.cubic_to(s_cur.c1.x, s_cur.c1.y, s_cur.c2.x, s_cur.c2.y, s_cur.end.x, s_cur.end.y)
+        }
+    }
+    if closed {
+        b.close()
+    } else if segs[m - 1u64].kind == doc.VERB_LINE {
+        let le = segs[m - 1u64].end
+        b.line_to(le.x, le.y)
+    }
+}
+
+/// Rounds sharp corners between adjacent straight line segments of `v` with circular cubic-arc
+/// fillets of `radius` (clamped to half of each adjacent edge). Existing quadratic and cubic
+/// segments are preserved untouched, and collinear boolean split vertices are collapsed first.
+pub fn round_path_corners(v: doc.VectorData, radius: f64) -> doc.VectorData {
+    if !std.f64.is_finite(radius) || radius <= 1.0e-4 || v.verbs.len() == 0u64 {
+        return v.clone()
+    }
+    let b = PathBuilder.with_fill_rule(v.fill_rule)
+    let has_sub = false
+    let start = geom.Pt.new(0.0, 0.0)
+    let cur = start
+    let segs: Vec<TsPathSeg> = []
+    let pi: u64 = 0u64
+    let plen = v.pts.len()
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= plen { break }
+            if has_sub {
+                ts_flush_rounded_subpath(mut b, start, segs.view_of(), false, radius)
+                segs.clear()
+            }
+            start = v.pts[pi]
+            cur = start
+            pi += 1u64
+            has_sub = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= plen { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if has_sub && p.dist(cur) > 1.0e-9 {
+                segs.push(TsPathSeg { kind: doc.VERB_LINE, c1: p, c2: p, end: p })
+                cur = p
+            }
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > plen { break }
+            let c1 = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if has_sub {
+                segs.push(TsPathSeg { kind: doc.VERB_QUAD, c1, c2: c1, end: p })
+                cur = p
+            }
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > plen { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if has_sub {
+                segs.push(TsPathSeg { kind: doc.VERB_CUBIC, c1, c2, end: p })
+                cur = p
+            }
+        } else if vb == doc.VERB_CLOSE {
+            if has_sub {
+                ts_flush_rounded_subpath(mut b, start, segs.view_of(), true, radius)
+                segs.clear()
+                has_sub = false
+            }
+        }
+    }
+    if has_sub {
+        ts_flush_rounded_subpath(mut b, start, segs.view_of(), false, radius)
+    }
+    let out = b.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn ts_mesh_area(m: Mesh) -> f64 {
+    let sum = 0.0
+    let t = m.indices.len() / 3u64
+    for i in 0u64..t {
+        let a = m.pts[m.indices[i * 3u64].to_u64()]
+        let b = m.pts[m.indices[i * 3u64 + 1u64].to_u64()]
+        let c = m.pts[m.indices[i * 3u64 + 2u64].to_u64()]
+        sum += 0.5 * std.f64.abs(vec_cross3(a, b, c))
+    }
+    sum
+}
+
+test "earcut fill: concave, multi-hole, island-in-hole, touching hole, AA fringe" {
+    // 100x100 square with two 20x20 holes (CCW) -> area = 10000 - 400 - 400 = 9200.
+    let multi = parse_svg_d("M0 0H100V100H0Z M10 10V30H30V10Z M60 50V70H80V50Z")
+    let bb = path_bounds(multi)
+    let m = triangulate_fill(multi, 0.25, bb, 0.0)
+    assert m.tri_count() >= 12u64
+    assert geom.approx_eq(ts_mesh_area(m), 9200.0, 1.0e-4)
+    // UVs normalized in [0, 1].
+    for i in 0u64..m.uvs.len() {
+        assert m.uvs[i].x >= -1.0e-6 && m.uvs[i].x <= 1.0 + 1.0e-6
+        assert m.uvs[i].y >= -1.0e-6 && m.uvs[i].y <= 1.0 + 1.0e-6
+        assert m.cov[i] == 1.0f32
+    }
+
+    // Island inside a hole (EvenOdd): 100x100 - 60x60 + 20x20 = 6800.
+    let nested = parse_svg_d("M0 0H100V100H0Z M20 20H80V80H20Z M40 40H60V60H40Z")
+    nested.fill_rule = .EvenOdd
+    let mn = triangulate_fill(nested, 0.25, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
+    assert geom.approx_eq(ts_mesh_area(mn), 6800.0, 1.0e-4)
+
+    // Concave 5-point star matches exact polygon area.
+    let star = shape_to_path(.Star, 100.0, 100.0, geom.Radii.zero(), doc.ShapeGeom { point_count: 5u32, star_ratio: 0.4 })
+    let sf = flatten(star, 0.25)
+    let expected_star = std.f64.abs(ring_signed_area(sf[0u64].pts.view_of()))
+    let ms = triangulate_fill(star, 0.25, path_bounds(star), 0.0)
+    assert geom.approx_eq(ts_mesh_area(ms), expected_star, 1.0e-4)
+
+    // Donut with AA fringe produces both cov=1 and cov=0 vertices.
+    let donut = shape_to_path(.Ellipse, 100.0, 100.0, geom.Radii.zero(), doc.ShapeGeom { arc_inner: 0.5 })
+    let md0 = triangulate_fill(donut, 0.2, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
+    let exact_donut = geom.PI * (50.0 * 50.0 - 25.0 * 25.0)
+    assert geom.approx_eq(ts_mesh_area(md0), exact_donut, 40.0)
+    let mdaa = triangulate_fill(donut, 0.2, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 1.0)
+    assert mdaa.tri_count() > md0.tri_count()
+    let saw_zero = false
+    let saw_one = false
+    for i in 0u64..mdaa.cov.len() {
+        if mdaa.cov[i] == 0.0f32 { saw_zero = true }
+        if mdaa.cov[i] == 1.0f32 { saw_one = true }
+    }
+    assert saw_zero && saw_one
+
+    // Hole touching outer vertex does not hang or crash.
+    let touch = parse_svg_d("M0 0H100V100H0Z M0 0V40H40V0Z")
+    let mt = triangulate_fill(touch, 0.25, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
+    assert geom.approx_eq(ts_mesh_area(mt), 8400.0, 1.0e-3)
+}
+
+test "stroke tessellation: align, joins, dashes, all caps, AA, expand_stroke" {
+    let sq = parse_svg_d("M0 0H100V100H0Z")
+    let no_dash: [f64; 0] = []
+    let m_in = tessellate_stroke(sq, 10.0, .Inside, .None, .None, .Miter, 4.0, no_dash, 0.0, 0.25, 0.0)
+    let m_mid = tessellate_stroke(sq, 10.0, .Center, .None, .None, .Miter, 4.0, no_dash, 0.0, 0.25, 0.0)
+    let m_out = tessellate_stroke(sq, 10.0, .Outside, .None, .None, .Miter, 4.0, no_dash, 0.0, 0.25, 0.0)
+    assert geom.approx_eq(ts_mesh_area(m_in), 3600.0, 1.0e-3)
+    assert geom.approx_eq(ts_mesh_area(m_mid), 4000.0, 1.0e-3)
+    assert geom.approx_eq(ts_mesh_area(m_out), 4400.0, 1.0e-3)
+
+    // Bevel & round joins on outside stroke are strictly smaller than miter.
+    let m_bev = tessellate_stroke(sq, 10.0, .Outside, .None, .None, .Bevel, 4.0, no_dash, 0.0, 0.25, 0.0)
+    let m_rnd = tessellate_stroke(sq, 10.0, .Outside, .None, .None, .Round, 4.0, no_dash, 0.0, 0.1, 0.0)
+    assert geom.approx_eq(ts_mesh_area(m_bev), 4200.0, 1.0e-3)
+    assert ts_mesh_area(m_rnd) > 4200.0 && ts_mesh_area(m_rnd) < 4400.0
+
+    // Dashed line: 100px with [10, 10] -> 5 dashes of 10px * 4px = 200 area.
+    let ln = parse_svg_d("M0 0L100 0")
+    let d10: [f64; 2] = [10.0, 10.0]
+    let md = tessellate_stroke(ln, 4.0, .Center, .None, .None, .Miter, 4.0, d10, 0.0, 0.25, 0.0)
+    assert geom.approx_eq(ts_mesh_area(md), 200.0, 1.0e-3)
+
+    // All decorative end caps + AA fringe.
+    let caps: [doc.StrokeCap; 7] = [.None, .Round, .Square, .Arrow, .Triangle, .Circle, .Diamond]
+    let base_a = ts_mesh_area(tessellate_stroke(ln, 4.0, .Center, .None, .None, .Miter, 4.0, no_dash, 0.0, 0.25, 0.0))
+    for i in 1u64..7u64 {
+        let mc = tessellate_stroke(ln, 4.0, .Center, caps[i], caps[i], .Miter, 4.0, no_dash, 0.0, 0.25, 1.0)
+        assert ts_mesh_area(mc) > base_a
+    }
+
+    // Dashed arrow line (odd dash array duplicated).
+    let d_odd: [f64; 1] = [10.0]
+    let mda = tessellate_stroke(ln, 4.0, .Center, .Circle, .Arrow, .Round, 4.0, d_odd, 0.0, 0.25, 0.0)
+    assert mda.tri_count() > md.tri_count()
+
+    // expand_stroke on open line and closed square.
+    let ex_ln = expand_stroke(ln, 10.0, .Square, .Miter, 4.0)
+    assert ex_ln.closed
+    let exb = path_bounds(ex_ln)
+    assert geom.approx_eq(exb.x, -5.0, 1.0e-4)
+    assert geom.approx_eq(exb.w, 110.0, 1.0e-4)
+    assert geom.approx_eq(exb.h, 10.0, 1.0e-4)
+
+    // Centered bevel exact area check (4000 - 4 * 0.5 * 5 * 5 = 3950).
+    let m_cbev = tessellate_stroke(sq, 10.0, .Center, .None, .None, .Bevel, 4.0, no_dash, 0.0, 0.25, 0.0)
+    assert geom.approx_eq(ts_mesh_area(m_cbev), 3950.0, 1.0e-3)
+    // Dashed closed square (perimeter 400, [10, 10] with offset 5 -> 200px * 4px = 800 area, wrapping corner 0).
+    let md_sq = tessellate_stroke(sq, 4.0, .Center, .None, .None, .Miter, 4.0, d10, 5.0, 0.25, 0.0)
+    assert geom.approx_eq(ts_mesh_area(md_sq), 800.0, 1.0e-3)
+
+    let ex_sq = expand_stroke(sq, 10.0, .None, .Miter, 4.0)
+    assert ex_sq.closed
+    assert !point_in_path(ex_sq, geom.Pt.new(50.0, 50.0), 0.25)
+    assert point_in_path(ex_sq, geom.Pt.new(0.0, 50.0), 0.25)
+    // Very thick stroke on small square fills solid without inverted inner hole.
+    let ex_thick = expand_stroke(parse_svg_d("M0 0H10V10H0Z"), 20.0, .None, .Miter, 4.0)
+    assert flatten(ex_thick, 0.25).len() == 1u64
+    assert point_in_path(ex_thick, geom.Pt.new(5.0, 5.0), 0.25)
+
+    // expand_stroke_aligned: Inside and Outside on 281x180 rect with weight 12 (T219).
+    let r219 = parse_svg_d("M0 0H281V180H0Z")
+    let ex_in = expand_stroke_aligned(r219, 12.0, .Inside, .None, .Miter, 4.0)
+    let bi = path_bounds(ex_in)
+    assert geom.approx_eq(bi.x, 0.0, 1.0e-4) && geom.approx_eq(bi.y, 0.0, 1.0e-4)
+    assert geom.approx_eq(bi.w, 281.0, 1.0e-4) && geom.approx_eq(bi.h, 180.0, 1.0e-4)
+    assert point_in_path(ex_in, geom.Pt.new(6.0, 90.0), 0.25)
+    assert !point_in_path(ex_in, geom.Pt.new(13.0, 90.0), 0.25)
+    assert !point_in_path(ex_in, geom.Pt.new(-1.0, 90.0), 0.25)
+    let ex_out = expand_stroke_aligned(r219, 12.0, .Outside, .None, .Miter, 4.0)
+    let bo = path_bounds(ex_out)
+    assert geom.approx_eq(bo.x, -12.0, 1.0e-4) && geom.approx_eq(bo.y, -12.0, 1.0e-4)
+    assert geom.approx_eq(bo.w, 305.0, 1.0e-4) && geom.approx_eq(bo.h, 204.0, 1.0e-4)
+    assert point_in_path(ex_out, geom.Pt.new(-6.0, 90.0), 0.25)
+    assert !point_in_path(ex_out, geom.Pt.new(1.0, 90.0), 0.25)
+    // Inside stroke thicker than half the square fills solid without inverted hole.
+    let ex_in_thick = expand_stroke_aligned(parse_svg_d("M0 0H10V10H0Z"), 6.0, .Inside, .None, .Miter, 4.0)
+    assert flatten(ex_in_thick, 0.25).len() == 1u64
+    assert geom.approx_eq(path_bounds(ex_in_thick).w, 10.0, 1.0e-4)
+
+    // round_path_corners: rounds sharp corners (even with collinear split vertices) and keeps hole (T229).
+    let split_rect = parse_svg_d("M0 0H120H240V200H0Z M80 60V140H160V60Z")
+    let rr = round_path_corners(split_rect, 16.0)
+    assert !point_in_path(rr, geom.Pt.new(2.0, 2.0), 0.25)
+    assert !point_in_path(rr, geom.Pt.new(238.0, 2.0), 0.25)
+    assert point_in_path(rr, geom.Pt.new(120.0, 2.0), 0.25)
+    assert !point_in_path(rr, geom.Pt.new(120.0, 100.0), 0.25)
+    // Open L-path rounds interior vertex only.
+    let open_l = round_path_corners(parse_svg_d("M0 0H100V100"), 20.0)
+    assert dist_to_path(open_l, geom.Pt.new(100.0, 0.0), 0.25) > 5.0
+    assert dist_to_path(open_l, geom.Pt.new(0.0, 0.0), 0.25) < 0.01
+
+    // Degenerate self-intersecting bowtie & 1-point round dot never hang or crash.
+    let bow = parse_svg_d("M0 0L100 100L100 0L0 100Z")
+    let mb = triangulate_fill(bow, 0.25, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
+    assert geom.approx_eq(ts_mesh_area(mb), 5000.0, 1.0e-2)
+    let dot = tessellate_stroke(parse_svg_d("M10 10"), 6.0, .Center, .Round, .Round, .Round, 4.0, no_dash, 0.0, 0.25, 0.0)
+    assert dot.tri_count() >= 12u64
+}
+
+priv fn ts_mesh_covers(m: Mesh, p: geom.Pt) -> bool {
+    let nt = m.tri_count()
+    for i in 0u64..nt {
+        let a = m.pts[m.indices[i * 3u64].to_u64()]
+        let b = m.pts[m.indices[i * 3u64 + 1u64].to_u64()]
+        let c = m.pts[m.indices[i * 3u64 + 2u64].to_u64()]
+        let c0 = vec_cross3(a, b, p)
+        let c1 = vec_cross3(b, c, p)
+        let c2 = vec_cross3(c, a, p)
+        let has_neg = c0 < -1.0e-9 || c1 < -1.0e-9 || c2 < -1.0e-9
+        let has_pos = c0 > 1.0e-9 || c1 > 1.0e-9 || c2 > 1.0e-9
+        if !(has_neg && has_pos) { return true }
+    }
+    false
+}
+
+test "triangulate_fill: self-intersecting 5-point pentagram and figure-8 respect EvenOdd vs NonZero" {
+    let cx = 100.0
+    let cy = 100.0
+    let rad = 100.0
+    let order: [u32; 5] = [0u32, 2u32, 4u32, 1u32, 3u32]
+    let pb = PathBuilder.with_fill_rule(.NonZero)
+    for i in 0u64..5u64 {
+        let ang = (-90.0 + order[i].to_f64() * 72.0) * geom.DEG_TO_RAD
+        let (s, c) = std.f64.sin_cos(ang)
+        let x = cx + c * rad
+        let y = cy + s * rad
+        if i == 0u64 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+    }
+    pb.close()
+    let star_nz = pb.build()
+    let star_eo = star_nz.clone()
+    star_eo.fill_rule = .EvenOdd
+    let bb = path_bounds(star_nz)
+
+    let m_nz = triangulate_fill(star_nz, 0.25, bb, 0.0)
+    let m_eo = triangulate_fill(star_eo, 0.25, bb, 0.0)
+    let m_eo_aa = triangulate_fill(star_eo, 0.25, bb, 0.75)
+
+    // Exact pentagram outer-star and inner-pentagon areas for R = 100.
+    let (s36, c36) = std.f64.sin_cos(36.0 * geom.DEG_TO_RAD)
+    let (s72, c72) = std.f64.sin_cos(72.0 * geom.DEG_TO_RAD)
+    let r_in = rad * c72 / c36
+    let area_star = 5.0 * rad * r_in * s36
+    let area_core = 2.5 * r_in * r_in * s72
+    assert geom.approx_eq(ts_mesh_area(m_nz), area_star, 1.0e-2)
+    assert geom.approx_eq(ts_mesh_area(m_eo), area_star - area_core, 1.0e-2)
+    assert ts_mesh_covers(m_nz, geom.Pt.new(cx, cy))
+    assert !ts_mesh_covers(m_eo, geom.Pt.new(cx, cy))
+    assert !ts_mesh_covers(m_eo_aa, geom.Pt.new(cx, cy))
+    assert ts_mesh_covers(m_nz, geom.Pt.new(cx, cy - 70.0))
+    assert ts_mesh_covers(m_eo, geom.Pt.new(cx, cy - 70.0))
+
+    // Symmetric figure-8 (zero signed area) fills both lobes under both rules.
+    let fig8 = parse_svg_d("M0 0L100 100L100 0L0 100Z")
+    fig8.fill_rule = .EvenOdd
+    let mf8 = triangulate_fill(fig8, 0.25, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
+    assert geom.approx_eq(ts_mesh_area(mf8), 5000.0, 1.0e-2)
+}

@@ -1,0 +1,2720 @@
+/// Pure-Blood tiled image subsystem (`caps: []`, no 4096 px cap).
+///
+/// Owns header probing (via `image.probe` plus truncated-header, EXIF orientation,
+/// Display P3, and AVIF/HEIF ISOBMFF fallback), SHA-256 content hashing, MIME/extension
+/// mapping, mip-pyramid and tile-rect math, image-fill UV computation, and `ImageCache`
+/// (in-flight dedup, per-frame GPU upload budget, coarser-mip/thumbnail fallback, and
+/// O(1) intrusive-list LRU VRAM eviction emitting `BDGP` v1 RHI ops).
+namespace render
+
+pub const IMG_TILE_SIZE: u32 = 512u32
+pub const IMG_SINGLE_MAX_DIM: u32 = 2048u32
+pub const IMG_THUMB_MAX_DIM: u32 = 256u32
+pub const IMG_DEFAULT_VRAM_BYTES: u64 = 402_653_184u64
+pub const IMG_MAX_UPLOADS_PER_FRAME: u32 = 16u32
+
+priv const IM_MAX_PROBED_DIM: u32 = 262_144u32
+priv const IM_MAX_PROBED_PIXELS: u64 = 68_719_476_736u64
+// 8 MiB/frame (~8 x 512x512 RGBA tiles) keeps interactive copyExternalImageToTexture GPU time inside a 120 Hz budget.
+priv const IM_MAX_UPLOAD_BYTES_PER_FRAME: u64 = 8_388_608u64
+priv const IM_THUMB_LEVEL: u32 = 0xffff_ffffu32
+priv const IM_NONE: u32 = 0xffff_ffffu32
+
+priv const IM_SCALE_FIT: u32 = 1u32
+priv const IM_SCALE_CROP: u32 = 2u32
+priv const IM_SCALE_TILE: u32 = 3u32
+priv const IM_SCALE_STRETCH: u32 = 4u32
+
+// ---------------------------------------------------------------------------
+// Small numeric & byte helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn im_max_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a } else { b }
+}
+
+@inline
+priv fn im_min_u64(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+@inline
+priv fn im_sat_add_u64(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+@inline
+priv fn im_sat_sub_u64(a: u64, b: u64) -> u64 {
+    if b >= a { 0u64 } else { a - b }
+}
+
+@inline
+priv fn im_rgba_bytes(w: u32, h: u32) -> u64 {
+    let px = w.to_u64() * h.to_u64()
+    if px > std.u64.MAX / 4u64 { std.u64.MAX } else { px * 4u64 }
+}
+
+@inline
+priv fn im_clamp01(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v }
+}
+
+@inline
+priv fn im_clamp_u32_f64(v: f64, lo: u32, hi: u32) -> u32 {
+    let hi_ok = if hi < lo { lo } else { hi }
+    if !std.f64.is_finite(v) || v <= lo.to_f64() { return lo }
+    if v >= hi_ok.to_f64() { return hi_ok }
+    let u = v.to_u32()
+    if u < lo { lo } else if u > hi_ok { hi_ok } else { u }
+}
+
+@inline
+priv fn im_valid_dims(w: u32, h: u32) -> bool {
+    w > 0u32 && h > 0u32 && w <= IM_MAX_PROBED_DIM && h <= IM_MAX_PROBED_DIM
+}
+
+@inline
+priv fn im_abs_i32_to_u32(v: i32) -> u32 {
+    let x = v.to_i64()
+    let a = if x < 0i64 { -x } else { x }
+    a.to_u32()
+}
+
+priv fn im_ascii_eq(b: [u8], off: u64, s: str) -> bool {
+    let slen = s.len()
+    if off > b.len() || slen > b.len() - off { return false }
+    for i in 0u64..slen {
+        if b[off + i] != std.text.byte(s, i) { return false }
+    }
+    true
+}
+
+priv fn im_ascii_contains(b: [u8], start: u64, end: u64, needle: str) -> bool {
+    let nlen = needle.len()
+    let stop = im_min_u64(end, b.len())
+    if nlen == 0u64 { return start <= stop }
+    if start >= stop || nlen > stop - start { return false }
+    let last = stop - nlen
+    let i = start
+    while i <= last {
+        if im_ascii_eq(b, i, needle) { return true }
+        if i == last { break }
+        i += 1u64
+    }
+    false
+}
+
+priv fn im_fit_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let ww = if w == 0u32 { 1u32 } else { w }
+    let hh = if h == 0u32 { 1u32 } else { h }
+    let md = if max_dim == 0u32 { 1u32 } else { max_dim }
+    let m = im_max_u32(ww, hh)
+    if m <= md { return (ww, hh) }
+    let s = md.to_f64() / m.to_f64()
+    let rw = std.f64.round(ww.to_f64() * s).to_u32()
+    let rh = std.f64.round(hh.to_f64() * s).to_u32()
+    (if rw == 0u32 { 1u32 } else { rw }, if rh == 0u32 { 1u32 } else { rh })
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 & MIME / extension helpers
+// ---------------------------------------------------------------------------
+
+/// Computes the lowercase 64-character SHA-256 hex digest of `bytes`.
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn im_lookup_ext_mime(clean_lower: str) -> str {
+    match clean_lower {
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "avif" => "image/avif",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "tif" | "tiff" => "image/tiff",
+        _ => "",
+    }
+}
+
+/// Maps a file extension (with or without a leading `.`) to its MIME type, or `""` if unknown.
+pub fn ext_to_mime(ext: str) -> str {
+    let n = ext.len()
+    if n == 0u64 { return "" }
+    let stripped = if std.text.byte(ext, 0u64) == '.' {
+        ext[1u64..n].clone()
+    } else {
+        ext.clone()
+    }
+    let clean = std.text.lower(std.text.trim(stripped))
+    im_lookup_ext_mime(clean)
+}
+
+/// Maps a MIME type (ignoring `;` parameters) to a canonical extension, falling back
+/// to the extension of `name` and finally `"png"`.
+pub fn mime_to_ext(mime: str, name: str) -> str {
+    let mlen = mime.len()
+    if mlen > 0u64 {
+        let semi = std.text.find_byte_in(mime, 0u64, mlen, ';')
+        let head = mime[0u64..semi].clone()
+        let clean = std.text.lower(std.text.trim(head))
+        let mapped = match clean {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            "image/avif" => "avif",
+            "image/heic" => "heic",
+            "image/heif" => "heif",
+            "image/bmp" | "image/x-ms-bmp" => "bmp",
+            "image/svg+xml" => "svg",
+            "image/tiff" => "tif",
+            _ => "",
+        }
+        if mapped.len() > 0u64 { return mapped }
+    }
+    let nlen = name.len()
+    if nlen > 1u64 {
+        let dot_opt = std.bytes.rfind_byte(name, '.')
+        if dot_opt is .Some(dot) && dot + 1u64 < nlen {
+            let raw_ext = name[dot + 1u64..nlen].clone()
+            let ext = std.text.lower(raw_ext)
+            if im_lookup_ext_mime(ext).len() > 0u64 {
+                if ext == "jpeg" { return "jpg" }
+                return ext
+            }
+        }
+    }
+    "png"
+}
+
+// ---------------------------------------------------------------------------
+// Zero-decode image header probing
+// ---------------------------------------------------------------------------
+
+/// Metadata parsed from an image file header without decoding pixel data.
+@derive(Eq, Show)
+pub struct ImageProbe {
+    pub width: u32
+    pub height: u32
+    pub mime: str
+    pub ext: str
+    pub orientation: u32
+    pub has_alpha: bool
+    pub is_p3: bool
+}
+
+@inline
+priv fn im_r16(b: [u8], off: u64, le: bool) -> u32 {
+    if le { std.bytes.load_u16_le(b, off).to_u32() } else { std.bytes.load_u16_be(b, off).to_u32() }
+}
+
+@inline
+priv fn im_r32(b: [u8], off: u64, le: bool) -> u32 {
+    if le { std.bytes.load_u32_le(b, off) } else { std.bytes.load_u32_be(b, off) }
+}
+
+priv fn im_parse_exif_orientation(b: [u8], tiff_start: u64, tiff_end_in: u64) -> u32 {
+    let tiff_end = im_min_u64(tiff_end_in, b.len())
+    if tiff_start > tiff_end || 8u64 > tiff_end - tiff_start { return 1u32 }
+    let le = b[tiff_start] == 0x49u8 && b[tiff_start + 1u64] == 0x49u8
+    let be = b[tiff_start] == 0x4du8 && b[tiff_start + 1u64] == 0x4du8
+    if !le && !be { return 1u32 }
+    if im_r16(b, tiff_start + 2u64, le) != 42u32 { return 1u32 }
+    let ifd_off = im_r32(b, tiff_start + 4u64, le).to_u64()
+    if ifd_off > tiff_end - tiff_start { return 1u32 }
+    let ifd = tiff_start + ifd_off
+    if 2u64 > tiff_end - ifd { return 1u32 }
+    let count = im_r16(b, ifd, le).to_u64()
+    let base = ifd + 2u64
+    for i in 0u64..count {
+        let rel = i * 12u64
+        if rel > tiff_end - base { break }
+        let e = base + rel
+        if 12u64 > tiff_end - e { break }
+        if im_r16(b, e, le) == 0x0112u32 {
+            let val = im_r16(b, e + 8u64, le)
+            return if val >= 1u32 && val <= 8u32 { val } else { 1u32 }
+        }
+    }
+    1u32
+}
+
+/// Scans pre-IDAT PNG chunks for `tRNS` alpha and `cICP`/`iCCP` Display P3 tags.
+priv fn im_scan_png_meta(b: [u8], initial_alpha: bool) -> (bool, bool) {
+    let len = b.len()
+    let has_alpha = initial_alpha
+    let is_p3 = false
+    let p = 33u64
+    while p <= len && 8u64 <= len - p {
+        let c_len = std.bytes.load_u32_be(b, p).to_u64()
+        if im_ascii_eq(b, p + 4u64, "IDAT") || im_ascii_eq(b, p + 4u64, "IEND") { break }
+        let data_start = p + 8u64
+        let avail = len - data_start
+        let data_end = data_start + im_min_u64(c_len, avail)
+        if im_ascii_eq(b, p + 4u64, "tRNS") {
+            has_alpha = true
+        } else if im_ascii_eq(b, p + 4u64, "cICP") && data_start < data_end {
+            if b[data_start] == 12u8 { is_p3 = true }
+        } else if im_ascii_eq(b, p + 4u64, "iCCP") {
+            let name_end = im_min_u64(data_end, im_sat_add_u64(data_start, 80u64))
+            if im_ascii_contains(b, data_start, name_end, "P3") { is_p3 = true }
+        }
+        if 12u64 > len - p || c_len > (len - p) - 12u64 { break }
+        p = p + 12u64 + c_len
+    }
+    (has_alpha, is_p3)
+}
+
+/// Scans JPEG APP1/APP2/SOF markers for EXIF orientation, Display P3 ICC profile, and raw dims.
+priv fn im_scan_jpeg(b: [u8]) -> (u32, u32, u32, bool) {
+    let len = b.len()
+    let p = 2u64
+    let orientation = 1u32
+    let is_p3 = false
+    while p + 1u64 < len {
+        if b[p] != 0xffu8 {
+            p += 1u64
+            continue
+        }
+        while p < len && b[p] == 0xffu8 { p += 1u64 }
+        if p >= len { break }
+        let marker = b[p]
+        p += 1u64
+        if marker == 0xd9u8 || marker == 0xdau8 { break }
+        if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+            continue
+        }
+        if 2u64 > len - p { break }
+        let seg_len = std.bytes.load_u16_be(b, p).to_u64()
+        if seg_len < 2u64 { break }
+        let seg_end = p + im_min_u64(seg_len, len - p)
+        if marker == 0xe1u8 && 8u64 <= seg_end - p
+            && im_ascii_eq(b, p + 2u64, "Exif")
+            && b[p + 6u64] == 0u8 && b[p + 7u64] == 0u8 {
+            orientation = im_parse_exif_orientation(b, p + 8u64, seg_end)
+        } else if marker == 0xe2u8 && 16u64 <= seg_end - p
+            && im_ascii_eq(b, p + 2u64, "ICC_PROFILE")
+            && b[p + 13u64] == 0u8 {
+            let scan_end = im_min_u64(seg_end, im_sat_add_u64(p, 512u64))
+            if im_ascii_contains(b, p + 16u64, scan_end, "Display P3") { is_p3 = true }
+        } else if (marker >= 0xc0u8 && marker <= 0xc3u8)
+            || (marker >= 0xc5u8 && marker <= 0xc7u8)
+            || (marker >= 0xc9u8 && marker <= 0xcbu8)
+            || (marker >= 0xcdu8 && marker <= 0xcfu8) {
+            if 7u64 > seg_end - p { break }
+            let raw_h = std.bytes.load_u16_be(b, p + 3u64).to_u32()
+            let raw_w = std.bytes.load_u16_be(b, p + 5u64).to_u32()
+            return (raw_w, raw_h, orientation, is_p3)
+        }
+        if seg_len > len - p { break }
+        p += seg_len
+    }
+    (0u32, 0u32, orientation, is_p3)
+}
+
+@derive(Copy)
+priv struct ImIsoState {
+    best_w: u32
+    best_h: u32
+    rot_swap: bool
+    is_p3: bool
+}
+
+priv fn im_scan_isobmff_boxes(b: [u8], start: u64, end: u64, depth: u32, mut st: ImIsoState) {
+    if depth > 6u32 || start >= end { return }
+    let p = start
+    while p < end && 8u64 <= end - p {
+        let size = std.bytes.load_u32_be(b, p).to_u64()
+        let hdr = 8u64
+        if size == 1u64 {
+            if 16u64 > end - p { break }
+            let hi = std.bytes.load_u32_be(b, p + 8u64)
+            let lo = std.bytes.load_u32_be(b, p + 12u64)
+            if hi != 0u32 { break }
+            size = lo.to_u64()
+            hdr = 16u64
+        } else if size == 0u64 {
+            size = end - p
+        }
+        if size < hdr || size > end - p { break }
+        let box_end = p + size
+        let body = p + hdr
+        if im_ascii_eq(b, p + 4u64, "meta") {
+            if 4u64 <= box_end - body {
+                im_scan_isobmff_boxes(b, body + 4u64, box_end, depth + 1u32, mut st)
+            }
+        } else if im_ascii_eq(b, p + 4u64, "iprp") || im_ascii_eq(b, p + 4u64, "ipco") {
+            im_scan_isobmff_boxes(b, body, box_end, depth + 1u32, mut st)
+        } else if im_ascii_eq(b, p + 4u64, "ispe") && 12u64 <= box_end - body {
+            let w = std.bytes.load_u32_be(b, body + 4u64)
+            let h = std.bytes.load_u32_be(b, body + 8u64)
+            if im_valid_dims(w, h) {
+                let area = w.to_u64() * h.to_u64()
+                let best_area = st.best_w.to_u64() * st.best_h.to_u64()
+                if area > best_area {
+                    st.best_w = w
+                    st.best_h = h
+                }
+            }
+        } else if im_ascii_eq(b, p + 4u64, "irot") && 1u64 <= box_end - body {
+            let angle = b[body] & 3u8
+            if angle == 1u8 || angle == 3u8 { st.rot_swap = true }
+        } else if im_ascii_eq(b, p + 4u64, "colr") && 6u64 <= box_end - body {
+            if im_ascii_eq(b, body, "nclx") && std.bytes.load_u16_be(b, body + 4u64) == 12u16 {
+                st.is_p3 = true
+            }
+        }
+        p = box_end
+    }
+}
+
+priv fn im_probe_isobmff(b: [u8]) -> Option<ImageProbe> {
+    let len = b.len()
+    if len < 16u64 || !im_ascii_eq(b, 4u64, "ftyp") { return .None }
+    let ftyp_size = std.bytes.load_u32_be(b, 0u64).to_u64()
+    if ftyp_size < 16u64 || ftyp_size > len { return .None }
+    let is_avif = im_ascii_eq(b, 8u64, "avif")
+        || im_ascii_eq(b, 8u64, "avis")
+        || im_ascii_contains(b, 16u64, ftyp_size, "avif")
+        || im_ascii_contains(b, 16u64, ftyp_size, "avis")
+    let is_heif = im_ascii_eq(b, 8u64, "heic")
+        || im_ascii_eq(b, 8u64, "heix")
+        || im_ascii_eq(b, 8u64, "mif1")
+        || im_ascii_contains(b, 16u64, ftyp_size, "heic")
+        || im_ascii_contains(b, 16u64, ftyp_size, "mif1")
+    if !is_avif && !is_heif { return .None }
+    let st = ImIsoState { best_w: 0u32, best_h: 0u32, rot_swap: false, is_p3: false }
+    im_scan_isobmff_boxes(b, ftyp_size, len, 0u32, mut st)
+    if !im_valid_dims(st.best_w, st.best_h) { return .None }
+    let width = if st.rot_swap { st.best_h } else { st.best_w }
+    let height = if st.rot_swap { st.best_w } else { st.best_h }
+    .Some(ImageProbe {
+        width,
+        height,
+        mime: if is_avif { "image/avif" } else { "image/heic" },
+        ext: if is_avif { "avif" } else { "heic" },
+        orientation: 1u32,
+        has_alpha: true,
+        is_p3: st.is_p3,
+    })
+}
+
+priv fn im_probe_webp_p3(b: [u8]) -> bool {
+    let len = b.len()
+    if len < 38u64 || !im_ascii_eq(b, 12u64, "VP8X") { return false }
+    if (b[20u64] & 0x20u8) == 0u8 { return false }
+    if im_ascii_eq(b, 30u64, "ICCP") {
+        let clen = std.bytes.load_u32_le(b, 34u64).to_u64()
+        let end = im_min_u64(len, im_sat_add_u64(38u64, im_min_u64(clen, 512u64)))
+        return im_ascii_contains(b, 38u64, end, "Display P3")
+    }
+    false
+}
+
+priv fn im_probe_fallback(b: [u8]) -> Option<ImageProbe> {
+    let len = b.len()
+
+    // PNG (including truncated 64 KiB headers before full IDAT)
+    if len >= 24u64
+        && b[0u64] == 0x89u8 && b[1u64] == 0x50u8 && b[2u64] == 0x4eu8 && b[3u64] == 0x47u8
+        && b[4u64] == 0x0du8 && b[5u64] == 0x0au8 && b[6u64] == 0x1au8 && b[7u64] == 0x0au8
+        && im_ascii_eq(b, 12u64, "IHDR") {
+        let width = std.bytes.load_u32_be(b, 16u64)
+        let height = std.bytes.load_u32_be(b, 20u64)
+        if !im_valid_dims(width, height) { return .None }
+        let color_type = if len >= 26u64 { b[25u64] } else { 6u8 }
+        let (has_alpha, is_p3) = im_scan_png_meta(b, color_type == 4u8 || color_type == 6u8)
+        return .Some(ImageProbe {
+            width,
+            height,
+            mime: "image/png",
+            ext: "png",
+            orientation: 1u32,
+            has_alpha,
+            is_p3,
+        })
+    }
+
+    // GIF
+    if im_ascii_eq(b, 0u64, "GIF87a") || im_ascii_eq(b, 0u64, "GIF89a") {
+        let width = std.bytes.load_u16_le(b, 6u64).to_u32()
+        let height = std.bytes.load_u16_le(b, 8u64).to_u32()
+        if !im_valid_dims(width, height) { return .None }
+        return .Some(ImageProbe {
+            width,
+            height,
+            mime: "image/gif",
+            ext: "gif",
+            orientation: 1u32,
+            has_alpha: b[4u64] == 0x39u8,
+            is_p3: false,
+        })
+    }
+
+    // WebP (VP8X / VP8L / VP8)
+    if len >= 25u64 && im_ascii_eq(b, 0u64, "RIFF") && im_ascii_eq(b, 8u64, "WEBP") {
+        if len >= 30u64 && im_ascii_eq(b, 12u64, "VP8X") {
+            let flags = b[20u64]
+            let width = 1u32 + std.bytes.load_u24_le(b, 24u64)
+            let height = 1u32 + std.bytes.load_u24_le(b, 27u64)
+            if !im_valid_dims(width, height) { return .None }
+            return .Some(ImageProbe {
+                width,
+                height,
+                mime: "image/webp",
+                ext: "webp",
+                orientation: 1u32,
+                has_alpha: (flags & 0x10u8) != 0u8,
+                is_p3: im_probe_webp_p3(b),
+            })
+        }
+        if im_ascii_eq(b, 12u64, "VP8L") && b[20u64] == 0x2fu8 {
+            let b0 = b[21u64].to_u32()
+            let b1 = b[22u64].to_u32()
+            let b2 = b[23u64].to_u32()
+            let b3 = b[24u64].to_u32()
+            let width = 1u32 + (((b1 & 0x3fu32) << 8u32) | b0)
+            let height = 1u32 + (((b3 & 0x0fu32) << 10u32) | (b2 << 2u32) | ((b1 & 0xc0u32) >> 6u32))
+            if !im_valid_dims(width, height) { return .None }
+            return .Some(ImageProbe {
+                width,
+                height,
+                mime: "image/webp",
+                ext: "webp",
+                orientation: 1u32,
+                has_alpha: (b3 & 0x10u32) != 0u32,
+                is_p3: false,
+            })
+        }
+        if len >= 30u64 && im_ascii_eq(b, 12u64, "VP8 ")
+            && b[23u64] == 0x9du8 && b[24u64] == 0x01u8 && b[25u64] == 0x2au8 {
+            let width = std.bytes.load_u16_le(b, 26u64).to_u32() & 0x3fffu32
+            let height = std.bytes.load_u16_le(b, 28u64).to_u32() & 0x3fffu32
+            if !im_valid_dims(width, height) { return .None }
+            return .Some(ImageProbe {
+                width,
+                height,
+                mime: "image/webp",
+                ext: "webp",
+                orientation: 1u32,
+                has_alpha: false,
+                is_p3: false,
+            })
+        }
+    }
+
+    // JPEG + EXIF orientation + ICC Display P3
+    if b[0u64] == 0xffu8 && b[1u64] == 0xd8u8 {
+        let (raw_w, raw_h, orientation, is_p3) = im_scan_jpeg(b)
+        if !im_valid_dims(raw_w, raw_h) { return .None }
+        let swap = orientation >= 5u32 && orientation <= 8u32
+        return .Some(ImageProbe {
+            width: if swap { raw_h } else { raw_w },
+            height: if swap { raw_w } else { raw_h },
+            mime: "image/jpeg",
+            ext: "jpg",
+            orientation,
+            has_alpha: false,
+            is_p3,
+        })
+    }
+
+    // BMP (guards i32.MIN on negative top-down height/width)
+    if len >= 26u64 && b[0u64] == 0x42u8 && b[1u64] == 0x4du8 {
+        let width = im_abs_i32_to_u32(std.bytes.load_i32_le(b, 18u64))
+        let height = im_abs_i32_to_u32(std.bytes.load_i32_le(b, 22u64))
+        if im_valid_dims(width, height) {
+            return .Some(ImageProbe {
+                width,
+                height,
+                mime: "image/bmp",
+                ext: "bmp",
+                orientation: 1u32,
+                has_alpha: false,
+                is_p3: false,
+            })
+        }
+    }
+
+    // AVIF / HEIF (ISOBMFF)
+    im_probe_isobmff(b)
+}
+
+/// Probes image dimensions, MIME/ext, EXIF orientation, alpha, and Display P3 metadata
+/// from full bytes or a leading header slice (e.g. first 64 KiB).
+pub fn probe_image_header(bytes: [u8]) -> Option<ImageProbe> {
+    if bytes.len() < 10u64 { return .None }
+    let caps = image.Caps { max_pixels: IM_MAX_PROBED_PIXELS, max_chunks: 4096u64 }
+    if image.probe(bytes, caps) is .Some(hdr) && im_valid_dims(hdr.w, hdr.h) {
+        match hdr.format {
+            .Png => {
+                let (has_alpha, is_p3) = im_scan_png_meta(bytes, hdr.has_alpha)
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: "image/png",
+                    ext: "png",
+                    orientation: 1u32,
+                    has_alpha,
+                    is_p3,
+                })
+            }
+            .Jpeg => {
+                let (_, _, orientation, is_p3) = im_scan_jpeg(bytes)
+                let swap = orientation >= 5u32 && orientation <= 8u32
+                return .Some(ImageProbe {
+                    width: if swap { hdr.h } else { hdr.w },
+                    height: if swap { hdr.w } else { hdr.h },
+                    mime: "image/jpeg",
+                    ext: "jpg",
+                    orientation,
+                    has_alpha: false,
+                    is_p3,
+                })
+            }
+            .Gif => {
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: "image/gif",
+                    ext: "gif",
+                    orientation: 1u32,
+                    has_alpha: hdr.has_alpha || bytes[4u64] == 0x39u8,
+                    is_p3: false,
+                })
+            }
+            .Webp => {
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: "image/webp",
+                    ext: "webp",
+                    orientation: 1u32,
+                    has_alpha: hdr.has_alpha,
+                    is_p3: im_probe_webp_p3(bytes),
+                })
+            }
+            .Bmp => {
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: "image/bmp",
+                    ext: "bmp",
+                    orientation: 1u32,
+                    has_alpha: hdr.has_alpha,
+                    is_p3: false,
+                })
+            }
+            .Qoi => {
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: hdr.format.mime(),
+                    ext: "qoi",
+                    orientation: 1u32,
+                    has_alpha: hdr.has_alpha,
+                    is_p3: false,
+                })
+            }
+            .Ppm => {
+                return .Some(ImageProbe {
+                    width: hdr.w,
+                    height: hdr.h,
+                    mime: hdr.format.mime(),
+                    ext: "ppm",
+                    orientation: 1u32,
+                    has_alpha: false,
+                    is_p3: false,
+                })
+            }
+        }
+    }
+    im_probe_fallback(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Mip pyramid & tile geometry
+// ---------------------------------------------------------------------------
+
+/// One level of a tiled image mip pyramid (`level == 0` is full resolution, `scale == 2^level`).
+@derive(Copy, Eq, Show)
+pub struct MipLevel {
+    pub level: u32
+    pub width: u32
+    pub height: u32
+    pub tiles_x: u32
+    pub tiles_y: u32
+    pub scale: f64
+}
+
+/// Builds the mip pyramid from full resolution down until `max(w, h) <= tile_size`.
+pub fn build_mip_levels(width: u32, height: u32, tile_size: u32) -> Vec<MipLevel> {
+    let ts = if tile_size == 0u32 { IMG_TILE_SIZE } else { tile_size }
+    let ts64 = ts.to_u64()
+    let w = if width == 0u32 { 1u32 } else { width }
+    let h = if height == 0u32 { 1u32 } else { height }
+    let level = 0u32
+    let scale = 1.0
+    let levels = Vec.new<MipLevel>()
+    while true {
+        let tiles_x = ((w.to_u64() + ts64 - 1u64) / ts64).to_u32()
+        let tiles_y = ((h.to_u64() + ts64 - 1u64) / ts64).to_u32()
+        levels.push(MipLevel { level, width: w, height: h, tiles_x, tiles_y, scale })
+        if im_max_u32(w, h) <= ts { break }
+        w = ((w.to_u64() + 1u64) / 2u64).to_u32()
+        h = ((h.to_u64() + 1u64) / 2u64).to_u32()
+        level += 1u32
+        scale = scale * 2.0
+    }
+    levels
+}
+
+/// Source crop rect (in full-res px), decoded tile size (`dw`, `dh`), and normalized UV bounds.
+@derive(Copy, Eq, Show)
+pub struct TileRect {
+    pub sx: u32
+    pub sy: u32
+    pub sw: u32
+    pub sh: u32
+    pub dw: u32
+    pub dh: u32
+    pub u0: f64
+    pub v0: f64
+    pub u1: f64
+    pub v1: f64
+}
+
+@inline
+priv fn im_empty_tile_rect() -> TileRect {
+    TileRect { sx: 0u32, sy: 0u32, sw: 0u32, sh: 0u32, dw: 0u32, dh: 0u32, u0: 0.0, v0: 0.0, u1: 0.0, v1: 0.0 }
+}
+
+priv fn im_tile_rect_for_level(img_w: u32, img_h: u32, lvl: MipLevel, tx: u32, ty: u32, tile_size: u32) -> TileRect {
+    if img_w == 0u32 || img_h == 0u32 || tx >= lvl.tiles_x || ty >= lvl.tiles_y {
+        return im_empty_tile_rect()
+    }
+    let ts = if tile_size == 0u32 { IMG_TILE_SIZE } else { tile_size }
+    let ts64 = ts.to_u64()
+    let lx0 = tx.to_u64() * ts64
+    let ly0 = ty.to_u64() * ts64
+    let lx1_raw = im_sat_add_u64(lx0, ts64)
+    let ly1_raw = im_sat_add_u64(ly0, ts64)
+    let lx1 = im_min_u64(lvl.width.to_u64(), lx1_raw)
+    let ly1 = im_min_u64(lvl.height.to_u64(), ly1_raw)
+    let dw = if lx1 > lx0 { (lx1 - lx0).to_u32() } else { 1u32 }
+    let dh = if ly1 > ly0 { (ly1 - ly0).to_u32() } else { 1u32 }
+
+    let iw_f = img_w.to_f64()
+    let ih_f = img_h.to_f64()
+    let sc = if std.f64.is_finite(lvl.scale) && lvl.scale > 0.0 { lvl.scale } else { 1.0 }
+    let sx_f = std.f64.min(iw_f, std.f64.floor(lx0.to_f64() * sc))
+    let sy_f = std.f64.min(ih_f, std.f64.floor(ly0.to_f64() * sc))
+    let sx1_f = std.f64.min(iw_f, std.f64.floor(lx1_raw.to_f64() * sc))
+    let sy1_f = std.f64.min(ih_f, std.f64.floor(ly1_raw.to_f64() * sc))
+    let sx_raw = sx_f.to_u32()
+    let sy_raw = sy_f.to_u32()
+    let sx = if sx_raw >= img_w { img_w - 1u32 } else { sx_raw }
+    let sy = if sy_raw >= img_h { img_h - 1u32 } else { sy_raw }
+    let sx1 = sx1_f.to_u32()
+    let sy1 = sy1_f.to_u32()
+    let sw = if sx1 > sx { sx1 - sx } else { 1u32 }
+    let sh = if sy1 > sy { sy1 - sy } else { 1u32 }
+    TileRect {
+        sx,
+        sy,
+        sw,
+        sh,
+        dw,
+        dh,
+        u0: sx_f / iw_f,
+        v0: sy_f / ih_f,
+        u1: sx1_f / iw_f,
+        v1: sy1_f / ih_f,
+    }
+}
+
+/// Computes the source crop, destination decode size, and normalized UV rect for tile `(level, tx, ty)`.
+/// Returns an all-zero `TileRect` (`sw == 0`, `sh == 0`) when out of bounds.
+pub fn compute_tile_rect(img_w: u32, img_h: u32, levels: [MipLevel], level: u32, tx: u32, ty: u32, tile_size: u32) -> TileRect {
+    let li = level.to_u64()
+    if li >= levels.len() { return im_empty_tile_rect() }
+    im_tile_rect_for_level(img_w, img_h, levels[li], tx, ty, tile_size)
+}
+
+// ---------------------------------------------------------------------------
+// Image-fill UV computation
+// ---------------------------------------------------------------------------
+
+/// Destination quad (in box-local px) and source UV rect for an image fill.
+@derive(Copy, Eq, Show)
+pub struct ImageUv {
+    pub quad_x: f64
+    pub quad_y: f64
+    pub quad_w: f64
+    pub quad_h: f64
+    pub u0: f64
+    pub v0: f64
+    pub u1: f64
+    pub v1: f64
+    pub repeat: bool
+}
+
+/// Computes exact destination quad and source UV rect for an image fill.
+/// `scale_mode`: `0` = Fill (cover), `1` = Fit (contain), `2` = Crop, `3` = Tile, `4` = Stretch.
+pub fn compute_image_uv(
+    scale_mode: u32,
+    box_w: f64,
+    box_h: f64,
+    img_w: f64,
+    img_h: f64,
+    crop_x: f64,
+    crop_y: f64,
+    crop_w: f64,
+    crop_h: f64,
+    has_crop: bool,
+    tile_scale: f64,
+) -> ImageUv {
+    let bw = if std.f64.is_finite(box_w) && box_w > 0.0 { box_w } else { 0.0 }
+    let bh = if std.f64.is_finite(box_h) && box_h > 0.0 { box_h } else { 0.0 }
+    let iw = if std.f64.is_finite(img_w) && img_w > 0.0 { img_w } else { 0.0 }
+    let ih = if std.f64.is_finite(img_h) && img_h > 0.0 { img_h } else { 0.0 }
+    if bw == 0.0 || bh == 0.0 || iw == 0.0 || ih == 0.0 {
+        return ImageUv { quad_x: 0.0, quad_y: 0.0, quad_w: bw, quad_h: bh, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, repeat: false }
+    }
+    if scale_mode == IM_SCALE_FIT {
+        let s = std.f64.min(bw / iw, bh / ih)
+        let qw = iw * s
+        let qh = ih * s
+        return ImageUv {
+            quad_x: (bw - qw) * 0.5,
+            quad_y: (bh - qh) * 0.5,
+            quad_w: qw,
+            quad_h: qh,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            repeat: false,
+        }
+    }
+    if scale_mode == IM_SCALE_CROP {
+        if has_crop {
+            let u0 = im_clamp01(crop_x)
+            let v0 = im_clamp01(crop_y)
+            let u1 = im_clamp01(crop_x + crop_w)
+            let v1 = im_clamp01(crop_y + crop_h)
+            if u1 < u0 { let t = u0; u0 = u1; u1 = t }
+            if v1 < v0 { let t = v0; v0 = v1; v1 = t }
+            let is_identity = u0 <= 1.0e-6 && v0 <= 1.0e-6 && u1 >= 1.0 - 1.0e-6 && v1 >= 1.0 - 1.0e-6
+            if !is_identity {
+                return ImageUv { quad_x: 0.0, quad_y: 0.0, quad_w: bw, quad_h: bh, u0, v0, u1, v1, repeat: false }
+            }
+        }
+        // Default/identity crop falls through to centered aspect-preserving cover crop (Fill).
+    }
+    if scale_mode == IM_SCALE_TILE {
+        let s = if std.f64.is_finite(tile_scale) && tile_scale > 0.0 { tile_scale } else { 1.0 }
+        return ImageUv {
+            quad_x: 0.0,
+            quad_y: 0.0,
+            quad_w: bw,
+            quad_h: bh,
+            u0: 0.0,
+            v0: 0.0,
+            u1: bw / (iw * s),
+            v1: bh / (ih * s),
+            repeat: true,
+        }
+    }
+    if scale_mode == IM_SCALE_STRETCH {
+        return ImageUv { quad_x: 0.0, quad_y: 0.0, quad_w: bw, quad_h: bh, u0: 0.0, v0: 0.0, u1: 1.0, v1: 1.0, repeat: false }
+    }
+    // Fill (cover) — default (0 and any unknown code)
+    let box_aspect = bw / bh
+    let img_aspect = iw / ih
+    if img_aspect > box_aspect {
+        let vis_u = box_aspect / img_aspect
+        let u0 = (1.0 - vis_u) * 0.5
+        return ImageUv { quad_x: 0.0, quad_y: 0.0, quad_w: bw, quad_h: bh, u0, v0: 0.0, u1: u0 + vis_u, v1: 1.0, repeat: false }
+    }
+    let vis_v = img_aspect / box_aspect
+    let v0 = (1.0 - vis_v) * 0.5
+    ImageUv { quad_x: 0.0, quad_y: 0.0, quad_w: bw, quad_h: bh, u0: 0.0, v0, u1: 1.0, v1: v0 + vis_v, repeat: false }
+}
+
+// ---------------------------------------------------------------------------
+// ImageCache types
+// ---------------------------------------------------------------------------
+
+/// Queued fetch/register or tile-decode request drained by the browser host via `take_requests`.
+@derive(Eq, Show)
+pub struct ImgDecodeReq {
+    pub req_id: u32
+    pub hash: str
+    pub url: str
+    pub level: u32
+    pub tx: u32
+    pub ty: u32
+    pub sx: u32
+    pub sy: u32
+    pub sw: u32
+    pub sh: u32
+    pub dw: u32
+    pub dh: u32
+    pub img_w: u32 = 0u32
+    pub img_h: u32 = 0u32
+    pub is_thumb: bool
+    pub is_register: bool
+}
+
+/// Ready GPU tile (or coarser-mip/thumbnail fallback) returned by `ImageCache.get_visible_tiles`.
+@derive(Copy, Eq, Show)
+pub struct VisibleImgTile {
+    pub tex_id: u32
+    pub u0: f64
+    pub v0: f64
+    pub u1: f64
+    pub v1: f64
+    pub tex_u0: f64
+    pub tex_v0: f64
+    pub tex_u1: f64
+    pub tex_v1: f64
+    pub w: u32
+    pub h: u32
+    pub is_fallback: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct ImTileKey {
+    asset_id: u32
+    level: u32
+    tx: u32
+    ty: u32
+}
+
+priv struct ImAsset {
+    alive: bool
+    id: u32
+    hash: str
+    url: str
+    mime: str
+    width: u32
+    height: u32
+    levels: Vec<MipLevel>
+    single: bool
+    ready: bool
+    reg_sent: bool
+    reg_pending: bool
+    missing: bool
+}
+
+priv struct ImTile {
+    alive: bool
+    key: ImTileKey
+    tex_id: u32
+    pending_bmp_id: u32
+    bmp_w: u32
+    bmp_h: u32
+    w: u32
+    h: u32
+    byte_size: u64
+    u0: f64
+    v0: f64
+    u1: f64
+    v1: f64
+    is_thumb: bool
+    is_full_res: bool
+    last_frame: u64
+    in_lru: bool
+    lru_prev: u32
+    lru_next: u32
+}
+
+@derive(Copy)
+priv struct ImInFlight {
+    key: ImTileKey
+    u0: f64
+    v0: f64
+    u1: f64
+    v1: f64
+    is_thumb: bool
+    is_full_res: bool
+    last_frame: u64
+    pinned: bool
+}
+
+priv struct ImMissing {
+    tx: u32
+    ty: u32
+    rect: TileRect
+    priority: f64
+}
+
+@derive(Copy)
+priv struct ImPendingEvict {
+    slot: u32
+    is_thumb: bool
+    last_frame: u64
+}
+
+/// Pure-Blood tiled image cache and O(1) LRU GPU texture pool (no 4096 px cap).
+pub struct ImageCache {
+    priv vram_budget: u64
+    priv vram_used: u64
+    priv pending_bmp_bytes: u64
+    priv gpu_count: u32
+    priv pending_uploads: u32
+    priv pending_regs: u32
+    priv frame_seq: u64
+    priv frame_uploads: u32
+    priv frame_upload_bytes: u64
+    priv frame_evictions: u32
+    priv frame_cancels: u32
+    priv unlimited_uploads: bool
+    priv next_req_id: u32
+    priv next_asset_id: u32
+    priv assets: Vec<ImAsset>
+    priv free_assets: Vec<u32>
+    priv asset_index: Map<str, u32>
+    priv live_assets: Map<u32, u32>
+    priv tiles: Vec<ImTile>
+    priv free_slots: Vec<u32>
+    priv tile_index: Map<ImTileKey, u32>
+    priv lru_head: u32
+    priv lru_tail: u32
+    priv in_flight_reqs: Map<u32, ImInFlight>
+    priv in_flight_keys: Map<ImTileKey, u32>
+    priv failed_keys: Map<ImTileKey, u32>
+    priv orphan_bmps: Vec<u32>
+    priv orphan_texs: Vec<u32>
+    priv out_reqs: Vec<ImgDecodeReq>
+    priv out_cancels: Vec<u32>
+    priv out_missing: Vec<str>
+}
+
+pub fn ImageCache.new(vram_budget: u64) -> ImageCache {
+    ImageCache {
+        vram_budget,
+        vram_used: 0u64,
+        pending_bmp_bytes: 0u64,
+        gpu_count: 0u32,
+        pending_uploads: 0u32,
+        pending_regs: 0u32,
+        frame_seq: 1u64,
+        frame_uploads: 0u32,
+        frame_upload_bytes: 0u64,
+        frame_evictions: 0u32,
+        frame_cancels: 0u32,
+        unlimited_uploads: false,
+        next_req_id: 1u32,
+        next_asset_id: 1u32,
+        assets: Vec.new<ImAsset>(),
+        free_assets: Vec.new<u32>(),
+        asset_index: Map.new<str, u32>(),
+        live_assets: Map.new<u32, u32>(),
+        tiles: Vec.new<ImTile>(),
+        free_slots: Vec.new<u32>(),
+        tile_index: Map.new<ImTileKey, u32>(),
+        lru_head: IM_NONE,
+        lru_tail: IM_NONE,
+        in_flight_reqs: Map.new<u32, ImInFlight>(),
+        in_flight_keys: Map.new<ImTileKey, u32>(),
+        failed_keys: Map.new<ImTileKey, u32>(),
+        orphan_bmps: Vec.new<u32>(),
+        orphan_texs: Vec.new<u32>(),
+        out_reqs: Vec.new<ImgDecodeReq>(),
+        out_cancels: Vec.new<u32>(),
+        out_missing: Vec.new<str>(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ImageCache internal helpers
+// ---------------------------------------------------------------------------
+
+priv fn im_alloc_req_id(mut c: ImageCache) -> u32 {
+    let id = if c.next_req_id == 0u32 { 1u32 } else { c.next_req_id }
+    c.next_req_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn im_alloc_asset_id(mut c: ImageCache) -> u32 {
+    let id = if c.next_asset_id == 0u32 { 1u32 } else { c.next_asset_id }
+    while c.live_assets.contains(id) {
+        id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    }
+    c.next_asset_id = if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+    id
+}
+
+priv fn im_alloc_tex_id(mut next_tex_id: u32) -> u32 {
+    let tid = if next_tex_id == 0u32 { 1u32 } else { next_tex_id }
+    next_tex_id = if tid == std.u32.MAX { 1u32 } else { tid + 1u32 }
+    tid
+}
+
+priv fn im_flush_orphans(mut c: ImageCache, mut rhi: RhiBuf) {
+    if c.orphan_bmps.len() > 0u64 {
+        for i in 0u64..c.orphan_bmps.len() {
+            let bid = c.orphan_bmps[i]
+            if bid != 0u32 { rhi.free_bmp(bid) }
+        }
+        c.orphan_bmps.clear()
+    }
+    if c.orphan_texs.len() > 0u64 {
+        for i in 0u64..c.orphan_texs.len() {
+            let tid = c.orphan_texs[i]
+            if tid != 0u32 { rhi.tex_free(tid) }
+        }
+        c.orphan_texs.clear()
+    }
+}
+
+priv fn im_lru_remove(mut c: ImageCache, slot: u32) {
+    let i = slot.to_u64()
+    if !c.tiles[i].in_lru { return }
+    let prev = c.tiles[i].lru_prev
+    let next = c.tiles[i].lru_next
+    if prev != IM_NONE {
+        c.tiles[prev.to_u64()].lru_next = next
+    } else {
+        c.lru_head = next
+    }
+    if next != IM_NONE {
+        c.tiles[next.to_u64()].lru_prev = prev
+    } else {
+        c.lru_tail = prev
+    }
+    c.tiles[i].lru_prev = IM_NONE
+    c.tiles[i].lru_next = IM_NONE
+    c.tiles[i].in_lru = false
+}
+
+priv fn im_lru_push_back(mut c: ImageCache, slot: u32) {
+    let i = slot.to_u64()
+    if c.tiles[i].in_lru { im_lru_remove(mut c, slot) }
+    let tail = c.lru_tail
+    c.tiles[i].lru_prev = tail
+    c.tiles[i].lru_next = IM_NONE
+    c.tiles[i].in_lru = true
+    if tail != IM_NONE {
+        c.tiles[tail.to_u64()].lru_next = slot
+    } else {
+        c.lru_head = slot
+    }
+    c.lru_tail = slot
+}
+
+priv fn im_lru_touch(mut c: ImageCache, slot: u32) {
+    let i = slot.to_u64()
+    c.tiles[i].last_frame = c.frame_seq
+    if c.tiles[i].in_lru && c.lru_tail == slot { return }
+    im_lru_push_back(mut c, slot)
+}
+
+priv fn im_recycle_tile_if_empty(mut c: ImageCache, slot: u32) {
+    let i = slot.to_u64()
+    if !c.tiles[i].alive { return }
+    if c.tiles[i].tex_id == 0u32 && c.tiles[i].pending_bmp_id == 0u32 {
+        let key = c.tiles[i].key
+        let _ = c.tile_index.remove(key)
+        c.tiles[i].alive = false
+        c.free_slots.push(slot)
+    }
+}
+
+priv fn im_evict_tile_gpu(mut c: ImageCache, slot: u32, mut rhi: RhiBuf) {
+    let i = slot.to_u64()
+    if !c.tiles[i].alive { return }
+    let tid = c.tiles[i].tex_id
+    if tid != 0u32 {
+        im_lru_remove(mut c, slot)
+        c.vram_used = im_sat_sub_u64(c.vram_used, c.tiles[i].byte_size)
+        if c.gpu_count > 0u32 { c.gpu_count -= 1u32 }
+        c.tiles[i].tex_id = 0u32
+        c.tiles[i].byte_size = 0u64
+        c.frame_evictions += 1u32
+        rhi.tex_free(tid)
+    }
+    im_recycle_tile_if_empty(mut c, slot)
+}
+
+priv fn im_evict_tile_bmp(mut c: ImageCache, slot: u32, mut rhi: RhiBuf) {
+    let i = slot.to_u64()
+    if !c.tiles[i].alive { return }
+    let bid = c.tiles[i].pending_bmp_id
+    if bid != 0u32 {
+        let bsz = im_rgba_bytes(c.tiles[i].bmp_w, c.tiles[i].bmp_h)
+        c.pending_bmp_bytes = im_sat_sub_u64(c.pending_bmp_bytes, bsz)
+        if c.pending_uploads > 0u32 { c.pending_uploads -= 1u32 }
+        c.tiles[i].pending_bmp_id = 0u32
+        c.tiles[i].bmp_w = 0u32
+        c.tiles[i].bmp_h = 0u32
+        rhi.free_bmp(bid)
+    }
+    im_recycle_tile_if_empty(mut c, slot)
+}
+
+priv fn im_orphan_asset_tiles(mut c: ImageCache, aid: u32) {
+    let n = c.tiles.len()
+    for i in 0u64..n {
+        if c.tiles[i].alive && c.tiles[i].key.asset_id == aid {
+            let slot = i.to_u32()
+            let tid = c.tiles[i].tex_id
+            if tid != 0u32 {
+                im_lru_remove(mut c, slot)
+                c.vram_used = im_sat_sub_u64(c.vram_used, c.tiles[i].byte_size)
+                if c.gpu_count > 0u32 { c.gpu_count -= 1u32 }
+                c.tiles[i].tex_id = 0u32
+                c.tiles[i].byte_size = 0u64
+                c.orphan_texs.push(tid)
+            }
+            let bid = c.tiles[i].pending_bmp_id
+            if bid != 0u32 {
+                let bsz = im_rgba_bytes(c.tiles[i].bmp_w, c.tiles[i].bmp_h)
+                c.pending_bmp_bytes = im_sat_sub_u64(c.pending_bmp_bytes, bsz)
+                if c.pending_uploads > 0u32 { c.pending_uploads -= 1u32 }
+                c.tiles[i].pending_bmp_id = 0u32
+                c.tiles[i].bmp_w = 0u32
+                c.tiles[i].bmp_h = 0u32
+                c.orphan_bmps.push(bid)
+            }
+            im_recycle_tile_if_empty(mut c, slot)
+        }
+    }
+    c.in_flight_reqs.retain({ _k, v => v.key.asset_id != aid })
+    c.in_flight_keys.retain({ k, _v => k.asset_id != aid })
+    c.failed_keys.retain({ k, _v => k.asset_id != aid })
+}
+
+priv fn im_ensure_asset(mut c: ImageCache, id: str, url: str, hint_w: u32, hint_h: u32) -> u32 {
+    if c.asset_index.lookup_str(id) is .Some(slot) {
+        let ai = slot.to_u64()
+        if url.len() > 0u64 && c.assets[ai].url != url {
+            c.assets[ai].url = url.clone()
+            c.assets[ai].missing = false
+            if !c.assets[ai].ready && !c.assets[ai].reg_pending {
+                c.assets[ai].reg_sent = false
+            }
+            let aid = c.assets[ai].id
+            c.failed_keys.retain({ k, _v => k.asset_id != aid })
+        }
+        if !c.assets[ai].ready {
+            if hint_w > 0u32 && c.assets[ai].width == 0u32 { c.assets[ai].width = hint_w }
+            if hint_h > 0u32 && c.assets[ai].height == 0u32 { c.assets[ai].height = hint_h }
+            let aw = c.assets[ai].width
+            let ah = c.assets[ai].height
+            if aw > 0u32 && ah > 0u32 && c.assets[ai].levels.len() == 0u64 {
+                c.assets[ai].levels = build_mip_levels(aw, ah, IMG_TILE_SIZE)
+                c.assets[ai].single = im_max_u32(aw, ah) <= IMG_SINGLE_MAX_DIM
+            }
+        }
+        return slot
+    }
+
+    let aid = im_alloc_asset_id(mut c)
+    let has_hints = hint_w > 0u32 && hint_h > 0u32
+    let levels = if has_hints { build_mip_levels(hint_w, hint_h, IMG_TILE_SIZE) } else { Vec.new<MipLevel>() }
+    let single = if has_hints { im_max_u32(hint_w, hint_h) <= IMG_SINGLE_MAX_DIM } else { true }
+    let rec = ImAsset {
+        alive: true,
+        id: aid,
+        hash: id.clone(),
+        url: url.clone(),
+        mime: "",
+        width: hint_w,
+        height: hint_h,
+        levels: move levels,
+        single,
+        ready: false,
+        reg_sent: false,
+        reg_pending: false,
+        missing: false,
+    }
+    let slot = if (try c.free_assets.pop()).ok() is .Some(s) {
+        c.assets[s.to_u64()] = move rec
+        s
+    } else {
+        let s = c.assets.len().to_u32()
+        c.assets.push(move rec)
+        s
+    }
+    c.asset_index.insert(id.clone(), slot)
+    c.live_assets.insert(aid, slot)
+    slot
+}
+
+priv fn im_can_upload(c: ImageCache, byte_size: u64) -> bool {
+    if c.unlimited_uploads { return true }
+    // Always allow at least one upload per frame so a single 2048x2048 image cannot starve.
+    if c.frame_uploads == 0u32 { return true }
+    if c.frame_uploads >= IMG_MAX_UPLOADS_PER_FRAME { return false }
+    if byte_size > IM_MAX_UPLOAD_BYTES_PER_FRAME { return false }
+    c.frame_upload_bytes <= IM_MAX_UPLOAD_BYTES_PER_FRAME - byte_size
+}
+
+/// Ensures tile `slot` is uploaded to the GPU if within the per-frame upload budget.
+/// Returns the resident `tex_id`, or `0` if upload was deferred or unavailable.
+priv fn im_ensure_uploaded(mut c: ImageCache, slot: u32, mut next_tex_id: u32, mut rhi: RhiBuf) -> u32 {
+    let i = slot.to_u64()
+    if !c.tiles[i].alive { return 0u32 }
+    let bid = c.tiles[i].pending_bmp_id
+    if bid == 0u32 {
+        let tid = c.tiles[i].tex_id
+        if tid != 0u32 { im_lru_touch(mut c, slot) }
+        return tid
+    }
+
+    // Keep deferred pending bitmaps marked active for this frame so eviction spares them.
+    c.tiles[i].last_frame = c.frame_seq
+    let bw = c.tiles[i].bmp_w
+    let bh = c.tiles[i].bmp_h
+    let bsz = im_rgba_bytes(bw, bh)
+    if !im_can_upload(c, bsz) {
+        let old_tid = c.tiles[i].tex_id
+        if old_tid != 0u32 { im_lru_touch(mut c, slot) }
+        return old_tid
+    }
+
+    let old_tid = c.tiles[i].tex_id
+    if old_tid != 0u32 {
+        im_lru_remove(mut c, slot)
+        c.vram_used = im_sat_sub_u64(c.vram_used, c.tiles[i].byte_size)
+        if c.gpu_count > 0u32 { c.gpu_count -= 1u32 }
+        rhi.tex_free(old_tid)
+    }
+
+    let tid = im_alloc_tex_id(mut next_tex_id)
+    rhi.tex_alloc(tid, TEX_FMT_RGBA8, bw, bh)
+    rhi.tex_from_bmp(tid, bid, false, true)
+
+    c.pending_bmp_bytes = im_sat_sub_u64(c.pending_bmp_bytes, bsz)
+    if c.pending_uploads > 0u32 { c.pending_uploads -= 1u32 }
+    c.tiles[i].pending_bmp_id = 0u32
+    c.tiles[i].bmp_w = 0u32
+    c.tiles[i].bmp_h = 0u32
+    c.tiles[i].tex_id = tid
+    c.tiles[i].w = bw
+    c.tiles[i].h = bh
+    c.tiles[i].byte_size = bsz
+    c.vram_used = im_sat_add_u64(c.vram_used, bsz)
+    c.gpu_count += 1u32
+    c.frame_uploads += 1u32
+    c.frame_upload_bytes = im_sat_add_u64(c.frame_upload_bytes, bsz)
+    im_lru_touch(mut c, slot)
+    tid
+}
+
+priv fn im_make_visible(t: ImTile, tid: u32, u0: f64, v0: f64, u1: f64, v1: f64, is_fallback: bool) -> VisibleImgTile {
+    let tu0 = 0.0
+    let tv0 = 0.0
+    let tu1 = 1.0
+    let tv1 = 1.0
+    if is_fallback {
+        let du = t.u1 - t.u0
+        let dv = t.v1 - t.v0
+        if du > 0.0 && dv > 0.0 {
+            tu0 = im_clamp01((u0 - t.u0) / du)
+            tv0 = im_clamp01((v0 - t.v0) / dv)
+            tu1 = im_clamp01((u1 - t.u0) / du)
+            tv1 = im_clamp01((v1 - t.v0) / dv)
+        }
+    }
+    VisibleImgTile {
+        tex_id: tid,
+        u0,
+        v0,
+        u1,
+        v1,
+        tex_u0: tu0,
+        tex_v0: tv0,
+        tex_u1: tu1,
+        tex_v1: tv1,
+        w: t.w,
+        h: t.h,
+        is_fallback,
+    }
+}
+
+priv fn im_find_fallback(
+    mut c: ImageCache,
+    aid: u32,
+    level: u32,
+    max_level: u32,
+    tx: u32,
+    ty: u32,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Option<VisibleImgTile> {
+    if level < max_level {
+        let l = level + 1u32
+        while l <= max_level {
+            let shift = l - level
+            let ptx = if shift >= 32u32 { 0u32 } else { tx >> shift }
+            let pty = if shift >= 32u32 { 0u32 } else { ty >> shift }
+            let pk = ImTileKey { asset_id: aid, level: l, tx: ptx, ty: pty }
+            if c.tile_index.lookup(pk) is .Some(slot) {
+                let tid = im_ensure_uploaded(mut c, slot, mut next_tex_id, mut rhi)
+                if tid != 0u32 {
+                    return .Some(im_make_visible(c.tiles[slot.to_u64()], tid, u0, v0, u1, v1, true))
+                }
+            }
+            if l == max_level { break }
+            l += 1u32
+        }
+    }
+    let tk = ImTileKey { asset_id: aid, level: IM_THUMB_LEVEL, tx: 0u32, ty: 0u32 }
+    if c.tile_index.lookup(tk) is .Some(slot) {
+        let tid = im_ensure_uploaded(mut c, slot, mut next_tex_id, mut rhi)
+        if tid != 0u32 {
+            let si = slot.to_u64()
+            let fb = !c.tiles[si].is_full_res
+            return .Some(im_make_visible(c.tiles[si], tid, u0, v0, u1, v1, fb))
+        }
+    }
+    .None
+}
+
+priv fn im_queue_decode(
+    mut c: ImageCache,
+    asset_slot: u32,
+    key: ImTileKey,
+    sx: u32,
+    sy: u32,
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    u0: f64,
+    v0: f64,
+    u1: f64,
+    v1: f64,
+    is_thumb: bool,
+    is_full_res: bool,
+) {
+    if c.in_flight_keys.lookup(key) is .Some(rid) {
+        if c.in_flight_reqs.lookup(rid) is .Some(cur) {
+            let pin = cur.pinned || c.unlimited_uploads
+            if cur.last_frame != c.frame_seq || cur.pinned != pin {
+                c.in_flight_reqs.insert(rid, ImInFlight { last_frame: c.frame_seq, pinned: pin, ..cur })
+            }
+        }
+        return
+    }
+    if c.failed_keys.contains(key) { return }
+    if c.tile_index.lookup(key) is .Some(slot) {
+        let si = slot.to_u64()
+        if c.tiles[si].alive && (c.tiles[si].tex_id != 0u32 || c.tiles[si].pending_bmp_id != 0u32) { return }
+    }
+    let req_id = im_alloc_req_id(mut c)
+    let ai = asset_slot.to_u64()
+    let hash = c.assets[ai].hash.clone()
+    let url = c.assets[ai].url.clone()
+    let img_w = c.assets[ai].width
+    let img_h = c.assets[ai].height
+    c.in_flight_keys.insert(key, req_id)
+    c.in_flight_reqs.insert(req_id, ImInFlight {
+        key, u0, v0, u1, v1, is_thumb, is_full_res,
+        last_frame: c.frame_seq,
+        pinned: c.unlimited_uploads,
+    })
+    c.out_reqs.push(ImgDecodeReq {
+        req_id,
+        hash: move hash,
+        url: move url,
+        level: if is_thumb { 0u32 } else { key.level },
+        tx: key.tx,
+        ty: key.ty,
+        sx,
+        sy,
+        sw,
+        sh,
+        dw,
+        dh,
+        img_w,
+        img_h,
+        is_thumb,
+        is_register: false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ImageCache public API
+// ---------------------------------------------------------------------------
+
+/// Starts a new frame, advancing the LRU epoch and resetting the per-frame upload budget.
+pub fn ImageCache.begin_frame(mut c: ImageCache) {
+    c.frame_seq = if c.frame_seq == std.u64.MAX { 1u64 } else { c.frame_seq + 1u64 }
+    c.frame_uploads = 0u32
+    c.frame_upload_bytes = 0u64
+    c.frame_evictions = 0u32
+    c.frame_cancels = 0u32
+    c.unlimited_uploads = false
+}
+
+/// Starts an export frame with the interactive per-frame upload cap lifted so every
+/// already-decoded image tile (including 2nd+ large photos > 16 MiB combined) uploads immediately.
+pub fn ImageCache.begin_export_frame(mut c: ImageCache) {
+    c.begin_frame()
+    c.unlimited_uploads = true
+}
+
+/// Restores the interactive per-frame upload cap after `begin_export_frame`.
+pub fn ImageCache.end_export_frame(mut c: ImageCache) {
+    c.unlimited_uploads = false
+}
+
+/// Uploads already-decoded `pending_bmp_id` tiles belonging to live assets that fit within
+/// `vram_budget`, so offscreen or export-mip tiles decoded asynchronously are not dropped by
+/// `evict_to_budget` before the next `render_export`. Tiles deferred by the interactive
+/// per-frame upload cap stay stamped with `frame_seq` so `has_deferred_uploads()` drains them.
+pub fn ImageCache.flush_pending_uploads(mut c: ImageCache, mut next_tex_id: u32, mut rhi: RhiBuf) {
+    if c.pending_uploads == 0u32 || c.vram_budget == 0u64 { return }
+    let n = c.tiles.len()
+    for i in 0u64..n {
+        if c.pending_uploads == 0u32 { break }
+        if !c.tiles[i].alive || c.tiles[i].pending_bmp_id == 0u32 { continue }
+        if !c.live_assets.contains(c.tiles[i].key.asset_id) { continue }
+        let bsz = im_rgba_bytes(c.tiles[i].bmp_w, c.tiles[i].bmp_h)
+        let old_sz = c.tiles[i].byte_size
+        let net_used = im_sat_add_u64(im_sat_sub_u64(c.vram_used, old_sz), bsz)
+        if net_used > c.vram_budget { continue }
+        let _ = im_ensure_uploaded(mut c, i.to_u32(), mut next_tex_id, mut rhi)
+    }
+}
+
+/// Lazily registers an asset URL and optional dimension hints without fetching until visible.
+pub fn ImageCache.register_url(mut c: ImageCache, hash: str, url: str, hint_w: u32, hint_h: u32) {
+    if hash.len() == 0u64 && url.len() == 0u64 { return }
+    if hash.len() > 0u64 {
+        let _ = im_ensure_asset(mut c, hash, url, hint_w, hint_h)
+    } else {
+        let _ = im_ensure_asset(mut c, url, url, hint_w, hint_h)
+    }
+}
+
+/// Records probed dimensions and MIME type for an asset once its blob is available in the host.
+pub fn ImageCache.on_meta(mut c: ImageCache, hash: str, w: u32, h: u32, mime: str) {
+    if hash.len() == 0u64 { return }
+    if w == 0u32 || h == 0u32 {
+        if c.asset_index.lookup_str(hash) is .Some(slot) {
+            let ai = slot.to_u64()
+            if c.assets[ai].reg_pending {
+                c.assets[ai].reg_pending = false
+                if c.pending_regs > 0u32 { c.pending_regs -= 1u32 }
+            }
+        }
+        return
+    }
+    let slot = im_ensure_asset(mut c, hash, "", 0u32, 0u32)
+    let ai = slot.to_u64()
+    if c.assets[ai].reg_pending {
+        c.assets[ai].reg_pending = false
+        if c.pending_regs > 0u32 { c.pending_regs -= 1u32 }
+    }
+    let old_aid = c.assets[ai].id
+    let dims_changed = c.assets[ai].width != w || c.assets[ai].height != h
+    if c.assets[ai].ready && dims_changed {
+        im_orphan_asset_tiles(mut c, old_aid)
+        c.out_reqs.retain({ r => r.hash != hash })
+        let _ = c.live_assets.remove(old_aid)
+        let new_aid = im_alloc_asset_id(mut c)
+        c.assets[ai].id = new_aid
+        c.live_assets.insert(new_aid, slot)
+    } else {
+        c.failed_keys.retain({ k, _v => k.asset_id != old_aid })
+        if !c.assets[ai].ready || c.assets[ai].missing {
+            c.in_flight_reqs.retain({ _k, v => v.key.asset_id != old_aid })
+            c.in_flight_keys.retain({ k, _v => k.asset_id != old_aid })
+            c.out_reqs.retain({ r => r.hash != hash })
+        }
+    }
+    c.out_missing.retain({ mh => mh != hash })
+    c.assets[ai].width = w
+    c.assets[ai].height = h
+    if mime.len() > 0u64 { c.assets[ai].mime = mime.clone() }
+    if dims_changed || c.assets[ai].levels.len() == 0u64 {
+        c.assets[ai].levels = build_mip_levels(w, h, IMG_TILE_SIZE)
+    }
+    c.assets[ai].single = im_max_u32(w, h) <= IMG_SINGLE_MAX_DIM
+    c.assets[ai].ready = true
+    c.assets[ai].reg_sent = true
+    c.assets[ai].missing = false
+}
+
+/// Completes an in-flight tile decode. `bmp_id == 0` clears in-flight and marks the tile failed.
+pub fn ImageCache.on_tile_decoded(mut c: ImageCache, req_id: u32, bmp_id: u32, w: u32, h: u32) {
+    let .Some(info) = c.in_flight_reqs.remove(req_id) else {
+        if bmp_id != 0u32 { c.orphan_bmps.push(bmp_id) }
+        return
+    }
+    let _ = c.in_flight_keys.remove(info.key)
+    if !c.live_assets.contains(info.key.asset_id) {
+        if bmp_id != 0u32 { c.orphan_bmps.push(bmp_id) }
+        return
+    }
+    if bmp_id == 0u32 || w == 0u32 || h == 0u32 {
+        if bmp_id != 0u32 { c.orphan_bmps.push(bmp_id) }
+        c.failed_keys.insert(info.key, 1u32)
+        return
+    }
+    let _ = c.failed_keys.remove(info.key)
+    let bsz = im_rgba_bytes(w, h)
+
+    if c.tile_index.lookup(info.key) is .Some(slot) {
+        let i = slot.to_u64()
+        let prev_bmp = c.tiles[i].pending_bmp_id
+        if prev_bmp != 0u32 {
+            let prev_sz = im_rgba_bytes(c.tiles[i].bmp_w, c.tiles[i].bmp_h)
+            c.pending_bmp_bytes = im_sat_sub_u64(c.pending_bmp_bytes, prev_sz)
+            if c.pending_uploads > 0u32 { c.pending_uploads -= 1u32 }
+            if prev_bmp != bmp_id { c.orphan_bmps.push(prev_bmp) }
+        }
+        c.tiles[i].pending_bmp_id = bmp_id
+        c.tiles[i].bmp_w = w
+        c.tiles[i].bmp_h = h
+        c.tiles[i].u0 = info.u0
+        c.tiles[i].v0 = info.v0
+        c.tiles[i].u1 = info.u1
+        c.tiles[i].v1 = info.v1
+        c.tiles[i].is_thumb = info.is_thumb
+        c.tiles[i].is_full_res = info.is_full_res
+        c.tiles[i].last_frame = c.frame_seq
+        c.pending_bmp_bytes = im_sat_add_u64(c.pending_bmp_bytes, bsz)
+        c.pending_uploads += 1u32
+        return
+    }
+
+    let tile = ImTile {
+        alive: true,
+        key: info.key,
+        tex_id: 0u32,
+        pending_bmp_id: bmp_id,
+        bmp_w: w,
+        bmp_h: h,
+        w,
+        h,
+        byte_size: 0u64,
+        u0: info.u0,
+        v0: info.v0,
+        u1: info.u1,
+        v1: info.v1,
+        is_thumb: info.is_thumb,
+        is_full_res: info.is_full_res,
+        last_frame: c.frame_seq,
+        in_lru: false,
+        lru_prev: IM_NONE,
+        lru_next: IM_NONE,
+    }
+    let slot = if (try c.free_slots.pop()).ok() is .Some(s) {
+        c.tiles[s.to_u64()] = move tile
+        s
+    } else {
+        let s = c.tiles.len().to_u32()
+        c.tiles.push(move tile)
+        s
+    }
+    c.tile_index.insert(info.key, slot)
+    c.pending_bmp_bytes = im_sat_add_u64(c.pending_bmp_bytes, bsz)
+    c.pending_uploads += 1u32
+}
+
+/// Marks an asset as missing after storage and network lookup failed (deduped in `take_missing`).
+pub fn ImageCache.on_asset_missing(mut c: ImageCache, hash: str) {
+    if hash.len() == 0u64 { return }
+    let slot = im_ensure_asset(mut c, hash, "", 0u32, 0u32)
+    let ai = slot.to_u64()
+    if c.assets[ai].reg_pending {
+        c.assets[ai].reg_pending = false
+        if c.pending_regs > 0u32 { c.pending_regs -= 1u32 }
+    }
+    if !c.assets[ai].ready && !c.assets[ai].missing {
+        c.assets[ai].missing = true
+        c.out_missing.push(hash.clone())
+    }
+}
+
+/// Returns known (probed or hinted) `(width, height)` for `hash`, if non-zero.
+pub fn ImageCache.get_dims(c: ImageCache, hash: str) -> Option<(u32, u32)> {
+    if hash.len() == 0u64 { return .None }
+    let .Some(slot) = c.asset_index.lookup_str(hash) else { return .None }
+    let ai = slot.to_u64()
+    let w = c.assets[ai].width
+    let h = c.assets[ai].height
+    if w > 0u32 && h > 0u32 { .Some((w, h)) } else { .None }
+}
+
+/// Returns ready (or coarser-mip/thumbnail fallback) GPU tiles covering `[src_u0..src_u1, src_v0..src_v1]`,
+/// uploading pending decoded bitmaps via `rhi.tex_alloc` + `rhi.tex_from_bmp(..., false, true)` and
+/// queuing `ImgDecodeReq`s for missing assets/tiles.
+pub fn ImageCache.get_visible_tiles(
+    mut c: ImageCache,
+    hash: str,
+    url: str,
+    hint_w: u32,
+    hint_h: u32,
+    src_u0: f64,
+    src_v0: f64,
+    src_u1: f64,
+    src_v1: f64,
+    screen_px_per_img_px: f64,
+    max_tiles: u32,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Vec<VisibleImgTile> {
+    if c.orphan_bmps.len() > 0u64 {
+        for i in 0u64..c.orphan_bmps.len() {
+            let bid = c.orphan_bmps[i]
+            if bid != 0u32 { rhi.free_bmp(bid) }
+        }
+        c.orphan_bmps.clear()
+    }
+    if hash.len() == 0u64 && url.len() == 0u64 { return Vec.new<VisibleImgTile>() }
+
+    let asset_slot = if hash.len() > 0u64 {
+        im_ensure_asset(mut c, hash, url, hint_w, hint_h)
+    } else {
+        im_ensure_asset(mut c, url, url, hint_w, hint_h)
+    }
+    let ai = asset_slot.to_u64()
+
+    if !c.assets[ai].ready {
+        if !c.assets[ai].reg_sent && !c.assets[ai].missing {
+            c.assets[ai].reg_sent = true
+            c.assets[ai].reg_pending = true
+            c.pending_regs += 1u32
+            let req_id = im_alloc_req_id(mut c)
+            let ah = c.assets[ai].hash.clone()
+            let au = c.assets[ai].url.clone()
+            c.out_reqs.push(ImgDecodeReq {
+                req_id,
+                hash: move ah,
+                url: move au,
+                level: 0u32,
+                tx: 0u32,
+                ty: 0u32,
+                sx: 0u32,
+                sy: 0u32,
+                sw: 0u32,
+                sh: 0u32,
+                dw: 0u32,
+                dh: 0u32,
+                is_thumb: false,
+                is_register: true,
+            })
+        }
+        return Vec.new<VisibleImgTile>()
+    }
+
+    let aid = c.assets[ai].id
+    let iw = c.assets[ai].width
+    let ih = c.assets[ai].height
+    let n_levels = c.assets[ai].levels.len()
+    let is_single = c.assets[ai].single
+    if iw == 0u32 || ih == 0u32 || n_levels == 0u64 { return Vec.new<VisibleImgTile>() }
+
+    // Fast path: images <= IMG_SINGLE_MAX_DIM (2048 px) render as a single GPU texture.
+    if is_single {
+        let out = Vec.new<VisibleImgTile>()
+        let full_key = ImTileKey { asset_id: aid, level: 0u32, tx: 0u32, ty: 0u32 }
+        let has_full = false
+        if c.tile_index.lookup(full_key) is .Some(slot) {
+            let si = slot.to_u64()
+            if c.tiles[si].alive && (c.tiles[si].tex_id != 0u32 || c.tiles[si].pending_bmp_id != 0u32) {
+                has_full = true
+                let tid = im_ensure_uploaded(mut c, slot, mut next_tex_id, mut rhi)
+                if tid != 0u32 {
+                    out.push(im_make_visible(c.tiles[si], tid, 0.0, 0.0, 1.0, 1.0, false))
+                    return out
+                }
+            }
+        }
+        if !has_full {
+            im_queue_decode(mut c, asset_slot, full_key, 0u32, 0u32, iw, ih, iw, ih, 0.0, 0.0, 1.0, 1.0, false, true)
+        }
+        let tk = ImTileKey { asset_id: aid, level: IM_THUMB_LEVEL, tx: 0u32, ty: 0u32 }
+        if c.tile_index.lookup(tk) is .Some(tslot) {
+            let tid = im_ensure_uploaded(mut c, tslot, mut next_tex_id, mut rhi)
+            if tid != 0u32 {
+                let tsi = tslot.to_u64()
+                let fb = !c.tiles[tsi].is_full_res
+                out.push(im_make_visible(c.tiles[tsi], tid, 0.0, 0.0, 1.0, 1.0, fb))
+            }
+        }
+        return out
+    }
+
+    // Clamp visible UV rect (repeating/tiling spanning >= 1 covers full [0, 1]).
+    let su0 = if std.f64.is_finite(src_u0) { src_u0 } else { 0.0 }
+    let su1 = if std.f64.is_finite(src_u1) { src_u1 } else { 0.0 }
+    let sv0 = if std.f64.is_finite(src_v0) { src_v0 } else { 0.0 }
+    let sv1 = if std.f64.is_finite(src_v1) { src_v1 } else { 0.0 }
+    let vu0 = std.f64.min(su0, su1)
+    let vu1 = std.f64.max(su0, su1)
+    let vv0 = std.f64.min(sv0, sv1)
+    let vv1 = std.f64.max(sv0, sv1)
+    if vu1 - vu0 >= 1.0 || vu0 < 0.0 || vu1 > 1.0 {
+        if vu1 - vu0 >= 1.0 { vu0 = 0.0; vu1 = 1.0 } else { vu0 = im_clamp01(vu0); vu1 = im_clamp01(vu1) }
+    }
+    if vv1 - vv0 >= 1.0 || vv0 < 0.0 || vv1 > 1.0 {
+        if vv1 - vv0 >= 1.0 { vv0 = 0.0; vv1 = 1.0 } else { vv0 = im_clamp01(vv0); vv1 = im_clamp01(vv1) }
+    }
+    if vu1 <= vu0 || vv1 <= vv0 { return Vec.new<VisibleImgTile>() }
+
+    let max_level = (n_levels - 1u64).to_u32()
+    let spp = if std.f64.is_finite(screen_px_per_img_px) && screen_px_per_img_px > 0.0 {
+        screen_px_per_img_px
+    } else {
+        1.0
+    }
+    let raw_lvl = std.f64.floor(std.f64.log2(1.0 / spp))
+    let level = if !std.f64.is_finite(raw_lvl) {
+        if spp < 1.0 { max_level } else { 0u32 }
+    } else {
+        im_clamp_u32_f64(raw_lvl, 0u32, max_level)
+    }
+    let cap = if max_tiles == 0u32 { 1u32 } else { max_tiles }
+    let cap64 = cap.to_u64()
+    let iw_f = iw.to_f64()
+    let ih_f = ih.to_f64()
+
+    let tx0 = 0u32
+    let tx1 = 0u32
+    let ty0 = 0u32
+    let ty1 = 0u32
+    let chosen = c.assets[ai].levels[level.to_u64()]
+    while true {
+        chosen = c.assets[ai].levels[level.to_u64()]
+        let span_px = IMG_TILE_SIZE.to_f64() * chosen.scale
+        let max_tx = if chosen.tiles_x > 0u32 { chosen.tiles_x - 1u32 } else { 0u32 }
+        let max_ty = if chosen.tiles_y > 0u32 { chosen.tiles_y - 1u32 } else { 0u32 }
+        tx0 = im_clamp_u32_f64(std.f64.floor((vu0 * iw_f) / span_px), 0u32, max_tx)
+        ty0 = im_clamp_u32_f64(std.f64.floor((vv0 * ih_f) / span_px), 0u32, max_ty)
+        tx1 = im_clamp_u32_f64(std.f64.ceil((vu1 * iw_f) / span_px) - 1.0, tx0, max_tx)
+        ty1 = im_clamp_u32_f64(std.f64.ceil((vv1 * ih_f) / span_px) - 1.0, ty0, max_ty)
+        let nx = tx1.to_u64() - tx0.to_u64() + 1u64
+        let ny = ty1.to_u64() - ty0.to_u64() + 1u64
+        if (nx <= cap64 && ny <= cap64 / nx) || level >= max_level { break }
+        level += 1u32
+    }
+
+    let center_x = 0.5 * (vu0 + vu1) * iw_f
+    let center_y = 0.5 * (vv0 + vv1) * ih_f
+    let out = Vec.new<VisibleImgTile>()
+    let missing = Vec.new<ImMissing>()
+
+    let ty_u = ty0.to_u64()
+    let ty_end = ty1.to_u64()
+    let tx_end = tx1.to_u64()
+    while ty_u <= ty_end {
+        let tx_u = tx0.to_u64()
+        while tx_u <= tx_end {
+            if out.len() >= cap64 { break }
+            let tx = tx_u.to_u32()
+            let ty = ty_u.to_u32()
+            let rect = im_tile_rect_for_level(iw, ih, chosen, tx, ty, IMG_TILE_SIZE)
+            if rect.sw > 0u32 && rect.sh > 0u32 {
+                let key = ImTileKey { asset_id: aid, level, tx, ty }
+                let present = false
+                if c.tile_index.lookup(key) is .Some(slot) {
+                    let si = slot.to_u64()
+                    if c.tiles[si].alive && (c.tiles[si].tex_id != 0u32 || c.tiles[si].pending_bmp_id != 0u32) {
+                        present = true
+                        let tid = im_ensure_uploaded(mut c, slot, mut next_tex_id, mut rhi)
+                        if tid != 0u32 {
+                            out.push(im_make_visible(c.tiles[si], tid, rect.u0, rect.v0, rect.u1, rect.v1, false))
+                        } else if im_find_fallback(mut c, aid, level, max_level, tx, ty, rect.u0, rect.v0, rect.u1, rect.v1, mut next_tex_id, mut rhi) is .Some(fb) {
+                            out.push(fb)
+                        }
+                    }
+                }
+                if !present {
+                    let dx = (rect.sx.to_f64() + rect.sw.to_f64() * 0.5) - center_x
+                    let dy = (rect.sy.to_f64() + rect.sh.to_f64() * 0.5) - center_y
+                    missing.push(ImMissing { tx, ty, rect, priority: dx * dx + dy * dy })
+                    if im_find_fallback(mut c, aid, level, max_level, tx, ty, rect.u0, rect.v0, rect.u1, rect.v1, mut next_tex_id, mut rhi) is .Some(fb) {
+                        out.push(fb)
+                    }
+                }
+            }
+            if tx_u == tx_end { break }
+            tx_u += 1u64
+        }
+        if ty_u == ty_end { break }
+        ty_u += 1u64
+    }
+
+    if missing.len() > 0u64 {
+        // Request a fast 256 px thumbnail for zero-flicker fallback while finer tiles decode.
+        // Skip it when the coarsest 1x1 mip (<= 512 px) is itself being requested or is already
+        // resident/pending-upload, since im_find_fallback already uses max_level as a fallback.
+        let is_root_single = level == max_level && chosen.tiles_x == 1u32 && chosen.tiles_y == 1u32
+        let has_root_fb = is_root_single
+        if !has_root_fb {
+            let root_lvl = c.assets[ai].levels[max_level.to_u64()]
+            if root_lvl.tiles_x == 1u32 && root_lvl.tiles_y == 1u32 {
+                let rk = ImTileKey { asset_id: aid, level: max_level, tx: 0u32, ty: 0u32 }
+                if c.tile_index.lookup(rk) is .Some(rslot) {
+                    let rsi = rslot.to_u64()
+                    if c.tiles[rsi].alive && (c.tiles[rsi].tex_id != 0u32 || c.tiles[rsi].pending_bmp_id != 0u32) {
+                        has_root_fb = true
+                    }
+                }
+            }
+        }
+        if !has_root_fb {
+            let (tw, th) = im_fit_dims(iw, ih, IMG_THUMB_MAX_DIM)
+            let tk = ImTileKey { asset_id: aid, level: IM_THUMB_LEVEL, tx: 0u32, ty: 0u32 }
+            im_queue_decode(mut c, asset_slot, tk, 0u32, 0u32, iw, ih, tw, th, 0.0, 0.0, 1.0, 1.0, true, false)
+        }
+
+        missing.sort_by({ a, b =>
+            if a.priority < b.priority { .Less } else if a.priority > b.priority { .Greater } else { .Equal }
+        })
+        for i in 0u64..missing.len() {
+            let mtx = missing[i].tx
+            let mty = missing[i].ty
+            let mr = missing[i].rect
+            let key = ImTileKey { asset_id: aid, level, tx: mtx, ty: mty }
+            im_queue_decode(
+                mut c, asset_slot, key,
+                mr.sx, mr.sy, mr.sw, mr.sh,
+                mr.dw, mr.dh,
+                mr.u0, mr.v0, mr.u1, mr.v1,
+                false, false,
+            )
+        }
+    }
+
+    out
+}
+
+/// Evicts LRU GPU textures (and stale un-uploaded bitmaps) down to `vram_budget`,
+/// sparing entries touched in the current frame unless `vram_budget == 0`.
+pub fn ImageCache.evict_to_budget(mut c: ImageCache, mut rhi: RhiBuf) {
+    im_flush_orphans(mut c, mut rhi)
+    let limit = c.vram_budget
+    let force_all = limit == 0u64
+
+    if c.vram_used > limit {
+        // Pass 1: evict LRU non-thumb GPU textures from earlier frames.
+        let cur = c.lru_head
+        while cur != IM_NONE && c.vram_used > limit {
+            let ci = cur.to_u64()
+            let nxt = c.tiles[ci].lru_next
+            if force_all || (c.tiles[ci].last_frame != c.frame_seq && !c.tiles[ci].is_thumb) {
+                im_evict_tile_gpu(mut c, cur, mut rhi)
+            }
+            cur = nxt
+        }
+        // Pass 2: if still over budget, evict LRU thumbnails from earlier frames.
+        if c.vram_used > limit && !force_all {
+            let cur2 = c.lru_head
+            while cur2 != IM_NONE && c.vram_used > limit {
+                let ci = cur2.to_u64()
+                let nxt = c.tiles[ci].lru_next
+                if c.tiles[ci].last_frame != c.frame_seq {
+                    im_evict_tile_gpu(mut c, cur2, mut rhi)
+                }
+                cur2 = nxt
+            }
+        }
+    }
+
+    // Pass 3: free stale un-uploaded decoded bitmaps not touched in the current frame (visible
+    // budget-deferred bitmaps keep `last_frame == c.frame_seq`), so offscreen/replaced-doc tiles
+    // cannot pin `pending_uploads` / `has_pending()` forever.
+    if c.pending_uploads > 0u32 {
+        let cands = Vec.new<ImPendingEvict>()
+        for i in 0u64..c.tiles.len() {
+            if c.tiles[i].alive && c.tiles[i].pending_bmp_id != 0u32 && (force_all || c.tiles[i].last_frame != c.frame_seq) {
+                cands.push(ImPendingEvict { slot: i.to_u32(), is_thumb: c.tiles[i].is_thumb, last_frame: c.tiles[i].last_frame })
+            }
+        }
+        cands.sort_by({ a, b =>
+            if a.is_thumb != b.is_thumb {
+                if !a.is_thumb { .Less } else { .Greater }
+            } else if a.last_frame < b.last_frame {
+                .Less
+            } else if a.last_frame > b.last_frame {
+                .Greater
+            } else {
+                .Equal
+            }
+        })
+        for i in 0u64..cands.len() {
+            im_evict_tile_bmp(mut c, cands[i].slot, mut rhi)
+        }
+    }
+}
+
+/// Removes an asset and frees all of its GPU textures and pending bitmaps via `rhi`.
+pub fn ImageCache.evict_asset(mut c: ImageCache, hash: str, mut rhi: RhiBuf) {
+    im_flush_orphans(mut c, mut rhi)
+    if hash.len() == 0u64 { return }
+    let .Some(slot) = c.asset_index.remove(hash) else { return }
+    let ai = slot.to_u64()
+    let aid = c.assets[ai].id
+    if c.assets[ai].reg_pending {
+        c.assets[ai].reg_pending = false
+        if c.pending_regs > 0u32 { c.pending_regs -= 1u32 }
+    }
+    let _ = c.live_assets.remove(aid)
+    c.assets[ai].alive = false
+    c.assets[ai].hash = ""
+    c.assets[ai].url = ""
+    c.assets[ai].mime = ""
+    c.assets[ai].levels.clear()
+    c.free_assets.push(slot)
+
+    let n = c.tiles.len()
+    for i in 0u64..n {
+        if c.tiles[i].alive && c.tiles[i].key.asset_id == aid {
+            let tslot = i.to_u32()
+            im_evict_tile_gpu(mut c, tslot, mut rhi)
+            im_evict_tile_bmp(mut c, tslot, mut rhi)
+        }
+    }
+    c.in_flight_reqs.retain({ _k, v => v.key.asset_id != aid })
+    c.in_flight_keys.retain({ k, _v => k.asset_id != aid })
+    c.failed_keys.retain({ k, _v => k.asset_id != aid })
+    c.out_reqs.retain({ r => r.hash != hash })
+}
+
+/// Drops all GPU `tex_id`s after context loss (e.g. WebGL2) while preserving asset metadata
+/// and any un-uploaded CPU `ImageBitmap`s so tiles re-request/re-upload cleanly.
+pub fn ImageCache.invalidate_gpu(mut c: ImageCache) {
+    let n = c.tiles.len()
+    for i in 0u64..n {
+        if c.tiles[i].alive {
+            c.tiles[i].tex_id = 0u32
+            c.tiles[i].byte_size = 0u64
+            c.tiles[i].in_lru = false
+            c.tiles[i].lru_prev = IM_NONE
+            c.tiles[i].lru_next = IM_NONE
+            if c.tiles[i].pending_bmp_id == 0u32 {
+                let key = c.tiles[i].key
+                let _ = c.tile_index.remove(key)
+                c.tiles[i].alive = false
+                c.free_slots.push(i.to_u32())
+            }
+        }
+    }
+    c.lru_head = IM_NONE
+    c.lru_tail = IM_NONE
+    c.vram_used = 0u64
+    c.gpu_count = 0u32
+    c.frame_uploads = 0u32
+    c.frame_upload_bytes = 0u64
+    c.orphan_texs.clear()
+    c.failed_keys.clear()
+}
+
+/// Cancels in-flight non-thumbnail, non-export tile decode requests that are no longer visible
+/// in the current frame, without marking them in `failed_keys` so panning back re-requests them.
+pub fn ImageCache.cancel_stale_requests(mut c: ImageCache) {
+    if c.unlimited_uploads || c.in_flight_reqs.is_empty() { return }
+    let immediate = c.in_flight_reqs.len() > 24u64
+    let cur_f = c.frame_seq
+    let dead: Vec<(u32, ImTileKey)> = []
+    let ks = c.in_flight_reqs.keys_view()
+    let vs = c.in_flight_reqs.values_view()
+    for i in 0u64..ks.len() {
+        let info = vs[i]
+        if info.pinned || info.is_thumb { continue }
+        let stale = if immediate {
+            info.last_frame != cur_f
+        } else {
+            cur_f > info.last_frame && cur_f - info.last_frame > 1u64
+        }
+        if stale {
+            dead.push((ks[i], info.key))
+        }
+    }
+    if dead.is_empty() { return }
+    for i in 0u64..dead.len() {
+        let (rid, key) = dead[i]
+        let _ = c.in_flight_reqs.remove(rid)
+        let _ = c.in_flight_keys.remove(key)
+        c.out_cancels.push(rid)
+        c.frame_cancels += 1u32
+    }
+    if !c.out_reqs.is_empty() {
+        c.out_reqs.retain({ r => r.is_register || c.in_flight_reqs.contains(r.req_id) })
+    }
+}
+
+/// Drains queued register/decode requests for the host.
+pub fn ImageCache.take_requests(mut c: ImageCache) -> Vec<ImgDecodeReq> {
+    std.mem.replace(mut c.out_reqs, Vec.new<ImgDecodeReq>())
+}
+
+/// Drains cancelled in-flight decode request IDs for the host worker to drop from its queue.
+pub fn ImageCache.take_cancels(mut c: ImageCache) -> Vec<u32> {
+    std.mem.replace(mut c.out_cancels, Vec.new<u32>())
+}
+
+/// Number of GPU image tile uploads emitted in the current frame.
+pub fn ImageCache.frame_uploads(c: ImageCache) -> u32 { c.frame_uploads }
+
+/// Total RGBA bytes uploaded for image tiles in the current frame.
+pub fn ImageCache.frame_upload_bytes(c: ImageCache) -> u64 { c.frame_upload_bytes }
+
+/// Number of GPU image tile textures evicted in the current frame.
+pub fn ImageCache.frame_evictions(c: ImageCache) -> u32 { c.frame_evictions }
+
+/// Number of stale in-flight decode requests cancelled in the current frame.
+pub fn ImageCache.frame_cancels(c: ImageCache) -> u32 { c.frame_cancels }
+
+/// Drains newly reported missing-asset hashes.
+pub fn ImageCache.take_missing(mut c: ImageCache) -> Vec<str> {
+    std.mem.replace(mut c.out_missing, Vec.new<str>())
+}
+
+/// Number of GPU-resident image tile textures.
+pub fn ImageCache.resident_tiles(c: ImageCache) -> u32 {
+    c.gpu_count
+}
+
+/// Total estimated VRAM bytes held by GPU-resident image tile textures.
+pub fn ImageCache.vram_bytes(c: ImageCache) -> u64 {
+    c.vram_used
+}
+
+/// Returns `true` if any asset registration, tile decode, queued request, or bitmap upload is pending.
+pub fn ImageCache.has_pending(c: ImageCache) -> bool {
+    c.pending_regs > 0u32
+        || !c.in_flight_reqs.is_empty()
+        || c.pending_uploads > 0u32
+        || !c.out_reqs.is_empty()
+}
+
+/// Returns `true` when decoded bitmaps remain queued after this frame uploaded at least one tile
+/// (i.e. deferred by the per-frame upload budget, so another frame should run immediately).
+pub fn ImageCache.has_deferred_uploads(c: ImageCache) -> bool {
+    c.pending_uploads > 0u32 && c.frame_uploads > 0u32
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn im_test_push_box(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+    out.push_u32_be((8u64 + payload.len()).to_u32())
+    out.push_str(tag)
+    out.push_bytes(payload)
+}
+
+priv fn im_test_approx(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-9
+}
+
+priv fn im_test_scan_rhi(ops: [u8]) -> (Vec<u32>, Vec<(u32, u32, u8, u8)>, Vec<u32>, Vec<u32>) {
+    let allocs = Vec.new<u32>()
+    let from_bmp = Vec.new<(u32, u32, u8, u8)>()
+    let tex_frees = Vec.new<u32>()
+    let bmp_frees = Vec.new<u32>()
+    let p = 0u64
+    while p < ops.len() {
+        let op = ops[p]
+        p += 1u64
+        if op == RHI_TEX_ALLOC {
+            let tid = std.bytes.load_u32_le(ops, p)
+            allocs.push(tid)
+            p += 13u64 // u32 + u8 + u32 + u32
+        } else if op == RHI_TEX_FROM_BMP {
+            let tid = std.bytes.load_u32_le(ops, p)
+            let bid = std.bytes.load_u32_le(ops, p + 4u64)
+            let premul = ops[p + 8u64]
+            let free_b = ops[p + 9u64]
+            from_bmp.push((tid, bid, premul, free_b))
+            p += 10u64
+        } else if op == RHI_TEX_FREE {
+            tex_frees.push(std.bytes.load_u32_le(ops, p))
+            p += 4u64
+        } else if op == RHI_FREE_BMP {
+            bmp_frees.push(std.bytes.load_u32_le(ops, p))
+            p += 4u64
+        } else {
+            break
+        }
+    }
+    (allocs, from_bmp, tex_frees, bmp_frees)
+}
+
+test "images: sha256_hex and mime/ext helpers" {
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    assert mime_to_ext("image/jpeg; charset=binary", "") == "jpg"
+    assert mime_to_ext(" IMAGE/X-MS-BMP ", "foo.png") == "bmp"
+    assert mime_to_ext("image/svg+xml", "") == "svg"
+    assert mime_to_ext("", "photo.JPEG") == "jpg"
+    assert mime_to_ext("application/octet-stream", "hero.webp") == "webp"
+    assert mime_to_ext("", "noext") == "png"
+    assert ext_to_mime(".JPG") == "image/jpeg"
+    assert ext_to_mime("avif") == "image/avif"
+    assert ext_to_mime("tiff") == "image/tiff"
+    assert ext_to_mime("unknown") == ""
+}
+
+test "images: probe_image_header PNG, JPEG+EXIF+P3, WebP, GIF, BMP, AVIF" {
+    // 1. Real encoded PNG (exercises image.probe fast path)
+    let src = image.Image { w: 2u32, h: 3u32, pixels: Vec.zeroed_u8(24u64) }
+    let real_png = image.png_encode(src)?
+    let p_real = probe_image_header(real_png.view_of())
+    assert p_real is .Some(pr) && pr.width == 2u32 && pr.height == 3u32 && pr.mime == "image/png" && pr.ext == "png" && pr.has_alpha
+
+    // 2. Truncated PNG header with RGB (no alpha) + tRNS + cICP Display P3 (12)
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    png.push_u32_be(13u32); png.push_str("IHDR")
+    png.push_u32_be(16384u32); png.push_u32_be(12288u32)
+    png.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8]) // 8-bit RGB
+    png.push_u32_be(0u32) // dummy CRC
+    png.push_u32_be(6u32); png.push_str("tRNS"); png.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8]); png.push_u32_be(0u32)
+    png.push_u32_be(4u32); png.push_str("cICP"); png.push_bytes([12u8, 13u8, 0u8, 1u8]); png.push_u32_be(0u32)
+    png.push_u32_be(999999u32); png.push_str("IDAT") // truncated before IDAT body
+    let pp = probe_image_header(png.view_of())
+    assert pp is .Some(p) && p.width == 16384u32 && p.height == 12288u32 && p.has_alpha && p.is_p3 && p.orientation == 1u32
+
+    // 3. JPEG with EXIF orientation 6 (LE, swaps W/H) and APP2 Display P3 ICC profile
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_bytes([0xffu8, 0xd8u8])
+    // APP1 Exif (TIFF LE: II, 42, ifd_off=8, count=1, tag=0x0112, type=3, cnt=1, val=6)
+    let exif = std.bytes.Bytes.new()
+    exif.push_str("Exif"); exif.push_bytes([0u8, 0u8])
+    exif.push_bytes([0x49u8, 0x49u8]); exif.push_u16_le(42u16); exif.push_u32_le(8u32)
+    exif.push_u16_le(1u16)
+    exif.push_u16_le(0x0112u16); exif.push_u16_le(3u16); exif.push_u32_le(1u32); exif.push_u16_le(6u16); exif.push_u16_le(0u16)
+    jpg.push_bytes([0xffu8, 0xe1u8]); jpg.push_u16_be((2u64 + exif.len()).to_u16()); jpg.push_bytes(exif.view_of())
+    // APP2 ICC_PROFILE
+    let icc = std.bytes.Bytes.new()
+    icc.push_str("ICC_PROFILE"); icc.push_bytes([0u8, 1u8, 1u8]); icc.push_str("...Display P3...")
+    jpg.push_bytes([0xffu8, 0xe2u8]); jpg.push_u16_be((2u64 + icc.len()).to_u16()); jpg.push_bytes(icc.view_of())
+    // SOF0: raw 4000x3000 -> rotated 3000x4000
+    jpg.push_bytes([0xffu8, 0xc0u8]); jpg.push_u16_be(11u16); jpg.push_byte(8u8)
+    jpg.push_u16_be(3000u16); jpg.push_u16_be(4000u16); jpg.push_bytes([1u8, 1u8, 0x11u8, 0u8])
+    let pj = probe_image_header(jpg.view_of())
+    assert pj is .Some(j) && j.width == 3000u32 && j.height == 4000u32 && j.orientation == 6u32 && j.is_p3 && !j.has_alpha && j.ext == "jpg"
+
+    // 4. WebP VP8X (alpha), VP8L (alpha), VP8 (lossy)
+    let vp8x = std.bytes.Bytes.new()
+    vp8x.push_str("RIFF"); vp8x.push_u32_le(100u32); vp8x.push_str("WEBPVP8X"); vp8x.push_u32_le(10u32)
+    vp8x.push_bytes([0x10u8, 0u8, 0u8, 0u8])
+    vp8x.push_u24_le(799u32); vp8x.push_u24_le(599u32)
+    let pwx = probe_image_header(vp8x.view_of())
+    assert pwx is .Some(wx) && wx.width == 800u32 && wx.height == 600u32 && wx.has_alpha && wx.mime == "image/webp"
+
+    let vp8l = std.bytes.Bytes.new()
+    vp8l.push_str("RIFF"); vp8l.push_u32_le(100u32); vp8l.push_str("WEBPVP8L"); vp8l.push_u32_le(50u32)
+    // w = 300 (w-1 = 299 = 0x12b), h = 200 (h-1 = 199 = 0xc7), alpha = 1
+    let wm = 299u32
+    let hm = 199u32
+    vp8l.push_byte(0x2fu8)
+    vp8l.push_byte((wm & 0xffu32).to_u8())
+    vp8l.push_byte((((wm >> 8u32) & 0x3fu32) | ((hm & 3u32) << 6u32)).to_u8())
+    vp8l.push_byte(((hm >> 2u32) & 0xffu32).to_u8())
+    vp8l.push_byte((((hm >> 10u32) & 0x0fu32) | 0x10u32).to_u8())
+    let pwl = probe_image_header(vp8l.view_of())
+    assert pwl is .Some(wl) && wl.width == 300u32 && wl.height == 200u32 && wl.has_alpha
+
+    let vp8 = std.bytes.Bytes.new()
+    vp8.push_str("RIFF"); vp8.push_u32_le(100u32); vp8.push_str("WEBPVP8 "); vp8.push_u32_le(50u32)
+    vp8.push_bytes([0u8, 0u8, 0u8, 0x9du8, 0x01u8, 0x2au8])
+    vp8.push_u16_le(640u16); vp8.push_u16_le(480u16)
+    let pw = probe_image_header(vp8.view_of())
+    assert pw is .Some(w0) && w0.width == 640u32 && w0.height == 480u32 && !w0.has_alpha
+
+    // 5. GIF87a and GIF89a
+    let g87 = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x37u8, 0x61u8, 0x20u8, 0x01u8, 0x40u8, 0x00u8]
+    let g89 = [0x47u8, 0x49u8, 0x46u8, 0x38u8, 0x39u8, 0x61u8, 0x20u8, 0x01u8, 0x40u8, 0x00u8]
+    assert probe_image_header(g87) is .Some(a) && a.width == 288u32 && a.height == 64u32 && !a.has_alpha && a.ext == "gif"
+    assert probe_image_header(g89) is .Some(b) && b.width == 288u32 && b.height == 64u32 && b.has_alpha
+
+    // 6. BMP (negative top-down height + i32.MIN overflow guard)
+    let bmp = std.bytes.Bytes.zeroed(26u64)
+    bmp.put_u16_le(0u64, 0x4d42u16)
+    bmp.put_u32_le(18u64, 128u32)
+    bmp.put_u32_le(22u64, (-64i32).to_u32())
+    assert probe_image_header(bmp.view_of()) is .Some(bm) && bm.width == 128u32 && bm.height == 64u32 && bm.mime == "image/bmp"
+    bmp.put_u32_le(22u64, 0x8000_0000u32) // i32.MIN -> 2^31 > MAX_PROBED_DIM, must not trap
+    assert probe_image_header(bmp.view_of()) is .None
+
+    // 7. AVIF (ISOBMFF ftyp + meta/iprp/ipco/ispe + irot 90 deg + colr nclx P3)
+    let ispe_body = std.bytes.Bytes.new()
+    ispe_body.push_u32_be(0u32); ispe_body.push_u32_be(1920u32); ispe_body.push_u32_be(1080u32)
+    let colr_body = std.bytes.Bytes.new()
+    colr_body.push_str("nclx"); colr_body.push_u16_be(12u16)
+    let ipco_body = std.bytes.Bytes.new()
+    im_test_push_box(mut ipco_body, "ispe", ispe_body.view_of())
+    im_test_push_box(mut ipco_body, "irot", [1u8])
+    im_test_push_box(mut ipco_body, "colr", colr_body.view_of())
+    let iprp_body = std.bytes.Bytes.new()
+    im_test_push_box(mut iprp_body, "ipco", ipco_body.view_of())
+    let meta_body = std.bytes.Bytes.new()
+    meta_body.push_u32_be(0u32)
+    im_test_push_box(mut meta_body, "iprp", iprp_body.view_of())
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("avif"); ftyp_body.push_u32_be(0u32); ftyp_body.push_str("mif1")
+    let avif = std.bytes.Bytes.new()
+    im_test_push_box(mut avif, "ftyp", ftyp_body.view_of())
+    im_test_push_box(mut avif, "meta", meta_body.view_of())
+    let pa = probe_image_header(avif.view_of())
+    assert pa is .Some(av) && av.width == 1080u32 && av.height == 1920u32 && av.mime == "image/avif" && av.is_p3
+
+    // 8. Too short / garbage
+    assert probe_image_header([1u8, 2u8, 3u8]) is .None
+    assert probe_image_header("not an image at all") is .None
+}
+
+test "images: build_mip_levels (incl. 16384x12288) and compute_tile_rect" {
+    let lvls = build_mip_levels(16384u32, 12288u32, IMG_TILE_SIZE)
+    assert lvls.len() == 6u64
+    assert lvls[0u64].width == 16384u32 && lvls[0u64].height == 12288u32
+    assert lvls[0u64].tiles_x == 32u32 && lvls[0u64].tiles_y == 24u32 && lvls[0u64].scale == 1.0
+    assert lvls[3u64].width == 2048u32 && lvls[3u64].height == 1536u32 && lvls[3u64].scale == 8.0
+    assert lvls[5u64].width == 512u32 && lvls[5u64].height == 384u32
+    assert lvls[5u64].tiles_x == 1u32 && lvls[5u64].tiles_y == 1u32 && lvls[5u64].scale == 32.0
+
+    let r0 = compute_tile_rect(16384u32, 12288u32, lvls.view_of(), 0u32, 31u32, 23u32, IMG_TILE_SIZE)
+    assert r0.sx == 15872u32 && r0.sy == 11776u32 && r0.sw == 512u32 && r0.sh == 512u32
+    assert r0.dw == 512u32 && r0.dh == 512u32 && im_test_approx(r0.u1, 1.0) && im_test_approx(r0.v1, 1.0)
+
+    let r5 = compute_tile_rect(16384u32, 12288u32, lvls.view_of(), 5u32, 0u32, 0u32, IMG_TILE_SIZE)
+    assert r5.sx == 0u32 && r5.sy == 0u32 && r5.sw == 16384u32 && r5.sh == 12288u32
+    assert r5.dw == 512u32 && r5.dh == 384u32 && r5.u0 == 0.0 && r5.u1 == 1.0 && r5.v1 == 1.0
+
+    // Odd dimensions & edge tile
+    let odd = build_mip_levels(1025u32, 513u32, 512u32)
+    assert odd.len() == 3u64
+    assert odd[1u64].width == 513u32 && odd[1u64].height == 257u32 && odd[1u64].tiles_x == 2u32
+    let re = compute_tile_rect(1025u32, 513u32, odd.view_of(), 1u32, 1u32, 0u32, 512u32)
+    assert re.sx == 1024u32 && re.sw == 1u32 && re.dw == 1u32 && re.dh == 257u32
+
+    // Out of bounds returns zeroed TileRect
+    let oob = compute_tile_rect(16384u32, 12288u32, lvls.view_of(), 0u32, 32u32, 0u32, IMG_TILE_SIZE)
+    assert oob.sw == 0u32 && oob.sh == 0u32
+}
+
+test "images: compute_image_uv all 5 modes and crop" {
+    // 0 = Fill (wide image in square box)
+    let fw = compute_image_uv(0u32, 100.0, 100.0, 400.0, 200.0, 0.0, 0.0, 1.0, 1.0, false, 1.0)
+    assert fw.quad_x == 0.0 && fw.quad_w == 100.0 && im_test_approx(fw.u0, 0.25) && im_test_approx(fw.u1, 0.75) && fw.v0 == 0.0 && fw.v1 == 1.0 && !fw.repeat
+    // 0 = Fill (tall image in square box)
+    let ft = compute_image_uv(0u32, 100.0, 100.0, 200.0, 400.0, 0.0, 0.0, 1.0, 1.0, false, 1.0)
+    assert ft.u0 == 0.0 && ft.u1 == 1.0 && im_test_approx(ft.v0, 0.25) && im_test_approx(ft.v1, 0.75)
+
+    // 1 = Fit
+    let fit = compute_image_uv(1u32, 200.0, 200.0, 400.0, 200.0, 0.0, 0.0, 1.0, 1.0, false, 1.0)
+    assert im_test_approx(fit.quad_x, 0.0) && im_test_approx(fit.quad_y, 50.0)
+    assert im_test_approx(fit.quad_w, 200.0) && im_test_approx(fit.quad_h, 100.0)
+    assert fit.u0 == 0.0 && fit.u1 == 1.0 && !fit.repeat
+
+    // 2 = Crop (with crop, inverted/clamped, and without crop)
+    let cr = compute_image_uv(2u32, 100.0, 80.0, 400.0, 200.0, 0.1, 0.2, 0.5, 0.9, true, 1.0)
+    assert im_test_approx(cr.u0, 0.1) && im_test_approx(cr.v0, 0.2) && im_test_approx(cr.u1, 0.6) && im_test_approx(cr.v1, 1.0)
+    let ci = compute_image_uv(2u32, 100.0, 80.0, 400.0, 200.0, 0.8, 0.5, -0.5, -0.2, true, 1.0)
+    assert im_test_approx(ci.u0, 0.3) && im_test_approx(ci.u1, 0.8) && im_test_approx(ci.v0, 0.3) && im_test_approx(ci.v1, 0.5)
+    let cn = compute_image_uv(2u32, 100.0, 80.0, 400.0, 200.0, 0.5, 0.5, 0.1, 0.1, false, 1.0)
+    assert im_test_approx(cn.u0, 0.1875) && cn.v0 == 0.0 && im_test_approx(cn.u1, 0.8125) && cn.v1 == 1.0
+    let cid = compute_image_uv(2u32, 100.0, 80.0, 400.0, 200.0, 0.0, 0.0, 1.0, 1.0, true, 1.0)
+    assert im_test_approx(cid.u0, 0.1875) && cid.v0 == 0.0 && im_test_approx(cid.u1, 0.8125) && cid.v1 == 1.0
+
+    // 3 = Tile
+    let tl = compute_image_uv(3u32, 300.0, 200.0, 100.0, 50.0, 0.0, 0.0, 1.0, 1.0, false, 0.5)
+    assert tl.repeat && im_test_approx(tl.u1, 6.0) && im_test_approx(tl.v1, 8.0)
+    let tl_bad = compute_image_uv(3u32, 300.0, 200.0, 100.0, 50.0, 0.0, 0.0, 1.0, 1.0, false, -2.0)
+    assert tl_bad.repeat && im_test_approx(tl_bad.u1, 3.0) && im_test_approx(tl_bad.v1, 4.0)
+
+    // 4 = Stretch & degenerate dims
+    let st = compute_image_uv(4u32, 120.0, 90.0, 10.0, 500.0, 0.0, 0.0, 1.0, 1.0, false, 1.0)
+    assert st.quad_w == 120.0 && st.quad_h == 90.0 && st.u0 == 0.0 && st.u1 == 1.0 && !st.repeat
+    let z = compute_image_uv(0u32, 120.0, 0.0, 10.0, 10.0, 0.0, 0.0, 1.0, 1.0, false, 1.0)
+    assert z.quad_w == 120.0 && z.quad_h == 0.0 && z.u1 == 1.0 && !z.repeat
+}
+
+test "images: ImageCache request, decode, RHI_TEX_FROM_BMP, missing, failure, invalidate_gpu" {
+    let c = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    let rhi = RhiBuf.new()
+    let next_tid = 10u32
+
+    // Lazy register + deduped is_register request
+    c.register_url("h1", "/img/a.png", 64u32, 32u32)
+    assert c.get_dims("h1") is .Some((64u32, 32u32))
+    assert !c.has_pending()
+    let v0 = c.get_visible_tiles("h1", "/img/a.png", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 16u32, mut next_tid, mut rhi)
+    let v0b = c.get_visible_tiles("h1", "/img/a.png", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 16u32, mut next_tid, mut rhi)
+    assert v0.len() == 0u64 && v0b.len() == 0u64
+    let regs = c.take_requests()
+    assert regs.len() == 1u64 && regs[0u64].is_register && regs[0u64].hash == "h1"
+    assert c.has_pending()
+
+    // on_meta -> single-image decode request -> on_tile_decoded -> RHI upload
+    c.on_meta("h1", 100u32, 50u32, "image/png")
+    assert c.get_dims("h1") is .Some((100u32, 50u32))
+    assert !c.has_pending()
+    let v1 = c.get_visible_tiles("h1", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 16u32, mut next_tid, mut rhi)
+    assert v1.len() == 0u64
+    let reqs = c.take_requests()
+    assert reqs.len() == 1u64 && !reqs[0u64].is_register && !reqs[0u64].is_thumb
+    assert reqs[0u64].sw == 100u32 && reqs[0u64].sh == 50u32 && reqs[0u64].dw == 100u32 && reqs[0u64].dh == 50u32
+
+    // Dedup while in flight
+    let _ = c.get_visible_tiles("h1", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 16u32, mut next_tid, mut rhi)
+    assert c.take_requests().len() == 0u64
+
+    c.on_tile_decoded(reqs[0u64].req_id, 77u32, 100u32, 50u32)
+    assert c.has_pending() // pending upload
+    assert c.resident_tiles() == 0u32
+    let v2 = c.get_visible_tiles("h1", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 16u32, mut next_tid, mut rhi)
+    assert v2.len() == 1u64 && v2[0u64].tex_id == 10u32 && !v2[0u64].is_fallback
+    assert next_tid == 11u32
+    assert c.resident_tiles() == 1u32
+    assert c.vram_bytes() == 100u64 * 50u64 * 4u64
+    assert !c.has_pending()
+
+    let (allocs, bmps, tf, bf) = im_test_scan_rhi(rhi.ops.view_of())
+    assert allocs.len() == 1u64 && allocs[0u64] == 10u32
+    assert bmps.len() == 1u64 && bmps[0u64] == (10u32, 77u32, 0u8, 1u8)
+    assert tf.len() == 0u64 && bf.len() == 0u64
+
+    // Missing asset dedup
+    let _ = c.get_visible_tiles("gone", "/404.png", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut next_tid, mut rhi)
+    let _ = c.take_requests()
+    c.on_asset_missing("gone")
+    c.on_asset_missing("gone")
+    let miss = c.take_missing()
+    assert miss.len() == 1u64 && miss[0u64] == "gone"
+    assert !c.has_pending()
+
+    // Failed decode (bmp_id == 0) clears in-flight and does not spin
+    c.on_meta("bad", 32u32, 32u32, "image/png")
+    let _ = c.get_visible_tiles("bad", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut next_tid, mut rhi)
+    let breqs = c.take_requests()
+    assert breqs.len() == 1u64
+    c.on_tile_decoded(breqs[0u64].req_id, 0u32, 0u32, 0u32)
+    assert !c.has_pending()
+    let _ = c.get_visible_tiles("bad", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut next_tid, mut rhi)
+    assert c.take_requests().len() == 0u64
+
+    // WebGL2 context loss clears GPU textures and re-requests without is_register
+    c.invalidate_gpu()
+    assert c.resident_tiles() == 0u32 && c.vram_bytes() == 0u64
+    let v3 = c.get_visible_tiles("h1", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut next_tid, mut rhi)
+    assert v3.len() == 0u64
+    let rr = c.take_requests()
+    assert rr.len() == 1u64 && !rr[0u64].is_register && rr[0u64].hash == "h1"
+}
+
+test "images: ImageCache 16K tiled fallback (thumb -> ancestor -> exact) and LRU eviction" {
+    // 1. Tiled 16384x12288 fallback hierarchy
+    let c = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    let rhi = RhiBuf.new()
+    let next_tid = 1u32
+    c.on_meta("big", 16384u32, 12288u32, "image/jpeg")
+
+    // Request L1 tile (0,0) covering [0..1024, 0..1024] -> u in [0, 1/16], v in [0, 1/12]
+    let _ = c.get_visible_tiles("big", "", 0u32, 0u32, 0.0, 0.0, 0.05, 0.05, 0.5, 16u32, mut next_tid, mut rhi)
+    let r1 = c.take_requests()
+    assert r1.len() == 2u64
+    assert r1[0u64].is_thumb && r1[0u64].dw == 256u32 && r1[0u64].dh == 192u32
+    assert !r1[1u64].is_thumb && r1[1u64].level == 1u32 && r1[1u64].tx == 0u32 && r1[1u64].ty == 0u32
+
+    // Decode thumb only -> L1 tile falls back to thumb with sub-rect tex UVs
+    c.on_tile_decoded(r1[0u64].req_id, 101u32, 256u32, 192u32)
+    let vt = c.get_visible_tiles("big", "", 0u32, 0u32, 0.0, 0.0, 0.05, 0.05, 0.5, 16u32, mut next_tid, mut rhi)
+    assert vt.len() == 1u64 && vt[0u64].is_fallback && vt[0u64].tex_id == 1u32
+    assert im_test_approx(vt[0u64].tex_u1, 1024.0 / 16384.0)
+    assert im_test_approx(vt[0u64].tex_v1, 1024.0 / 12288.0)
+
+    // Decode L1 (0,0) -> now zoom to L0 tile (1, 0) [512..1024, 0..512]: should pick L1 over thumb!
+    c.on_tile_decoded(r1[1u64].req_id, 102u32, 512u32, 512u32)
+    let _ = c.get_visible_tiles("big", "", 0u32, 0u32, 0.0, 0.0, 0.05, 0.05, 0.5, 16u32, mut next_tid, mut rhi)
+    let u_mid = 768.0 / 16384.0
+    let v_mid = 256.0 / 12288.0
+    let vl0 = c.get_visible_tiles("big", "", 0u32, 0u32, u_mid, v_mid, u_mid + 0.001, v_mid + 0.001, 1.0, 16u32, mut next_tid, mut rhi)
+    assert vl0.len() == 1u64 && vl0[0u64].is_fallback && vl0[0u64].tex_id == 2u32
+    assert im_test_approx(vl0[0u64].tex_u0, 0.5) && im_test_approx(vl0[0u64].tex_u1, 1.0)
+    assert im_test_approx(vl0[0u64].tex_v0, 0.0) && im_test_approx(vl0[0u64].tex_v1, 0.5)
+
+    // Decode exact L0 (1, 0) -> no longer fallback
+    let r2 = c.take_requests()
+    assert r2.len() == 1u64 && r2[0u64].level == 0u32 && r2[0u64].tx == 1u32 && r2[0u64].ty == 0u32
+    c.on_tile_decoded(r2[0u64].req_id, 103u32, 512u32, 512u32)
+    let ve = c.get_visible_tiles("big", "", 0u32, 0u32, u_mid, v_mid, u_mid + 0.001, v_mid + 0.001, 1.0, 16u32, mut next_tid, mut rhi)
+    assert ve.len() == 1u64 && !ve[0u64].is_fallback && ve[0u64].tex_id == 3u32
+    assert ve[0u64].tex_u0 == 0.0 && ve[0u64].tex_u1 == 1.0
+
+    // 2. LRU eviction (budget = 2 tiles of 16x16x4 = 1024 B each -> 2048 B)
+    let lru = ImageCache.new(2048u64)
+    let er = RhiBuf.new()
+    let tid = 1u32
+    lru.on_meta("a", 16u32, 16u32, "image/png")
+    lru.on_meta("b", 16u32, 16u32, "image/png")
+    lru.on_meta("d", 16u32, 16u32, "image/png")
+    lru.on_meta("p", 16u32, 16u32, "image/png")
+
+    lru.begin_frame()
+    let _ = lru.get_visible_tiles("a", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let _ = lru.get_visible_tiles("b", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let _ = lru.get_visible_tiles("d", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let _ = lru.get_visible_tiles("p", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let q = lru.take_requests()
+    assert q.len() == 4u64
+    lru.on_tile_decoded(q[0u64].req_id, 11u32, 16u32, 16u32)
+    lru.on_tile_decoded(q[1u64].req_id, 12u32, 16u32, 16u32)
+    lru.on_tile_decoded(q[2u64].req_id, 13u32, 16u32, 16u32)
+    lru.on_tile_decoded(q[3u64].req_id, 14u32, 16u32, 16u32) // stays pending (never queried again)
+
+    // Frame 2: upload a (tid=1) then b (tid=2)
+    lru.begin_frame()
+    let _ = lru.get_visible_tiles("a", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let _ = lru.get_visible_tiles("b", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    // Frame 3: touch a (so b is now LRU) and upload d (tid=3)
+    lru.begin_frame()
+    let _ = lru.get_visible_tiles("a", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    let _ = lru.get_visible_tiles("d", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut er)
+    assert lru.vram_bytes() == 3072u64
+
+    er.reset()
+    lru.evict_to_budget(mut er)
+    assert lru.vram_bytes() == 2048u64 && lru.resident_tiles() == 2u32
+    let (_, _, tf, bf) = im_test_scan_rhi(er.ops.view_of())
+    assert tf.len() == 1u64 && tf[0u64] == 2u32 // b evicted, a & d kept
+    assert bf.len() == 1u64 && bf[0u64] == 14u32 // stale pending bitmap p freed
+
+    // evict_asset + late on_tile_decoded orphan bitmap cleanup
+    er.reset()
+    lru.evict_asset("a", mut er)
+    assert lru.resident_tiles() == 1u32 && lru.vram_bytes() == 1024u64
+    let (_, _, tf2, _) = im_test_scan_rhi(er.ops.view_of())
+    assert tf2.len() == 1u64 && tf2[0u64] == 1u32
+    lru.on_tile_decoded(99999u32, 55u32, 8u32, 8u32)
+    er.reset()
+    lru.evict_to_budget(mut er)
+    let (_, _, _, bf2) = im_test_scan_rhi(er.ops.view_of())
+    assert bf2.len() == 1u64 && bf2[0u64] == 55u32
+}
+
+test "images: ImageCache enforces IMG_MAX_UPLOADS_PER_FRAME without re-requesting" {
+    let c = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    let rhi = RhiBuf.new()
+    let tid = 1u32
+    // 18 small single-tile assets (18 > 16)
+    for i in 0u32..18u32 {
+        let h = "img_$i"
+        c.on_meta(h, 8u32, 8u32, "image/png")
+        let _ = c.get_visible_tiles(h, "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    }
+    let reqs = c.take_requests()
+    assert reqs.len() == 18u64
+    for i in 0u64..18u64 {
+        c.on_tile_decoded(reqs[i].req_id, (i + 1u64).to_u32(), 8u32, 8u32)
+    }
+    c.begin_frame()
+    let ready1 = 0u32
+    for i in 0u32..18u32 {
+        let v = c.get_visible_tiles("img_$i", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+        if v.len() == 1u64 { ready1 += 1u32 }
+    }
+    assert ready1 == IMG_MAX_UPLOADS_PER_FRAME
+    assert c.has_pending()
+    assert c.take_requests().len() == 0u64 // deferred, NOT re-requested
+
+    c.begin_frame()
+    let ready2 = 0u32
+    for i in 0u32..18u32 {
+        let v = c.get_visible_tiles("img_$i", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+        if v.len() == 1u64 { ready2 += 1u32 }
+    }
+    assert ready2 == 18u32
+    assert !c.has_pending()
+    assert c.resident_tiles() == 18u32
+}
+
+test "images: BE EXIF, PNG iCCP, max_tiles mip step-up, thumb-last eviction, and dim-change reset" {
+    // Big-endian EXIF orientation 8 (swaps W/H)
+    let jpg = std.bytes.Bytes.new()
+    jpg.push_bytes([0xffu8, 0xd8u8])
+    let exif = std.bytes.Bytes.new()
+    exif.push_str("Exif"); exif.push_bytes([0u8, 0u8])
+    exif.push_bytes([0x4du8, 0x4du8]); exif.push_u16_be(42u16); exif.push_u32_be(8u32)
+    exif.push_u16_be(1u16)
+    exif.push_u16_be(0x0112u16); exif.push_u16_be(3u16); exif.push_u32_be(1u32); exif.push_u16_be(8u16); exif.push_u16_be(0u16)
+    jpg.push_bytes([0xffu8, 0xe1u8]); jpg.push_u16_be((2u64 + exif.len()).to_u16()); jpg.push_bytes(exif.view_of())
+    jpg.push_bytes([0xffu8, 0xc2u8]); jpg.push_u16_be(11u16); jpg.push_byte(8u8)
+    jpg.push_u16_be(600u16); jpg.push_u16_be(800u16); jpg.push_bytes([1u8, 1u8, 0x11u8, 0u8])
+    assert probe_image_header(jpg.view_of()) is .Some(j) && j.width == 600u32 && j.height == 800u32 && j.orientation == 8u32
+
+    // PNG iCCP Display P3 profile name
+    let png = std.bytes.Bytes.new()
+    png.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
+    png.push_u32_be(13u32); png.push_str("IHDR")
+    png.push_u32_be(64u32); png.push_u32_be(64u32); png.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8]); png.push_u32_be(0u32)
+    png.push_u32_be(12u32); png.push_str("iCCP"); png.push_str("Display P3"); png.push_bytes([0u8, 0u8]); png.push_u32_be(0u32)
+    assert probe_image_header(png.view_of()) is .Some(p) && !p.has_alpha && p.is_p3
+
+    // max_tiles=4 on full 4096x4096 at spp=1.0 steps L0(8x8=64) -> L1(4x4=16) -> L2(2x2=4)
+    // Also verify thumb (256x256x4 = 262144 B) is kept over newer non-thumb (512x512x4 = 1048576 B) in pass 1.
+    let c = ImageCache.new(300_000u64)
+    let rhi = RhiBuf.new()
+    let tid = 1u32
+    c.on_meta("t", 4096u32, 4096u32, "image/png")
+    c.begin_frame()
+    let _ = c.get_visible_tiles("t", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let reqs = c.take_requests()
+    assert reqs.len() == 5u64 && reqs[0u64].is_thumb && reqs[1u64].level == 2u32
+    // Upload thumb first (tid=1), then L2 tile (tid=2)
+    c.on_tile_decoded(reqs[0u64].req_id, 1u32, 256u32, 256u32)
+    let _ = c.get_visible_tiles("t", "", 0u32, 0u32, 0.0, 0.0, 0.1, 0.1, 0.25, 4u32, mut tid, mut rhi)
+    c.on_tile_decoded(reqs[1u64].req_id, 2u32, 512u32, 512u32)
+    let _ = c.get_visible_tiles("t", "", 0u32, 0u32, 0.0, 0.0, 1.0, 1.0, 0.25, 4u32, mut tid, mut rhi)
+    assert c.resident_tiles() == 2u32
+
+    // Next frame: evict -> non-thumb (tid=2) evicted first, thumb (tid=1, 262144 <= 300000) survives
+    c.begin_frame()
+    rhi.reset()
+    c.evict_to_budget(mut rhi)
+    let (_, _, tf, _) = im_test_scan_rhi(rhi.ops.view_of())
+    assert tf.len() == 1u64 && tf[0u64] == 2u32
+    assert c.resident_tiles() == 1u32 && c.vram_bytes() == 262_144u64
+
+    // on_meta with changed dims orphans old thumb (tid=1) and clears remaining in-flight reqs
+    c.on_meta("t", 128u32, 128u32, "image/png")
+    assert !c.has_pending() && c.resident_tiles() == 0u32 && c.vram_bytes() == 0u64
+    rhi.reset()
+    c.evict_to_budget(mut rhi)
+    let (_, _, tf2, _) = im_test_scan_rhi(rhi.ops.view_of())
+    assert tf2.len() == 1u64 && tf2[0u64] == 1u32
+
+    // T489: on_meta clears missing/queued register, and evict_to_budget frees offscreen pending bitmaps
+    // even well below vram_budget so has_pending() cannot stay stuck after a doc swap or camera jump.
+    let c2 = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    c2.begin_frame()
+    let _ = c2.get_visible_tiles("late", "", 96u32, 64u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    c2.on_asset_missing("late")
+    c2.on_meta("late", 96u32, 64u32, "image/png")
+    assert !c2.has_pending() && c2.take_missing().is_empty() && c2.take_requests().is_empty()
+    let _ = c2.get_visible_tiles("late", "", 96u32, 64u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let lreqs = c2.take_requests()
+    assert lreqs.len() == 1u64 && !lreqs[0u64].is_register
+    c2.on_tile_decoded(lreqs[0u64].req_id, 88u32, 96u32, 64u32)
+    assert c2.has_pending()
+    c2.begin_frame()
+    rhi.reset()
+    c2.evict_to_budget(mut rhi)
+    assert !c2.has_pending()
+    let (_, _, _, lbf) = im_test_scan_rhi(rhi.ops.view_of())
+    assert lbf.len() == 1u64 && lbf[0u64] == 88u32
+
+    // Wave 1: begin_export_frame lifts the 16 MiB upload cap so 2nd+ large photos (2 x 1920x1280 = ~19.7 MiB)
+    // upload in one export, and flush_pending_uploads preserves offscreen decoded bitmaps before evict_to_budget.
+    let c3 = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    c3.on_meta("p1", 1920u32, 1280u32, "image/jpeg")
+    c3.on_meta("p2", 1920u32, 1280u32, "image/jpeg")
+    c3.begin_frame()
+    let _ = c3.get_visible_tiles("p1", "", 1920u32, 1280u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let _ = c3.get_visible_tiles("p2", "", 1920u32, 1280u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let preqs = c3.take_requests()
+    assert preqs.len() == 2u64
+    c3.on_tile_decoded(preqs[0u64].req_id, 91u32, 1920u32, 1280u32)
+    c3.on_tile_decoded(preqs[1u64].req_id, 92u32, 1920u32, 1280u32)
+    c3.begin_export_frame()
+    rhi.reset()
+    let vt1 = c3.get_visible_tiles("p1", "", 1920u32, 1280u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let vt2 = c3.get_visible_tiles("p2", "", 1920u32, 1280u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    c3.end_export_frame()
+    assert vt1.len() == 1u64 && vt2.len() == 1u64 && !c3.has_pending()
+
+    c3.on_meta("p3", 64u32, 64u32, "image/png")
+    let _ = c3.get_visible_tiles("p3", "", 64u32, 64u32, 0.0, 0.0, 1.0, 1.0, 1.0, 4u32, mut tid, mut rhi)
+    let p3r = c3.take_requests()
+    assert p3r.len() == 1u64
+    c3.on_tile_decoded(p3r[0u64].req_id, 93u32, 64u32, 64u32)
+    c3.begin_frame()
+    rhi.reset()
+    c3.flush_pending_uploads(mut tid, mut rhi)
+    c3.evict_to_budget(mut rhi)
+    assert !c3.has_pending() && c3.resident_tiles() == 3u32
+}
+
+test "images: coarsest 1x1 mip skips redundant thumb and stale decodes cancel without failing" {
+    let c = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+    let rhi = RhiBuf.new()
+    let tid = 1u32
+    c.on_meta("phone", 1320u32, 2868u32, "image/png")
+
+    // Zoomed-out view selects coarsest 1x1 mip (L3: 165x359): 1 request, no redundant 256px thumb.
+    c.begin_frame()
+    let _ = c.get_visible_tiles("phone", "", 1320u32, 2868u32, 0.0, 0.0, 1.0, 1.0, 0.06, 64u32, mut tid, mut rhi)
+    let r_root = c.take_requests()
+    assert r_root.len() == 1u64
+    assert !r_root[0u64].is_thumb && r_root[0u64].level == 3u32
+    assert r_root[0u64].img_w == 1320u32 && r_root[0u64].img_h == 2868u32
+    c.on_tile_decoded(r_root[0u64].req_id, 10u32, 165u32, 359u32)
+
+    // Zooming in to L0 reuses resident L3 as fallback without requesting a redundant thumb.
+    c.begin_frame()
+    let vt = c.get_visible_tiles("phone", "", 1320u32, 2868u32, 0.0, 0.0, 0.2, 0.1, 1.0, 64u32, mut tid, mut rhi)
+    assert vt.len() == 1u64 && vt[0u64].is_fallback
+    let r_l0 = c.take_requests()
+    assert r_l0.len() == 1u64 && !r_l0[0u64].is_thumb && r_l0[0u64].level == 0u32
+    let stale_rid = r_l0[0u64].req_id
+
+    // Also queue a pinned export tile on another region and a thumb on a second asset.
+    c.begin_export_frame()
+    let _ = c.get_visible_tiles("phone", "", 1320u32, 2868u32, 0.8, 0.8, 1.0, 1.0, 1.0, 64u32, mut tid, mut rhi)
+    c.end_export_frame()
+    let r_exp = c.take_requests()
+    assert r_exp.len() >= 1u64
+
+    c.on_meta("phone2", 1320u32, 2868u32, "image/jpeg")
+    c.begin_frame()
+    let _ = c.get_visible_tiles("phone2", "", 1320u32, 2868u32, 0.0, 0.0, 0.2, 0.1, 1.0, 64u32, mut tid, mut rhi)
+    let r_p2 = c.take_requests()
+    assert r_p2.len() == 2u64 && r_p2[0u64].is_thumb
+    let p2_thumb_rid = r_p2[0u64].req_id
+
+    // stale_rid is now 2 frames old -> cancelled; pinned export tile and phone2 thumb survive.
+    c.cancel_stale_requests()
+    let canc = c.take_cancels()
+    assert canc.len() == 1u64 && canc[0u64] == stale_rid
+    assert c.frame_cancels() == 1u32
+
+    // Late bitmap arrival for a cancelled req_id is orphaned and freed on next evict_to_budget.
+    c.on_tile_decoded(stale_rid, 777u32, 512u32, 512u32)
+    rhi.reset()
+    c.evict_to_budget(mut rhi)
+    let (_, _, _, freed_bmps) = im_test_scan_rhi(rhi.ops.view_of())
+    assert freed_bmps.len() == 1u64 && freed_bmps[0u64] == 777u32
+
+    // Panning back re-requests the cancelled tile (NOT poisoned in failed_keys).
+    c.begin_frame()
+    let _ = c.get_visible_tiles("phone", "", 1320u32, 2868u32, 0.0, 0.0, 0.2, 0.1, 1.0, 64u32, mut tid, mut rhi)
+    let r_retry = c.take_requests()
+    assert r_retry.len() == 1u64 && r_retry[0u64].req_id != stale_rid
+
+    // Advance 2 more frames: phone2's L0 tile cancels, but phone2's thumb and pinned export stay in flight.
+    c.begin_frame()
+    c.cancel_stale_requests()
+    let canc2 = c.take_cancels()
+    for i in 0u64..canc2.len() {
+        assert canc2[i] != p2_thumb_rid
+        for j in 0u64..r_exp.len() { assert canc2[i] != r_exp[j].req_id }
+    }
+    assert c.has_pending()
+}

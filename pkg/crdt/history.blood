@@ -1,0 +1,924 @@
+/// Per-peer undo/redo with drag/stroke/typing coalescing, isolated out-of-order `undo_agent_turn`
+/// (preserving newer human edits), and unlimited local named version snapshots.
+namespace crdt
+
+pub const DEFAULT_MAX_HISTORY: u64 = 500u64
+
+/// Before/after snapshot of a single node within a `HistoryEntry`.
+@derive(Eq, Show)
+pub struct NodeDelta {
+    pub id: geom.NodeId
+    pub before: Option<doc.Node>
+    pub after: Option<doc.Node>
+}
+
+/// Snapshot of document variable collections, variables, and active modes for undo/redo.
+@derive(Eq, Show)
+pub struct VarSnapshot {
+    pub collections: Vec<doc.VarCollection> = []
+    pub variables: Vec<doc.Variable> = []
+    pub active_modes: Vec<doc.ModeOverride> = []
+}
+
+pub fn VarSnapshot.capture(d: doc.Doc) -> VarSnapshot {
+    VarSnapshot {
+        collections: d.collections.clone(),
+        variables: d.variables.clone(),
+        active_modes: d.active_modes.clone(),
+    }
+}
+
+/// One undoable human action or agent turn.
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub id: u64 = 0u64
+    pub actor_peer: u64 = 1u64
+    pub is_agent: bool = false
+    pub agent_turn_id: u64 = 0u64
+    pub label: str = ""
+    pub ts_ms: u64 = 0u64
+    pub coalesce_key: str = ""
+    pub deltas: Vec<NodeDelta> = []
+    pub vars_before: Option<VarSnapshot> = .None
+    pub vars_after: Option<VarSnapshot> = .None
+    pub doc_json_before: str = ""
+    pub doc_json_after: str = ""
+    pub has_tile_undo: bool = false
+    pub tile_undo_id: u64 = 0u64
+    pub reverted: bool = false
+}
+
+/// Local undo/redo history. Human actions live in `undo_stack`/`redo_stack`; agent turns live in
+/// `agent_turns` so `Cmd+Z` never undoes an agent's work and agent writes never wipe `redo_stack`.
+@derive(Eq, Show)
+pub struct History {
+    pub undo_stack: Vec<HistoryEntry> = []
+    pub redo_stack: Vec<HistoryEntry> = []
+    pub agent_turns: Vec<HistoryEntry> = []
+    pub max_entries: u64 = 500u64
+    pub next_id: u64 = 1u64
+}
+
+pub fn History.new() -> History { History {} }
+
+pub fn History.with_max(max_entries: u64) -> History {
+    History { max_entries }
+}
+
+priv fn alloc_history_id(mut h: History) -> u64 {
+    let id = h.next_id
+    h.next_id += 1u64
+    id
+}
+
+priv fn trim_stack(mut stack: Vec<HistoryEntry>, max_entries: u64) {
+    if stack.len() > max_entries {
+        let drop_n = stack.len() - max_entries
+        stack.drop_front(drop_n)
+    }
+}
+
+priv fn merge_deltas(mut dst: Vec<NodeDelta>, src: Vec<NodeDelta>) {
+    for i in 0u64..src.len() {
+        let id = src[i].id
+        let found = false
+        for j in 0u64..dst.len() {
+            if dst[j].id == id {
+                // Keep earliest `before`, overwrite with latest `after`.
+                dst[j].after = src[i].after.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            dst.push(src[i].clone())
+        }
+    }
+}
+
+priv fn merge_entry_into(mut dst: HistoryEntry, src: HistoryEntry) {
+    merge_deltas(mut dst.deltas, src.deltas)
+    if src.ts_ms >= dst.ts_ms { dst.ts_ms = src.ts_ms }
+    if !src.label.is_empty() { dst.label = src.label.clone() }
+    if dst.doc_json_before.is_empty() && !src.doc_json_before.is_empty() {
+        dst.doc_json_before = src.doc_json_before.clone()
+    }
+    if !src.doc_json_after.is_empty() {
+        dst.doc_json_after = src.doc_json_after.clone()
+    }
+    if dst.vars_before.is_none() && src.vars_before is .Some(vb) {
+        dst.vars_before = .Some(vb.clone())
+    }
+    if src.vars_after is .Some(va) {
+        dst.vars_after = .Some(va.clone())
+    }
+}
+
+/// Pushes a new entry and returns its assigned unique `id`.
+/// Agent entries (`entry.is_agent == true`) go to `agent_turns` and preserve the human `redo_stack`.
+pub fn History.push(mut h: History, move entry: HistoryEntry) -> u64 {
+    let id = alloc_history_id(mut h)
+    entry.id = id
+    if entry.is_agent {
+        h.agent_turns.push(move entry)
+        trim_stack(mut h.agent_turns, h.max_entries)
+    } else {
+        h.redo_stack.clear()
+        h.undo_stack.push(move entry)
+        trim_stack(mut h.undo_stack, h.max_entries)
+    }
+    id
+}
+
+priv fn tile_compat(a: HistoryEntry, b: HistoryEntry) -> bool {
+    if !a.has_tile_undo && !b.has_tile_undo { return true }
+    a.has_tile_undo && b.has_tile_undo && a.tile_undo_id == b.tile_undo_id
+}
+
+/// Pushes `entry`, merging it into the top entry when `coalesce_key` (and `actor_peer`) matches
+/// within `window_ms` (or, for agent entries, when `agent_turn_id != 0` matches the latest active
+/// turn from the same peer). Returns the resulting entry `id`.
+pub fn History.push_coalesced(mut h: History, move entry: HistoryEntry, window_ms: u64) -> u64 {
+    if entry.is_agent {
+        let n = h.agent_turns.len()
+        if n > 0u64 {
+            let last = n - 1u64
+            let same_actor = !h.agent_turns[last].reverted && h.agent_turns[last].actor_peer == entry.actor_peer
+            let same_turn = entry.agent_turn_id != 0u64 && h.agent_turns[last].agent_turn_id == entry.agent_turn_id
+            let within = entry.ts_ms >= h.agent_turns[last].ts_ms && entry.ts_ms - h.agent_turns[last].ts_ms <= window_ms
+            let same_key = !entry.coalesce_key.is_empty() && h.agent_turns[last].coalesce_key == entry.coalesce_key && within
+            if same_actor && (same_turn || same_key) && tile_compat(h.agent_turns[last], entry) {
+                merge_entry_into(mut h.agent_turns[last], entry)
+                return h.agent_turns[last].id
+            }
+        }
+        return h.push(move entry)
+    }
+    let n = h.undo_stack.len()
+    if n > 0u64 && !entry.coalesce_key.is_empty() {
+        let last = n - 1u64
+        let prev_ts = h.undo_stack[last].ts_ms
+        let within = entry.ts_ms >= prev_ts && entry.ts_ms - prev_ts <= window_ms
+        if within &&
+            !h.undo_stack[last].reverted &&
+            h.undo_stack[last].actor_peer == entry.actor_peer &&
+            h.undo_stack[last].coalesce_key == entry.coalesce_key &&
+            tile_compat(h.undo_stack[last], entry) {
+            merge_entry_into(mut h.undo_stack[last], entry)
+            h.redo_stack.clear()
+            return h.undo_stack[last].id
+        }
+    }
+    h.push(move entry)
+}
+
+@inline
+pub fn History.can_undo(h: History) -> bool { !h.undo_stack.is_empty() }
+
+@inline
+pub fn History.can_redo(h: History) -> bool { !h.redo_stack.is_empty() }
+
+pub fn History.undo_label(h: History) -> str {
+    let n = h.undo_stack.len()
+    if n == 0u64 { "" } else { h.undo_stack[n - 1u64].label.clone() }
+}
+
+pub fn History.redo_label(h: History) -> str {
+    let n = h.redo_stack.len()
+    if n == 0u64 { "" } else { h.redo_stack[n - 1u64].label.clone() }
+}
+
+pub fn History.clear(mut h: History) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+    h.agent_turns.clear()
+}
+
+/// Applies field-level transition `from_n -> to_n` onto `cur`, leaving fields untouched by the
+/// entry intact (so concurrent edits by other peers/agents to different properties of the same
+/// node survive). When `preserve_newer` is true (used by `undo_agent_turn`), a field is reverted
+/// only if `cur` still equals `from_n` (i.e. nobody modified it afterward).
+priv fn apply_field_diff(mut cur: doc.Node, from_n: doc.Node, to_n: doc.Node, preserve_newer: bool) {
+    if from_n.kind != to_n.kind && (!preserve_newer || cur.kind == from_n.kind) { cur.kind = to_n.kind }
+    if from_n.name != to_n.name && (!preserve_newer || cur.name == from_n.name) { cur.name = to_n.name.clone() }
+    if from_n.parent != to_n.parent && (!preserve_newer || cur.parent == from_n.parent) { cur.parent = to_n.parent }
+    if from_n.order_key != to_n.order_key && (!preserve_newer || cur.order_key == from_n.order_key) { cur.order_key = to_n.order_key.clone() }
+    if from_n.deleted != to_n.deleted && (!preserve_newer || cur.deleted == from_n.deleted) { cur.deleted = to_n.deleted }
+    if from_n.x != to_n.x && (!preserve_newer || cur.x == from_n.x) { cur.x = to_n.x }
+    if from_n.y != to_n.y && (!preserve_newer || cur.y == from_n.y) { cur.y = to_n.y }
+    if from_n.w != to_n.w && (!preserve_newer || cur.w == from_n.w) { cur.w = to_n.w }
+    if from_n.h != to_n.h && (!preserve_newer || cur.h == from_n.h) { cur.h = to_n.h }
+    if from_n.rotation != to_n.rotation && (!preserve_newer || cur.rotation == from_n.rotation) { cur.rotation = to_n.rotation }
+    if from_n.flip_x != to_n.flip_x && (!preserve_newer || cur.flip_x == from_n.flip_x) { cur.flip_x = to_n.flip_x }
+    if from_n.flip_y != to_n.flip_y && (!preserve_newer || cur.flip_y == from_n.flip_y) { cur.flip_y = to_n.flip_y }
+    if from_n.aspect_locked != to_n.aspect_locked && (!preserve_newer || cur.aspect_locked == from_n.aspect_locked) { cur.aspect_locked = to_n.aspect_locked }
+    if from_n.visible != to_n.visible && (!preserve_newer || cur.visible == from_n.visible) { cur.visible = to_n.visible }
+    if from_n.locked != to_n.locked && (!preserve_newer || cur.locked == from_n.locked) { cur.locked = to_n.locked }
+    if from_n.opacity != to_n.opacity && (!preserve_newer || cur.opacity == from_n.opacity) { cur.opacity = to_n.opacity }
+    if from_n.fill_opacity != to_n.fill_opacity && (!preserve_newer || cur.fill_opacity == from_n.fill_opacity) { cur.fill_opacity = to_n.fill_opacity }
+    if from_n.blend != to_n.blend && (!preserve_newer || cur.blend == from_n.blend) { cur.blend = to_n.blend }
+    if from_n.blend_if != to_n.blend_if && (!preserve_newer || cur.blend_if == from_n.blend_if) { cur.blend_if = to_n.blend_if }
+    if from_n.clip_content != to_n.clip_content && (!preserve_newer || cur.clip_content == from_n.clip_content) { cur.clip_content = to_n.clip_content }
+    if from_n.mask != to_n.mask && (!preserve_newer || cur.mask == from_n.mask) { cur.mask = to_n.mask }
+    if from_n.clipped_to_below != to_n.clipped_to_below && (!preserve_newer || cur.clipped_to_below == from_n.clipped_to_below) { cur.clipped_to_below = to_n.clipped_to_below }
+    if from_n.radii != to_n.radii && (!preserve_newer || cur.radii == from_n.radii) { cur.radii = to_n.radii }
+    if from_n.ready_for_dev != to_n.ready_for_dev && (!preserve_newer || cur.ready_for_dev == from_n.ready_for_dev) { cur.ready_for_dev = to_n.ready_for_dev }
+    if from_n.fills != to_n.fills && (!preserve_newer || cur.fills == from_n.fills) { cur.fills = to_n.fills.clone() }
+    if from_n.strokes != to_n.strokes && (!preserve_newer || cur.strokes == from_n.strokes) { cur.strokes = to_n.strokes.clone() }
+    if from_n.effects != to_n.effects && (!preserve_newer || cur.effects == from_n.effects) { cur.effects = to_n.effects.clone() }
+    if from_n.adjustments != to_n.adjustments && (!preserve_newer || cur.adjustments == from_n.adjustments) { cur.adjustments = to_n.adjustments.clone() }
+    if from_n.layout != to_n.layout && (!preserve_newer || cur.layout == from_n.layout) { cur.layout = to_n.layout.clone() }
+    if from_n.grids != to_n.grids && (!preserve_newer || cur.grids == from_n.grids) { cur.grids = to_n.grids.clone() }
+    if from_n.guides != to_n.guides && (!preserve_newer || cur.guides == from_n.guides) { cur.guides = to_n.guides.clone() }
+    if from_n.shape != to_n.shape && (!preserve_newer || cur.shape == from_n.shape) { cur.shape = to_n.shape }
+    if text_semantic_changed(from_n.text, to_n.text) && (!preserve_newer || !text_semantic_changed(cur.text, from_n.text)) { cur.text = to_n.text.clone() }
+    if from_n.vector != to_n.vector && (!preserve_newer || cur.vector == from_n.vector) { cur.vector = to_n.vector.clone() }
+    if from_n.pixel != to_n.pixel && (!preserve_newer || cur.pixel == from_n.pixel) { cur.pixel = to_n.pixel.clone() }
+    if from_n.code_html != to_n.code_html && (!preserve_newer || cur.code_html == from_n.code_html) { cur.code_html = to_n.code_html.clone() }
+    if from_n.alt_text != to_n.alt_text && (!preserve_newer || cur.alt_text == from_n.alt_text) { cur.alt_text = to_n.alt_text.clone() }
+    if from_n.notes != to_n.notes && (!preserve_newer || cur.notes == from_n.notes) { cur.notes = to_n.notes.clone() }
+    if from_n.page_bg != to_n.page_bg && (!preserve_newer || cur.page_bg == from_n.page_bg) { cur.page_bg = to_n.page_bg }
+    if from_n.page_bg_visible != to_n.page_bg_visible && (!preserve_newer || cur.page_bg_visible == from_n.page_bg_visible) { cur.page_bg_visible = to_n.page_bg_visible }
+    if from_n.component_id != to_n.component_id && (!preserve_newer || cur.component_id == from_n.component_id) { cur.component_id = to_n.component_id }
+    if from_n.source_node_id != to_n.source_node_id && (!preserve_newer || cur.source_node_id == from_n.source_node_id) { cur.source_node_id = to_n.source_node_id }
+    if from_n.component_props != to_n.component_props && (!preserve_newer || cur.component_props == from_n.component_props) { cur.component_props = to_n.component_props.clone() }
+    if from_n.overrides != to_n.overrides && (!preserve_newer || cur.overrides == from_n.overrides) { cur.overrides = to_n.overrides.clone() }
+    if from_n.variant_key != to_n.variant_key && (!preserve_newer || cur.variant_key == from_n.variant_key) { cur.variant_key = to_n.variant_key.clone() }
+    if from_n.bindings != to_n.bindings && (!preserve_newer || cur.bindings == from_n.bindings) { cur.bindings = to_n.bindings.clone() }
+    if from_n.mode_overrides != to_n.mode_overrides && (!preserve_newer || cur.mode_overrides == from_n.mode_overrides) { cur.mode_overrides = to_n.mode_overrides.clone() }
+    if from_n.fill_style_id != to_n.fill_style_id && (!preserve_newer || cur.fill_style_id == from_n.fill_style_id) { cur.fill_style_id = to_n.fill_style_id }
+    if from_n.stroke_style_id != to_n.stroke_style_id && (!preserve_newer || cur.stroke_style_id == from_n.stroke_style_id) { cur.stroke_style_id = to_n.stroke_style_id }
+    if from_n.text_style_id != to_n.text_style_id && (!preserve_newer || cur.text_style_id == from_n.text_style_id) { cur.text_style_id = to_n.text_style_id }
+    if from_n.effect_style_id != to_n.effect_style_id && (!preserve_newer || cur.effect_style_id == from_n.effect_style_id) { cur.effect_style_id = to_n.effect_style_id }
+    if from_n.interactions != to_n.interactions && (!preserve_newer || cur.interactions == from_n.interactions) { cur.interactions = to_n.interactions.clone() }
+    if from_n.flow_name != to_n.flow_name && (!preserve_newer || cur.flow_name == from_n.flow_name) { cur.flow_name = to_n.flow_name.clone() }
+    if from_n.scroll != to_n.scroll && (!preserve_newer || cur.scroll == from_n.scroll) { cur.scroll = to_n.scroll }
+    if from_n.scroll_pos != to_n.scroll_pos && (!preserve_newer || cur.scroll_pos == from_n.scroll_pos) { cur.scroll_pos = to_n.scroll_pos }
+    if from_n.exports != to_n.exports && (!preserve_newer || cur.exports == from_n.exports) { cur.exports = to_n.exports.clone() }
+}
+
+priv fn has_external_live_child(d: doc.Doc, id: geom.NodeId, owned_created: Set<geom.NodeId>, depth: u32) -> bool {
+    if depth > 128u32 { return false }
+    let .Some(i) = d.idx_of(id) else { return false }
+    for k in 0u64..d.nodes[i].children.len() {
+        let cid = d.nodes[i].children[k]
+        if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted {
+            if !owned_created.contains(cid) { return true }
+            if has_external_live_child(d, cid, owned_created, depth + 1u32) { return true }
+        }
+    }
+    false
+}
+
+priv fn apply_deltas(mut d: doc.Doc, deltas: Vec<NodeDelta>, inverse: bool, preserve_newer: bool) {
+    if deltas.is_empty() { return }
+    let created_ids: Set<geom.NodeId> = Set.new()
+    if inverse && preserve_newer {
+        for i in 0u64..deltas.len() {
+            let born = match deltas[i].before {
+                .None => true,
+                .Some(b) => b.deleted,
+            }
+            if born { let _ = created_ids.insert(deltas[i].id) }
+        }
+    }
+
+    let n = deltas.len()
+    let prev_parents: Vec<(geom.NodeId, geom.NodeId)> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let id = deltas[i].id
+        let op = if d.idx_of(id) is .Some(ni) { d.nodes[ni].parent } else { geom.NodeId.none() }
+        prev_parents.push((id, op))
+    }
+    for step in 0u64..n {
+        let idx = if inverse { n - 1u64 - step } else { step }
+        let id = deltas[idx].id
+        let from_opt = if inverse { deltas[idx].after.clone() } else { deltas[idx].before.clone() }
+        let to_opt = if inverse { deltas[idx].before.clone() } else { deltas[idx].after.clone() }
+        match to_opt {
+            .None => {
+                if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted {
+                    if d.nodes[ni].kind is .Page && d.pages.len() <= 1u64 { continue }
+                    if preserve_newer && has_external_live_child(d, id, created_ids, 0u32) {
+                        continue
+                    }
+                    let is_page = d.nodes[ni].kind is .Page
+                    let parent = d.nodes[ni].parent
+                    d.nodes[ni].deleted = true
+                    d.nodes[ni].rev += 1u64
+                    if is_page {
+                        remove_node_id(mut d.pages, id)
+                    } else if parent.is_some() {
+                        detach_child(mut d, parent, id)
+                    }
+                }
+            },
+            .Some(to_n) => {
+                if d.idx_of(id) is .Some(ni) {
+                    let cur = d.nodes[ni].clone()
+                    let old_rev = cur.rev
+                    let old_children = cur.children.clone()
+                    let was_page = cur.kind is .Page
+                    let next = match from_opt {
+                        .Some(from_n) => {
+                            let merged = cur
+                            apply_field_diff(mut merged, from_n, to_n, preserve_newer)
+                            // Guard against deleting the last remaining page or hiding a human's child.
+                            if merged.deleted && !d.nodes[ni].deleted {
+                                if (merged.kind is .Page && d.pages.len() <= 1u64) ||
+                                    (preserve_newer && has_external_live_child(d, id, created_ids, 0u32)) {
+                                    merged.deleted = false
+                                }
+                            }
+                            merged
+                        },
+                        .None => to_n.clone(),
+                    }
+                    next.id = id
+                    next.children = move old_children
+                    next.rev = old_rev + 1u64
+                    if was_page && !(next.kind is .Page) {
+                        remove_node_id(mut d.pages, id)
+                    }
+                    let _ = d.upsert_node(move next)
+                } else {
+                    let fresh = to_n.clone()
+                    fresh.id = id
+                    fresh.children = []
+                    let _ = d.upsert_node(move fresh)
+                }
+            },
+        }
+    }
+
+    // Break any cycle introduced by an out-of-order reparent undo (while allowing valid
+    // multi-node parent swaps regardless of delta ordering).
+    let any_cycle = false
+    for i in 0u64..n {
+        let (id, old_p) = prev_parents[i]
+        if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted && !(d.nodes[ni].kind is .Page) {
+            let p = d.nodes[ni].parent
+            if p.is_some() && d.is_ancestor(id, p) {
+                detach_child(mut d, p, id)
+                d.nodes[ni].parent = old_p
+                if old_p.is_some() && d.is_ancestor(id, old_p) {
+                    any_cycle = true
+                }
+            }
+        }
+    }
+    if any_cycle {
+        let empty_hlc: Map<geom.NodeId, geom.Hlc> = Map.new()
+        let _ = repair_cycles(mut d, empty_hlc, geom.NodeId.none())
+    }
+
+    // Second pass: ensure every live touched node is linked in its parent's sorted `children`
+    // (handles child-before-parent restoration order) and refresh world transforms.
+    for i in 0u64..n {
+        let id = deltas[i].id
+        if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted {
+            if d.nodes[ni].kind is .Page {
+                if !d.pages.contains(id) { d.pages.push(id) }
+            } else {
+                let p = d.nodes[ni].parent
+                if p.is_some() && d.contains(p) {
+                    attach_child(mut d, p, id)
+                }
+            }
+        }
+    }
+    d.sort_pages()
+    for i in 0u64..n {
+        let id = deltas[i].id
+        if d.contains(id) {
+            d.recompute_subtree_transforms(id)
+        }
+    }
+    d.bump_layout()
+}
+
+priv fn rebind_var_paints(mut d: doc.Doc) {
+    for ni in 0u64..d.nodes.len() {
+        if d.nodes[ni].deleted { continue }
+        let nid = d.nodes[ni].id
+        let nch = false
+        for fi in 0u64..d.nodes[ni].fills.len() {
+            let fvid = d.nodes[ni].fills[fi].var_id
+            if fvid.is_some() {
+                if d.resolve_var_color(fvid, nid) is .Some(c) && d.nodes[ni].fills[fi].color != c {
+                    d.nodes[ni].fills[fi].color = c
+                    nch = true
+                }
+            }
+        }
+        for si in 0u64..d.nodes[ni].strokes.len() {
+            let svid = d.nodes[ni].strokes[si].paint.var_id
+            if svid.is_some() {
+                if d.resolve_var_color(svid, nid) is .Some(c) && d.nodes[ni].strokes[si].paint.color != c {
+                    d.nodes[ni].strokes[si].paint.color = c
+                    nch = true
+                }
+            }
+        }
+        if nch { d.nodes[ni].rev += 1u64 }
+    }
+}
+
+priv fn apply_vars(mut d: doc.Doc, entry: HistoryEntry, inverse: bool, preserve_newer: bool) {
+    let target = if inverse { entry.vars_before.clone() } else { entry.vars_after.clone() }
+    let .Some(snap) = target else { return }
+    if preserve_newer {
+        let from_opt = if inverse { entry.vars_after.clone() } else { entry.vars_before.clone() }
+        if from_opt is .Some(from_s) {
+            if d.collections != from_s.collections || d.variables != from_s.variables || d.active_modes != from_s.active_modes {
+                return
+            }
+        }
+    }
+    d.collections = snap.collections.clone()
+    d.variables = snap.variables.clone()
+    d.active_modes = snap.active_modes.clone()
+    rebind_var_paints(mut d)
+    let _ = d.apply_variable_bindings()
+    d.bump_layout()
+}
+
+/// Undoes the most recent human entry, applying inverse node deltas without touching unrelated
+/// nodes (or untouched fields on shared nodes) edited by peers or agents.
+pub fn History.undo(mut h: History, mut d: doc.Doc) -> Option<HistoryEntry> {
+    let .Some(entry) = h.undo_stack.try_pop() else { return .None }
+    apply_deltas(mut d, entry.deltas, true, false)
+    apply_vars(mut d, entry, true, false)
+    let ret = entry.clone()
+    h.redo_stack.push(move entry)
+    .Some(move ret)
+}
+
+/// Redoes the most recently undone human entry.
+pub fn History.redo(mut h: History, mut d: doc.Doc) -> Option<HistoryEntry> {
+    let .Some(entry) = h.redo_stack.try_pop() else { return .None }
+    apply_deltas(mut d, entry.deltas, false, false)
+    apply_vars(mut d, entry, false, false)
+    let ret = entry.clone()
+    h.undo_stack.push(move entry)
+    .Some(move ret)
+}
+
+/// Undoes the most recent entry authored by `peer` (when multiple peers share one `History`).
+pub fn History.undo_for_peer(mut h: History, mut d: doc.Doc, peer: u64) -> Option<HistoryEntry> {
+    let i = h.undo_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if h.undo_stack[i].actor_peer == peer {
+            let .Some(entry) = h.undo_stack.try_remove(i) else { return .None }
+            apply_deltas(mut d, entry.deltas, true, false)
+            apply_vars(mut d, entry, true, false)
+            let ret = entry.clone()
+            h.redo_stack.push(move entry)
+            return .Some(move ret)
+        }
+    }
+    .None
+}
+
+/// Redoes the most recently undone entry authored by `peer`.
+pub fn History.redo_for_peer(mut h: History, mut d: doc.Doc, peer: u64) -> Option<HistoryEntry> {
+    let i = h.redo_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if h.redo_stack[i].actor_peer == peer {
+            let .Some(entry) = h.redo_stack.try_remove(i) else { return .None }
+            apply_deltas(mut d, entry.deltas, false, false)
+            apply_vars(mut d, entry, false, false)
+            let ret = entry.clone()
+            h.undo_stack.push(move entry)
+            return .Some(move ret)
+        }
+    }
+    .None
+}
+
+/// Reverts an agent turn out of order by `turn_id` without disturbing the human's `undo_stack`,
+/// `redo_stack`, unrelated nodes, or newer edits made to the same node fields afterward.
+/// If multiple non-reverted entries share `turn_id`, merges and reverts them atomically.
+pub fn History.undo_agent_turn(mut h: History, mut d: doc.Doc, turn_id: u64) -> Option<HistoryEntry> {
+    if turn_id == 0u64 { return .None }
+    let matched: Vec<u64> = []
+    for i in 0u64..h.agent_turns.len() {
+        if h.agent_turns[i].agent_turn_id == turn_id && !h.agent_turns[i].reverted {
+            matched.push(i)
+        }
+    }
+    if matched.is_empty() { return .None }
+    let combined = h.agent_turns[matched[0u64]].clone()
+    h.agent_turns[matched[0u64]].reverted = true
+    for k in 1u64..matched.len() {
+        let idx = matched[k]
+        merge_entry_into(mut combined, h.agent_turns[idx])
+        h.agent_turns[idx].reverted = true
+    }
+    combined.reverted = true
+    apply_deltas(mut d, combined.deltas, true, true)
+    apply_vars(mut d, combined, true, true)
+    .Some(move combined)
+}
+
+/// Steps undo or redo until `entry_id` is the top of `undo_stack` (`entry_id == 0` undoes all).
+/// Returns `true` if the target state was reached, `false` if `entry_id` is not in either stack.
+pub fn History.jump_to(mut h: History, mut d: doc.Doc, entry_id: u64) -> bool {
+    if entry_id == 0u64 {
+        while h.can_undo() {
+            let _ = h.undo(mut d)
+        }
+        return true
+    }
+    for i in 0u64..h.undo_stack.len() {
+        if h.undo_stack[i].id == entry_id {
+            let target_len = i + 1u64
+            while h.undo_stack.len() > target_len {
+                let _ = h.undo(mut d)
+            }
+            return true
+        }
+    }
+    for i in 0u64..h.redo_stack.len() {
+        if h.redo_stack[i].id == entry_id {
+            let steps = h.redo_stack.len() - i
+            for _ in 0u64..steps {
+                let _ = h.redo(mut d)
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Returns up to `limit` undo-stack labels, most recent first.
+pub fn History.recent_labels(h: History, limit: u64) -> Vec<str> {
+    let n = h.undo_stack.len()
+    let take = if n < limit { n } else { limit }
+    let out: Vec<str> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(h.undo_stack[n - 1u64 - i].label.clone())
+    }
+    out
+}
+
+/// Returns all non-reverted agent turns, newest first.
+pub fn History.active_agent_turns(h: History) -> Vec<HistoryEntry> {
+    let out: Vec<HistoryEntry> = []
+    let i = h.agent_turns.len()
+    while i > 0u64 {
+        i -= 1u64
+        if !h.agent_turns[i].reverted {
+            out.push(h.agent_turns[i].clone())
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Unlimited local named version history
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct NamedSnapshot {
+    pub meta: doc.SnapshotMeta
+    pub doc_json: str
+}
+
+/// Unlimited local version-history store (opaque `doc_json` payloads, no cap).
+@derive(Eq, Show)
+pub struct SnapshotStore {
+    pub items: Vec<NamedSnapshot> = []
+    pub next_seq: u64 = 1u64
+}
+
+pub fn SnapshotStore.new() -> SnapshotStore { SnapshotStore {} }
+
+@inline
+pub fn SnapshotStore.len(s: SnapshotStore) -> u64 { s.items.len() }
+
+@inline
+pub fn SnapshotStore.is_empty(s: SnapshotStore) -> bool { s.items.is_empty() }
+
+priv fn make_snap_id(mut s: SnapshotStore, created_ms: u64) -> str {
+    let seq = s.next_seq
+    s.next_seq += 1u64
+    let id = "v_"
+    std.text.push_u64(mut id, created_ms)
+    id.push("_")
+    std.text.push_u64(mut id, seq)
+    id
+}
+
+/// Saves a new named snapshot and returns its `SnapshotMeta`.
+pub fn SnapshotStore.save(
+    mut s: SnapshotStore,
+    name: str,
+    author: str,
+    note: str,
+    created_ms: u64,
+    node_count: u64,
+    move doc_json: str,
+) -> doc.SnapshotMeta {
+    let id = make_snap_id(mut s, created_ms)
+    let meta = doc.SnapshotMeta {
+        id: move id,
+        name: name.clone(),
+        author: author.clone(),
+        created_ms,
+        node_count,
+        note: note.clone(),
+    }
+    let ret = meta.clone()
+    s.items.push(NamedSnapshot { meta: move meta, doc_json: move doc_json })
+    ret
+}
+
+/// Inserts or replaces a snapshot by `meta.id` (assigning an ID if empty).
+pub fn SnapshotStore.put(mut s: SnapshotStore, move snap: NamedSnapshot) {
+    if snap.meta.id.is_empty() {
+        snap.meta.id = make_snap_id(mut s, snap.meta.created_ms)
+    }
+    for i in 0u64..s.items.len() {
+        if s.items[i].meta.id == snap.meta.id {
+            s.items[i] = move snap
+            return
+        }
+    }
+    s.items.push(move snap)
+}
+
+pub fn SnapshotStore.get(s: SnapshotStore, id: str) -> Option<NamedSnapshot> {
+    for i in 0u64..s.items.len() {
+        if s.items[i].meta.id == id {
+            return .Some(s.items[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn SnapshotStore.get_json(s: SnapshotStore, id: str) -> Option<str> {
+    for i in 0u64..s.items.len() {
+        if s.items[i].meta.id == id {
+            return .Some(s.items[i].doc_json.clone())
+        }
+    }
+    .None
+}
+
+pub fn SnapshotStore.rename(mut s: SnapshotStore, id: str, new_name: str, new_note: str) -> bool {
+    for i in 0u64..s.items.len() {
+        if s.items[i].meta.id == id {
+            s.items[i].meta.name = new_name.clone()
+            s.items[i].meta.note = new_note.clone()
+            return true
+        }
+    }
+    false
+}
+
+pub fn SnapshotStore.remove(mut s: SnapshotStore, id: str) -> bool {
+    for i in 0u64..s.items.len() {
+        if s.items[i].meta.id == id {
+            let _ = s.items.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// Lists snapshot metadata newest-first.
+pub fn SnapshotStore.list_meta(s: SnapshotStore) -> Vec<doc.SnapshotMeta> {
+    let n = s.items.len()
+    let out: Vec<doc.SnapshotMeta> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(s.items[n - 1u64 - i].meta.clone())
+    }
+    out
+}
+
+pub fn SnapshotStore.clear(mut s: SnapshotStore) {
+    s.items.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "per-peer undo/redo, coalescing, jump_to, and undo_agent_turn preserving human edits" {
+    let d = doc.Doc.new("h1", "Hist", 1u64)
+    let page = d.pages[0u64]
+    let a = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Frame, "Card"))
+    let b = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Rect, "Badge"))
+    let h = History.new()
+
+    // Coalesced rapid drag on A: x 0 -> 20 -> 50 -> 100 within 500 ms.
+    let .Some(ai) = d.idx_of(a) else { assert false; return }
+    let a0 = d.get_cloned(a)
+    d.nodes[ai].x = 20.0
+    let a1 = d.get_cloned(a)
+    let id1 = h.push_coalesced(HistoryEntry {
+        actor_peer: 1u64, label: "Move Card", ts_ms: 1000u64, coalesce_key: "drag:a",
+        deltas: [NodeDelta { id: a, before: a0, after: a1.clone() }],
+    }, 500u64)
+    d.nodes[ai].x = 100.0
+    let a2 = d.get_cloned(a)
+    let id1b = h.push_coalesced(HistoryEntry {
+        actor_peer: 1u64, label: "Move Card", ts_ms: 1200u64, coalesce_key: "drag:a",
+        deltas: [NodeDelta { id: a, before: a1, after: a2.clone() }],
+    }, 500u64)
+    assert id1 == id1b && h.undo_stack.len() == 1u64
+
+    // Outside window starts a new entry.
+    d.nodes[ai].y = 40.0
+    let a3 = d.get_cloned(a)
+    let id2 = h.push_coalesced(HistoryEntry {
+        actor_peer: 1u64, label: "Nudge Card", ts_ms: 2500u64, coalesce_key: "drag:a",
+        deltas: [NodeDelta { id: a, before: a2, after: a3 }],
+    }, 500u64)
+    assert id2 != id1 && h.undo_stack.len() == 2u64
+
+    // Agent turn 7: edits A (name + opacity), creates node C, and does NOT clear human redo stack.
+    let _ = h.undo(mut d)
+    assert h.can_redo()
+    let a_pre_agent = d.get_cloned(a)
+    d.nodes[ai].name = "AgentHero"
+    d.nodes[ai].opacity = 0.5f32
+    let a_post_agent = d.get_cloned(a)
+    let c = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Rect, "AgentBox"))
+    let c_post = d.get_cloned(c)
+    let _ = h.push(HistoryEntry {
+        actor_peer: 99u64, is_agent: true, agent_turn_id: 7u64, label: "Agent polish", ts_ms: 3000u64,
+        deltas: [
+            NodeDelta { id: a, before: a_pre_agent, after: a_post_agent },
+            NodeDelta { id: c, before: .None, after: c_post },
+        ],
+    })
+    assert h.can_redo()
+    assert h.undo_stack.len() == 1u64
+
+    // Human subsequently edits B AND tweaks A.opacity (to 0.8) AND adds a child inside A.
+    let .Some(bi) = d.idx_of(b) else { assert false; return }
+    let b0 = d.get_cloned(b)
+    d.nodes[bi].x = 300.0
+    let b1 = d.get_cloned(b)
+    let _ = h.push(HistoryEntry {
+        actor_peer: 1u64, label: "Move Badge", ts_ms: 3500u64,
+        deltas: [NodeDelta { id: b, before: b0, after: b1 }],
+    })
+    d.nodes[ai].opacity = 0.8f32
+    let human_child = d.add_node(a, doc.Node.new(geom.NodeId.none(), .Rect, "HumanKid"))
+
+    // Out-of-order undo of agent turn 7:
+    // - A.name reverts ("AgentHero" -> "Card")
+    // - A.opacity stays 0.8 (newer human edit!)
+    // - A.x stays 100.0 and human_child stays inside A
+    // - C is soft-deleted
+    // - B.x stays 300.0
+    let .Some(rev_turn) = h.undo_agent_turn(mut d, 7u64) else { assert false; return }
+    assert rev_turn.reverted
+    assert h.undo_agent_turn(mut d, 7u64).is_none()
+    let .Some(an) = d.get_cloned(a) else { assert false; return }
+    let .Some(bn) = d.get_cloned(b) else { assert false; return }
+    assert an.name == "Card"
+    assert an.opacity == 0.8f32
+    assert an.x == 100.0
+    assert an.children.contains(human_child)
+    assert !d.contains(c)
+    assert bn.x == 300.0
+
+    // Agent-created frame containing a newer human child is NOT deleted on undo_agent_turn.
+    let af = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Frame, "AgentFrame"))
+    let _ = h.push(HistoryEntry {
+        actor_peer: 99u64, is_agent: true, agent_turn_id: 8u64, label: "Add frame", ts_ms: 4000u64,
+        deltas: [NodeDelta { id: af, before: .None, after: d.get_cloned(af) }],
+    })
+    let hk2 = d.add_node(af, doc.Node.new(geom.NodeId.none(), .Rect, "KeepMe"))
+    assert h.undo_agent_turn(mut d, 8u64).is_some()
+    assert d.contains(af) && d.contains(hk2)
+
+    // jump_to + recent_labels.
+    let labels = h.recent_labels(5u64)
+    assert labels == ["Move Badge", "Move Card"]
+    assert h.jump_to(mut d, 0u64)
+    assert !h.can_undo()
+    let .Some(a_reset) = d.get_cloned(a) else { assert false; return }
+    let .Some(b_reset) = d.get_cloned(b) else { assert false; return }
+    assert a_reset.x == 0.0 && b_reset.x == 0.0
+    assert a_reset.children.contains(human_child)
+    assert h.jump_to(mut d, id1)
+    let .Some(a_re) = d.get_cloned(a) else { assert false; return }
+    assert a_re.x == 100.0
+    assert !h.jump_to(mut d, 99999u64)
+
+    // SnapshotStore (unlimited, newest-first, rename, remove).
+    let store = SnapshotStore.new()
+    let m1 = store.save("v1", "Ryan", "initial", 100u64, 3u64, "{\"v\":1}")
+    let m2 = store.save("v2", "Ryan", "polish", 200u64, 5u64, "{\"v\":2}")
+    assert store.len() == 2u64
+    let metas = store.list_meta()
+    assert metas[0u64].id == m2.id && metas[1u64].id == m1.id
+    assert store.get_json(m1.id) == .Some("{\"v\":1}")
+    assert store.rename(m1.id, "v1-final", "tagged")
+    let .Some(s1) = store.get(m1.id) else { assert false; return }
+    assert s1.meta.name == "v1-final"
+    assert store.remove(m2.id) && store.len() == 1u64
+
+    // Per-peer undo/redo inside a shared History.
+    let hp = History.new()
+    let dp = doc.Doc.new("hp", "Peers", 1u64)
+    let pp = dp.pages[0u64]
+    let n1 = dp.add_node(pp, doc.Node.new(geom.NodeId.none(), .Rect, "N1"))
+    let n2 = dp.add_node(pp, doc.Node.new(geom.NodeId.none(), .Rect, "N2"))
+    let .Some(i1) = dp.idx_of(n1) else { assert false; return }
+    let .Some(i2) = dp.idx_of(n2) else { assert false; return }
+    let n1_b = dp.get_cloned(n1); dp.nodes[i1].x = 50.0; let n1_a = dp.get_cloned(n1)
+    let _ = hp.push(HistoryEntry { actor_peer: 1u64, label: "P1 move", deltas: [NodeDelta { id: n1, before: n1_b, after: n1_a }] })
+    let n2_b = dp.get_cloned(n2); dp.nodes[i2].x = 75.0; let n2_a = dp.get_cloned(n2)
+    let _ = hp.push(HistoryEntry { actor_peer: 2u64, label: "P2 move", deltas: [NodeDelta { id: n2, before: n2_b, after: n2_a }] })
+    assert hp.undo_for_peer(mut dp, 1u64).is_some()
+    let .Some(r1) = dp.get_cloned(n1) else { assert false; return }
+    let .Some(r2) = dp.get_cloned(n2) else { assert false; return }
+    assert r1.x == 0.0 && r2.x == 75.0
+    assert hp.redo_for_peer(mut dp, 1u64).is_some()
+    let .Some(r1b) = dp.get_cloned(n1) else { assert false; return }
+    assert r1b.x == 50.0
+}
+
+test "history: variable CRUD undo/redo restores collections, variables, and bound nodes" {
+    let d = doc.Doc.new("v", "Vars", 1u64)
+    let page = d.pages[0u64]
+    let h = History.new()
+
+    // Create collection + color variable
+    let vb0 = VarSnapshot.capture(d)
+    let cid = d.alloc_id()
+    d.collections.push(doc.VarCollection {
+        id: cid,
+        name: "Tokens",
+        modes: [doc.VarMode { id: "m1", name: "Default" }],
+        default_mode: "m1",
+    })
+    let vid = d.alloc_id()
+    d.variables.push(doc.Variable {
+        id: vid,
+        collection_id: cid,
+        name: "color/1",
+        kind: .Color,
+        values: [doc.VarValue { mode_id: "m1", raw: "#E12631" }],
+    })
+    let _ = h.push(HistoryEntry {
+        actor_peer: 1u64,
+        label: "Create variable",
+        vars_before: .Some(vb0),
+        vars_after: .Some(VarSnapshot.capture(d)),
+    })
+    assert h.undo(mut d).is_some()
+    assert d.collections.is_empty() && d.variables.is_empty()
+    assert h.redo(mut d).is_some()
+    assert d.collections.len() == 1u64 && d.variables.len() == 1u64
+
+    // Bind a rect fill to color/1 and edit value (with coalescing)
+    let rn = doc.Node.new(geom.NodeId.none(), .Rect, "Swatch")
+    let fp = doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32))
+    fp.var_id = vid
+    rn.fills.push(move fp)
+    let rid = d.add_node(page, move rn)
+
+    let vb1 = VarSnapshot.capture(d)
+    d.variables[0u64].values[0u64].raw = "#0088CC"
+    let _ = h.push_coalesced(HistoryEntry {
+        actor_peer: 1u64, label: "Edit variable", ts_ms: 100u64, coalesce_key: "var",
+        vars_before: .Some(vb1), vars_after: .Some(VarSnapshot.capture(d)),
+    }, 500u64)
+    let vb2 = VarSnapshot.capture(d)
+    d.variables[0u64].values[0u64].raw = "#00AAFF"
+    rebind_var_paints(mut d)
+    let _ = h.push_coalesced(HistoryEntry {
+        actor_peer: 1u64, label: "Edit variable", ts_ms: 200u64, coalesce_key: "var",
+        vars_before: .Some(vb2), vars_after: .Some(VarSnapshot.capture(d)),
+    }, 500u64)
+
+    assert h.undo(mut d).is_some()
+    assert d.variables[0u64].values[0u64].raw == "#E12631"
+    let .Some(ri0) = d.idx_of(rid) else { assert false; return }
+    assert d.nodes[ri0].fills[0u64].color == geom.Color.rgb_u32(0xe12631u32)
+
+    assert h.redo(mut d).is_some()
+    assert d.variables[0u64].values[0u64].raw == "#00AAFF"
+    assert d.nodes[ri0].fills[0u64].color == geom.Color.rgb_u32(0x00aaffu32)
+
+    // Delete variable -> undo -> redo
+    let vb3 = VarSnapshot.capture(d)
+    d.variables[0u64].deleted = true
+    let _ = h.push(HistoryEntry {
+        actor_peer: 1u64, label: "Delete variable",
+        vars_before: .Some(vb3), vars_after: .Some(VarSnapshot.capture(d)),
+    })
+    assert h.undo(mut d).is_some()
+    assert !d.variables[0u64].deleted
+    assert h.redo(mut d).is_some()
+    assert d.variables[0u64].deleted
+}

@@ -1,0 +1,1832 @@
+/// Pro raster & compositing operations, built-in 3D LUT & duotone presets, layered `.psd` export,
+/// WebGPU ML status/preload, and component swap/variant-combine RPC commands.
+/// Also exposes small shared formatting/metrics helpers used by `apps/editor/host_io.blood`
+/// for deferred WebGPU neural segmentation replies. Pure Blood (`caps: []`, zero FFI).
+namespace agent
+
+// ============================================================================
+// Routing & catalog metadata (hooked via rpc_parity.blood)
+// ============================================================================
+
+priv fn rpro_required_scope(canon: str) -> Option<Scope> {
+    match canon {
+        "ml.status" |
+        "adjust.list_luts" |
+        "export.psd_base64" => .Some(.Read),
+
+        "ml.preload" |
+        "adjust.apply_lut" |
+        "adjust.apply_duotone" |
+        "pixel.match_color" |
+        "pixel.auto_wb" |
+        "pixel.equalize" |
+        "pixel.desaturate" |
+        "pixel.color_to_alpha" |
+        "pixel.frequency_separation" |
+        "select.sky" |
+        "select.focus_area" |
+        "select.fill" |
+        "select.stroke" |
+        "pixel.trim" |
+        "pixel.canvas_size" |
+        "pixel.layer_via_copy" |
+        "pixel.layer_via_cut" |
+        "pixel.merge_down" |
+        "pixel.merge_visible" |
+        "pixel.flatten" |
+        "pixel.warp" |
+        "pixel.extract_palette" |
+        "pixel.red_eye" |
+        "pixel.patch_heal" |
+        "component.swap" |
+        "component.combine_variants" => .Some(.Edit),
+
+        _ => .None,
+    }
+}
+
+priv fn rpro_is_cmd(canon: str) -> bool {
+    rpro_required_scope(canon) is .Some(_)
+}
+
+priv fn rpro_is_non_doc_edit(canon: str) -> bool {
+    match canon {
+        "ml.preload" | "select.sky" | "select.focus_area" => true,
+        _ => false,
+    }
+}
+
+priv fn rpro_may_mutate_photo_extra(canon: str) -> bool {
+    canon == "adjust.apply_lut"
+}
+
+priv fn rpro_append_catalog(mut v: Vec<CmdSpec>) {
+    let empty = r#"{"type":"object","properties":{}}"#
+    let id_opt = r#"{"type":"object","properties":{"id":{"type":"string"}}}"#
+
+    // ML (2)
+    v.push(spec("ml.status", .Read, "Check local WebGPU neural background-removal support and cached/loaded model state (fast=U2-Netp, hd/ultra=BiRefNet-lite).", empty))
+    v.push(spec("ml.preload", .Edit, "Download and warm up a local WebGPU neural segmentation model (fast, hd, or ultra).", r#"{"type":"object","properties":{"model":{"type":"string","enum":["fast","hd","ultra"]}}}"#))
+
+    // Built-in LUTs & duotones (3)
+    v.push(spec("adjust.list_luts", .Read, "List all 12 built-in cinematic 3D LUT presets and 10 curated GradientMap duotone presets.", empty))
+    v.push(spec("adjust.apply_lut", .Edit, "Generate a built-in cinematic 3D LUT as a .cube asset (saved in .bleed) and attach or update a Lut3d adjustment.", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string"},"strength":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"size":{"type":"integer"},"adjust_id":{"type":"integer"},"index":{"type":"integer"}},"required":["preset"]}"#))
+    v.push(spec("adjust.apply_duotone", .Edit, "Apply a curated 2- or 3-stop duotone preset as a GradientMap adjustment (creates or updates).", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string"},"reverse":{"type":"boolean"},"opacity":{"type":"number"},"blend":{"type":"string"},"adjust_id":{"type":"integer"},"index":{"type":"integer"}},"required":["preset"]}"#))
+
+    // Color, tone & separation (6)
+    v.push(spec("pixel.match_color", .Edit, "Match a pixel layer's OKLab luminance and color distribution to a source pixel layer (respects masks and active selection).", r#"{"type":"object","properties":{"id":{"type":"string"},"source_id":{"type":"string"},"luminance":{"type":"number"},"color":{"type":"number"},"fade":{"type":"number"}},"required":["source_id"]}"#))
+    v.push(spec("pixel.auto_wb", .Edit, "Attach a non-destructive TempTint white-balance adjustment from a neutral sample_color or automatic midtone gray-world analysis.", r#"{"type":"object","properties":{"id":{"type":"string"},"sample_color":{}}}"#))
+    v.push(spec("pixel.equalize", .Edit, "Equalize histogram luminance on a pixel layer (respects active selection).", id_opt))
+    v.push(spec("pixel.desaturate", .Edit, "Destructively desaturate a pixel layer to grayscale (respects active selection).", id_opt))
+    v.push(spec("pixel.color_to_alpha", .Edit, "Unmix a key color into transparency on a pixel layer (default threshold 0.0, softness 1.0).", r#"{"type":"object","properties":{"id":{"type":"string"},"color":{},"threshold":{"type":"number"},"softness":{"type":"number"}},"required":["color"]}"#))
+    v.push(spec("pixel.frequency_separation", .Edit, "Split a pixel layer non-destructively into Low (Normal) and High (Linear Light) layers inside a group, hiding the original.", r#"{"type":"object","properties":{"id":{"type":"string"},"radius":{"type":"number"}}}"#))
+
+    // Selection (4)
+    v.push(spec("select.sky", .Edit, "Automatically select the sky region of a pixel layer.", r#"{"type":"object","properties":{"id":{"type":"string"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]}}}"#))
+    v.push(spec("select.focus_area", .Edit, "Select the sharp in-focus region of a pixel layer (threshold 0..1, default 0.35).", r#"{"type":"object","properties":{"id":{"type":"string"},"threshold":{"type":"number"},"op":{"type":"string","enum":["replace","add","subtract","intersect"]}}}"#))
+    v.push(spec("select.fill", .Edit, "Fill the active selection (or entire surface if none) with a color, opacity, and blend mode.", r#"{"type":"object","properties":{"id":{"type":"string"},"color":{},"opacity":{"type":"number"},"blend":{"type":"string"}},"required":["color"]}"#))
+    v.push(spec("select.stroke", .Edit, "Stroke the boundary of the active selection with an anti-aliased band (center, inside, or outside).", r#"{"type":"object","properties":{"id":{"type":"string"},"width":{"type":"number"},"color":{},"location":{"type":"string","enum":["center","inside","outside"]},"opacity":{"type":"number"}}}"#))
+
+    // Geometry, layers, merge, warp, palette, retouch (11)
+    v.push(spec("pixel.trim", .Edit, "Trim transparent (or below alpha_threshold) borders of a pixel layer and its linked mask, adjusting node x/y/w/h proportionally.", r#"{"type":"object","properties":{"id":{"type":"string"},"alpha_threshold":{"type":"integer"}}}"#))
+    v.push(spec("pixel.canvas_size", .Edit, "Resize a pixel layer's canvas (and linked mask) without scaling pixels, anchored at 0=start, 1=center, 2=end.", r#"{"type":"object","properties":{"id":{"type":"string"},"w":{"type":"integer"},"h":{"type":"integer"},"anchor_x":{"type":"integer","enum":[0,1,2]},"anchor_y":{"type":"integer","enum":[0,1,2]},"fill":{}},"required":["w","h"]}"#))
+    v.push(spec("pixel.layer_via_copy", .Edit, "Copy the active selection into a new pixel layer above id (or duplicate the full layer when no selection is active).", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}"#))
+    v.push(spec("pixel.layer_via_cut", .Edit, "Cut the active selection out of a pixel layer into a new pixel layer above id.", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"}}}"#))
+    v.push(spec("pixel.merge_down", .Edit, "Merge a pixel layer down into the pixel layer sibling directly beneath it.", id_opt))
+    v.push(spec("pixel.merge_visible", .Edit, "Merge all visible pixel-layer children of parent_id (or active page); pass stamp: true to keep originals and add a merged copy on top.", r#"{"type":"object","properties":{"parent_id":{"type":"string"},"stamp":{"type":"boolean"}}}"#))
+    v.push(spec("pixel.flatten", .Edit, "Flatten all visible pixel-layer children of parent_id (or active page) over a solid background color (defaults to enclosing frame's opaque solid fill or page background, else #ffffff), removing hidden pixel siblings.", r#"{"type":"object","properties":{"parent_id":{"type":"string"},"bg":{}}}"#))
+    v.push(spec("pixel.warp", .Edit, "Warp a pixel layer (and linked mask for presets) with a parametric preset (arc, arch, bulge, shell_lower, shell_upper, flag, wave, fish, rise, squeeze, twist) or a 16-point normalized 0..1 4x4 Bezier mesh.", r#"{"type":"object","properties":{"id":{"type":"string"},"preset":{"type":"string","enum":["arc","arch","bulge","shell_lower","shell_upper","flag","wave","fish","rise","squeeze","twist"]},"bend":{"type":"number"},"h_distort":{"type":"number"},"v_distort":{"type":"number"},"mesh":{"type":"array"}}}"#))
+    v.push(spec("pixel.extract_palette", .Edit, "Extract dominant colors from a pixel layer (default count 6), optionally creating shared paint styles and/or color variables.", r#"{"type":"object","properties":{"id":{"type":"string"},"count":{"type":"integer"},"create_styles":{"type":"boolean"},"create_variables":{"type":"boolean"},"prefix":{"type":"string"},"collection":{"type":"string"}}}"#))
+    v.push(spec("pixel.red_eye", .Edit, "Remove flash red-eye around (x, y) on a pixel layer while preserving specular catchlights.", r#"{"type":"object","properties":{"id":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number"},"darken":{"type":"number"},"normalized":{"type":"boolean"},"node_space":{"type":"boolean"},"surface_space":{"type":"boolean"}},"required":["x","y"]}"#))
+    v.push(spec("pixel.patch_heal", .Edit, "Patch heal: seamlessly blend texture from (x + dx, y + dy) into the active selection.", r#"{"type":"object","properties":{"id":{"type":"string"},"dx":{"type":"integer"},"dy":{"type":"integer"}},"required":["dx","dy"]}"#))
+
+    // Export (1)
+    v.push(spec("export.psd_base64", .Read, "Export a node/frame (or active page) as a layered .psd (8BPS v1) encoded in base64.", r#"{"type":"object","properties":{"id":{"type":"string"},"max_dim":{"type":"integer"},"include_hidden":{"type":"boolean"},"rle":{"type":"boolean"}}}"#))
+
+    // Components (2)
+    v.push(spec("component.swap", .Edit, "Swap a component instance to a different master component (or first component of a component set), preserving placement and root property overrides. Refuses with overrides_would_drop if child overrides would be lost unless allow_drop_overrides is true; pass preview: true to inspect kept/dropped overrides without mutating.", r#"{"type":"object","properties":{"id":{"type":"string"},"component_id":{"type":"string"},"allow_drop_overrides":{"type":"boolean"},"preview":{"type":"boolean"}},"required":["id","component_id"]}"#))
+    v.push(spec("component.combine_variants", .Edit, "Combine 2 or more master components into a ComponentSet with a Variant property.", r#"{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"}},"name":{"type":"string"}},"required":["ids"]}"#))
+}
+
+// ============================================================================
+// Public helpers shared with apps/editor (deferred ML seg + merge placement)
+// ============================================================================
+
+/// Returns `(coverage_pct, island_count, largest_component_pct)` for a `MaskSurface`.
+pub fn mask_metrics(m: photo.MaskSurface) -> (f64, u64, f64) {
+    let (_, _, alpha_sum) = rt_count_mask_pixels(m)
+    let (island_count, largest_pct) = rt_mask_island_stats(m)
+    let total = m.width.to_u64() * m.height.to_u64()
+    let cov = if total > 0u64 { (alpha_sum.to_f64() * 100.0) / (255.0 * total.to_f64()) } else { 0.0 }
+    (cov, island_count, largest_pct)
+}
+
+/// Formats a `select.subject` / `select.object` result JSON with mask metrics and ML metadata.
+pub fn format_seg_select_json(
+    m: photo.MaskSurface,
+    model_used: str,
+    arch: str,
+    ml_ms: u32,
+    coord_space: str,
+    sw: u32,
+    sh: u32,
+    warning: str,
+) -> str {
+    let (cov, islands, largest) = mask_metrics(m)
+    let ex = std.bytes.Bytes.with_capacity(256u64 + warning.len())
+    ex.push_str("\"model_used\":"); doc.push_json_str(mut ex, model_used)
+    ex.push_str(",\"arch\":"); doc.push_json_str(mut ex, arch)
+    ex.push_str(",\"ml_ms\":"); ex.push_u64(ml_ms.to_u64())
+    ex.push_str(",\"coverage_pct\":"); doc.push_json_f64(mut ex, cov)
+    ex.push_str(",\"island_count\":"); ex.push_u64(islands)
+    ex.push_str(",\"largest_component_pct\":"); doc.push_json_f64(mut ex, largest)
+    ex.push_str(",\"coord_space\":"); doc.push_json_str(mut ex, coord_space)
+    ex.push_str(",\"surface_w\":"); ex.push_u64(sw.to_u64())
+    ex.push_str(",\"surface_h\":"); ex.push_u64(sh.to_u64())
+    if !warning.is_empty() {
+        ex.push_str(",\"warning\":"); doc.push_json_str(mut ex, warning)
+    }
+    rpc_json_append_tail(mask_summary_json(m), std.bytes.Bytes.into_str_lossy(move ex))
+}
+
+/// Formats a `pixel.remove_bg` result JSON with mask metrics and ML metadata.
+pub fn format_seg_remove_bg_json(
+    id: geom.NodeId,
+    mask_id: u64,
+    as_mask: bool,
+    m: photo.MaskSurface,
+    model_used: str,
+    arch: str,
+    ml_ms: u32,
+) -> str {
+    let (cov, islands, largest) = mask_metrics(m)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"id\":"); doc.push_json_str(mut out, id.to_key())
+    out.push_str(",\"mask_id\":"); out.push_u64(mask_id)
+    out.push_str(",\"as_mask\":"); push_bool_json(mut out, as_mask)
+    out.push_str(",\"model_used\":"); doc.push_json_str(mut out, model_used)
+    out.push_str(",\"arch\":"); doc.push_json_str(mut out, arch)
+    out.push_str(",\"ml_ms\":"); out.push_u64(ml_ms.to_u64())
+    out.push_str(",\"coverage_pct\":"); doc.push_json_f64(mut out, cov)
+    out.push_str(",\"island_count\":"); out.push_u64(islands)
+    out.push_str(",\"largest_component_pct\":"); doc.push_json_f64(mut out, largest)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats a canonical Bleed RPC v1 success envelope.
+pub fn format_rpc_ok(id_raw: str, result_json: str, turn_id: u64, rev: u64) -> str {
+    reply_ok(id_raw, result_json, turn_id, rev)
+}
+
+/// Formats a canonical Bleed RPC v1 error envelope.
+pub fn format_rpc_err(id_raw: str, code: str, message: str) -> str {
+    reply_err(id_raw, code, message)
+}
+
+/// Validates and parses `export.psd_base64` params for the browser host's deferred GPU exporter.
+/// Returns `.None` on invalid/missing/deleted node IDs so the caller falls through to canonical
+/// `dispatch_envelope` error reporting (`bad_args` / `not_found`) without starting a deferred job.
+pub fn parse_psd_export_params(
+    d: doc.Doc,
+    active_page: geom.NodeId,
+    params_json: str,
+) -> Option<(geom.NodeId, codec.PsdExportOpts)> {
+    let .Ok(pd) = (try std.json.Doc.parse(params_json)) else { return .None }
+    let p = pd.root()
+    if !p.is_object() { return .None }
+    let .Ok(id_opt) = j_opt_id2(p, "id", "node_id") else { return .None }
+    let root_id = match id_opt {
+        .Some(x) => x,
+        .None => {
+            if d.idx_of(active_page) is .Some(pi) && !d.nodes[pi].deleted && d.nodes[pi].kind is .Page {
+                active_page
+            } else if !d.pages.is_empty() {
+                d.pages[0u64]
+            } else {
+                geom.NodeId.none()
+            }
+        }
+    }
+    let .Some(ri) = d.idx_of(root_id) else { return .None }
+    if d.nodes[ri].deleted { return .None }
+    let max_dim = j_u32(p, "max_dim") ?? 8192u32
+    let opts = codec.PsdExportOpts {
+        max_dim: if max_dim == 0u32 { 8192u32 } else { max_dim },
+        include_hidden: j_bool(p, "include_hidden") ?? true,
+        rle: j_bool(p, "rle") ?? true,
+    }
+    .Some((root_id, opts))
+}
+
+/// Formats an MCP JSON-RPC 2.0 `tools/call` text success response.
+pub fn format_mcp_tool_ok(id_raw: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 128u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(if id_raw.is_empty() { "null" } else { id_raw })
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    doc.push_json_str(mut out, result_json)
+    out.push_str("}]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Formats an MCP JSON-RPC 2.0 `tools/call` `isError: true` text response.
+pub fn format_mcp_tool_err(id_raw: str, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(message.len() + 144u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(if id_raw.is_empty() { "null" } else { id_raw })
+    out.push_str(",\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":")
+    doc.push_json_str(mut out, message)
+    out.push_str("}]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Resolves the default solid backdrop for `pixel.flatten` / `.PhotoFlattenImage`:
+/// the nearest enclosing container's topmost opaque visible solid fill, or the enclosing
+/// page's visible `page_bg`, falling back to `#ffffff` only if none/transparent.
+pub fn default_flatten_bg(d: doc.Doc, parent: geom.NodeId) -> geom.Color {
+    let cur = parent
+    let depth: u32 = 0u32
+    while cur.is_some() && depth < 64u32 {
+        depth += 1u32
+        let .Some(ci) = d.idx_of(cur) else { break }
+        if d.nodes[ci].deleted { break }
+        if d.nodes[ci].kind is .Page {
+            if d.nodes[ci].page_bg_visible && d.nodes[ci].page_bg.a > 0.001f32 {
+                let pbg = d.nodes[ci].page_bg
+                if pbg.a >= 0.999f32 {
+                    return pbg.with_alpha(1.0f32)
+                }
+                let inv = 1.0f32 - pbg.a
+                return geom.Color {
+                    r: pbg.r * pbg.a + inv,
+                    g: pbg.g * pbg.a + inv,
+                    b: pbg.b * pbg.a + inv,
+                    a: 1.0f32,
+                }
+            }
+            break
+        }
+        let fi = d.nodes[ci].fills.len()
+        while fi > 0u64 {
+            fi -= 1u64
+            let f = d.nodes[ci].fills[fi]
+            if f.visible && (f.kind is .Solid) && (f.blend is .Normal || f.blend is .PassThrough) {
+                let eff_a = geom.clamp_f32(f.opacity, 0.0f32, 1.0f32) * geom.clamp_f32(f.color.a, 0.0f32, 1.0f32)
+                if eff_a >= 0.999f32 {
+                    return f.color.with_alpha(1.0f32)
+                }
+            }
+        }
+        cur = d.nodes[ci].parent
+    }
+    geom.Color.white()
+}
+
+/// Composites `ids` (bottom-to-top sibling pixel layers) into a single new `TileSurface`
+/// inserted into `store`, returning `(new_surface_id, out_w, out_h, union_rect_in_parent)`.
+pub fn merge_pixel_nodes(
+    d: doc.Doc,
+    mut store: photo.PhotoStore,
+    ids: [geom.NodeId],
+    bg: geom.Color,
+) -> Option<(u64, u32, u32, geom.Rect)> {
+    if ids.is_empty() { return .None }
+    let has_bb = false
+    let ux0 = 0.0; let uy0 = 0.0; let ux1 = 0.0; let uy1 = 0.0
+    let max_sx = 0.0; let max_sy = 0.0
+    for i in 0u64..ids.len() {
+        let .Some(ni) = d.idx_of(ids[i]) else { continue }
+        if d.nodes[ni].deleted { continue }
+        let .Some(pr) = d.nodes[ni].pixel.clone() else { continue }
+        let .Some(si) = store.surface_idx(pr.surface_id) else { continue }
+        let sw = store.surfaces[si].width
+        let sh = store.surfaces[si].height
+        if sw == 0u32 || sh == 0u32 { continue }
+        let nx = geom.finite_or(d.nodes[ni].x, 0.0)
+        let ny = geom.finite_or(d.nodes[ni].y, 0.0)
+        let nw = if std.f64.is_finite(d.nodes[ni].w) && d.nodes[ni].w > 1.0e-3 { d.nodes[ni].w } else { sw.to_f64() }
+        let nh = if std.f64.is_finite(d.nodes[ni].h) && d.nodes[ni].h > 1.0e-3 { d.nodes[ni].h } else { sh.to_f64() }
+        if !has_bb {
+            ux0 = nx; uy0 = ny; ux1 = nx + nw; uy1 = ny + nh; has_bb = true
+        } else {
+            if nx < ux0 { ux0 = nx }
+            if ny < uy0 { uy0 = ny }
+            if nx + nw > ux1 { ux1 = nx + nw }
+            if ny + nh > uy1 { uy1 = ny + nh }
+        }
+        let sx = sw.to_f64() / nw
+        let sy = sh.to_f64() / nh
+        if std.f64.is_finite(sx) && sx > max_sx { max_sx = sx }
+        if std.f64.is_finite(sy) && sy > max_sy { max_sy = sy }
+    }
+    if !has_bb || ux1 <= ux0 || uy1 <= uy0 { return .None }
+    let uw = ux1 - ux0
+    let uh = uy1 - uy0
+    let scx = if max_sx > 1.0e-6 { max_sx } else { 1.0 }
+    let scy = if max_sy > 1.0e-6 { max_sy } else { 1.0 }
+    let raw_ow = std.f64.round(uw * scx)
+    let raw_oh = std.f64.round(uh * scy)
+    let max_d = MAX_PIXEL_DIM.to_f64()
+    let fit = 1.0
+    if raw_ow > max_d || raw_oh > max_d {
+        let fx = max_d / geom.max_f64(1.0, raw_ow)
+        let fy = max_d / geom.max_f64(1.0, raw_oh)
+        fit = if fx < fy { fx } else { fy }
+    }
+    let out_w = geom.clamp_f64(std.f64.round(uw * scx * fit), 1.0, max_d).to_u32()
+    let out_h = geom.clamp_f64(std.f64.round(uh * scy * fit), 1.0, max_d).to_u32()
+    let eff_sx = out_w.to_f64() / uw
+    let eff_sy = out_h.to_f64() / uh
+
+    let layers: Vec<photo.MergeLayer> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let .Some(ni) = d.idx_of(ids[i]) else { continue }
+        if d.nodes[ni].deleted { continue }
+        let .Some(pr) = d.nodes[ni].pixel.clone() else { continue }
+        let .Some(si) = store.surface_idx(pr.surface_id) else { continue }
+        let sw = store.surfaces[si].width
+        let sh = store.surfaces[si].height
+        if sw == 0u32 || sh == 0u32 { continue }
+        let nx = geom.finite_or(d.nodes[ni].x, 0.0)
+        let ny = geom.finite_or(d.nodes[ni].y, 0.0)
+        let nw = if std.f64.is_finite(d.nodes[ni].w) && d.nodes[ni].w > 1.0e-3 { d.nodes[ni].w } else { sw.to_f64() }
+        let nh = if std.f64.is_finite(d.nodes[ni].h) && d.nodes[ni].h > 1.0e-3 { d.nodes[ni].h } else { sh.to_f64() }
+        let lx = std.f64.round((nx - ux0) * eff_sx).to_i32()
+        let ly = std.f64.round((ny - uy0) * eff_sy).to_i32()
+        let lw = geom.clamp_f64(std.f64.round(nw * eff_sx), 1.0, max_d).to_u32()
+        let lh = geom.clamp_f64(std.f64.round(nh * eff_sy), 1.0, max_d).to_u32()
+        let mask_opt: Option<photo.MaskSurface> = if pr.mask_enabled && pr.mask_surface_id != 0u64 {
+            match store.mask_idx(pr.mask_surface_id) {
+                .Some(mi) => .Some(store.masks[mi].clone_mask(0u64)),
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        let bm = if d.nodes[ni].blend is .PassThrough { doc.BlendMode.Normal } else { d.nodes[ni].blend }
+        layers.push(photo.MergeLayer {
+            surface: store.surfaces[si].clone_surface(0u64),
+            mask: move mask_opt,
+            mask_inverted: pr.mask_inverted,
+            x: lx,
+            y: ly,
+            w: lw,
+            h: lh,
+            opacity: geom.clamp_f32(d.nodes[ni].opacity, 0.0f32, 1.0f32),
+            blend: bm,
+        })
+    }
+    if layers.is_empty() { return .None }
+    let new_sid = rp_alloc_store_id(mut store)
+    let merged = photo.merge_surfaces(layers.view_of(), out_w, out_h, bg, new_sid)
+    let sid = rpro_insert_surface(mut store, move merged)
+    .Some((sid, out_w, out_h, geom.Rect.new(ux0, uy0, uw, uh)))
+}
+
+// ============================================================================
+// Internal helpers
+// ============================================================================
+
+priv fn rpro_insert_surface(mut store: photo.PhotoStore, move s: photo.TileSurface) -> u64 {
+    let sid = if s.id == 0u64 { rp_alloc_store_id(mut store) } else { s.id }
+    let ss = move s
+    ss.id = sid
+    ss.mark_all_dirty()
+    let idx = store.surfaces.len()
+    store.surfaces.push(move ss)
+    store.surface_map.insert(sid, idx)
+    sid
+}
+
+priv fn rpro_target_node(d: doc.Doc, ctx: AgentCtx, p: std.json.DocNode) -> Result<(geom.NodeId, u64), RpcErr> {
+    if j_opt_id2(p, "id", "node_id")? is .Some(id) {
+        let .Some(ni) = d.idx_of(id) else { return .Err(not_found("Node not found: ${id.to_key()}")) }
+        if d.nodes[ni].deleted { return .Err(not_found("Node not found: ${id.to_key()}")) }
+        return .Ok((id, ni))
+    }
+    for i in 0u64..ctx.selection.len() {
+        let id = ctx.selection[i]
+        if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted {
+            return .Ok((id, ni))
+        }
+    }
+    .Err(bad_args("Missing node 'id' (and nothing selected)"))
+}
+
+priv fn rpro_effective_layer_mask(n: doc.Node, store: photo.PhotoStore) -> Option<photo.MaskSurface> {
+    let .Some(pr) = n.pixel.clone() else { return .None }
+    if !pr.mask_enabled || pr.mask_surface_id == 0u64 { return .None }
+    let .Some(mi) = store.mask_idx(pr.mask_surface_id) else { return .None }
+    let m = store.masks[mi].clone_mask(0u64)
+    if pr.mask_inverted { m.invert() }
+    .Some(move m)
+}
+
+priv fn rpro_sel_or_layer_mask(ctx: AgentCtx, n: doc.Node, store: photo.PhotoStore) -> Option<photo.MaskSurface> {
+    if active_sel_mask_clone(ctx, store) is .Some(sm) { return .Some(move sm) }
+    rpro_effective_layer_mask(n, store)
+}
+
+priv fn rpro_child_index(d: doc.Doc, parent: geom.NodeId, child: geom.NodeId) -> Option<u64> {
+    let .Some(pi) = d.idx_of(parent) else { return .None }
+    for i in 0u64..d.nodes[pi].children.len() {
+        if d.nodes[pi].children[i] == child { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rpro_resolve_merge_parent(d: doc.Doc, mut ctx: AgentCtx, p: std.json.DocNode) -> Result<geom.NodeId, RpcErr> {
+    if j_opt_id2(p, "parent_id", "parent")? is .Some(pid) {
+        let .Some(pi) = d.idx_of(pid) else { return .Err(not_found("Parent node not found: ${pid.to_key()}")) }
+        if d.nodes[pi].deleted { return .Err(not_found("Parent node not found: ${pid.to_key()}")) }
+        return .Ok(pid)
+    }
+    let page = ensure_active_page(d, mut ctx)
+    if page.is_none() { return .Err(not_found("No active page")) }
+    .Ok(page)
+}
+
+priv fn rpro_anchor_offset(old_d: u32, new_d: u32, anchor: u32) -> i64 {
+    let diff = new_d.to_i64() - old_d.to_i64()
+    if anchor == 0u32 { 0i64 }
+    else if anchor == 2u32 { diff }
+    else { diff / 2i64 }
+}
+
+priv fn rpro_hex_lower(c: geom.Color) -> str {
+    std.text.ascii_lower_str(c.to_css_hex())
+}
+
+priv fn rpro_mask_summary_with_metrics(m: photo.MaskSurface) -> str {
+    let (cov, islands, largest) = mask_metrics(m)
+    let ex = std.bytes.Bytes.with_capacity(128u64)
+    ex.push_str("\"coverage_pct\":"); doc.push_json_f64(mut ex, cov)
+    ex.push_str(",\"island_count\":"); ex.push_u64(islands)
+    ex.push_str(",\"largest_component_pct\":"); doc.push_json_f64(mut ex, largest)
+    rpc_json_append_tail(mask_summary_json(m), std.bytes.Bytes.into_str_lossy(move ex))
+}
+
+priv fn rpro_split_slash_name(name: str) -> (str, str) {
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name.byte(i) == '/' {
+            return (name[0u64..i].trim().clone(), name[i + 1u64..name.len()].trim().clone())
+        }
+    }
+    ("", name.trim().clone())
+}
+
+priv fn rpro_first_component_in(d: doc.Doc, id: geom.NodeId) -> geom.NodeId {
+    let .Some(ni) = d.idx_of(id) else { return geom.NodeId.none() }
+    if d.nodes[ni].deleted { return geom.NodeId.none() }
+    if d.nodes[ni].kind is .Component { return id }
+    if d.nodes[ni].kind is .ComponentSet {
+        for k in 0u64..d.nodes[ni].children.len() {
+            let cid = d.nodes[ni].children[k]
+            if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].kind is .Component {
+                return cid
+            }
+        }
+    }
+    geom.NodeId.none()
+}
+
+priv fn rpro_make_pixel_node(
+    mut d: doc.Doc,
+    name: str,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    sid: u64,
+    pw: u32,
+    ph: u32,
+    blend: doc.BlendMode,
+) -> doc.Node {
+    let nid = d.alloc_id()
+    let n = doc.Node.new(nid, .Pixel, name)
+    n.x = x
+    n.y = y
+    n.w = w
+    n.h = h
+    n.blend = blend
+    n.pixel = .Some(doc.PixelRef { surface_id: sid, width: pw, height: ph })
+    n
+}
+
+priv fn rpro_display_scale(n: doc.Node, sw: u32, sh: u32) -> (f64, f64) {
+    let sx = if sw > 0u32 && std.f64.is_finite(n.w) && n.w > 0.0 { n.w / sw.to_f64() } else { 1.0 }
+    let sy = if sh > 0u32 && std.f64.is_finite(n.h) && n.h > 0.0 { n.h / sh.to_f64() } else { 1.0 }
+    (sx, sy)
+}
+
+// ============================================================================
+// Command dispatcher
+// ============================================================================
+
+priv fn rpro_exec(
+    cmd: str,
+    p: std.json.DocNode,
+    mut ctx: AgentCtx,
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+) -> Result<CmdOut, RpcErr> {
+    match cmd {
+        "ml.status" => {
+            let reason = if ctx.is_headless { "headless" } else { "unavailable" }
+            .Ok(out_ro("{\"supported\":false,\"reason\":${doc.json_escape(reason)},\"cached_fast\":false,\"cached_hd\":false,\"loaded_fast\":false,\"loaded_hd\":false}"))
+        }
+        "ml.preload" => {
+            let raw = std.text.ascii_lower_str((j_str(p, "model") ?? "fast").trim())
+            if raw != "fast" && raw != "hd" && raw != "ultra" {
+                return .Err(bad_args("Invalid model '$raw' (expected fast, hd, or ultra)"))
+            }
+            let reason = if ctx.is_headless { "headless" } else { "unavailable" }
+            .Ok(out_ro("{\"ok\":false,\"supported\":false,\"model\":${doc.json_escape(raw)},\"reason\":${doc.json_escape(reason)}}"))
+        }
+        "adjust.list_luts" => {
+            let luts = photo.builtin_luts()
+            let duos = photo.duotone_presets()
+            let out = std.bytes.Bytes.with_capacity(2048u64)
+            out.push_str("{\"luts\":[")
+            for i in 0u64..luts.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let lt = luts[i]
+                out.push_str("{\"id\":"); doc.push_json_str(mut out, lt.id)
+                out.push_str(",\"name\":"); doc.push_json_str(mut out, lt.name)
+                out.push_str(",\"category\":"); doc.push_json_str(mut out, lt.category)
+                out.push_str(",\"swatches\":[")
+                doc.push_json_str(mut out, rpro_hex_lower(geom.Color.rgb_u32(lt.swatch_a)))
+                out.push_byte(',')
+                doc.push_json_str(mut out, rpro_hex_lower(geom.Color.rgb_u32(lt.swatch_b)))
+                out.push_byte(',')
+                doc.push_json_str(mut out, rpro_hex_lower(geom.Color.rgb_u32(lt.swatch_c)))
+                out.push_str("]}")
+            }
+            out.push_str("],\"duotones\":[")
+            for i in 0u64..duos.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let dp = duos[i]
+                out.push_str("{\"id\":"); doc.push_json_str(mut out, dp.id)
+                out.push_str(",\"name\":"); doc.push_json_str(mut out, dp.name)
+                out.push_str(",\"stops\":[")
+                for k in 0u64..dp.stops.len() {
+                    if k > 0u64 { out.push_byte(',') }
+                    out.push_str("{\"pos\":"); doc.push_json_f64(mut out, dp.stops[k].pos.to_f64())
+                    out.push_str(",\"color\":"); doc.push_json_str(mut out, rpro_hex_lower(dp.stops[k].color))
+                    out.push_byte('}')
+                }
+                out.push_str("]}")
+            }
+            out.push_str("],\"lut_count\":"); out.push_u64(luts.len())
+            out.push_str(",\"duotone_count\":"); out.push_u64(duos.len())
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "adjust.apply_lut" => {
+            let .Some(preset_raw) = j_str2(p, "preset", "lut") else {
+                return .Err(bad_args("Missing 'preset'"))
+            }
+            let preset = std.text.replace_ascii_byte(std.text.ascii_lower_str(preset_raw.trim()), '-', '_')
+            let (id, ni) = rpro_target_node(d, ctx, p)?
+            let req_sz = j_u32(p, "size") ?? 17u32
+            let sz = if req_sz == 0u32 { 17u32 } else if req_sz < 8u32 { 8u32 } else if req_sz > 33u32 { 33u32 } else { req_sz }
+            let .Some(cube_src) = photo.builtin_lut_cube_str(preset, sz) else {
+                return .Err(not_found("Unknown built-in LUT preset: $preset_raw"))
+            }
+            let raw_bytes = std.bytes.of_str(cube_src)
+            let hash = std.enc.hex_32(std.crypto.sha256(raw_bytes.view_of()))
+            let name = "$preset.cube"
+            let blen = raw_bytes.len()
+            d.put_asset(doc.AssetMeta {
+                hash: hash.clone(),
+                name: name.clone(),
+                mime: "text/plain",
+                ext: "cube",
+                width: sz,
+                height: sz,
+                bytes_len: blen,
+            })
+            ctx.pending_assets.push(PendingAsset {
+                hash: hash.clone(),
+                name: name.clone(),
+                ext: "cube",
+                mime: "text/plain",
+                bytes: move raw_bytes,
+            })
+            let ai = match rp_find_adjust_slot(d.nodes[ni], p, .Lut3d) {
+                .Some(ix) => ix,
+                .None => {
+                    if p.get("adjust_id") is .Some(_) || p.get("index") is .Some(_) {
+                        return .Err(not_found("Adjustment not found"))
+                    }
+                    let adj = doc.Adjustment.default_for(.Lut3d, d.alloc_local_id())
+                    let ix = d.nodes[ni].adjustments.len()
+                    d.nodes[ni].adjustments.push(move adj)
+                    ix
+                }
+            }
+            let strength = geom.clamp_f32((j_f64(p, "strength") ?? 1.0).to_f32(), 0.0f32, 1.0f32)
+            d.nodes[ni].adjustments[ai].kind = .Lut3d
+            d.nodes[ni].adjustments[ai].params.p0 = strength
+            d.nodes[ni].adjustments[ai].lut_asset = hash.clone()
+            if j_f64(p, "opacity") is .Some(op) {
+                d.nodes[ni].adjustments[ai].opacity = geom.clamp_f32(op.to_f32(), 0.0f32, 1.0f32)
+            }
+            if j_str(p, "blend") is .Some(bl) {
+                d.nodes[ni].adjustments[ai].blend = doc.BlendMode.from_tag(std.text.ascii_lower_str(bl.trim()))
+            }
+            let enc = doc.encode_adjustment(d.nodes[ni].adjustments[ai])
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"preset\":${doc.json_escape(preset)},\"hash\":${doc.json_escape(hash)},\"size\":$sz,\"index\":$ai,\"adjustment\":$enc}", false))
+        }
+        "adjust.apply_duotone" => {
+            let .Some(preset_raw) = j_str2(p, "preset", "duotone") else {
+                return .Err(bad_args("Missing 'preset'"))
+            }
+            let preset = std.text.replace_ascii_byte(std.text.ascii_lower_str(preset_raw.trim()), '-', '_')
+            let .Some(dp) = photo.find_duotone_preset(preset) else {
+                return .Err(not_found("Unknown duotone preset: $preset_raw"))
+            }
+            let (id, ni) = rpro_target_node(d, ctx, p)?
+            let ai = match rp_find_adjust_slot(d.nodes[ni], p, .GradientMap) {
+                .Some(ix) => ix,
+                .None => {
+                    if p.get("adjust_id") is .Some(_) || p.get("index") is .Some(_) {
+                        return .Err(not_found("Adjustment not found"))
+                    }
+                    let adj = doc.Adjustment.default_for(.GradientMap, d.alloc_local_id())
+                    let ix = d.nodes[ni].adjustments.len()
+                    d.nodes[ni].adjustments.push(move adj)
+                    ix
+                }
+            }
+            d.nodes[ni].adjustments[ai].kind = .GradientMap
+            d.nodes[ni].adjustments[ai].stops = dp.stops.clone()
+            if j_bool(p, "reverse") is .Some(rv) {
+                d.nodes[ni].adjustments[ai].params.p0 = if rv { 1.0f32 } else { 0.0f32 }
+            }
+            if j_f64(p, "opacity") is .Some(op) {
+                d.nodes[ni].adjustments[ai].opacity = geom.clamp_f32(op.to_f32(), 0.0f32, 1.0f32)
+            }
+            if j_str(p, "blend") is .Some(bl) {
+                d.nodes[ni].adjustments[ai].blend = doc.BlendMode.from_tag(std.text.ascii_lower_str(bl.trim()))
+            }
+            let enc = doc.encode_adjustment(d.nodes[ni].adjustments[ai])
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"preset\":${doc.json_escape(dp.id)},\"index\":$ai,\"adjustment\":$enc}", false))
+        }
+        "pixel.match_color" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(src_id) = j_id2(p, "source_id", "source") else {
+                return .Err(bad_args("Missing or invalid 'source_id'"))
+            }
+            let .Some(sni) = d.idx_of(src_id) else {
+                return .Err(not_found("Source node not found: ${src_id.to_key()}"))
+            }
+            if d.nodes[sni].deleted { return .Err(not_found("Source node not found: ${src_id.to_key()}")) }
+            let .Some(spr) = d.nodes[sni].pixel.clone() else {
+                return .Err(bad_args("Source node is not a pixel layer: ${src_id.to_key()}"))
+            }
+            let .Some(ssi) = store.surface_idx(spr.surface_id) else {
+                return .Err(not_found("Source pixel surface not loaded: ${spr.surface_id}"))
+            }
+            let src_mask = rpro_effective_layer_mask(d.nodes[sni], store)
+            let stats = photo.compute_oklab_stats(store.surfaces[ssi], src_mask)
+            if stats.count == 0u64 {
+                return .Err(bad_args("Source pixel layer has no visible pixels to sample"))
+            }
+            let lum = geom.clamp_f32((j_f64_2(p, "luminance", "lum") ?? 1.0).to_f32(), 0.0f32, 2.0f32)
+            let col = geom.clamp_f32((j_f64_2(p, "color", "color_intensity") ?? 1.0).to_f32(), 0.0f32, 2.0f32)
+            let fade = geom.clamp_f32((j_f64(p, "fade") ?? 0.0).to_f32(), 0.0f32, 1.0f32)
+            let dst_mask = rpro_sel_or_layer_mask(ctx, d.nodes[ni], store)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.match_color(mut store.surfaces[si], stats, dst_mask, lum, col, fade, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"source_id\":${doc.json_escape(src_id.to_key())},\"sampled_px\":${stats.count}}", false))
+        }
+        "pixel.auto_wb" => {
+            let (id, ni, adj) = if p.get("sample_color") is .Some(cv) && !cv.is_null() {
+                let .Some(c) = parse_color_node(cv) else {
+                    return .Err(bad_args("Invalid 'sample_color'"))
+                }
+                let (tid, tni) = rpro_target_node(d, ctx, p)?
+                (tid, tni, photo.white_balance_from_sample(c))
+            } else {
+                let (tid, tni, si) = find_pixel_target(d, ctx, store, p)?
+                let m = rpro_sel_or_layer_mask(ctx, d.nodes[tni], store)
+                (tid, tni, photo.auto_white_balance(store.surfaces[si], m))
+            }
+            adj.id = d.alloc_local_id()
+            let enc = doc.encode_adjustment(adj)
+            let idx = d.nodes[ni].adjustments.len()
+            d.nodes[ni].adjustments.push(move adj)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"index\":$idx,\"adjustment\":$enc}", false))
+        }
+        "pixel.equalize" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let sel = active_sel_mask_clone(ctx, store)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.equalize_surface(mut store.surfaces[si], sel, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"equalized\":true}", false))
+        }
+        "pixel.desaturate" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let sel = active_sel_mask_clone(ctx, store)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.desaturate_surface(mut store.surfaces[si], sel, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"desaturated\":true}", false))
+        }
+        "pixel.color_to_alpha" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(cv) = p.get("color") else { return .Err(bad_args("Missing 'color'")) }
+            let .Some(col) = parse_color_node(cv) else { return .Err(bad_args("Invalid 'color'")) }
+            let thr = geom.clamp_f32((j_f64(p, "threshold") ?? 0.0).to_f32(), 0.0f32, 1.0f32)
+            let soft = geom.clamp_f32((j_f64(p, "softness") ?? 1.0).to_f32(), 0.0f32, 1.0f32)
+            let sel = active_sel_mask_clone(ctx, store)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.color_to_alpha(mut store.surfaces[si], col, thr, soft, sel, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"color\":${doc.json_escape(rpro_hex_lower(col))}}", false))
+        }
+        "pixel.frequency_separation" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let radius = geom.clamp_f32((j_f64(p, "radius") ?? 6.0).to_f32(), 0.5f32, 100.0f32)
+            let orig = d.nodes[ni].clone()
+            let parent = orig.parent
+            let base = if orig.name.is_empty() { "Layer" } else { orig.name.clone() }
+            let pos = rpro_child_index(d, parent, id) ?? 0u64
+            let grp_order = d.order_key_at(parent, pos + 1u64)
+
+            let low_sid0 = rp_alloc_store_id(mut store)
+            let high_sid0 = rp_alloc_store_id(mut store)
+            let (low_s, high_s) = photo.frequency_separation(store.surfaces[si], radius, low_sid0, high_sid0)
+            let lw = low_s.width; let lh = low_s.height
+            let hw = high_s.width; let hh = high_s.height
+            let low_sid = rpro_insert_surface(mut store, move low_s)
+            let high_sid = rpro_insert_surface(mut store, move high_s)
+
+            let low_mid: u64 = 0u64
+            let high_mid: u64 = 0u64
+            let mask_en = true; let mask_inv = false; let mask_f = 0.0f32; let mask_d = 1.0f32
+            if orig.pixel is .Some(pr) && pr.mask_surface_id != 0u64 && pr.mask_linked {
+                if store.mask_idx(pr.mask_surface_id) is .Some(mi) {
+                    mask_en = pr.mask_enabled; mask_inv = pr.mask_inverted
+                    mask_f = pr.mask_feather; mask_d = pr.mask_density
+                    low_mid = insert_mask_into_store(mut store, store.masks[mi].clone_mask(0u64))
+                    if store.mask_idx(pr.mask_surface_id) is .Some(mi2) {
+                        high_mid = insert_mask_into_store(mut store, store.masks[mi2].clone_mask(0u64))
+                    }
+                }
+            }
+
+            let gid = d.alloc_id()
+            let grp = doc.Node.new(gid, .Group, "$base — Freq Sep")
+            grp.x = orig.x; grp.y = orig.y; grp.w = orig.w; grp.h = orig.h
+            grp.rotation = orig.rotation; grp.flip_x = orig.flip_x; grp.flip_y = orig.flip_y
+            grp.expanded = true
+            grp.order_key = grp_order
+            let _ = d.add_node(parent, move grp)
+
+            let low_n = rpro_make_pixel_node(mut d, "$base — Low", 0.0, 0.0, orig.w, orig.h, low_sid, lw, lh, .Normal)
+            if low_mid != 0u64 {
+                low_n.pixel = .Some(doc.PixelRef { surface_id: low_sid, width: lw, height: lh, mask_surface_id: low_mid, mask_enabled: mask_en, mask_inverted: mask_inv, mask_feather: mask_f, mask_density: mask_d, mask_linked: true })
+            }
+            let low_id = d.add_node(gid, move low_n)
+
+            let high_n = rpro_make_pixel_node(mut d, "$base — High", 0.0, 0.0, orig.w, orig.h, high_sid, hw, hh, .LinearLight)
+            if high_mid != 0u64 {
+                high_n.pixel = .Some(doc.PixelRef { surface_id: high_sid, width: hw, height: hh, mask_surface_id: high_mid, mask_enabled: mask_en, mask_inverted: mask_inv, mask_feather: mask_f, mask_density: mask_d, mask_linked: true })
+            }
+            let high_id = d.add_node(gid, move high_n)
+
+            if d.idx_of(id) is .Some(oni) {
+                d.nodes[oni].visible = false
+                d.nodes[oni].rev += 1u64
+            }
+            d.bump_layout()
+            let out = std.bytes.Bytes.with_capacity(224u64)
+            out.push_str("{\"id\":"); doc.push_json_str(mut out, id.to_key())
+            out.push_str(",\"group_id\":"); doc.push_json_str(mut out, gid.to_key())
+            out.push_str(",\"low_id\":"); doc.push_json_str(mut out, low_id.to_key())
+            out.push_str(",\"high_id\":"); doc.push_json_str(mut out, high_id.to_key())
+            out.push_str(",\"radius\":"); doc.push_json_f64(mut out, radius.to_f64())
+            out.push_byte('}')
+            .Ok(out_mut(std.bytes.Bytes.into_str_lossy(move out), true))
+        }
+        "select.sky" => {
+            let (_, _, si) = find_pixel_target(d, ctx, store, p)?
+            let sw = store.surfaces[si].width
+            let sh = store.surfaces[si].height
+            let op = parse_select_op(p)
+            let mi = ensure_sel_mask(mut ctx, mut store, sw, sh)
+            fit_sel_mask_for_op(mut store.masks[mi], op, sw, sh)
+            let surf = store.surfaces[si].clone_surface(0u64)
+            photo.select_sky(surf, mut store.masks[mi], op)
+            ctx.selection_changed = true
+            .Ok(out_ro(rpro_mask_summary_with_metrics(store.masks[mi])))
+        }
+        "select.focus_area" => {
+            let (_, _, si) = find_pixel_target(d, ctx, store, p)?
+            let sw = store.surfaces[si].width
+            let sh = store.surfaces[si].height
+            let thr = geom.clamp_f32((j_f64(p, "threshold") ?? 0.35).to_f32(), 0.0f32, 1.0f32)
+            let op = parse_select_op(p)
+            let mi = ensure_sel_mask(mut ctx, mut store, sw, sh)
+            fit_sel_mask_for_op(mut store.masks[mi], op, sw, sh)
+            let surf = store.surfaces[si].clone_surface(0u64)
+            photo.select_focus_area(surf, mut store.masks[mi], thr, op)
+            ctx.selection_changed = true
+            .Ok(out_ro(rpro_mask_summary_with_metrics(store.masks[mi])))
+        }
+        "select.fill" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(cv) = p.get("color") else { return .Err(bad_args("Missing 'color'")) }
+            let .Some(col) = parse_color_node(cv) else { return .Err(bad_args("Invalid 'color'")) }
+            let op = geom.clamp_f32((j_f64(p, "opacity") ?? 1.0).to_f32(), 0.0f32, 1.0f32)
+            let bm = match j_str(p, "blend") {
+                .Some(bl) => doc.BlendMode.from_tag(std.text.ascii_lower_str(bl.trim())),
+                .None => doc.BlendMode.Normal,
+            }
+            let sw = store.surfaces[si].width
+            let sh = store.surfaces[si].height
+            let mask = active_sel_mask_clone(ctx, store) ?? photo.MaskSurface.new(0u64, sw, sh, 0u8)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.fill_selection(mut store.surfaces[si], mask, col, op, bm, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"filled\":true}", false))
+        }
+        "select.stroke" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(mask) = active_sel_mask_clone(ctx, store) else {
+                return .Err(bad_args("select.stroke requires an active non-empty selection"))
+            }
+            let width = geom.clamp_f32((j_f64(p, "width") ?? 2.0).to_f32(), 0.5f32, 250.0f32)
+            let col = if p.get("color") is .Some(cv) && !cv.is_null() {
+                let .Some(c) = parse_color_node(cv) else { return .Err(bad_args("Invalid 'color'")) }
+                c
+            } else {
+                geom.Color.black()
+            }
+            let loc_s = std.text.ascii_lower_str((j_str(p, "location") ?? "center").trim())
+            let loc: u32 = match loc_s {
+                "center" | "0" => 0u32,
+                "inside" | "1" => 1u32,
+                "outside" | "2" => 2u32,
+                _ => return .Err(bad_args("Invalid 'location' (expected center, inside, or outside)")),
+            }
+            let op = geom.clamp_f32((j_f64(p, "opacity") ?? 1.0).to_f32(), 0.0f32, 1.0f32)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.stroke_selection(mut store.surfaces[si], mask, width, col, loc, op, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"stroked\":true}", false))
+        }
+        "pixel.trim" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let thr_u = j_u32(p, "alpha_threshold") ?? 0u32
+            let thr: u8 = if thr_u > 254u32 { 254u8 } else { thr_u.to_u8() }
+            let old_w = store.surfaces[si].width
+            let old_h = store.surfaces[si].height
+            if old_w == 0u32 || old_h == 0u32 {
+                return .Err(bad_args("Cannot trim an empty pixel surface"))
+            }
+            let m_opt = rpro_effective_layer_mask(d.nodes[ni], store)
+            let .Some(tb) = photo.trim_bounds(store.surfaces[si], m_opt, thr) else {
+                return .Ok(out_ro("{\"id\":${doc.json_escape(id.to_key())},\"trimmed\":false,\"empty\":true,\"w\":$old_w,\"h\":$old_h}"))
+            }
+            let full = photo.IRect.new(0i32, 0i32, old_w.to_i32(), old_h.to_i32())
+            let cr = tb.intersect(full)
+            if cr.is_empty() {
+                return .Ok(out_ro("{\"id\":${doc.json_escape(id.to_key())},\"trimmed\":false,\"empty\":true,\"w\":$old_w,\"h\":$old_h}"))
+            }
+            if cr.x == 0i32 && cr.y == 0i32 && cr.w.to_u32() == old_w && cr.h.to_u32() == old_h {
+                return .Ok(out_ro("{\"id\":${doc.json_escape(id.to_key())},\"trimmed\":false,\"w\":$old_w,\"h\":$old_h}"))
+            }
+            let (sx, sy) = rpro_display_scale(d.nodes[ni], old_w, old_h)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.crop_surface(mut store.surfaces[si], cr, mut undo)
+            store.push_pending_undo(move undo)
+            let nw = store.surfaces[si].width
+            let nh = store.surfaces[si].height
+            let new_mid: u64 = 0u64
+            if d.nodes[ni].pixel is .Some(pr) && pr.mask_surface_id != 0u64 && pr.mask_linked {
+                if store.mask_idx(pr.mask_surface_id) is .Some(mi) {
+                    let cm = if store.masks[mi].width != old_w || store.masks[mi].height != old_h {
+                        let aligned = rpc_resample_mask(store.masks[mi], old_w, old_h)
+                        rpc_crop_mask(aligned, cr, nw, nh)
+                    } else {
+                        rpc_crop_mask(store.masks[mi], cr, nw, nh)
+                    }
+                    new_mid = insert_mask_into_store(mut store, move cm)
+                }
+            }
+            d.nodes[ni].x += cr.x.to_f64() * sx
+            d.nodes[ni].y += cr.y.to_f64() * sy
+            d.nodes[ni].w = nw.to_f64() * sx
+            d.nodes[ni].h = nh.to_f64() * sy
+            if d.nodes[ni].pixel is .Some(pr) {
+                let npr = pr.clone()
+                npr.width = nw
+                npr.height = nh
+                if new_mid != 0u64 { npr.mask_surface_id = new_mid }
+                d.nodes[ni].pixel = .Some(move npr)
+            }
+            d.nodes[ni].rev += 1u64
+            d.bump_layout()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"trimmed\":true,\"w\":$nw,\"h\":$nh,\"crop\":{\"x\":${cr.x},\"y\":${cr.y},\"w\":${cr.w},\"h\":${cr.h}}}", true))
+        }
+        "pixel.canvas_size" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let w_opt: Option<u32> = if j_u32(p, "w") is .Some(v) { .Some(v) } else { j_u32(p, "width") }
+            let h_opt: Option<u32> = if j_u32(p, "h") is .Some(v) { .Some(v) } else { j_u32(p, "height") }
+            let .Some(nw) = w_opt else { return .Err(bad_args("Missing 'w'")) }
+            let .Some(nh) = h_opt else { return .Err(bad_args("Missing 'h'")) }
+            if nw == 0u32 || nh == 0u32 || nw > MAX_PIXEL_DIM || nh > MAX_PIXEL_DIM {
+                return .Err(bad_args("Dimensions must be in 1..=$MAX_PIXEL_DIM"))
+            }
+            let ax = j_u32(p, "anchor_x") ?? 1u32
+            let ay = j_u32(p, "anchor_y") ?? 1u32
+            if ax > 2u32 || ay > 2u32 {
+                return .Err(bad_args("anchor_x and anchor_y must be 0, 1, or 2"))
+            }
+            let fill = if p.get("fill") is .Some(fv) && !fv.is_null() {
+                let .Some(c) = parse_color_node(fv) else { return .Err(bad_args("Invalid 'fill' color")) }
+                c
+            } else {
+                geom.Color.clear()
+            }
+            let old_w = store.surfaces[si].width
+            let old_h = store.surfaces[si].height
+            let (sx, sy) = rpro_display_scale(d.nodes[ni], old_w, old_h)
+            let new_sid0 = rp_alloc_store_id(mut store)
+            let ns = photo.canvas_size_surface(store.surfaces[si], nw, nh, ax, ay, fill, new_sid0)
+            let new_sid = rpro_insert_surface(mut store, move ns)
+            let new_mid: u64 = 0u64
+            if d.nodes[ni].pixel is .Some(pr) && pr.mask_surface_id != 0u64 && pr.mask_linked {
+                if store.mask_idx(pr.mask_surface_id) is .Some(mi) {
+                    let cm = photo.canvas_size_mask(store.masks[mi], nw, nh, ax, ay, 0u64)
+                    new_mid = insert_mask_into_store(mut store, move cm)
+                }
+            }
+            let ox = rpro_anchor_offset(old_w, nw, ax)
+            let oy = rpro_anchor_offset(old_h, nh, ay)
+            d.nodes[ni].x -= ox.to_f64() * sx
+            d.nodes[ni].y -= oy.to_f64() * sy
+            d.nodes[ni].w = nw.to_f64() * sx
+            d.nodes[ni].h = nh.to_f64() * sy
+            if d.nodes[ni].pixel is .Some(pr) {
+                let npr = pr.clone()
+                npr.surface_id = new_sid
+                npr.width = nw
+                npr.height = nh
+                if new_mid != 0u64 { npr.mask_surface_id = new_mid }
+                d.nodes[ni].pixel = .Some(move npr)
+            }
+            d.nodes[ni].rev += 1u64
+            d.bump_layout()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"surface_id\":$new_sid,\"w\":$nw,\"h\":$nh}", true))
+        }
+        "pixel.layer_via_copy" | "pixel.layer_via_cut" => {
+            let is_cut = cmd == "pixel.layer_via_cut"
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let orig = d.nodes[ni].clone()
+            let parent = orig.parent
+            let base = if orig.name.is_empty() { "Layer" } else { orig.name.clone() }
+            let new_name = j_str(p, "name") ?? "$base copy"
+            let pos = rpro_child_index(d, parent, id) ?? 0u64
+            let ord = d.order_key_at(parent, pos + 1u64)
+            let sel_opt = active_sel_mask_clone(ctx, store)
+            if sel_opt is .None {
+                if is_cut {
+                    return .Err(bad_args("pixel.layer_via_cut requires an active non-empty selection"))
+                }
+                let new_sid0 = rp_alloc_store_id(mut store)
+                let cs = store.surfaces[si].clone_surface(new_sid0)
+                let cw = cs.width; let ch = cs.height
+                let new_sid = rpro_insert_surface(mut store, move cs)
+                let nn = orig.clone()
+                nn.id = d.alloc_id()
+                nn.name = new_name
+                nn.order_key = ord
+                nn.children = []
+                if nn.pixel is .Some(pr) {
+                    let npr = pr.clone()
+                    npr.surface_id = new_sid
+                    npr.width = cw
+                    npr.height = ch
+                    if npr.mask_surface_id != 0u64 && store.mask_idx(npr.mask_surface_id) is .Some(mi) {
+                        npr.mask_surface_id = insert_mask_into_store(mut store, store.masks[mi].clone_mask(0u64))
+                    }
+                    nn.pixel = .Some(move npr)
+                }
+                let nid = d.add_node(parent, move nn)
+                d.bump_layout()
+                ctx.selection = [nid]
+                ctx.selection_changed = true
+                return .Ok(out_mut("{\"id\":${doc.json_escape(nid.to_key())},\"source_id\":${doc.json_escape(id.to_key())},\"surface_id\":$new_sid,\"w\":$cw,\"h\":$ch,\"duplicated\":true}", true))
+            }
+            let .Some(sel) = sel_opt else { return .Err(bad_args("No active selection")) }
+            let old_w = store.surfaces[si].width
+            let old_h = store.surfaces[si].height
+            let (sx, sy) = rpro_display_scale(orig, old_w, old_h)
+            let new_sid0 = rp_alloc_store_id(mut store)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            let .Some((ext_s, rect)) = photo.extract_selection_layer(mut store.surfaces[si], sel, is_cut, new_sid0, mut undo) else {
+                return .Err(bad_args("Selection contains no visible pixels"))
+            }
+            if is_cut { store.push_pending_undo(move undo) }
+            let ew = ext_s.width; let eh = ext_s.height
+            let new_sid = rpro_insert_surface(mut store, move ext_s)
+            if is_cut && d.idx_of(id) is .Some(oni) {
+                d.nodes[oni].rev += 1u64
+            }
+            let nn = rpro_make_pixel_node(
+                mut d, new_name,
+                orig.x + rect.x.to_f64() * sx,
+                orig.y + rect.y.to_f64() * sy,
+                ew.to_f64() * sx,
+                eh.to_f64() * sy,
+                new_sid, ew, eh, .Normal,
+            )
+            nn.order_key = ord
+            let nid = d.add_node(parent, move nn)
+            d.bump_layout()
+            ctx.selection = [nid]
+            ctx.selection_changed = true
+            let cut_s = if is_cut { "true" } else { "false" }
+            .Ok(out_mut("{\"id\":${doc.json_escape(nid.to_key())},\"source_id\":${doc.json_escape(id.to_key())},\"surface_id\":$new_sid,\"w\":$ew,\"h\":$eh,\"cut\":$cut_s}", true))
+        }
+        "pixel.merge_down" => {
+            let (id, ni, _) = find_pixel_target(d, ctx, store, p)?
+            let parent = d.nodes[ni].parent
+            let .Some(pi) = d.idx_of(parent) else { return .Err(bad_args("Layer has no parent")) }
+            let .Some(pos) = rpro_child_index(d, parent, id) else { return .Err(not_found("Layer not found in parent")) }
+            let below = geom.NodeId.none()
+            let k = pos
+            while k > 0u64 {
+                k -= 1u64
+                let cid = d.nodes[pi].children[k]
+                if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted {
+                    if d.nodes[ci].pixel is .Some(cpr) && store.surface_idx(cpr.surface_id) is .Some(_) {
+                        below = cid
+                        break
+                    }
+                    return .Err(bad_args("Layer directly below is not a pixel layer: ${cid.to_key()}"))
+                }
+            }
+            if below.is_none() { return .Err(bad_args("No pixel layer below to merge into")) }
+            let .Some((new_sid, ow, oh, ur)) = merge_pixel_nodes(d, mut store, [below, id], geom.Color.clear()) else {
+                return .Err(bad_args("Could not merge pixel layers"))
+            }
+            if d.idx_of(below) is .Some(bi) {
+                d.nodes[bi].x = ur.x; d.nodes[bi].y = ur.y; d.nodes[bi].w = ur.w; d.nodes[bi].h = ur.h
+                d.nodes[bi].opacity = 1.0f32
+                d.nodes[bi].blend = .Normal
+                d.nodes[bi].visible = true
+                d.nodes[bi].pixel = .Some(doc.PixelRef { surface_id: new_sid, width: ow, height: oh })
+                d.nodes[bi].rev += 1u64
+            }
+            let _ = d.delete_node(id)
+            d.bump_layout()
+            ctx.selection = [below]
+            ctx.selection_changed = true
+            .Ok(out_mut("{\"id\":${doc.json_escape(below.to_key())},\"removed_id\":${doc.json_escape(id.to_key())},\"surface_id\":$new_sid,\"w\":$ow,\"h\":$oh}", true))
+        }
+        "pixel.merge_visible" => {
+            let parent = rpro_resolve_merge_parent(d, mut ctx, p)?
+            let stamp = j_bool(p, "stamp") ?? false
+            let .Some(pi) = d.idx_of(parent) else { return .Err(not_found("Parent not found")) }
+            let kids = d.nodes[pi].children.clone()
+            let vis: Vec<geom.NodeId> = []
+            for i in 0u64..kids.len() {
+                let cid = kids[i]
+                if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+                    if d.nodes[ci].pixel is .Some(cpr) && store.surface_idx(cpr.surface_id) is .Some(_) {
+                        vis.push(cid)
+                    }
+                }
+            }
+            if vis.is_empty() || (!stamp && vis.len() < 2u64) {
+                return .Err(bad_args(if stamp { "No visible pixel layers to stamp" } else { "Need at least 2 visible pixel layers to merge" }))
+            }
+            let .Some((new_sid, ow, oh, ur)) = merge_pixel_nodes(d, mut store, vis.view_of(), geom.Color.clear()) else {
+                return .Err(bad_args("Could not merge visible pixel layers"))
+            }
+            let cnt = vis.len()
+            let out_id = if stamp {
+                let nn = rpro_make_pixel_node(mut d, "Merged", ur.x, ur.y, ur.w, ur.h, new_sid, ow, oh, .Normal)
+                d.add_node(parent, move nn)
+            } else {
+                let keep = vis[0u64]
+                if d.idx_of(keep) is .Some(ki) {
+                    d.nodes[ki].name = "Merged"
+                    d.nodes[ki].x = ur.x; d.nodes[ki].y = ur.y; d.nodes[ki].w = ur.w; d.nodes[ki].h = ur.h
+                    d.nodes[ki].opacity = 1.0f32
+                    d.nodes[ki].blend = .Normal
+                    d.nodes[ki].pixel = .Some(doc.PixelRef { surface_id: new_sid, width: ow, height: oh })
+                    d.nodes[ki].rev += 1u64
+                }
+                for i in 1u64..vis.len() { let _ = d.delete_node(vis[i]) }
+                keep
+            }
+            d.bump_layout()
+            ctx.selection = [out_id]
+            ctx.selection_changed = true
+            let st_s = if stamp { "true" } else { "false" }
+            .Ok(out_mut("{\"id\":${doc.json_escape(out_id.to_key())},\"surface_id\":$new_sid,\"w\":$ow,\"h\":$oh,\"merged_count\":$cnt,\"stamp\":$st_s}", true))
+        }
+        "pixel.flatten" => {
+            let parent = rpro_resolve_merge_parent(d, mut ctx, p)?
+            let bg = if p.get("bg") is .Some(bv) && !bv.is_null() {
+                let .Some(c) = parse_color_node(bv) else { return .Err(bad_args("Invalid 'bg' color")) }
+                c
+            } else {
+                default_flatten_bg(d, parent)
+            }
+            let .Some(pi) = d.idx_of(parent) else { return .Err(not_found("Parent not found")) }
+            let kids = d.nodes[pi].children.clone()
+            let vis: Vec<geom.NodeId> = []
+            let hidden: Vec<geom.NodeId> = []
+            for i in 0u64..kids.len() {
+                let cid = kids[i]
+                if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted {
+                    if d.nodes[ci].pixel is .Some(cpr) && store.surface_idx(cpr.surface_id) is .Some(_) {
+                        if d.nodes[ci].visible { vis.push(cid) } else { hidden.push(cid) }
+                    }
+                }
+            }
+            if vis.is_empty() { return .Err(bad_args("No visible pixel layers to flatten")) }
+            let .Some((new_sid, ow, oh, ur)) = merge_pixel_nodes(d, mut store, vis.view_of(), bg) else {
+                return .Err(bad_args("Could not flatten pixel layers"))
+            }
+            let keep = vis[0u64]
+            if d.idx_of(keep) is .Some(ki) {
+                d.nodes[ki].name = "Background"
+                d.nodes[ki].x = ur.x; d.nodes[ki].y = ur.y; d.nodes[ki].w = ur.w; d.nodes[ki].h = ur.h
+                d.nodes[ki].opacity = 1.0f32
+                d.nodes[ki].blend = .Normal
+                d.nodes[ki].pixel = .Some(doc.PixelRef { surface_id: new_sid, width: ow, height: oh })
+                d.nodes[ki].rev += 1u64
+            }
+            for i in 1u64..vis.len() { let _ = d.delete_node(vis[i]) }
+            for i in 0u64..hidden.len() { let _ = d.delete_node(hidden[i]) }
+            d.bump_layout()
+            ctx.selection = [keep]
+            ctx.selection_changed = true
+            let cnt = vis.len()
+            let rem_h = hidden.len()
+            .Ok(out_mut("{\"id\":${doc.json_escape(keep.to_key())},\"surface_id\":$new_sid,\"w\":$ow,\"h\":$oh,\"merged_count\":$cnt,\"removed_hidden\":$rem_h}", true))
+        }
+        "pixel.warp" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let new_sid0 = rp_alloc_store_id(mut store)
+            let new_mid: u64 = 0u64
+            let mode_tag = "mesh"
+            let warped = if p.get("mesh") is .Some(mv) && mv.is_array() {
+                let pts = parse_pts_array(mv)
+                if pts.len() != 16u64 {
+                    return .Err(bad_args("pixel.warp 'mesh' requires exactly 16 [x, y] control points"))
+                }
+                photo.warp_surface_mesh(store.surfaces[si], pts.view_of(), new_sid0)
+            } else {
+                let raw_p = std.text.replace_ascii_byte(std.text.ascii_lower_str((j_str(p, "preset") ?? "arc").trim()), '-', '_')
+                let .Some(wp) = photo.WarpPreset.from_tag(raw_p) else {
+                    return .Err(bad_args("Unknown warp preset: $raw_p"))
+                }
+                mode_tag = wp.tag()
+                let bend = geom.clamp_f32((j_f64(p, "bend") ?? 0.35).to_f32(), -1.0f32, 1.0f32)
+                let hd = geom.clamp_f32((j_f64(p, "h_distort") ?? 0.0).to_f32(), -1.0f32, 1.0f32)
+                let vd = geom.clamp_f32((j_f64(p, "v_distort") ?? 0.0).to_f32(), -1.0f32, 1.0f32)
+                if d.nodes[ni].pixel is .Some(pr) && pr.mask_surface_id != 0u64 && pr.mask_linked {
+                    if store.mask_idx(pr.mask_surface_id) is .Some(mi) {
+                        let wm = photo.warp_mask_preset(store.masks[mi], wp, bend, hd, vd, 0u64)
+                        new_mid = insert_mask_into_store(mut store, move wm)
+                    }
+                }
+                photo.warp_surface_preset(store.surfaces[si], wp, bend, hd, vd, new_sid0)
+            }
+            let ww = warped.width; let wh = warped.height
+            let new_sid = rpro_insert_surface(mut store, move warped)
+            if d.nodes[ni].pixel is .Some(pr) {
+                let npr = pr.clone()
+                npr.surface_id = new_sid
+                npr.width = ww
+                npr.height = wh
+                if new_mid != 0u64 { npr.mask_surface_id = new_mid }
+                d.nodes[ni].pixel = .Some(move npr)
+            }
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"surface_id\":$new_sid,\"mode\":${doc.json_escape(mode_tag)},\"w\":$ww,\"h\":$wh}", false))
+        }
+        "pixel.extract_palette" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let cnt_raw = j_u32(p, "count") ?? 6u32
+            let cnt = if cnt_raw < 1u32 { 1u32 } else if cnt_raw > 16u32 { 16u32 } else { cnt_raw }
+            let mk_styles = j_bool(p, "create_styles") ?? false
+            let mk_vars = j_bool(p, "create_variables") ?? false
+            let base = if d.nodes[ni].name.trim().is_empty() { "Palette" } else { d.nodes[ni].name.clone() }
+            let raw_prefix = j_str(p, "prefix") ?? ""
+            let prefix = if raw_prefix.trim().is_empty() { base } else { raw_prefix }
+            let col_hint = j_str(p, "collection") ?? ""
+            let cols = photo.extract_palette(store.surfaces[si], cnt)
+            let st_ids: Vec<str> = []
+            let vr_ids: Vec<str> = []
+            if mk_styles {
+                for i in 0u64..cols.len() {
+                    let sid = d.alloc_id()
+                    let pt = doc.Paint.solid(cols[i])
+                    pt.id = d.alloc_local_id()
+                    d.styles.push(doc.SharedStyle {
+                        id: sid,
+                        name: "$prefix / ${i + 1u64}",
+                        kind: .Paint,
+                        paints: [move pt],
+                    })
+                    st_ids.push(sid.to_key())
+                }
+            }
+            if mk_vars && !cols.is_empty() {
+                let ci = ensure_default_collection(mut d, col_hint)
+                let cid = d.collections[ci].id
+                let def_mode = d.collections[ci].default_mode.clone()
+                for i in 0u64..cols.len() {
+                    let vid = d.alloc_id()
+                    let vv = doc.Variable {
+                        id: vid,
+                        collection_id: cid,
+                        name: "${codec.slugify(prefix)}/${i + 1u64}",
+                        kind: .Color,
+                    }
+                    set_var_mode_value(mut vv, def_mode.clone(), rpro_hex_lower(cols[i]), geom.NodeId.none())
+                    d.variables.push(move vv)
+                    vr_ids.push(vid.to_key())
+                }
+            }
+            let mutated = !st_ids.is_empty() || !vr_ids.is_empty()
+            if mutated { d.bump() }
+            let out = std.bytes.Bytes.with_capacity(256u64 + cols.len() * 48u64)
+            out.push_str("{\"id\":"); doc.push_json_str(mut out, id.to_key())
+            out.push_str(",\"colors\":[")
+            for i in 0u64..cols.len() {
+                if i > 0u64 { out.push_byte(',') }
+                doc.push_json_str(mut out, rpro_hex_lower(cols[i]))
+            }
+            out.push_str("],\"created_styles\":[")
+            for i in 0u64..st_ids.len() {
+                if i > 0u64 { out.push_byte(',') }
+                doc.push_json_str(mut out, st_ids[i])
+            }
+            out.push_str("],\"created_variables\":[")
+            for i in 0u64..vr_ids.len() {
+                if i > 0u64 { out.push_byte(',') }
+                doc.push_json_str(mut out, vr_ids[i])
+            }
+            out.push_str("]}")
+            let js = std.bytes.Bytes.into_str_lossy(move out)
+            if mutated { .Ok(out_mut(move js, false)) } else { .Ok(out_ro(move js)) }
+        }
+        "pixel.red_eye" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(rx) = j_f64(p, "x") else { return .Err(bad_args("Missing 'x'")) }
+            let .Some(ry) = j_f64(p, "y") else { return .Err(bad_args("Missing 'y'")) }
+            if !std.f64.is_finite(rx) || !std.f64.is_finite(ry) {
+                return .Err(bad_args("x and y must be finite"))
+            }
+            let sw = store.surfaces[si].width
+            let sh = store.surfaces[si].height
+            let (sx, sy) = select_coord_scale(d, ni, sw, sh, p)
+            let cx = rx * sx
+            let cy = ry * sy
+            let rad_in = j_f64(p, "radius") ?? (if j_bool(p, "normalized") ?? false { 0.03 } else { 16.0 })
+            let rad = geom.clamp_f64(rad_in * 0.5 * (sx + sy), 1.0, 512.0)
+            let darken = geom.clamp_f32((j_f64(p, "darken") ?? 0.5).to_f32(), 0.0f32, 1.0f32)
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.red_eye_fix(mut store.surfaces[si], cx, cy, rad, darken, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"fixed\":true}", false))
+        }
+        "pixel.patch_heal" => {
+            let (id, ni, si) = find_pixel_target(d, ctx, store, p)?
+            let .Some(sel) = active_sel_mask_clone(ctx, store) else {
+                return .Err(bad_args("pixel.patch_heal requires an active non-empty selection"))
+            }
+            let .Some(dx) = j_i32(p, "dx") else { return .Err(bad_args("Missing 'dx'")) }
+            let .Some(dy) = j_i32(p, "dy") else { return .Err(bad_args("Missing 'dy'")) }
+            let undo = photo.TileUndo.begin(store.surfaces[si])
+            photo.patch_heal(mut store.surfaces[si], sel, dx, dy, mut undo)
+            store.push_pending_undo(move undo)
+            d.nodes[ni].rev += 1u64
+            d.bump()
+            .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"dx\":$dx,\"dy\":$dy}", false))
+        }
+        "export.psd_base64" => {
+            let root_id = match j_opt_id2(p, "id", "node_id")? {
+                .Some(x) => x,
+                .None => ensure_active_page(d, mut ctx),
+            }
+            let .Some(ri) = d.idx_of(root_id) else {
+                return .Err(not_found("Export root node not found"))
+            }
+            if d.nodes[ri].deleted { return .Err(not_found("Export root node not found")) }
+            let max_dim = j_u32(p, "max_dim") ?? 8192u32
+            let opts = codec.PsdExportOpts {
+                max_dim: if max_dim == 0u32 { 8192u32 } else { max_dim },
+                include_hidden: j_bool(p, "include_hidden") ?? true,
+                rle: j_bool(p, "rle") ?? true,
+            }
+            let empty_comp: Vec<u8> = []
+            let bytes = match codec.export_psd(d, root_id, store, empty_comp.view_of(), 0u32, 0u32, opts) {
+                .Ok(b) => b,
+                .Err(e) => return .Err(refused("PSD export failed: $e")),
+            }
+            let raw_name = if d.nodes[ri].kind is .Page {
+                if d.name.is_empty() { "design" } else { d.name.clone() }
+            } else if !d.nodes[ri].name.is_empty() {
+                d.nodes[ri].name.clone()
+            } else {
+                "export"
+            }
+            let filename = "${codec.slugify(raw_name)}.psd"
+            let b64 = std.enc.base64_str(bytes.view_of(), .Standard)
+            let out = std.bytes.Bytes.with_capacity(b64.len() + filename.len() + 128u64)
+            out.push_str("{\"filename\":"); doc.push_json_str(mut out, filename)
+            out.push_str(",\"mime\":\"image/vnd.adobe.photoshop\",\"bytes\":"); out.push_u64(bytes.len())
+            out.push_str(",\"psd_base64\":"); doc.push_json_str(mut out, b64)
+            out.push_byte('}')
+            .Ok(out_ro(std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        "component.swap" => {
+            let (inst_id, ii0) = req_live_node(d, p)?
+            if !(d.nodes[ii0].kind is .Instance) {
+                return .Err(bad_args("Node is not a component instance: ${inst_id.to_key()}"))
+            }
+            let .Some(target_in) = j_id2(p, "component_id", "component") else {
+                return .Err(bad_args("Missing or invalid 'component_id'"))
+            }
+            let cid = rpro_first_component_in(d, target_in)
+            if cid.is_none() {
+                return .Err(not_found("Target component not found: ${target_in.to_key()}"))
+            }
+            let old_cid = d.nodes[ii0].component_id
+            if old_cid == cid {
+                return .Ok(out_ro("{\"id\":${doc.json_escape(inst_id.to_key())},\"component_id\":${doc.json_escape(cid.to_key())},\"swapped\":false}"))
+            }
+            let parent = d.nodes[ii0].parent
+            if d.would_create_component_cycle(cid, parent) || d.is_ancestor(inst_id, cid) {
+                return .Err(bad_args("Swapping to this component would create a cycle"))
+            }
+            let x = d.nodes[ii0].x
+            let y = d.nodes[ii0].y
+            let old_comp_name = match d.idx_of(old_cid) { .Some(oi) => if d.nodes[oi].deleted { "" } else { d.nodes[oi].name.clone() }, .None => "" }
+            let new_comp_name = match d.idx_of(cid) { .Some(ci) => if d.nodes[ci].deleted { "" } else { d.nodes[ci].name.clone() }, .None => "" }
+            let old_kids = d.nodes[ii0].children.clone()
+            let kept_ovs: Vec<doc.PropOverride> = []
+            let dropped_child_keys: Vec<str> = []
+            let dropped_variant_keys: Vec<str> = []
+            for k in 0u64..d.nodes[ii0].overrides.len() {
+                let ov = d.nodes[ii0].overrides[k]
+                if ov.key.contains(":") {
+                    dropped_child_keys.push(ov.key.clone())
+                    continue
+                }
+                let is_var = ov.key == "variant" || ov.key == "Variant"
+                if !is_var {
+                    let check_ids: [geom.NodeId; 2] = [old_cid, cid]
+                    for ci_k in 0u64..2u64 {
+                        if d.idx_of(check_ids[ci_k]) is .Some(ci) {
+                            for pk in 0u64..d.nodes[ci].component_props.len() {
+                                let cp = d.nodes[ci].component_props[pk]
+                                if (cp.kind is .Variant) && (cp.id == ov.key || cp.name == ov.key) { is_var = true }
+                            }
+                            let sp = d.nodes[ci].parent
+                            if d.idx_of(sp) is .Some(spi) && (d.nodes[spi].kind is .ComponentSet) {
+                                for pk in 0u64..d.nodes[spi].component_props.len() {
+                                    let cp = d.nodes[spi].component_props[pk]
+                                    if (cp.kind is .Variant) && (cp.id == ov.key || cp.name == ov.key) { is_var = true }
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_var {
+                    dropped_variant_keys.push(ov.key.clone())
+                    continue
+                }
+                kept_ovs.push(ov.clone())
+            }
+            let drop_b = std.bytes.Bytes.with_capacity(128u64)
+            drop_b.push_byte('[')
+            for k in 0u64..dropped_child_keys.len() {
+                if k > 0u64 { drop_b.push_byte(',') }
+                doc.push_json_str(mut drop_b, dropped_child_keys[k])
+            }
+            drop_b.push_byte(']')
+            let dropped_json = std.bytes.Bytes.into_str_lossy(move drop_b)
+            let dv_b = std.bytes.Bytes.with_capacity(64u64)
+            dv_b.push_byte('[')
+            for k in 0u64..dropped_variant_keys.len() {
+                if k > 0u64 { dv_b.push_byte(',') }
+                doc.push_json_str(mut dv_b, dropped_variant_keys[k])
+            }
+            dv_b.push_byte(']')
+            let dropped_var_json = std.bytes.Bytes.into_str_lossy(move dv_b)
+            let kept_cnt = kept_ovs.len()
+            if j_bool(p, "preview") ?? false {
+                return .Ok(out_ro("{\"id\":${doc.json_escape(inst_id.to_key())},\"component_id\":${doc.json_escape(cid.to_key())},\"previous_component_id\":${doc.json_escape(old_cid.to_key())},\"preview\":true,\"swapped\":false,\"kept_override_count\":$kept_cnt,\"dropped_overrides\":$dropped_json,\"dropped_variant_overrides\":$dropped_var_json}"))
+            }
+            let allow_drop = j_bool(p, "allow_drop_overrides") ?? false
+            if !dropped_child_keys.is_empty() && !allow_drop {
+                return .Err(RpcErr {
+                    code: "overrides_would_drop",
+                    message: "Swapping ${inst_id.to_key()} to ${cid.to_key()} would discard ${dropped_child_keys.len()} child override(s)",
+                    details_json: "{\"id\":${doc.json_escape(inst_id.to_key())},\"component_id\":${doc.json_escape(cid.to_key())},\"kept_override_count\":$kept_cnt,\"dropped_overrides\":$dropped_json,\"dropped_variant_overrides\":$dropped_var_json}",
+                    at: "allow_drop_overrides",
+                    hint: "Inspect details.dropped_overrides, then retry component.swap with allow_drop_overrides: true and reapply any needed child edits to the new instance.",
+                })
+            }
+            let .Some(tmp_id) = d.instantiate_component(cid, parent, x, y) else {
+                return .Err(refused("Could not instantiate target component"))
+            }
+            let .Some(ti) = d.idx_of(tmp_id) else {
+                return .Err(refused("Could not instantiate target component"))
+            }
+            let tmp = d.nodes[ti].clone()
+            let new_kids = tmp.children.clone()
+            for k in 0u64..old_kids.len() { let _ = d.delete_node(old_kids[k]) }
+            if d.idx_of(inst_id) is .Some(ii) {
+                if !new_comp_name.is_empty() && (d.nodes[ii].name.is_empty() || d.nodes[ii].name == old_comp_name) {
+                    d.nodes[ii].name = new_comp_name
+                }
+                d.nodes[ii].component_id = cid
+                d.nodes[ii].w = tmp.w
+                d.nodes[ii].h = tmp.h
+                d.nodes[ii].opacity = tmp.opacity
+                d.nodes[ii].fill_opacity = tmp.fill_opacity
+                d.nodes[ii].blend = tmp.blend
+                d.nodes[ii].blend_if = tmp.blend_if
+                d.nodes[ii].clip_content = tmp.clip_content
+                d.nodes[ii].mask = tmp.mask
+                d.nodes[ii].radii = tmp.radii
+                d.nodes[ii].fills = tmp.fills.clone()
+                d.nodes[ii].strokes = tmp.strokes.clone()
+                d.nodes[ii].effects = tmp.effects.clone()
+                d.nodes[ii].adjustments = tmp.adjustments.clone()
+                d.nodes[ii].layout = tmp.layout.clone()
+                d.nodes[ii].shape = tmp.shape
+                d.nodes[ii].text = tmp.text.clone()
+                d.nodes[ii].vector = tmp.vector.clone()
+                d.nodes[ii].bindings = tmp.bindings.clone()
+                d.nodes[ii].fill_style_id = tmp.fill_style_id
+                d.nodes[ii].stroke_style_id = tmp.stroke_style_id
+                d.nodes[ii].text_style_id = tmp.text_style_id
+                d.nodes[ii].effect_style_id = tmp.effect_style_id
+                d.nodes[ii].component_props = tmp.component_props.clone()
+                d.nodes[ii].variant_key = tmp.variant_key.clone()
+                d.nodes[ii].overrides = move kept_ovs
+                d.nodes[ii].rev += 1u64
+            }
+            for k in 0u64..new_kids.len() {
+                let _ = d.reparent(new_kids[k], inst_id, .None, false)
+            }
+            let _ = d.delete_node(tmp_id)
+            d.recompute_subtree_transforms(inst_id)
+            d.bump_layout()
+            .Ok(out_mut("{\"id\":${doc.json_escape(inst_id.to_key())},\"component_id\":${doc.json_escape(cid.to_key())},\"previous_component_id\":${doc.json_escape(old_cid.to_key())},\"swapped\":true,\"kept_override_count\":$kept_cnt,\"dropped_overrides\":$dropped_json,\"dropped_variant_overrides\":$dropped_var_json}", true))
+        }
+        "component.combine_variants" => {
+            let raw_ids = j_ids(p, "ids")
+            let comps: Vec<geom.NodeId> = []
+            for i in 0u64..raw_ids.len() {
+                let id = raw_ids[i]
+                if !comps.contains(id) && d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted && d.nodes[ni].kind is .Component {
+                    comps.push(id)
+                }
+            }
+            if comps.len() < 2u64 {
+                return .Err(bad_args("component.combine_variants requires at least 2 component IDs"))
+            }
+            let set_name = j_str(p, "name") ?? ""
+            if set_name.trim().is_empty() {
+                set_name = "Component set"
+                if d.idx_of(comps[0u64]) is .Some(c0) {
+                    let (pref, _) = rpro_split_slash_name(d.nodes[c0].name)
+                    if !pref.is_empty() { set_name = pref }
+                }
+            }
+            let .Some(sid) = d.group_nodes(comps.view_of(), true, set_name) else {
+                return .Err(refused("Could not group components into a variant set"))
+            }
+            let opts: Vec<str> = []
+            for i in 0u64..comps.len() {
+                if d.idx_of(comps[i]) is .Some(ci) {
+                    let (_, suf) = rpro_split_slash_name(d.nodes[ci].name)
+                    let label = if suf.is_empty() { "Variant ${i + 1u64}" } else { suf }
+                    d.nodes[ci].variant_key = "Variant=$label"
+                    if !opts.contains(label) { opts.push(label.clone()) }
+                    d.nodes[ci].rev += 1u64
+                }
+            }
+            let def_val = if !opts.is_empty() { opts[0u64].clone() } else { "Default" }
+            let vprop = doc.ComponentProp {
+                id: "variant",
+                name: "Variant",
+                kind: .Variant,
+                default_val: def_val,
+                options: opts.clone(),
+            }
+            if d.idx_of(sid) is .Some(si) {
+                d.nodes[si].kind = .ComponentSet
+                d.nodes[si].fills.clear()
+                let st = doc.Stroke.solid(geom.Color.rgb_u32(0x0c7f74u32), 1.0, .Inside)
+                st.dash = [6.0, 4.0]
+                d.nodes[si].strokes = [move st]
+                d.nodes[si].radii = geom.Radii.all(8.0)
+                d.nodes[si].component_props = [vprop.clone()]
+                d.nodes[si].rev += 1u64
+            }
+            for i in 0u64..comps.len() {
+                if d.idx_of(comps[i]) is .Some(ci) {
+                    let (_, suf) = rpro_split_slash_name(d.nodes[ci].name)
+                    let cp = vprop.clone()
+                    if !suf.is_empty() { cp.default_val = suf }
+                    let found = false
+                    for k in 0u64..d.nodes[ci].component_props.len() {
+                        if d.nodes[ci].component_props[k].id == "variant" || d.nodes[ci].component_props[k].name == "Variant" {
+                            d.nodes[ci].component_props[k] = cp.clone()
+                            found = true
+                            break
+                        }
+                    }
+                    if !found { d.nodes[ci].component_props.push(move cp) }
+                }
+            }
+            d.bump_layout()
+            ctx.selection = [sid]
+            ctx.selection_changed = true
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"id\":"); doc.push_json_str(mut out, sid.to_key())
+            out.push_str(",\"count\":"); out.push_u64(comps.len())
+            out.push_str(",\"variants\":[")
+            for i in 0u64..opts.len() {
+                if i > 0u64 { out.push_byte(',') }
+                doc.push_json_str(mut out, opts[i])
+            }
+            out.push_str("]}")
+            .Ok(out_mut(std.bytes.Bytes.into_str_lossy(move out), true))
+        }
+        _ => .Err(err_of("unknown_command", "Unknown command: $cmd")),
+    }
+}
+
+// ============================================================================
+// Inline tests
+// ============================================================================
+
+test "rpc_pro LUTs, duotones, pro pixel ops, PSD export, ML status, and components" {
+    let d = doc.Doc.new("pro1", "ProTest", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let ctx = AgentCtx { page_id: page, scope: .Edit, agent_peer: 9u64, agent_name: "Test", is_headless: true, now_ms: 1000u64 }
+
+    // Create a 32x32 pixel layer with an inner 16x16 red block.
+    let sid = store.create_surface(32u32, 32u32)
+    let si = store.surface_idx(sid) ?? 0u64
+    store.surfaces[si].fill_rect(photo.IRect.new(8i32, 8i32, 16i32, 16i32), geom.Color.rgb_u32(0xe12631u32))
+    let pn = rpro_make_pixel_node(mut d, "Hero", 10.0, 20.0, 64.0, 64.0, sid, 32u32, 32u32, .Normal)
+    let pid = d.add_node(page, move pn)
+    let pk = doc.json_escape(pid.to_key())
+
+    // 1. ml.status + ml.preload (headless)
+    let r_ml = dispatch_rpc(r#"{"v":1,"id":1,"cmd":"ml.status","params":{}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ml.contains("\"ok\":true") && r_ml.contains("\"headless\"")
+    let r_mp = dispatch_rpc(r#"{"v":1,"id":2,"cmd":"ml.preload","params":{"model":"hd"}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_mp.contains("\"ok\":true") && r_mp.contains("\"model\":\"hd\"")
+
+    // 2. adjust.list_luts + apply_lut + apply_duotone
+    let r_ll = dispatch_rpc(r#"{"v":1,"id":3,"cmd":"adjust.list_luts","params":{}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ll.contains("\"lut_count\":12") && r_ll.contains("\"duotone_count\":10")
+    let r_al = dispatch_rpc("{\"v\":1,\"id\":4,\"cmd\":\"adjust.apply_lut\",\"params\":{\"id\":$pk,\"preset\":\"warm_print\",\"size\":8,\"strength\":0.8}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_al.contains("\"ok\":true") && ctx.pending_assets.len() == 1u64
+    assert ctx.pending_assets[0u64].ext == "cube"
+    let duos = photo.duotone_presets()
+    let dp0 = doc.json_escape(duos[0u64].id)
+    let r_ad = dispatch_rpc("{\"v\":1,\"id\":5,\"cmd\":\"adjust.apply_duotone\",\"params\":{\"id\":$pk,\"preset\":$dp0,\"reverse\":true}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ad.contains("\"ok\":true")
+
+    // 3. extract_palette (with styles + variables)
+    let r_ep = dispatch_rpc("{\"v\":1,\"id\":6,\"cmd\":\"pixel.extract_palette\",\"params\":{\"id\":$pk,\"count\":3,\"create_styles\":true,\"create_variables\":true}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ep.contains("\"ok\":true") && !d.styles.is_empty() && !d.variables.is_empty()
+
+    // 4. trim (32x32 -> 16x16, display 64x64 at (10,20) -> 32x32 at (26,36))
+    let r_tr = dispatch_rpc("{\"v\":1,\"id\":7,\"cmd\":\"pixel.trim\",\"params\":{\"id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_tr.contains("\"trimmed\":true") && r_tr.contains("\"w\":16") && r_tr.contains("\"h\":16")
+    let pni = d.idx_of(pid) ?? 0u64
+    assert std.f64.abs(d.nodes[pni].x - 26.0) < 0.01 && std.f64.abs(d.nodes[pni].w - 32.0) < 0.01
+
+    // 5. canvas_size (16x16 -> 24x24 centered)
+    let r_cs = dispatch_rpc("{\"v\":1,\"id\":8,\"cmd\":\"pixel.canvas_size\",\"params\":{\"id\":$pk,\"w\":24,\"h\":24,\"anchor_x\":1,\"anchor_y\":1}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_cs.contains("\"ok\":true") && r_cs.contains("\"w\":24")
+
+    // 6. auto_wb, equalize, desaturate, color_to_alpha, warp, red_eye
+    let r_wb = dispatch_rpc("{\"v\":1,\"id\":9,\"cmd\":\"pixel.auto_wb\",\"params\":{\"id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_wb.contains("\"ok\":true")
+    let r_wp = dispatch_rpc("{\"v\":1,\"id\":10,\"cmd\":\"pixel.warp\",\"params\":{\"id\":$pk,\"preset\":\"arc\",\"bend\":0.25}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_wp.contains("\"ok\":true") && r_wp.contains("\"mode\":\"arc\"")
+    let r_c2a = dispatch_rpc("{\"v\":1,\"id\":11,\"cmd\":\"pixel.color_to_alpha\",\"params\":{\"id\":$pk,\"color\":\"#ffffff\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_c2a.contains("\"ok\":true")
+    let r_re = dispatch_rpc("{\"v\":1,\"id\":12,\"cmd\":\"pixel.red_eye\",\"params\":{\"id\":$pk,\"x\":0.5,\"y\":0.5,\"normalized\":true}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_re.contains("\"ok\":true")
+    let r_eq = dispatch_rpc("{\"v\":1,\"id\":13,\"cmd\":\"pixel.equalize\",\"params\":{\"id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_eq.contains("\"ok\":true")
+    let r_ds = dispatch_rpc("{\"v\":1,\"id\":14,\"cmd\":\"pixel.desaturate\",\"params\":{\"id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_ds.contains("\"ok\":true")
+
+    // 7. layer_via_copy (no sel -> duplicate) + merge_down + frequency_separation
+    let r_lvc = dispatch_rpc("{\"v\":1,\"id\":15,\"cmd\":\"pixel.layer_via_copy\",\"params\":{\"id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_lvc.contains("\"duplicated\":true")
+    let dup_id = ctx.selection[0u64]
+    let dk = doc.json_escape(dup_id.to_key())
+    let r_mc = dispatch_rpc("{\"v\":1,\"id\":16,\"cmd\":\"pixel.match_color\",\"params\":{\"id\":$dk,\"source_id\":$pk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_mc.contains("\"ok\":true")
+    let r_md = dispatch_rpc("{\"v\":1,\"id\":17,\"cmd\":\"pixel.merge_down\",\"params\":{\"id\":$dk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_md.contains("\"ok\":true")
+    let r_fs = dispatch_rpc("{\"v\":1,\"id\":18,\"cmd\":\"pixel.frequency_separation\",\"params\":{\"id\":$pk,\"radius\":2.0}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_fs.contains("\"ok\":true") && r_fs.contains("\"group_id\":")
+
+    // 8. export.psd_base64
+    let r_psd = dispatch_rpc(r#"{"v":1,"id":19,"cmd":"export.psd_base64","params":{}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_psd.contains("\"ok\":true") && r_psd.contains("image/vnd.adobe.photoshop") && r_psd.contains("\"psd_base64\":\"OEJQUw")
+    assert parse_psd_export_params(d, page, r#"{"max_dim":128,"rle":false}"#) is .Some(_)
+    assert parse_psd_export_params(d, page, r#"{"id":"definitely-not-a-node"}"#) is .None
+    assert parse_psd_export_params(d, page, r#"{"id":""}"#) is .None
+    assert parse_psd_export_params(d, page, r#"{"id":"n_999999:9"}"#) is .None
+    let r_psd_bad = dispatch_rpc(r#"{"v":1,"id":190,"cmd":"export.psd_base64","params":{"id":"definitely-not-a-node"}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_psd_bad.contains("\"code\":\"bad_args\"")
+    let r_psd_nf = dispatch_rpc(r#"{"v":1,"id":191,"cmd":"export.psd_base64","params":{"id":"n_999999:9"}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_psd_nf.contains("\"code\":\"not_found\"")
+
+    // 9. component.combine_variants + component.swap
+    let f1 = d.add_node(page, doc.Node.new(d.alloc_id(), .Frame, "Btn / Primary"))
+    let f2 = d.add_node(page, doc.Node.new(d.alloc_id(), .Frame, "Btn / Secondary"))
+    let c1 = d.create_component(f1) ?? geom.NodeId.none()
+    let c2 = d.create_component(f2) ?? geom.NodeId.none()
+    let inst = d.instantiate_component(c1, page, 0.0, 0.0) ?? geom.NodeId.none()
+    let r_sw = dispatch_rpc("{\"v\":1,\"id\":20,\"cmd\":\"component.swap\",\"params\":{\"id\":${doc.json_escape(inst.to_key())},\"component_id\":${doc.json_escape(c2.to_key())}}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_sw.contains("\"swapped\":true") && r_sw.contains("\"dropped_overrides\":[]")
+    // Child overrides (key containing ':') are previewed and guarded unless allow_drop_overrides is true.
+    if d.idx_of(inst) is .Some(ii_ov) {
+        d.nodes[ii_ov].overrides.push(doc.PropOverride { key: "label:text", val: "Custom" })
+        d.nodes[ii_ov].overrides.push(doc.PropOverride { key: "opacity", val: "0.9" })
+    }
+    let r_sw_prev = dispatch_rpc("{\"v\":1,\"id\":201,\"cmd\":\"component.swap\",\"params\":{\"id\":${doc.json_escape(inst.to_key())},\"component_id\":${doc.json_escape(c1.to_key())},\"preview\":true}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_sw_prev.contains("\"preview\":true") && r_sw_prev.contains("\"swapped\":false") && r_sw_prev.contains("label:text") && r_sw_prev.contains("\"kept_override_count\":1")
+    let r_sw_blk = dispatch_rpc("{\"v\":1,\"id\":202,\"cmd\":\"component.swap\",\"params\":{\"id\":${doc.json_escape(inst.to_key())},\"component_id\":${doc.json_escape(c1.to_key())}}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_sw_blk.contains("\"code\":\"overrides_would_drop\"") && r_sw_blk.contains("label:text") && r_sw_blk.contains("\"hint\":\"")
+    let r_sw_ok = dispatch_rpc("{\"v\":1,\"id\":203,\"cmd\":\"component.swap\",\"params\":{\"id\":${doc.json_escape(inst.to_key())},\"component_id\":${doc.json_escape(c1.to_key())},\"allow_drop_overrides\":true}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_sw_ok.contains("\"swapped\":true") && r_sw_ok.contains("label:text") && r_sw_ok.contains("\"kept_override_count\":1")
+    let r_cv = dispatch_rpc("{\"v\":1,\"id\":21,\"cmd\":\"component.combine_variants\",\"params\":{\"ids\":[${doc.json_escape(c1.to_key())},${doc.json_escape(c2.to_key())}]}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert r_cv.contains("\"ok\":true") && r_cv.contains("\"count\":2")
+
+    // 10. L021/L033/L034: history.undo / redo / undo_turn restore exact TileSurface RGBA pixels.
+    let u_rect = photo.IRect.new(0i32, 0i32, 32i32, 32i32)
+    let u_sid = store.create_surface(32u32, 32u32)
+    let u_si = store.surface_idx(u_sid) ?? 0u64
+    for uy in 0i32..32i32 {
+        for ux in 0i32..32i32 {
+            let r8 = (100i32 + (ux % 16i32) * 2i32).to_u8()
+            let g8 = (120i32 + (uy % 16i32)).to_u8()
+            let b8 = (180i32 + (ux % 8i32) * 3i32).to_u8()
+            store.surfaces[u_si].set_px(ux, uy, r8, g8, b8, 255u8)
+        }
+    }
+    let u_id = d.add_node(page, rpro_make_pixel_node(mut d, "UndoPx", 0.0, 0.0, 32.0, 32.0, u_sid, 32u32, 32u32, .Normal))
+    let uk = doc.json_escape(u_id.to_key())
+    let w_sid = store.create_surface(16u32, 16u32)
+    let w_si = store.surface_idx(w_sid) ?? 0u64
+    store.surfaces[w_si].fill_rect(photo.IRect.new(0i32, 0i32, 16i32, 16i32), geom.Color.rgb_u32(0xe68c1eu32))
+    let w_id = d.add_node(page, rpro_make_pixel_node(mut d, "WarmSrc", 40.0, 0.0, 16.0, 16.0, w_sid, 16u32, 16u32, .Normal))
+    let wk = doc.json_escape(w_id.to_key())
+    let orig_rgba = store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect)
+
+    // equalize -> undo -> redo -> undo
+    assert dispatch_rpc("{\"v\":1,\"id\":22,\"cmd\":\"pixel.equalize\",\"params\":{\"id\":$uk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let eq_rgba = store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect)
+    assert eq_rgba != orig_rgba
+    let _ = store.surfaces[store.surface_idx(u_sid) ?? 0u64].take_dirty()
+    assert dispatch_rpc(r#"{"v":1,"id":23,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == orig_rgba
+    assert !store.surfaces[store.surface_idx(u_sid) ?? 0u64].take_dirty().is_empty()
+    assert dispatch_rpc(r#"{"v":1,"id":24,"cmd":"history.redo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"redone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == eq_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":25,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+
+    // desaturate -> undo -> redo -> undo
+    assert dispatch_rpc("{\"v\":1,\"id\":26,\"cmd\":\"pixel.desaturate\",\"params\":{\"id\":$uk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let ds_rgba = store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect)
+    assert ds_rgba != orig_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":27,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == orig_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":28,"cmd":"history.redo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"redone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == ds_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":29,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+
+    // match_color -> undo -> redo -> undo
+    assert dispatch_rpc("{\"v\":1,\"id\":30,\"cmd\":\"pixel.match_color\",\"params\":{\"id\":$uk,\"source_id\":$wk}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let mc_rgba = store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect)
+    assert mc_rgba != orig_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":31,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == orig_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":32,"cmd":"history.redo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"redone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == mc_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":33,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+
+    // pixel.fill (full-layer fast path) -> batch.run (two edits) -> undo -> redo -> undo_turn
+    assert dispatch_rpc("{\"v\":1,\"id\":34,\"turn_id\":9001,\"cmd\":\"pixel.fill\",\"params\":{\"id\":$uk,\"color\":\"#ff0000\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    assert dispatch_rpc("{\"v\":1,\"id\":35,\"turn_id\":9001,\"cmd\":\"batch.run\",\"params\":{\"commands\":[{\"cmd\":\"pixel.fill\",\"params\":{\"id\":$uk,\"color\":\"#00ff00\"}},{\"cmd\":\"pixel.desaturate\",\"params\":{\"id\":$uk}}]}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let bat_rgba = store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect)
+    assert dispatch_rpc(r#"{"v":1,"id":36,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].get_px(0i32, 0i32) == (255u8, 0u8, 0u8, 255u8)
+    assert dispatch_rpc(r#"{"v":1,"id":37,"cmd":"history.redo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"redone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == bat_rgba
+    assert dispatch_rpc(r#"{"v":1,"id":38,"cmd":"history.undo_turn","params":{"turn_id":9001}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(u_sid) ?? 0u64].to_rgba(u_rect) == orig_rgba
+
+    // classic pixel.remove_bg (as_mask: false) -> undo -> redo
+    let rb_sid = store.create_surface(32u32, 32u32)
+    let rb_si = store.surface_idx(rb_sid) ?? 0u64
+    store.surfaces[rb_si].fill_rect(u_rect, geom.Color.rgb_u32(0xffffffu32))
+    store.surfaces[rb_si].fill_rect(photo.IRect.new(8i32, 8i32, 16i32, 16i32), geom.Color.rgb_u32(0x1144ccu32))
+    let rb_id = d.add_node(page, rpro_make_pixel_node(mut d, "RbPx", 80.0, 0.0, 32.0, 32.0, rb_sid, 32u32, 32u32, .Normal))
+    let rbk = doc.json_escape(rb_id.to_key())
+    let rb_orig = store.surfaces[store.surface_idx(rb_sid) ?? 0u64].to_rgba(u_rect)
+    assert dispatch_rpc("{\"v\":1,\"id\":39,\"cmd\":\"pixel.remove_bg\",\"params\":{\"id\":$rbk,\"model\":\"classic\",\"as_mask\":false}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let rb_after = store.surfaces[store.surface_idx(rb_sid) ?? 0u64].to_rgba(u_rect)
+    assert rb_after != rb_orig
+    assert dispatch_rpc(r#"{"v":1,"id":40,"cmd":"history.undo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"undone\":true")
+    assert store.surfaces[store.surface_idx(rb_sid) ?? 0u64].to_rgba(u_rect) == rb_orig
+    assert dispatch_rpc(r#"{"v":1,"id":41,"cmd":"history.redo"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"redone\":true")
+    assert store.surfaces[store.surface_idx(rb_sid) ?? 0u64].to_rgba(u_rect) == rb_after
+
+    // 11. L043: pixel.extract_palette with empty/whitespace prefix falls back to layer name (or "Palette").
+    let st_before = d.styles.len()
+    let vr_before = d.variables.len()
+    assert dispatch_rpc("{\"v\":1,\"id\":42,\"cmd\":\"pixel.extract_palette\",\"params\":{\"id\":$wk,\"count\":2,\"create_styles\":true,\"create_variables\":true,\"prefix\":\"   \"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    assert d.styles[st_before].name == "WarmSrc / 1"
+    assert d.variables[vr_before].name == "warmsrc/1"
+
+    // 12. L041: pixel.flatten defaults bg to enclosing frame opaque solid fill, else page_bg (#111112).
+    assert default_flatten_bg(d, page).to_css_hex() == "#111112"
+    let fl_frame = doc.Node.new(d.alloc_id(), .Frame, "DarkFrame")
+    fl_frame.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x1e1e1eu32))]
+    let fl_fid = d.add_node(page, move fl_frame)
+    let fl_sid = store.create_surface(8u32, 8u32)
+    store.surfaces[store.surface_idx(fl_sid) ?? 0u64].fill_rect(photo.IRect.new(0i32, 0i32, 8i32, 8i32), geom.Color.rgb_u32(0x33cc66u32))
+    let fl_cid = d.add_node(fl_fid, rpro_make_pixel_node(mut d, "Mul", 0.0, 0.0, 8.0, 8.0, fl_sid, 8u32, 8u32, .Multiply))
+    assert dispatch_rpc("{\"v\":1,\"id\":43,\"cmd\":\"pixel.flatten\",\"params\":{\"parent_id\":${doc.json_escape(fl_fid.to_key())}}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let .Some(fl_pr) = d.nodes[d.idx_of(fl_cid) ?? 0u64].pixel.clone() else { assert false; return }
+    let (fr, fg, fb, fa) = store.surfaces[store.surface_idx(fl_pr.surface_id) ?? 0u64].get_px(2i32, 2i32)
+    assert fr == 6u8 && fg == 24u8 && fb == 12u8 && fa == 255u8
+
+    // 13. C301: pixel.resize preserves placed node w/h when already scaled and keeps mask props.
+    let rs_sid = store.create_surface(100u32, 80u32)
+    let rs_mid = store.create_mask(100u32, 80u32, 128u8)
+    store.masks[store.mask_idx(rs_mid) ?? 0u64].set(50i32, 40i32, 255u8)
+    let rs_n = rpro_make_pixel_node(mut d, "Placed", 0.0, 0.0, 25.0, 20.0, rs_sid, 100u32, 80u32, .Normal)
+    rs_n.pixel = .Some(doc.PixelRef { surface_id: rs_sid, width: 100u32, height: 80u32, mask_surface_id: rs_mid, mask_enabled: true, mask_inverted: true, mask_density: 0.6f32, mask_feather: 3.0f32, mask_linked: true })
+    let rs_id = d.add_node(page, move rs_n)
+    assert dispatch_rpc("{\"v\":1,\"id\":44,\"cmd\":\"pixel.resize\",\"params\":{\"id\":${doc.json_escape(rs_id.to_key())},\"w\":50,\"h\":40}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions).contains("\"ok\":true")
+    let rs_ni = d.idx_of(rs_id) ?? 0u64
+    assert std.f64.abs(d.nodes[rs_ni].w - 25.0) < 0.01 && std.f64.abs(d.nodes[rs_ni].h - 20.0) < 0.01
+    let .Some(rs_pr) = d.nodes[rs_ni].pixel.clone() else { assert false; return }
+    assert rs_pr.width == 50u32 && rs_pr.height == 40u32 && rs_pr.mask_enabled && rs_pr.mask_inverted
+    assert rs_pr.mask_density == 0.6f32 && rs_pr.mask_feather == 3.0f32
+    let rs_mi = store.mask_idx(rs_pr.mask_surface_id) ?? 0u64
+    assert store.masks[rs_mi].width == 50u32 && store.masks[rs_mi].height == 40u32 && store.masks[rs_mi].default_val == 128u8
+}
