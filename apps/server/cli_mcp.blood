@@ -1693,6 +1693,17 @@ priv fn cm_handle_project_tool(
 // Per-line MCP dispatch & main stdio loop
 // ---------------------------------------------------------------------------
 
+priv fn cm_inspect_tool_call(tool_name: str, args_raw: str) -> (str, bool, bool) {
+    if tool_name != "exec" { return (tool_name.clone(), false, false) }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(args_raw, opts)) else { return ("", false, false) }
+    let r = jd.root()
+    let cmd = (jdoc_str(r, "cmd") ?? "").trim()
+    let dry = if r.get("dry_run") is .Some(v) { v.as_bool() ?? false } else { false }
+    let has_dig = !(jdoc_str(r, "expect_digest") ?? "").trim().is_empty()
+    (cmd, dry, has_dig)
+}
+
 priv fn cm_extract_render_orig_args(tool_name: str, args_raw: str) -> str {
     if tool_name == "exec" {
         let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
@@ -1773,6 +1784,31 @@ priv fn cm_handle_local_doc_call(
 {
     cm_drain_room_into_state(mut st, mut sc, room_shared)
 
+    let (eff_cmd, dry_run, has_expect_digest) = cm_inspect_tool_call(tool_name, args_raw)
+    let is_layout_run = !dry_run && (eff_cmd == "layout.run" || tool_name == "layout_run")
+    let is_fonts_load = !dry_run && (eff_cmd == "fonts.load" || tool_name == "fonts_load")
+    let is_text_edit = !dry_run && (
+        tool_name == "text_set" || tool_name == "text_style"
+        || eff_cmd == "text.set" || eff_cmd == "text.style" || eff_cmd == "text.replace"
+        || eff_cmd == "fonts.replace_missing" || eff_cmd == "batch.run"
+    )
+    let metrics_changed = false
+    let pre_measured = false
+    if is_layout_run && !has_expect_digest && !(sc.mode is .Cpu) && cr_has_estimated_text(st.d) {
+        let was_unavail = sc.unavailable
+        match cr_measure_doc(
+            mut sc, cr_cmd_ch, cr_ready_ch, cr_slot,
+            st.doc_gen, mut st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json, [],
+        ) {
+            .Ok(ch) => { if ch { metrics_changed = true }; pre_measured = true }
+            .Err(err) => {
+                if !was_unavail {
+                    std.sys.Stdio.eprintln("mcp measure: browser sidecar unavailable ($err); keeping estimated text metrics")
+                }
+            }
+        }
+    }
+
     st.ctx.doc_mutated = false
     st.ctx.pending_render = .None
     st.ctx.pending_assets.clear()
@@ -1804,6 +1840,14 @@ priv fn cm_handle_local_doc_call(
                 rreq, orig_args, 0u32, false,
             ) {
                 .Ok(rr) => {
+                    if rreq.kind != "specimen" && !rr.metrics.is_empty() {
+                        if cr_apply_text_metrics(mut st.d, rr.metrics.view_of()) {
+                            metrics_changed = true
+                            if !rr.sync_sig.is_empty() {
+                                sc.synced_key = "${st.doc_gen}:${st.d.rev}:${rr.sync_sig}"
+                            }
+                        }
+                    }
                     let override_meta = if rreq.kind == "specimen" { rr.meta_json } else { "" }
                     reply = cm_inject_mcp_render(reply, rr.b64, rr.mime, rr.w, rr.h, rr.backend, override_meta)
                     rendered_by_browser = true
@@ -1834,9 +1878,28 @@ priv fn cm_handle_local_doc_call(
                 }
             }
         }
+    } else if !(sc.mode is .Cpu) && !dry_run {
+        let want_measure = (is_fonts_load && !st.ctx.pending_font_loads.is_empty() && (cr_has_any_text(st.d) || sc.started))
+            || (is_layout_run && !pre_measured && has_expect_digest && st.ctx.doc_mutated && cr_has_estimated_text(st.d))
+            || (sc.started && st.ctx.doc_mutated && is_text_edit && cr_has_estimated_text(st.d))
+        if want_measure {
+            let was_unavail = sc.unavailable
+            match cr_measure_doc(
+                mut sc, cr_cmd_ch, cr_ready_ch, cr_slot,
+                st.doc_gen, mut st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json,
+                st.ctx.pending_font_loads.view_of(),
+            ) {
+                .Ok(ch) => { if ch { metrics_changed = true } }
+                .Err(err) => {
+                    if !was_unavail {
+                        std.sys.Stdio.eprintln("mcp measure: browser sidecar unavailable ($err); keeping estimated text metrics")
+                    }
+                }
+            }
+        }
     }
 
-    if st.ctx.doc_mutated || added_assets {
+    if st.ctx.doc_mutated || added_assets || metrics_changed {
         st.dirty = true
         if cm_save_local(mut st, st.ctx.now_ms) is .Err(msg) {
             std.sys.Stdio.eprintln("mcp save error: $msg")
@@ -1933,7 +1996,8 @@ priv fn cm_run_mcp_loop(
     let dist_dir = cm_find_dist(cfg.dist, cfg.argv0, cfg.home_dir)
     let catalog = fonts.FontCatalog.new()
     let sessions = agent.SessionStore.new()
-    let (fonts_loaded, vibe_loaded) = cm_load_fonts_from_dist(dist_dir, mut catalog, mut sessions)
+    let fonts_dir = cr_find_fonts_dir(dist_dir, cfg.argv0)
+    let (fonts_loaded, vibe_loaded) = cm_load_fonts_from_dist(fonts_dir, mut catalog, mut sessions)
     let init_rules = sessions.rules_cfg.encode_json()
     let sc = cr_sidecar_new(cfg.renderer, cfg.chrome, dist_dir, cfg.tmp_dir)
     let st = CmState {

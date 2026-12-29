@@ -357,7 +357,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       const al = dv.getUint16(1, true), bl = dv.getUint16(3, true), a = rd(5, al), b = rd(5 + al, bl), bytes = raw.subarray(5 + al + bl).slice();
       return tag === 8 ? img.putBlob(a, new Blob([bytes], { type: b })) : storage.download(a, bytes, b);
     }
-    if (tag === 9) { const fl = dv.getUint16(1, true); return void text.loadFontFace(rd(3, fl), raw.subarray(3 + fl).slice().buffer, "100 900", "normal"); }
+    if (tag === 9) { const fl = dv.getUint16(1, true); return void trackFontOp(text.loadFontFace(rd(3, fl), raw.subarray(3 + fl).slice().buffer, "100 900", "normal")); }
     if (tag === 11) {
       let p = 1;
       const rs = () => { const n = dv.getUint16(p, true), s = rd(p + 2, n); p += 2 + n; return s; };
@@ -813,6 +813,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       __bd_kind: "rpc", __bd_local_qa: !token, __bd_token: String(token || ""),
       body: cmd && typeof cmd === "object" ? cmd : { v: 1, id: `qa_${reqSeq++}`, cmd: String(cmd || ""), params },
     }),
+    waitFonts: (ms = 6000) => waitPendingFonts(Math.max(0, Math.min(15000, Number(ms) || 6000))),
+    measureText: () => qaReq("qa.text_metrics", {}),
     renderNow: (force = true) => { runFrame(force ? 1 : 2, 16.67); return frameCount; },
   };
   for (const [k, a] of Object.entries({ setMode: "set_mode", setTool: "set_tool", setRail: "set_rail", setTab: "set_tab", setView: "set_view", setPanels: "set_panels", setUi: "set_ui", setState: "set_state", loadSample: "load_sample", selectKind: "select_kind", openOverlay: "open_overlay", openAdjustment: "open_adjustment", createNamedNode: "create_named_node" })) debugApi[k] = (v) => qaCmd(a, v);

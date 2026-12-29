@@ -61,6 +61,8 @@ priv struct CrRenderResult {
     pub bytes: Vec<u8>
     pub backend: str
     pub meta_json: str
+    pub metrics: Vec<CrTextMetric> = []
+    pub sync_sig: str = ""
 }
 
 priv struct CrDocSlot {
@@ -194,6 +196,53 @@ priv fn cr_find_dist(explicit_dist: str, argv0: str, home_dir: str) -> str needs
         let local_share = std.path.join_in(std.path.host_flavor(), home_dir.trim(), ".local/share/bleed/dist")
         if cr_check_dist_candidate(local_share) is .Some(found) { return found }
     }
+    ""
+}
+
+priv fn cr_has_font_catalog(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let t = dir.trim()
+    if t.is_empty() { return false }
+    let .Ok(fd) = cli_open_dir_nofollow(t, false) else { return false }
+    defer std.os.DirFd.close_quiet(move fd)
+    if cli_check_at(fd, "data", true) != .Ok(true) { return false }
+    let .Ok(dfd) = cli_open_child(fd, "data", false) else { return false }
+    defer std.os.DirFd.close_quiet(move dfd)
+    cli_check_at(dfd, "fonts-catalog.json", false) == .Ok(true)
+}
+
+priv fn cr_check_exe_fonts_dir(exe_path: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if exe_path.trim().is_empty() { return .None }
+    let resolved = match try std.sys.Fs.resolve(exe_path) {
+        .Ok(p) => move p,
+        .Err(_) => exe_path.clone(),
+    }
+    let .Ok(exe_dir) = (try std.path.parent_in(std.path.host_flavor(), resolved)) else { return .None }
+    if exe_dir.is_empty() { return .None }
+    let fl = std.path.host_flavor()
+    let cands = [
+        std.path.join_in(fl, exe_dir, "../Resources/public"),
+        std.path.join_in(fl, exe_dir, "../share/bleed/public"),
+        std.path.join_in(fl, exe_dir, "../public"),
+        std.path.join_in(fl, exe_dir, "public"),
+    ]
+    for i in 0u64..cands.len() {
+        let norm = std.path.normalize_in(fl, cands[i])
+        if cr_has_font_catalog(norm) { return .Some(move norm) }
+    }
+    .None
+}
+
+/// Locates a directory holding `data/fonts-catalog.json`, preferring `dist_dir` and
+/// falling back to packaged desktop `public/` assets when `dist/app.html` is absent.
+priv fn cr_find_fonts_dir(dist_dir: str, argv0: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if !dist_dir.is_empty() && cr_has_font_catalog(dist_dir) { return dist_dir.clone() }
+    if !argv0.trim().is_empty() && (argv0.contains("/") || (std.os.windows() && argv0.contains("\\"))) {
+        if cr_check_exe_fonts_dir(argv0) is .Some(found) { return found }
+    }
+    if (try std.os.self_path()) is .Ok(sp) {
+        if cr_check_exe_fonts_dir(sp) is .Some(found) { return found }
+    }
+    if cr_has_font_catalog("./web/public") { return "./web/public" }
     ""
 }
 
@@ -1015,16 +1064,206 @@ priv fn cr_assets_sig(
     hex[0u64..16u64].clone()
 }
 
-priv fn cr_build_sync_js(token: str, seq: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
+@derive(Copy, Eq, Show)
+priv struct CrTextMetric {
+    pub id: geom.NodeId
+    pub mw: f64
+    pub mh: f64
+    pub bl: f64
+    pub mfw: f64
+}
+
+priv fn cr_has_any_text(d: doc.Doc) -> bool {
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && (d.nodes[i].kind is .Text) && (d.nodes[i].text is .Some(_)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cr_has_estimated_text(d: doc.Doc) -> bool {
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !(d.nodes[i].kind is .Text) { continue }
+        if d.nodes[i].text is .Some(td) {
+            if (td.auto_resize is .WidthAndHeight || td.auto_resize is .Height)
+                && !(td.measured_h > 0.0 && td.measured_for_w >= 0.0 && std.f64.is_finite(td.measured_for_w))
+            {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cr_push_face(mut out: Vec<(str, u16, bool)>, fam_raw: str, weight_raw: u16, italic: bool) {
+    if out.len() >= 128u64 { return }
+    let fam = fam_raw.trim()
+    if fam.is_empty() { return }
+    let lo = std.text.ascii_lower_str(fam)
+    if lo == "inter" || lo == "inter variable" || lo == "jetbrains mono"
+        || lo == "system-ui" || lo == "sans-serif" || lo == "serif" || lo == "monospace"
+    {
+        return
+    }
+    let wt = if weight_raw == 0u16 { 400u16 } else if weight_raw < 100u16 { 100u16 } else if weight_raw > 950u16 { 950u16 } else { weight_raw }
+    for i in 0u64..out.len() {
+        let (ef, ew, ei) = out[i]
+        if ew == wt && ei == italic && std.text.ascii_lower_str(ef) == lo { return }
+    }
+    out.push((fam.clone(), wt, italic))
+}
+
+priv fn cr_collect_doc_faces(d: doc.Doc, extra: [(str, u16, bool)]) -> Vec<(str, u16, bool)> {
+    let out: Vec<(str, u16, bool)> = []
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !(d.nodes[i].kind is .Text) { continue }
+        let .Some(td) = d.nodes[i].text else { continue }
+        cr_push_face(mut out, td.style.font_family, td.style.font_weight, td.style.italic)
+        for si in 0u64..td.spans.len() {
+            let sp = td.spans[si].style
+            let fam = if sp.font_family.trim().is_empty() { td.style.font_family } else { sp.font_family }
+            let wt = if sp.font_weight == 0u16 { td.style.font_weight } else { sp.font_weight }
+            cr_push_face(mut out, fam, wt, sp.italic)
+        }
+    }
+    for i in 0u64..extra.len() {
+        let (f, w, it) = extra[i]
+        cr_push_face(mut out, f, w, it)
+    }
+    out
+}
+
+priv fn cr_push_faces_json(mut out: std.bytes.Bytes, faces: [(str, u16, bool)]) {
+    out.push_byte('[')
+    for i in 0u64..faces.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let (f, w, it) = faces[i]
+        out.push_byte('[')
+        doc.push_json_str(mut out, f)
+        out.push_byte(',')
+        out.push_u64(w.to_u64())
+        out.push_byte(',')
+        out.push_str(if it { "true" } else { "false" })
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+priv fn cr_push_load_and_measure_js(mut out: std.bytes.Bytes, faces: [(str, u16, bool)]) {
+    out.push_str("const faces=")
+    cr_push_faces_json(mut out, faces)
+    out.push_str(r#";try{for(let i=0;i<faces.length;i++){const fc=faces[i];if(fc&&typeof fc[0]==="string"&&fc[0].trim()){try{await dbg.rpc("fonts.load",{family:fc[0],weight:fc[1]||400,italic:!!fc[2]});}catch(_){}}}}catch(_){}if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(6000);}else if(document.fonts&&document.fonts.ready){await Promise.race([(async function(){await new Promise(function(res){setTimeout(res,60);});await document.fonts.ready;const ft0=Date.now();while(document.fonts.status==="loading"&&Date.now()-ft0<3000){await new Promise(function(res){setTimeout(res,50);});}})(),new Promise(function(res){setTimeout(res,3000);})]);}dbg.renderNow(true);if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(4000);}await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});let metrics=[];if(typeof dbg.measureText==="function"){try{const mr=await dbg.measureText();if(mr&&mr.ok&&Array.isArray(mr.nodes))metrics=mr.nodes;}catch(_){}}dbg.renderNow(true);await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});"#)
+}
+
+priv fn cr_build_measure_js(faces: [(str, u16, bool)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536u64 + faces.len() * 48u64)
+    out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};"#)
+    cr_push_load_and_measure_js(mut out, faces)
+    out.push_str(r#"return {ok:true,metrics:metrics};})()"#)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cr_parse_text_metrics(root: std.json.DocNode) -> Vec<CrTextMetric> {
+    let out: Vec<CrTextMetric> = []
+    let .Some(arr) = root.get("metrics") else { return out }
+    if !arr.is_array() { return out }
+    let lim = if arr.len() > 100_000u64 { 100_000u64 } else { arr.len() }
+    for i in 0u64..lim {
+        let .Some(row) = arr.at(i) else { continue }
+        if !row.is_array() || row.len() < 5u64 { continue }
+        let .Some(id_n) = row.at(0u64) else { continue }
+        let .Some(id_s) = id_n.as_str() else { continue }
+        let .Some(id) = geom.NodeId.parse(id_s) else { continue }
+        let .Some(mw_n) = row.at(1u64) else { continue }
+        let .Some(mh_n) = row.at(2u64) else { continue }
+        let .Some(bl_n) = row.at(3u64) else { continue }
+        let .Some(mfw_n) = row.at(4u64) else { continue }
+        let .Some(mw) = mw_n.as_f64() else { continue }
+        let .Some(mh) = mh_n.as_f64() else { continue }
+        let .Some(bl) = bl_n.as_f64() else { continue }
+        let .Some(mfw) = mfw_n.as_f64() else { continue }
+        if !std.f64.is_finite(mw) || !std.f64.is_finite(mh) || !std.f64.is_finite(bl) || !std.f64.is_finite(mfw) { continue }
+        if mw < 0.0 || mw > 1_000_000.0 || mh <= 0.0 || mh > 1_000_000.0 || mfw < 0.0 || mfw > 1_000_000.0 { continue }
+        if std.f64.abs(bl) > 1_000_000.0 { continue }
+        out.push(CrTextMetric { id, mw, mh, bl, mfw })
+    }
+    out
+}
+
+/// Writes real browser-measured text metrics back into `d`, updates auto-sized boxes,
+/// and re-runs auto-layout across the document so hugging ancestors and siblings match.
+priv fn cr_apply_text_metrics(mut d: doc.Doc, metrics: [CrTextMetric]) -> bool {
+    if metrics.is_empty() { return false }
+    let changed = false
+    let any_tag = false
+    for i in 0u64..metrics.len() {
+        let m = metrics[i]
+        if !std.f64.is_finite(m.mw) || !std.f64.is_finite(m.mh) || !std.f64.is_finite(m.bl) || !std.f64.is_finite(m.mfw) { continue }
+        if m.mw < 0.0 || m.mw > 1_000_000.0 || m.mh <= 0.0 || m.mh > 1_000_000.0 || m.mfw < 0.0 || m.mfw > 1_000_000.0 { continue }
+        if std.f64.abs(m.bl) > 1_000_000.0 { continue }
+        let .Some(ni) = d.idx_of(m.id) else { continue }
+        if d.nodes[ni].deleted || !(d.nodes[ni].kind is .Text) { continue }
+        let .Some(td) = d.nodes[ni].text.clone() else { continue }
+        if !td.content.trim().is_empty() && m.mw <= 0.0 { continue }
+        let ntd = td
+        let node_changed = false
+        if std.f64.abs(ntd.measured_w - m.mw) > 0.05 || std.f64.abs(ntd.measured_h - m.mh) > 0.05 || std.f64.abs(ntd.baseline - m.bl) > 0.05 {
+            ntd.measured_w = m.mw
+            ntd.measured_h = m.mh
+            ntd.baseline = m.bl
+            node_changed = true
+        }
+        let tag_changed = std.f64.abs(ntd.measured_for_w - m.mfw) > 0.01
+        ntd.measured_for_w = m.mfw
+        let fill_w = d.nodes[ni].layout.sizing_w is .Fill
+        if ntd.auto_resize is .WidthAndHeight {
+            if !fill_w && m.mw > 0.0 && std.f64.abs(d.nodes[ni].w - m.mw) > 0.05 {
+                d.nodes[ni].w = m.mw
+                node_changed = true
+            }
+            if std.f64.abs(d.nodes[ni].h - m.mh) > 0.05 {
+                d.nodes[ni].h = m.mh
+                node_changed = true
+            }
+        } else if ntd.auto_resize is .Height {
+            if std.f64.abs(d.nodes[ni].h - m.mh) > 0.05 {
+                d.nodes[ni].h = m.mh
+                node_changed = true
+            }
+        }
+        if node_changed || tag_changed {
+            d.nodes[ni].text = .Some(move ntd)
+            if node_changed {
+                d.nodes[ni].rev += 1u64
+                changed = true
+            } else {
+                any_tag = true
+            }
+        }
+    }
+    let rev_before = d.rev
+    if changed {
+        layout.layout_doc(mut d)
+        d.recompute_all_transforms()
+    }
+    if (changed || any_tag) && d.rev == rev_before {
+        d.rev += 1u64
+    }
+    changed || any_tag
+}
+
+priv fn cr_build_sync_js(token: str, seq: u64, faces: [(str, u16, bool)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(2560u64 + faces.len() * 48u64)
     out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};const prev=await dbg.rpc("doc.info",{});const prevId=(prev&&prev.ok&&prev.result&&prev.result.id)?String(prev.result.id):"";const url="/__sidecar/"+"#)
     doc.push_json_str(mut out, token)
     out.push_str(r#"+".bleed?r="+"#)
     out.push_u64(seq)
-    out.push_str(r#";const r=await fetch(url,{cache:"no-store"});if(!r.ok)return {ok:false,err:"sidecar fetch HTTP "+r.status};const buf=await r.arrayBuffer();const f=new File([buf],"doc.bleed",{type:"application/vnd.bleed.document+zip"});const dt=new DataTransfer();dt.items.add(f);window.dispatchEvent(new DragEvent("drop",{dataTransfer:dt,bubbles:true,cancelable:true}));const t0=Date.now();let newId="";while(Date.now()-t0<15000){await new Promise(function(res){setTimeout(res,25);});const cur=await dbg.rpc("doc.info",{});const cid=(cur&&cur.ok&&cur.result&&cur.result.id)?String(cur.result.id):"";if(cid&&cid!==prevId){newId=cid;break;}}if(!newId)return {ok:false,err:"timed out waiting for .bleed import"};try{const used=await dbg.rpc("fonts.used",{});const fams=(used&&used.ok&&used.result&&Array.isArray(used.result.fonts))?used.result.fonts:[];for(let i=0;i<fams.length;i++){const fam=fams[i];if(typeof fam==="string"&&fam.trim()){try{await dbg.rpc("fonts.load",{family:fam});}catch(_){}}}}catch(_){}if(document.fonts&&document.fonts.ready){await Promise.race([(async function(){await new Promise(function(res){setTimeout(res,60);});await document.fonts.ready;const ft0=Date.now();while(document.fonts.status==="loading"&&Date.now()-ft0<3000){await new Promise(function(res){setTimeout(res,50);});}})(),new Promise(function(res){setTimeout(res,3000);})]);}dbg.renderNow(true);await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});return {ok:true,id:newId};})()"#)
+    out.push_str(r#";const r=await fetch(url,{cache:"no-store"});if(!r.ok)return {ok:false,err:"sidecar fetch HTTP "+r.status};const buf=await r.arrayBuffer();const f=new File([buf],"doc.bleed",{type:"application/vnd.bleed.document+zip"});const dt=new DataTransfer();dt.items.add(f);window.dispatchEvent(new DragEvent("drop",{dataTransfer:dt,bubbles:true,cancelable:true}));const t0=Date.now();let newId="";while(Date.now()-t0<15000){await new Promise(function(res){setTimeout(res,25);});const cur=await dbg.rpc("doc.info",{});const cid=(cur&&cur.ok&&cur.result&&cur.result.id)?String(cur.result.id):"";if(cid&&cid!==prevId){newId=cid;break;}}if(!newId)return {ok:false,err:"timed out waiting for .bleed import"};"#)
+    cr_push_load_and_measure_js(mut out, faces)
+    out.push_str(r#"return {ok:true,id:newId,metrics:metrics};})()"#)
     std.bytes.Bytes.into_str_lossy(move out)
 }
-
 priv fn cr_sync_doc(
     mut sc: CrSidecar,
     slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
@@ -1035,14 +1274,37 @@ priv fn cr_sync_doc(
     fonts_v: Vec<codec.VirtualFile>,
     luts: Vec<codec.VirtualFile>,
     rules_json: str,
+    extra_fonts: [(str, u16, bool)],
     now_ms: u64,
-) -> Result<(), str>
+) -> Result<(Vec<CrTextMetric>, str), str>
     needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc }
 {
     let sig = cr_assets_sig(assets.view_of(), store, fonts_v.view_of(), luts.view_of())
     let key = "$doc_gen:${d.rev}:$sig"
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
     if sc.synced_key == key {
-        return .Ok(())
+        if extra_fonts.is_empty() {
+            return .Ok(([], sig))
+        }
+        let faces = cr_collect_doc_faces(d, extra_fonts)
+        let mjs = cr_build_measure_js(faces.view_of())
+        let mv = match cr_cdp_eval(mut sc, mjs, CR_SYNC_TIMEOUT_MS) {
+            .Ok(v) => move v,
+            .Err((fatal, msg)) => {
+                if fatal { cr_sidecar_stop_chrome(mut sc) }
+                return .Err("sidecar font measure failed: $msg")
+            }
+        }
+        let .Ok(mjd) = (try std.json.Doc.parse_with(mv, opts)) else {
+            return .Err("sidecar font measure returned invalid JSON")
+        }
+        let mr = mjd.root()
+        let mok = if mr.get("ok") is .Some(v) { v.as_bool() ?? false } else { false }
+        if !mok {
+            let em = jdoc_str(mr, "err") ?? "unknown measure error"
+            return .Err("sidecar font measure failed: $em")
+        }
+        return .Ok((cr_parse_text_metrics(mr), sig))
     }
     let exp_opts = codec.BleedExportOpts {
         assets: assets.clone(),
@@ -1067,7 +1329,8 @@ priv fn cr_sync_doc(
         st.token = tok_put
         st.bleed_bytes = move bleed_bytes
     }
-    let js = cr_build_sync_js(tok, seq)
+    let faces = cr_collect_doc_faces(d, extra_fonts)
+    let js = cr_build_sync_js(tok, seq, faces.view_of())
     let eval_res = cr_cdp_eval(mut sc, js, CR_SYNC_TIMEOUT_MS)
     // Release staged archive bytes promptly once Chrome has fetched (or failed to fetch) them.
     std.sync.Shared.with_mutex(slot) { mut st =>
@@ -1080,7 +1343,6 @@ priv fn cr_sync_doc(
             return .Err("sidecar sync failed: $msg")
         }
     }
-    let opts = std.json.ParseOptions { max_depth: 16u64 }
     let .Ok(jd) = (try std.json.Doc.parse_with(val_json, opts)) else {
         return .Err("sidecar sync returned invalid JSON")
     }
@@ -1090,8 +1352,37 @@ priv fn cr_sync_doc(
         let em = jdoc_str(root, "err") ?? "unknown sync error"
         return .Err("sidecar sync failed: $em")
     }
+    let metrics = cr_parse_text_metrics(root)
     sc.synced_key = move key
-    .Ok(())
+    .Ok((move metrics, sig))
+}
+
+/// Syncs `d` to the headless browser sidecar, loads all referenced (plus `extra_fonts`)
+/// faces, writes back real browser-measured text sizes, and re-runs auto-layout.
+priv fn cr_measure_doc(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    doc_gen: u64,
+    mut d: doc.Doc,
+    store: photo.PhotoStore,
+    assets: Vec<codec.BleedAssetBlob>,
+    fonts_v: Vec<codec.VirtualFile>,
+    luts: Vec<codec.VirtualFile>,
+    rules_json: str,
+    extra_fonts: [(str, u16, bool)],
+) -> Result<bool, str>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+{
+    cr_ensure_started(mut sc, cmd_ch, ready_ch, slot)?
+    let (metrics, sig) = cr_sync_doc(mut sc, slot, doc_gen, d, store, assets, fonts_v, luts, rules_json, extra_fonts, wall_now_ms())?
+    let changed = cr_apply_text_metrics(mut d, metrics.view_of())
+    if changed {
+        // The sidecar already holds the same remeasured layout, so keep its sync key current.
+        sc.synced_key = "$doc_gen:${d.rev}:$sig"
+    }
+    .Ok(changed)
 }
 
 priv fn cr_build_render_rpc(rreq: agent.RenderReq, orig_args_json: str, max_edge: u32) -> (str, str) {
@@ -1210,8 +1501,12 @@ priv fn cr_render_req(
     needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
 {
     cr_ensure_started(mut sc, cmd_ch, ready_ch, slot)?
+    let synced_metrics: Vec<CrTextMetric> = []
+    let synced_sig = ""
     if rreq.kind != "specimen" {
-        cr_sync_doc(mut sc, slot, doc_gen, d, store, assets, fonts_v, luts, rules_json, wall_now_ms())?
+        let (ms, sg) = cr_sync_doc(mut sc, slot, doc_gen, d, store, assets, fonts_v, luts, rules_json, [], wall_now_ms())?
+        synced_metrics = move ms
+        synced_sig = move sg
     }
     let (rpc_cmd, params_json) = cr_build_render_rpc(rreq, orig_args_json, max_edge)
     let js = cr_build_render_js(rpc_cmd, params_json)
@@ -1262,6 +1557,8 @@ priv fn cr_render_req(
         bytes: move bytes,
         backend: move backend,
         meta_json: move meta_json,
+        metrics: move synced_metrics,
+        sync_sig: move synced_sig,
     })
 }
 
@@ -1414,4 +1711,76 @@ test "cli_render cr_find_dist locates explicit and app-bundle Resources/dist" {
         assert cr_find_dist(dist, "", "") == std.path.normalize_in(std.path.host_flavor(), dist)
         assert cr_find_dist("", "$helpers/bleed", "") == std.path.normalize_in(std.path.host_flavor(), dist)
     }
+}
+
+test "cli_render collects font faces with weights and applies measured text metrics to hug layout" {
+    let d = doc.Doc.new("gh9", "Repro", 1u64)
+    let page = d.pages[0u64]
+    let btn = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Frame, "Button"))
+    if d.idx_of(btn) is .Some(bi) {
+        d.nodes[bi].layout.mode = .Horizontal
+        d.nodes[bi].layout.sizing_w = .Hug
+        d.nodes[bi].layout.sizing_h = .Hug
+        d.nodes[bi].layout.pad = geom.Insets { top: 8.0, right: 16.0, bottom: 8.0, left: 16.0 }
+    }
+    let t1 = d.add_node(btn, doc.Node.new(geom.NodeId.none(), .Text, "Label"))
+    if d.idx_of(t1) is .Some(ti) {
+        d.nodes[ti].text = .Some(doc.TextData {
+            content: "Open in your browser instead",
+            style: doc.TextStyle { font_family: "Familjen Grotesk", font_size: 19.0, font_weight: 600u16 },
+            auto_resize: .WidthAndHeight,
+            measured_w: 273.421875,
+            measured_h: 22.8125,
+            baseline: 18.0,
+            measured_for_w: -1.0,
+        })
+        d.nodes[ti].w = 273.421875
+        d.nodes[ti].h = 22.8125
+    }
+    let t2 = d.add_node(page, doc.Node.new(geom.NodeId.none(), .Text, "Fake"))
+    if d.idx_of(t2) is .Some(ti) {
+        d.nodes[ti].text = .Some(doc.TextData {
+            content: "Open in your browser instead",
+            style: doc.TextStyle { font_family: "Totally Fake Font", font_size: 19.0, font_weight: 600u16 },
+            auto_resize: .WidthAndHeight,
+            measured_w: 273.421875,
+            measured_h: 22.8125,
+            baseline: 18.0,
+            measured_for_w: -1.0,
+        })
+        d.nodes[ti].w = 273.421875
+        d.nodes[ti].h = 22.8125
+    }
+    layout.layout_doc(mut d)
+    assert cr_has_estimated_text(d)
+    let faces = cr_collect_doc_faces(d, [("Familjen Grotesk", 600u16, false), ("Inter", 400u16, false), ("Familjen Grotesk", 600u16, true)])
+    assert faces.len() == 3u64
+    let (f0, w0, i0) = faces[0u64]
+    assert f0 == "Familjen Grotesk" && w0 == 600u16 && !i0
+
+    let js = cr_build_sync_js("tok", 1u64, faces.view_of())
+    assert js.contains("[\"Familjen Grotesk\",600,false]") && js.contains("waitFonts") && js.contains("measureText")
+
+    let raw = "{\"ok\":true,\"metrics\":[[\"${t1.to_key()}\",243.0,23.0,18.25,0.0],[\"n_99:99\",10.0,10.0,8.0,0.0],[\"${t2.to_key()}\",-5.0,10.0,8.0,0.0]]}"
+    let .Ok(jd) = (try std.json.Doc.parse(raw)) else { assert false; return }
+    let parsed = cr_parse_text_metrics(jd.root())
+    assert parsed.len() == 2u64
+    let rev0 = d.rev
+    assert cr_apply_text_metrics(mut d, parsed.view_of())
+    assert d.rev > rev0
+    let bi = d.idx_of(btn) ?? 0u64
+    let i1 = d.idx_of(t1) ?? 0u64
+    let i2 = d.idx_of(t2) ?? 0u64
+    assert geom.approx_eq(d.nodes[i1].w, 243.0, 0.02)
+    assert geom.approx_eq(d.nodes[bi].w, 275.0, 0.02)
+    assert d.nodes[i1].text is .Some(td1) && td1.measured_for_w == 0.0
+    assert geom.approx_eq(d.nodes[i2].w, 273.421875, 0.02)
+    assert d.nodes[i2].text is .Some(td2) && td2.measured_for_w == -1.0
+    assert cr_has_estimated_text(d) // t2 is still estimated
+    // Idempotent when re-applied, and measured_for_w survives JSON round-trip.
+    assert !cr_apply_text_metrics(mut d, parsed.view_of())
+    let enc = doc.encode_doc(d)
+    let .Ok(d2) = doc.decode_doc(enc) else { assert false; return }
+    assert d2.nodes[d2.idx_of(t1) ?? 0u64].text is .Some(rt1) && rt1.measured_for_w == 0.0
+    assert d2.nodes[d2.idx_of(t2) ?? 0u64].text is .Some(rt2) && rt2.measured_for_w == -1.0
 }
