@@ -83,7 +83,7 @@ elif [[ ! -f "${DAWN_DIR}/lib/libwebgpu_dawn.a" ]]; then
     exit 1
 fi
 
-# 2. Locate or shallow-clone Blood v0.0.25 for pkg/ui, pkg/svg, pkg/abi, pkg/gpu.
+# 2. Locate or shallow-clone Blood v0.0.25 for the staged packages.
 if [[ -z "$BLOOD_SRC" ]]; then
     if [[ -n "${BLOOD_PKG_OFFICIAL_REPO:-}" && -d "${BLOOD_PKG_OFFICIAL_REPO}/.git" ]] && \
        git -C "$BLOOD_PKG_OFFICIAL_REPO" cat-file -e "${BLOOD_COMMIT}^{commit}" 2>/dev/null; then
@@ -132,9 +132,15 @@ mkdir -p "${STAGE_DIR}/apps/desktop/bleed/third_party"
 cp -RL "$DAWN_DIR" "${STAGE_DIR}/apps/desktop/bleed/third_party/dawn"
 
 # Extract upstream Blood v0.0.25 packages and apply the zero-copy external texture patch.
-git -C "$BLOOD_SRC" archive "$BLOOD_COMMIT" pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui | tar -x -C "$STAGE_DIR"
-PATCH="${ROOT}/apps/desktop/patches/pkg-ui-external-tex.patch"
 STAGE_ABS="$(cd "$STAGE_DIR" && pwd)"
+# BSD tar can finish before git writes the final padding and raise SIGPIPE under pipefail.
+archive="$(mktemp "${STAGE_ABS}/.blood-pkgs.XXXXXX")"
+trap 'rm -f "$archive"' EXIT
+git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg/abi pkg/brotli pkg/verify pkg/gpu pkg/svg pkg/ui
+tar -xf "$archive" -C "$STAGE_DIR"
+rm -f "$archive"
+trap - EXIT
+PATCH="${ROOT}/apps/desktop/patches/pkg-ui-external-tex.patch"
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
 GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "$PATCH"
@@ -249,6 +255,12 @@ if (( CHECK_ONLY )); then
 fi
 
 nice -n 19 "$BLOOD" --db "$STORE_DIR" build bleed_desktop.main "${PROFILE[@]}" -o "$OUT_PATH"
+if [[ "${BLEED_DESKTOP_RTC:-0}" == 1 ]]; then
+    rtc_lib=libdatachannel.so
+    [[ "$OS" != Darwin ]] || rtc_lib=libdatachannel.dylib
+    mkdir -p "$(dirname "$OUT_PATH")/third_party"
+    cp -fL "${DAWN_DIR%/*}/$rtc_lib" "$(dirname "$OUT_PATH")/third_party/$rtc_lib"
+fi
 echo "built $OUT_PATH ($(wc -c < "$OUT_PATH" | tr -d ' ') bytes)"
 if (( WITH_CLI )); then
     CLI="$(dirname "$OUT_PATH")/bleed"

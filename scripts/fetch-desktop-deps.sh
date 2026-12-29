@@ -77,6 +77,25 @@ verify_sha() {
     fi
 }
 
+# Optional direct peer transport. The relay works without a native WebRTC library.
+if [[ "${BLEED_DESKTOP_RTC:-0}" == 1 ]]; then
+    RTC_REV=af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc
+    RTC_SRC="$CACHE_DIR/libdatachannel-$RTC_REV"
+    RTC_LIB=libdatachannel.so
+    [[ "$PLATFORM" != macos-arm64 ]] || RTC_LIB=libdatachannel.dylib
+    mkdir -p "$CACHE_DIR"
+    if [[ ! -d "$RTC_SRC/.git" ]]; then
+        git clone --quiet --depth 1 --branch v0.25.0 https://github.com/paullouisageneau/libdatachannel.git "$RTC_SRC"
+    fi
+    [[ "$(git -C "$RTC_SRC" rev-parse HEAD)" == "$RTC_REV" ]] || { echo "error: unexpected libdatachannel revision" >&2; exit 1; }
+    git -C "$RTC_SRC" submodule update --init --depth 1 -- deps/plog deps/libjuice deps/usrsctp
+    cmake -S "$RTC_SRC" -B "$RTC_SRC/build" -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_SHARED_LIBS=ON -DOPENSSL_USE_STATIC_LIBS=ON -DNO_MEDIA=ON -DNO_WEBSOCKET=ON -DNO_TESTS=ON -DNO_EXAMPLES=ON
+    cmake --build "$RTC_SRC/build" --target datachannel --parallel 4
+    mkdir -p "$(dirname "$DEST_DIR")"
+    cp -fL "$RTC_SRC/build/$RTC_LIB" "$(dirname "$DEST_DIR")/$RTC_LIB"
+fi
+
 STAMP="${DAWN_TAG}:${PLATFORM}:${EXPECTED_SHA}"
 if (( ! FORCE )) && [[ ! -L "$DEST_DIR" ]] && [[ -f "$DEST_DIR/lib/libwebgpu_dawn.a" ]] \
    && [[ -f "$DEST_DIR/include/webgpu/webgpu.h" ]] \

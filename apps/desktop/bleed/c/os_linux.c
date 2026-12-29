@@ -1,0 +1,195 @@
+// GTK 3 is optional. Resolve the native dialog and clipboard API at runtime
+// so an offscreen renderer needs neither a display nor a desktop toolkit.
+#include "os_abi.h"
+#include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct List { char *path; struct List *next; } List;
+typedef struct { char *name; unsigned flags, info; } Target;
+typedef void (*Get)(void *, void *, unsigned, void *);
+typedef void (*Clear)(void *, void *);
+
+static int (*gtk_init_check)(int *, char ***);
+static void *(*gtk_file_chooser_native_new)(const char *, void *, int, const char *, const char *);
+static void (*gtk_file_chooser_set_current_name)(void *, const char *);
+static void (*gtk_file_chooser_set_do_overwrite_confirmation)(void *, int);
+static void (*gtk_file_chooser_set_select_multiple)(void *, int);
+static List *(*gtk_file_chooser_get_filenames)(void *);
+static void *(*gtk_file_filter_new)(void);
+static void (*gtk_file_filter_set_name)(void *, const char *);
+static void (*gtk_file_filter_add_pattern)(void *, const char *);
+static void (*gtk_file_chooser_add_filter)(void *, void *);
+static void (*gtk_native_dialog_show)(void *);
+static void (*gtk_native_dialog_destroy)(void *);
+static void *(*gdk_atom_intern)(const char *, int);
+static void *(*gtk_clipboard_get)(void *);
+static int (*gtk_clipboard_set_with_data)(void *, const Target *, unsigned, Get, Clear, void *);
+static void *(*gtk_clipboard_wait_for_contents)(void *, void *);
+static void (*gtk_selection_data_set)(void *, void *, int, const uint8_t *, int);
+static const uint8_t *(*gtk_selection_data_get_data)(const void *);
+static int (*gtk_selection_data_get_length)(const void *);
+static void (*gtk_selection_data_free)(void *);
+static unsigned long (*g_signal_connect_data)(void *, const char *, void (*)(void *, int, void *), void *, void *, int);
+static int (*g_main_context_iteration)(void *, int);
+static int (*g_app_info_launch_default_for_uri)(const char *, void *, void *);
+static void (*g_slist_free_1)(List *);
+static void (*g_free)(void *);
+static void (*g_object_unref)(void *);
+
+static int ready, attempted;
+static int init(void) {
+    if (attempted) return ready;
+    attempted = 1;
+    void *lib = dlopen("libgtk-3.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!lib) return 0;
+#define LOAD(name) if (!(name = dlsym(lib, #name))) return 0
+    LOAD(gtk_init_check);
+    LOAD(gtk_file_chooser_native_new);
+    LOAD(gtk_file_chooser_set_current_name);
+    LOAD(gtk_file_chooser_set_do_overwrite_confirmation);
+    LOAD(gtk_file_chooser_set_select_multiple);
+    LOAD(gtk_file_chooser_get_filenames);
+    LOAD(gtk_file_filter_new);
+    LOAD(gtk_file_filter_set_name);
+    LOAD(gtk_file_filter_add_pattern);
+    LOAD(gtk_file_chooser_add_filter);
+    LOAD(gtk_native_dialog_show);
+    LOAD(gtk_native_dialog_destroy);
+    LOAD(gdk_atom_intern);
+    LOAD(gtk_clipboard_get);
+    LOAD(gtk_clipboard_set_with_data);
+    LOAD(gtk_clipboard_wait_for_contents);
+    LOAD(gtk_selection_data_set);
+    LOAD(gtk_selection_data_get_data);
+    LOAD(gtk_selection_data_get_length);
+    LOAD(gtk_selection_data_free);
+    LOAD(g_signal_connect_data);
+    LOAD(g_main_context_iteration);
+    LOAD(g_app_info_launch_default_for_uri);
+    LOAD(g_slist_free_1);
+    LOAD(g_free);
+    LOAD(g_object_unref);
+#undef LOAD
+    ready = gtk_init_check(NULL, NULL);
+    return ready;
+}
+
+void bd_os_pump(void) {
+    if (ready) for (int i = 0; i < 16 && g_main_context_iteration(NULL, 0); ++i) {}
+}
+
+static char *string_copy(const uint8_t *s, size_t n) {
+    if (!n || n > 16384 || memchr(s, 0, n)) return NULL;
+    char *b = malloc(n + 1);
+    if (b) { memcpy(b, s, n); b[n] = 0; }
+    return b;
+}
+uint32_t bd_os_open_url(const uint8_t *s, size_t n) {
+    char *url = string_copy(s, n);
+    int ok = url && init() && g_app_info_launch_default_for_uri(url, NULL, NULL);
+    free(url);
+    return ok;
+}
+
+static void *panel;
+static List *paths;
+static void response(void *dlg, int result, void *user) {
+    (void)user;
+    if (result == -3) paths = gtk_file_chooser_get_filenames(dlg);
+    gtk_native_dialog_destroy(dlg);
+    g_object_unref(dlg);
+    panel = NULL;
+}
+
+uint32_t bd_os_dialog(uint32_t kind, uint32_t multiple, const uint8_t *name, size_t n, const uint8_t *accept, size_t a) {
+    if (!init() || panel || paths) return 0;
+    int action = kind == 1 ? 2 : kind == 2 ? 1 : 0;
+    panel = gtk_file_chooser_native_new(NULL, NULL, action, NULL, NULL);
+    if (!panel) return 0;
+    if (kind == 2) {
+        char *leaf = string_copy(name, n);
+        if (leaf) { gtk_file_chooser_set_current_name(panel, leaf); free(leaf); }
+        gtk_file_chooser_set_do_overwrite_confirmation(panel, 1);
+    } else if (!kind) {
+        gtk_file_chooser_set_select_multiple(panel, multiple != 0);
+        char *patterns = string_copy(accept, a);
+        if (patterns) {
+            void *filter = gtk_file_filter_new();
+            gtk_file_filter_set_name(filter, "Supported files");
+            char *next;
+            for (char *p = patterns; p; p = next) {
+                next = strchr(p, ';');
+                if (next) *next++ = 0;
+                gtk_file_filter_add_pattern(filter, p);
+            }
+            gtk_file_chooser_add_filter(panel, filter);
+            free(patterns);
+        }
+    }
+    g_signal_connect_data(panel, "response", response, NULL, NULL, 0);
+    gtk_native_dialog_show(panel);
+    return 1;
+}
+
+int32_t bd_os_next_path(uint8_t *out, size_t cap) {
+    if (panel) return -1;
+    while (paths) {
+        List *p = paths;
+        paths = p->next;
+        size_t n = strlen(p->path);
+        if (n <= cap) memcpy(out, p->path, n);
+        g_free(p->path);
+        g_slist_free_1(p);
+        if (n && n <= cap) return (int32_t)n;
+    }
+    return 0;
+}
+
+static char *types[] = {"UTF8_STRING", "text/html", "image/svg+xml", "image/png", "text/plain;charset=utf-8"};
+typedef struct { uint8_t *bytes[4]; int lengths[4]; } Data;
+static void *clipboard(void) { return gtk_clipboard_get(gdk_atom_intern("CLIPBOARD", 0)); }
+static void provide(void *clip, void *sel, unsigned k, void *ptr) {
+    (void)clip;
+    Data *d = ptr;
+    if (k >= 5) return;
+    unsigned i = k == 4 ? 0 : k;
+    gtk_selection_data_set(sel, gdk_atom_intern(types[k], 0), 8, d->bytes[i], d->lengths[i]);
+}
+static void clear(void *clip, void *ptr) {
+    (void)clip;
+    Data *d = ptr;
+    for (int i = 0; i < 4; i++) free(d->bytes[i]);
+    free(d);
+}
+uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, size_t h,
+                          const uint8_t *svg, size_t s, const uint8_t *png, size_t p) {
+    if (!init()) return 0;
+    Data *d = calloc(1, sizeof *d);
+    if (!d) return 0;
+    Target targets[5];
+    unsigned count = 0;
+    const uint8_t *src[] = {text, html, svg, png};
+    size_t sizes[] = {t, h, s, p};
+    for (unsigned i = 0; i < 4; i++) {
+        if (!sizes[i] || sizes[i] > INT_MAX || !(d->bytes[i] = malloc(sizes[i]))) continue;
+        memcpy(d->bytes[i], src[i], sizes[i]);
+        d->lengths[i] = (int)sizes[i];
+        targets[count++] = (Target){types[i], 0, i};
+        if (i == 0) targets[count++] = (Target){types[4], 0, 4};
+    }
+    if (count && gtk_clipboard_set_with_data(clipboard(), targets, count, provide, clear, d)) return 1;
+    clear(NULL, d);
+    return 0;
+}
+uint32_t bd_os_clip_read(uint32_t kind, uint8_t *out, size_t cap) {
+    if (kind > 3 || !init()) return 0;
+    void *sel = gtk_clipboard_wait_for_contents(clipboard(), gdk_atom_intern(types[kind], 0));
+    if (!sel && !kind) sel = gtk_clipboard_wait_for_contents(clipboard(), gdk_atom_intern(types[4], 0));
+    if (!sel) return 0;
+    int n = gtk_selection_data_get_length(sel);
+    if (n > 0 && (size_t)n <= cap) memcpy(out, gtk_selection_data_get_data(sel), n);
+    gtk_selection_data_free(sel);
+    return n > 0 ? (uint32_t)n : 0;
+}

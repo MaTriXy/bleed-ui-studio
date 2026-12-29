@@ -73,6 +73,7 @@ priv fn dirname_of(path: str) -> str {
         i -= 1u64
         let c = path.byte(i)
         if c == '/' || c == '\\' {
+            if std.os.windows() && i == 2u64 && path.byte(1u64) == ':' { return path[0u64..3u64].clone() }
             return if i == 0u64 { "/" } else { path[0u64..i].clone() }
         }
     }
@@ -132,85 +133,37 @@ priv fn fmt_ms(ns: u64) -> str {
 
 priv fn build_init_json(opts: CliOpts, win_w: f32, win_h: f32, dpr: f32) -> str {
     let theme = if opts.dark { "dark" } else { "light" }
-    // Boot with an empty document; run_app loads --open or --sample once after bd_resize.
-    let search = "?new=1"
+    let entry = desktop_link_entry(opts.open_path) ?? "/app?new=1"
+    let search = if entry == "/app?new=1" { "?new=1" } else { "" }
+    let hash = if entry.starts_with("/app#") { entry[4u64..entry.len()].clone() } else { "" }
     let ww = win_w.to_u32()
     let wh = win_h.to_u32()
     let di = dpr.to_u32()
-    "{\"search\":${doc.json_escape(search)},\"hash\":\"\",\"origin\":\"https://bleed.build\",\"wsOrigin\":\"wss://bleed.build\",\"desktop\":true,\"winW\":${ww},\"winH\":${wh},\"dpr\":${di},\"theme\":\"${theme}\",\"reducedMotion\":false,\"supportsFsaa\":true,\"supportsEyeDropper\":false,\"supportsLocalFonts\":true}"
+    "{\"search\":${doc.json_escape(search)},\"hash\":${doc.json_escape(hash)},\"origin\":\"https://bleed.build\",\"wsOrigin\":\"wss://bleed.build\",\"desktop\":true,\"winW\":${ww},\"winH\":${wh},\"dpr\":${di},\"theme\":\"${theme}\",\"reducedMotion\":false,\"supportsFsaa\":true,\"supportsEyeDropper\":false,\"supportsLocalFonts\":true}"
 }
 
-priv fn pump_rhi_events(host_h: u64, ed_h: u64) -> bool needs { std.sys.Stdio } {
-    let evs = host_engine_drain_events(host_h)
-    let need_frame = false
-    for i in 0u64..evs.len() {
-        match evs[i] {
-            .ShaderError { pipe_id, msg } => {
-                std.sys.Stdio.eprintln("bleed: shader error (pipe ${pipe_id}): ${msg}")
-                editor.desktop_on_shader_error(ed_h, pipe_id, msg)
-                need_frame = true
-            }
-            .PipelineReady { pipe_id } => {
-                editor.desktop_on_pipeline_ready(ed_h, pipe_id)
-                need_frame = true
-            }
-            .ReadPixel { req_id, r, g, b, a } => {
-                editor.desktop_on_read_pixel(ed_h, req_id, r, g, b, a)
-                need_frame = true
-            }
-            .ExportTex { req_id, w, h, .. } => {
-                // Wave 2a host service handles encoding/saving/clipboard routing.
-                std.sys.Stdio.eprintln("bleed: export ready req=${req_id} ${w}x${h}")
-            }
-        }
+priv fn pump_editor_cmds(mut hs: HostServices, host_h: u64, ed_h: u64, mut sh: ui.Window) -> bool
+    needs { DawnHost, DawnCompute, HostBridge, ui.WindowHost, editor.BdHost, OsHost, std.sys.Fs, std.sys.Stdio, C2dHost, std.Unsafe }
+{
+    let changed = hs.poll(ed_h, host_h)
+    let frame = hs.handle_cmds(ed_h, host_h, editor.desktop_drain_cmds(ed_h))
+    if !hs.title.is_empty() {
+        let _ = sh.set_title(hs.title)
+        hs.title = ""
     }
-    need_frame
+    changed || frame
 }
 
-priv fn pump_editor_cmds(host_h: u64, ed_h: u64, mut sh: ui.Window) -> bool needs { DawnHost, ui.WindowHost, editor.BdHost } {
-    let cmds = editor.desktop_drain_cmds(ed_h)
-    let need_frame = false
-    for i in 0u64..cmds.len() {
-        let c = cmds[i]
-        if c.kind == web.CMD_CLIPBOARD_WRITE {
-            let _ = ui.WindowHost.clipboard_write(sh.host_handle(), c.payload.view_of())
-        } else if c.kind == web.CMD_SET_TITLE {
-            let _ = sh.set_title(std.text.from_utf8_lossy(c.payload.view_of()))
-        } else if c.kind == web.CMD_EXT {
-            let s = std.text.from_utf8_lossy(c.payload.view_of())
-            if s.contains("\"op\":\"frame\"") {
-                need_frame = true
-            } else if s.contains("\"op\":\"shader.validate\"") {
-                let it = std.json.Cursor.new(s)
-                let req_id: u64 = 0u64
-                let code = ""
-                loop {
-                    let nf = it.next_field() catch { _ => break }
-                    let .Some(f) = nf else { break }
-                    if f.key_eq("reqId") {
-                        req_id = f.value.as_u64() catch { _ => 0u64 }
-                    } else if f.key_eq("code") {
-                        code = f.value.as_str() catch { _ => "" }
-                    }
-                }
-                let (ok, msg) = host_engine_validate_shader(host_h, code)
-                let oks = if ok { "true" } else { "false" }
-                let _ = editor.desktop_host_ext(ed_h, "{\"op\":\"shader.validate\",\"reqId\":${req_id},\"ok\":${oks},\"msg\":${doc.json_escape(msg)}}")
-            }
-        }
-    }
-    need_frame
-}
-
-priv fn run_app() -> u8 needs {
-    std.sys.Fs, std.sys.Stdio, std.sys.Env,
+priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, OsHost, std.Unsafe,
     ui.WindowHost, DawnHost, DawnCompute, C2dHost, HostBridge, editor.BdHost,
 } {
     let t_boot = HostBridge.mono_ns()
-    let opts = parse_cli()
+    let is_link = std.text.ascii_lower_str(opts.open_path).starts_with("bleed:")
+    if is_link && desktop_link_entry(opts.open_path) is .None { return 5u8 }
     if opts.show_help {
         let _ = try std.sys.Stdio.write_out(
-            "usage: bleed-desktop [--sample showcase|shaders|photo|teslanav|empty] [--open FILE.bleed]\n                     [--capture OUT.png] [--size WxH] [--dpr 1|2] [--theme dark|light]\n                     [--assets DIR] [--frames N] [--warm-pipelines]\n                     [--do \"select NAME; mode code; click X,Y\"]\n"
+            "usage: bleed-desktop [--sample showcase|shaders|photo|teslanav|empty] [--open FILE.bleed|bleed://...]\n                     [--capture OUT.png] [--size WxH] [--dpr 1|2] [--theme dark|light]\n                     [--assets DIR] [--frames N] [--warm-pipelines]\n                     [--do \"select NAME; mode code; click X,Y\"]\n"
         )
         return 0u8
     }
@@ -240,7 +193,6 @@ priv fn run_app() -> u8 needs {
     }
 
     // Discover bundled assets and register Inter Variable for both BWC2 and pkg/ui.
-    let assets = find_assets_dir(opts.assets_dir)
     let inter_path = "${assets}/fonts/InterVariable.ttf"
     let inter_it_path = "${assets}/fonts/InterVariable-Italic.ttf"
     let reg_inter = register_font_file("Inter Variable", inter_path)
@@ -268,6 +220,11 @@ priv fn run_app() -> u8 needs {
         sh.close()
         return 3u8
     }
+    defer {
+        hs.ml.shutdown()
+        host_engine_close(host_h)
+        sh.close()
+    }
     let (max_tex_dim, adapter_name, pres_mode) = host_engine_info(host_h)
 
     // Boot editor.EditorRuntime directly in native 64-bit Blood.
@@ -275,8 +232,6 @@ priv fn run_app() -> u8 needs {
     let ed_h = editor.desktop_open(init_json)
     if ed_h == 0u64 {
         std.sys.Stdio.eprintln("bleed: failed to open EditorRuntime")
-        host_engine_close(host_h)
-        sh.close()
         return 4u8
     }
     let _ = editor.bd_init_gpu(ed_h, 1u32, max_tex_dim)
@@ -286,29 +241,19 @@ priv fn run_app() -> u8 needs {
     let lay = compute_shell_layout(win_w, win_h, false)
     let _ = editor.bd_resize(ed_h, win_w, win_h, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, dpr)
 
-    if !opts.open_path.is_empty() {
-        match (try std.sys.Fs.read(opts.open_path)) {
-            .Ok(bytes) => {
-                let nm = basename_of(opts.open_path)
-                let _ = editor.desktop_open_file_bytes(ed_h, nm, "application/vnd.bleed.document", bytes.view_of())
-            }
-            .Err(_) => {
-                std.sys.Stdio.eprintln("bleed: could not read ${opts.open_path}")
-                editor.desktop_close(ed_h)
-                host_engine_close(host_h)
-                sh.close()
-                return 5u8
-            }
-        }
-    } else {
+    hs_catalog(mut hs)
+    if !opts.open_path.is_empty() && !is_link {
+        hs.pending += 1u64
+        hs_send(hs, HS_IO, HsPacket { op: "open", text: opts.open_path.clone() })
+    } else if !is_link {
         let _ = editor.desktop_load_sample(ed_h, opts.sample)
+        editor.desktop_fit_page(ed_h)
     }
-    editor.desktop_fit_page(ed_h)
     if headless {
         // Deterministic lively timestamp for animated WGSL shaders in captures.
         editor.desktop_set_time_sec(ed_h, 1.25f32)
     }
-    let _ = pump_editor_cmds(host_h, ed_h, mut sh)
+    let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
 
     let slot = ui.ExternalSlot { raw: CANVAS_EXT_SLOT }
     let snap0 = editor.desktop_snapshot(ed_h)
@@ -336,18 +281,31 @@ priv fn run_app() -> u8 needs {
         let first_present_ns: u64 = 0u64
         let bound_ok = false
         let total_frames = opts.warmup_frames
-        if !opts.script.is_empty() {
-            run_script(mut app, mut scene_ui, mut atlas, mut sh, opts.script)
-        }
-        for fi in 0u32..total_frames {
+        let fi = 0u32
+        let uploading = false
+        let settle = false
+        while fi < total_frames || uploading || settle || hs.pending > 0u64 {
+            // Open the document before scripting it. Every frame can enqueue
+            // another decode; wait for those replies and the deferred uploads.
+            while hs.pending > 0u64 && HostBridge.mono_ns() - t_boot < 30_000_000_000u64 {
+                let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+                if hs.pending > 0u64 { std.time.sleep(std.time.millis(1i64)) }
+            }
+            if hs.load_failed || hs.pending > 0u64 || fi >= total_frames + 90u32 { break }
+            if fi == 0u32 && !opts.script.is_empty() {
+                let _ = sync_shell(mut app)
+                run_script(mut app, mut scene_ui, mut atlas, mut sh, opts.script)
+                let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+            }
             let tf0 = HostBridge.mono_ns()
-            let force = if fi == 0u32 { 1u32 } else { 0u32 }
+            // A capture can force full quality instead of waiting on the live settle timer.
+            let force = if fi == 0u32 || settle { 1u32 } else { 0u32 }
             let bits = editor.bd_frame(ed_h, HostBridge.now_ms(), 0.0f32, force)
             let tf1 = HostBridge.mono_ns()
             last_bd_ns = tf1 - tf0
-            let _ = pump_rhi_events(host_h, ed_h)
-            let _ = pump_editor_cmds(host_h, ed_h, mut sh)
-            let _ = sync_shell(mut app)
+            let changed = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+            let rhi = hs.handle_rhi_events(ed_h, host_engine_drain_events(host_h))
+            let resized = sync_shell(mut app)
             let sx_px = std.f32.round(app.layout.stage_x * dpr).to_u32()
             let sy_px = std.f32.round(app.layout.stage_y * dpr).to_u32()
             let r_px = std.f32.round(RULER_SIZE * dpr).to_u32()
@@ -360,7 +318,8 @@ priv fn run_app() -> u8 needs {
                 first_submit_ns = m0.submit_ns
                 first_present_ns = m0.present_ns
             }
-            let _ = bits
+            uploading = (bits & ED_RET_FRAME) != 0u32 || changed || rhi || resized
+            settle = (bits & ED_RET_SETTLE) != 0u32
             scene_ui.invalidate()
             scene_ui.input_with(mut app, .Tick { now_ns: HostBridge.mono_ns() }, draw_shell, on_shell_msg)
             let kind = step_shell(mut app, mut scene_ui, mut atlas, mut sh)
@@ -370,13 +329,14 @@ priv fn run_app() -> u8 needs {
             if fi == 0u32 {
                 first_frame_ns = HostBridge.mono_ns() - t_boot
             }
+            fi += 1u32
         }
         let warmed: u32 = if opts.warm_pipelines {
             let wn = host_engine_warm_pipelines(host_h)
-            let _ = pump_rhi_events(host_h, ed_h)
+            let _ = hs.handle_rhi_events(ed_h, host_engine_drain_events(host_h))
             wn
         } else { 0u32 }
-        let saved = sh.screenshot(opts.capture_path)
+        let saved = !hs.load_failed && !uploading && !settle && hs.pending == 0u64 && sh.screenshot(opts.capture_path)
         let m = host_engine_metrics(host_h)
         let (_, _, final_mode) = host_engine_info(host_h)
         let psz = sh.pixel_size()
@@ -386,9 +346,7 @@ priv fn run_app() -> u8 needs {
         kt_reg_close(app.reg)
         sh.clear_external(slot)
         editor.desktop_close(ed_h)
-        host_engine_close(host_h)
-        sh.close()
-        return if saved && bound_ok && m.dawn_errors == 0u32 { 0u8 } else { 6u8 }
+        return if hs.load_failed { 5u8 } else if saved && bound_ok && m.dawn_errors == 0u32 { 0u8 } else { 6u8 }
     }
 
     // ---- Live interactive event loop ----------------------------------------
@@ -414,7 +372,11 @@ priv fn run_app() -> u8 needs {
         if now_ns >= last_tick_ns + 1_000_000_000u64 {
             last_tick_ns = now_ns
             if editor.desktop_tick(ed_h) { scene_ui.invalidate() }
-            if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
+        }
+        if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) {
+            need_ed_frame = true
+            let _ = sync_shell(mut app)
+            scene_ui.invalidate()
         }
 
         if settle_at_ns != 0u64 && now_ns >= settle_at_ns { settle_at_ns = 0u64; need_ed_frame = true }
@@ -429,9 +391,10 @@ priv fn run_app() -> u8 needs {
             need_ed_frame = (bits & ED_RET_FRAME) != 0u32
             wants_raf = (bits & ED_RET_RAF) != 0u32
             if (bits & ED_RET_SETTLE) != 0u32 { settle_at_ns = now_ns + ED_SETTLE_NS }
-            if pump_rhi_events(host_h, ed_h) { need_ed_frame = true }
-            if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
-            if (bits & ED_RET_CHROME) != 0u32 {
+            // Record export metadata before delivering the associated readback.
+            let changed = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+            if hs.handle_rhi_events(ed_h, host_engine_drain_events(host_h)) || changed { need_ed_frame = true }
+            if (bits & ED_RET_CHROME) != 0u32 || changed {
                 if sync_shell(mut app) { need_ed_frame = true }
                 scene_ui.invalidate()
             }
@@ -537,26 +500,27 @@ priv fn run_app() -> u8 needs {
                 } else if ev.input(ptr_x, ptr_y) is .Some(inp) {
                     scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
                 }
-            } else if (ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP) && shell_typing(scene_ui) {
-                // A field in the panels has the keyboard. The editor only sees the key as typed text.
-                if ev.kind == ui.engine.EV_KEY && ev.input(ptr_x, ptr_y) is .Some(inp) { scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg) }
-                if format_editor_key(ev, true) is .Some(payload) {
-                    if editor.desktop_key(ed_h, ev.kind == ui.engine.EV_KEY_UP, payload) {
-                        let _ = sync_shell(mut app)
-                        scene_ui.invalidate()
-                        need_ed_frame = true
-                    }
-                    if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
-                }
             } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
-                if format_editor_key(ev, false) is .Some(payload) {
-                    let is_up = ev.kind == ui.engine.EV_KEY_UP
-                    if editor.desktop_key(ed_h, is_up, payload) {
+                let typing = shell_typing(scene_ui)
+                let is_up = ev.kind == ui.engine.EV_KEY_UP
+                // Use the window's shortcut table: Control on Windows and Linux,
+                // Command on macOS. Modified shortcuts such as Paste Style stay with the editor.
+                let edit = if ev.input(ptr_x, ptr_y) is .Some(.Key { key, mods }) {
+                    ui.edit_key(key, mods)
+                } else { ui.EditKey.Pass }
+                if typing && !is_up {
+                    let _ = sh.route_event_with(ev, mut scene_ui, mut app, draw_shell, on_shell_msg)
+                    if edit is .Copy | .Cut | .Paste { continue }
+                }
+                if format_editor_key(ev, typing) is .Some(payload) {
+                    let changed = if !typing && edit is .Paste { host_paste(ed_h) }
+                        else { editor.desktop_key(ed_h, is_up, payload) }
+                    if changed {
                         let _ = sync_shell(mut app)
                         scene_ui.invalidate()
                         need_ed_frame = true
                     }
-                    if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
+                    if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) { need_ed_frame = true }
                 }
             } else if ev.kind == ui.engine.EV_BLUR {
                 canvas_captured = false
@@ -575,7 +539,7 @@ priv fn run_app() -> u8 needs {
         // Apply queued UI shell actions to editor.
         if run_shell_msgs(mut app, HostBridge.mono_ns()) {
             need_ed_frame = true
-            let _ = pump_editor_cmds(host_h, ed_h, mut sh)
+            let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
             scene_ui.invalidate()
         }
     }
@@ -585,13 +549,13 @@ priv fn run_app() -> u8 needs {
     kt_reg_close(app.reg)
     sh.clear_external(slot)
     editor.desktop_close(ed_h)
-    host_engine_close(host_h)
-    sh.close()
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, DawnHost, DawnCompute, C2dHost, HostBridge, editor.BdHost } {
-        run_app()
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, HstRename, HrHost, std.tasks.PoolTasks,
+              ui.WindowHost, DawnHost, DawnCompute, C2dHost, HostBridge, editor.BdHost, OsHost } {
+        let opts = parse_cli()
+        hs_run(opts, find_assets_dir(opts.assets_dir))
     }
 }

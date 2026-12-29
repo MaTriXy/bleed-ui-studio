@@ -1,0 +1,107 @@
+/// Peer signaling, event translation and lifecycle stay on a Blood worker.
+/// An unavailable transport is reported as closed so the editor keeps relaying.
+namespace bleed_desktop
+
+priv shareable extern service HrHost {
+    fn create(caller: u32, offer: [u8]) -> u32 = "bd_rtc_create"
+    fn answer(handle: u32, sdp: [u8]) -> u32 = "bd_rtc_answer"
+    fn description(handle: u32, force: u32, mut dst: [u8]) -> i32 = "bd_rtc_description"
+    fn state(handle: u32) -> i32 = "bd_rtc_state"
+    fn read(handle: u32, cursor: u32, mut dst: [u8]) -> i32 = "bd_rtc_read"
+    fn send(handle: u32, cursor: u32, data: [u8]) -> u32 = "bd_rtc_send"
+    fn close(handle: u32) = "bd_rtc_close"
+}
+
+priv struct HrPeer {
+    id: u32
+    handle: u32
+    signal: str
+    started: u64
+    opened: bool = false
+}
+
+priv fn hr_closed(w: HsWorker, id: u32) {
+    hs_ext(w, "{\"op\":\"rtc.close\",\"id\":$id}")
+}
+
+priv fn hr_dispatch(w: HsWorker, mut peers: Vec<HrPeer>, p: HsPacket) needs { HrHost, std.sys.Clock } {
+    let id = p.id
+    for i in 0u64..peers.len() {
+        if peers[i].id != id { continue }
+        let handle = peers[i].handle
+        if p.op == "rtc.bin" {
+            if !peers[i].opened || p.data.len() <= 5u64 { return }
+            let cursor = if p.data[0u64] == 12u8 { 1u32 } else { 0u32 }
+            if HrHost.send(handle, cursor, p.data.view_of()[5u64..p.data.len()]) != 0u32 || cursor == 1u32 { return }
+            hr_closed(w, id)
+        } else if p.op == "rtc.accept_answer" {
+            if HrHost.answer(handle, p.text) != 0u32 { return }
+            hr_closed(w, id)
+        }
+        HrHost.close(handle)
+        let _ = try peers.swap_remove(i)
+        break
+    }
+    let caller = p.op == "rtc.offer"
+    if !caller && p.op != "rtc.accept_offer" { return }
+    if peers.len() >= 64u64 { hr_closed(w, id); return }
+    let handle = HrHost.create(if caller { 1u32 } else { 0u32 }, p.text)
+    if handle == 0u32 { hr_closed(w, id); return }
+    peers.push(HrPeer { id, handle, signal: if caller { "offer" } else { "answer" }, started: std.sys.Clock.now() })
+}
+
+priv fn hr_poll(w: HsWorker, mut peer: HrPeer, now: u64, mut buf: [u8]) -> bool needs { HrHost } {
+    let id = peer.id
+    let handle = peer.handle
+    let state = HrHost.state(handle)
+    if state < 0i32 || (!peer.opened && now > peer.started + 30_000_000_000u64) { return false }
+    if !peer.signal.is_empty() {
+        let force = if now >= peer.started + 2_500_000_000u64 { 1u32 } else { 0u32 }
+        let size = HrHost.description(handle, force, mut buf)
+        if size < 0i32 { return false }
+        if size > 0i32 {
+            let sdp = std.text.from_utf8_lossy(buf[0u64..size.to_u64()])
+            hs_ext(w, "{\"op\":\"rtc.${peer.signal}\",\"id\":$id,\"sdp\":${doc.json_escape(sdp)}}")
+            peer.signal = ""
+        }
+    }
+    if state == 0i32 { return true }
+    if !peer.opened {
+        hs_ext(w, "{\"op\":\"rtc.open\",\"id\":$id}")
+        peer.opened = true
+    }
+    for cursor in 0u32..2u32 {
+        for _ in 0u32..16u32 {
+            let n = HrHost.read(handle, cursor, mut buf)
+            if n < 0i32 { return false }
+            if n == 0i32 { break }
+            let b = hs_id(if cursor == 0u32 { 3u8 } else { 12u8 }, id)
+            b.push_bytes(buf[0u64..n.to_u64()])
+            hs_bin(w, move b)
+        }
+    }
+    true
+}
+
+priv fn hr_rtc(w: HsWorker) needs { HrHost, std.sys.Clock } {
+    let peers: Vec<HrPeer> = []
+    let storage = std.buf.filled<u8>(1_048_576u64, 0u8)
+    let buf = std.buf.slice_u8_mut(mut storage, 0u64, 1_048_576u64)
+    while !w.jobs.is_closed() {
+        if peers.is_empty() {
+            let .Ok(p) = (try w.jobs.recv()) else { break }
+            hr_dispatch(w, mut peers, p)
+        } else if w.jobs.recv_timeout(8_000_000u64) is .Ok(p) { hr_dispatch(w, mut peers, p) }
+        let now = std.sys.Clock.now()
+        let i = peers.len()
+        while i > 0u64 {
+            i -= 1u64
+            if !hr_poll(w, mut peers[i], now, mut buf) {
+                HrHost.close(peers[i].handle)
+                hr_closed(w, peers[i].id)
+                let _ = try peers.swap_remove(i)
+            }
+        }
+    }
+    for peer in peers { HrHost.close(peer.handle) }
+}

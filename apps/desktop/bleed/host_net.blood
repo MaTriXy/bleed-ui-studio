@@ -1,0 +1,400 @@
+/// Transport only. Room membership, key generation, AAD and message framing
+/// belong to the editor. No browser credentials or cross-origin redirects.
+namespace bleed_desktop
+
+priv const HN_BLOB_MAX: u64 = 33_554_432u64
+
+priv fn hn_aes(key: [u8], wire: [u8]) -> Option<std.bytes.Bytes> {
+    if key.len() != 32u64 || wire.len() < 25u64 || (wire[0u64] != 5u8 && wire[0u64] != 6u8) { return .None }
+    let split = 25u64 + hs_u32(wire, 9u64).to_u64()
+    if split > wire.len() { return .None }
+    let iv = wire[13u64..25u64]
+    let aad = wire[25u64..split]
+    let body = wire[split..wire.len()]
+    let out = hs_id(wire[0u64] - 1u8, hs_u32(wire, 1u64))
+    let ok = if wire[0u64] == 5u8 {
+        (try std.crypto.aes_gcm_seal(key, iv, aad, body, mut out)) is .Ok(_)
+    } else {
+        body.len() >= 16u64 && (try std.crypto.aes_gcm_open(key, iv, aad, body, mut out)) is .Ok(_)
+    }
+    if !ok { out.zeroize(); return .None }
+    .Some(move out)
+}
+
+priv fn hn_drop(mut keys: Map<u32, Vec<u8>>, id: u32) {
+    if keys.remove(id) is .Some(old) { old.zeroize() }
+}
+
+priv fn hn_crypto(w: HsWorker) {
+    let keys = Map.new<u32, Vec<u8>>()
+    while (try w.jobs.recv()) is .Ok(p) {
+        let id = p.id
+        if p.op == "aes.drop" { hn_drop(mut keys, id); continue }
+        if p.data.len() == 37u64 && p.data[0u64] == 4u8 {
+            hn_drop(mut keys, id)
+            keys.insert(id, hs_copy(p.data.view_of()[5u64..37u64]))
+            hs_ext(w, "{\"op\":\"aes.ready\",\"keyId\":$id}")
+        } else {
+            let kid = hs_u32(p.data.view_of(), 5u64)
+            if keys.get_view(kid) is .Some(key) && hn_aes(key.view_of(), p.data.view_of()) is .Some(out) {
+                hs_bin(w, move out)
+            } else { hs_ext(w, "{\"op\":\"aes.err\",\"reqId\":$id}") }
+        }
+        p.data.zeroize()
+    }
+    let ids = keys.keys()
+    for id in ids { hn_drop(mut keys, id) }
+}
+
+priv fn hn_origin(url: str, ws: bool) -> Option<str> {
+    let secure = if ws { "wss://" } else { "https://" }
+    let plain = if ws { "ws://" } else { "http://" }
+    if url.contains("#") || url.contains("?") || url.contains("%") || url.contains("/.") { return .None }
+    if ho_authority(url, secure) is .Some(a) && (a == "bleed.build" || a == "bleed.build:443") {
+        return .Some("https://$a")
+    }
+    let .Some(a) = ho_authority(url, plain) else { return .None }
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        if a == host || a.starts_with("$host:") { return .Some("http://$a") }
+    }
+    .None
+}
+
+priv fn hn_path(url: str, origin: str, ws: bool) -> str {
+    let start = if ws { origin.len() - 2u64 } else { origin.len() }
+    if start >= url.len() { return "" }
+    url[start..url.len()].clone()
+}
+
+priv fn hn_endpoint(op: str, path: str) -> bool {
+    if !path.starts_with("/") || path.contains("//") { return false }
+    let seg = std.text.split(path, "/")
+    if op == "feedback.send" { return path == "/feedback" }
+    if op == "ws.open" {
+        return seg.len() == 4u64 && seg[1u64] == "ws" && !seg[3u64].is_empty() &&
+            (seg[2u64] == "room" || seg[2u64] == "browser" || seg[2u64] == "agent")
+    }
+    if op == "pair.claim" { return seg.len() == 4u64 && seg[1u64] == "pair" && seg[3u64] == "claim" }
+    if op == "browser.revoke" { return seg.len() == 4u64 && seg[1u64] == "browser" && seg[3u64] == "revoke" }
+    if !op.starts_with("blob.") || seg.len() < 5u64 || seg[1u64] != "room" || seg[3u64] != "blob" || seg[4u64].is_empty() { return false }
+    if op == "blob.claim" { return seg.len() == 6u64 && seg[5u64] == "claim" }
+    seg.len() == 5u64
+}
+
+priv fn hn_execute(move req: http.ClientRequest, local: bool, cap: u64, quick: bool) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: if quick { 10_000u64 } else { 100_000u64 },
+        idle_ms: if quick { 10_000u64 } else { 100_000u64 },
+        total_ms: if quick { 10_000u64 } else { 120_000u64 },
+    }
+    let limited = http.ClientRequest.with_max_response_bytes(http.ClientRequest.with_timeout(move req, timeout), cap)
+    let config = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+    provide { http.DnsLookup, http.ClientFetch(config) } {
+        (try http.Client.execute(limited)).ok()
+    }
+}
+
+// Only the built-in HTTPS endpoint can supply weights. A stream gives the UI
+// real byte progress and lets shutdown interrupt a long transfer between reads.
+priv fn hn_weights(w: HsWorker, model: str) -> Option<std.bytes.Bytes>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let .Some(url) = ml_model_url(model) else { return .None }
+    let total = ml_model_expected_bytes(model)
+    if url != ML_HD_URL || total != ML_HD_BYTES { return .None }
+    let req = http.ClientRequest.with_timeout(http.ClientRequest.get(url),
+        http.ClientTimeout { headers_ms: 10_000u64, idle_ms: 10_000u64, total_ms: 120_000u64 })
+    let cfg = http.ClientReactorConfig { max_stream_body_bytes: .Some(total) }
+    hs_ext(w, ml_progress_json(model, "download", 0u32, 0u64, total))
+    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
+        let .Ok(resp) = (try http.Client.open(req)) else { return .None }
+        let (status, _, body) = http.OpenedResponse.into_parts(move resp)
+        defer http.Client.close_body_quiet(move body)
+        if status != 200u16 { return .None }
+        let bytes = std.bytes.Bytes.with_capacity(total)
+        let last = 0u32
+        loop {
+            if w.jobs.is_closed() { return .None }
+            let chunk = http.Client.read_body(mut body, 65_536u64) catch { _ => return .None }
+            if chunk.data.len() > total - bytes.len() { return .None }
+            bytes.push_bytes(chunk.data.view_of())
+            let pct = (100u64 * bytes.len() / total).to_u32()
+            if pct > last {
+                hs_ext(w, ml_progress_json(model, "download", pct, bytes.len(), total))
+                last = pct
+            }
+            if chunk.done { break }
+        }
+        if bytes.len() != total { return .None }
+        .Some(move bytes)
+    }
+}
+
+// Validate and write in a private directory on the cache volume. The worker's
+// installer never binds a device. Readers see only fully published weights.
+priv fn hn_install(w: HsWorker, model: str, bytes: [u8]) -> bool
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+{
+    let .Some(dir) = hst_dir(w.root, "models", true) else { return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return false }
+    let tmp = "${w.root}/models/.install-${std.enc.hex_str(rand.view_of())}"
+    if (try std.sys.Fs.create_dir_mode(tmp, 448u32)) is .Err(_) { return false }
+    defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+    let ml = MlHost.new("", tmp)
+    let .Ok(path) = ml.install_model_bytes(model, bytes) else { return false }
+    if !hst_regular(dir, ML_HD_FILE) { return false }
+    (try std.sys.Fs.rename(path, "${w.root}/models/${ML_HD_FILE}")) is .Ok(_)
+}
+
+priv fn hn_models(w: HsWorker)
+    needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    while (try w.jobs.recv()) is .Ok(p) {
+        if w.jobs.is_closed() { break }
+        let ok = false
+        if !w.root.is_empty() && hn_weights(w, p.name) is .Some(bytes) {
+            hs_ext(w, ml_progress_json(p.name, "prepare", 100u32, bytes.len(), bytes.len()))
+            ok = hn_install(w, p.name, bytes.view_of())
+        }
+        hs_post(w, HsPacket { op: "ml.ready", ok })
+        hs_post(w, HsPacket { op: "done" })
+    }
+}
+
+priv struct HnRequest {
+    op: str
+    url: str = ""
+    bearer: str = ""
+    hash: str = ""
+    body: str = ""
+    bid: str = ""
+    pair: str = ""
+    bytes: Vec<u8> = []
+}
+
+priv fn hn_parse(p: HsPacket) -> Option<HnRequest> {
+    if p.op == "blob.put" {
+        let raw = p.data.view_of()
+        let user = 7u64 + hs_u16(raw, 1u64)
+        let hash = user + hs_u16(raw, 3u64)
+        let body = hash + hs_u16(raw, 5u64)
+        if body > raw.len() { return .None }
+        if raw.len() - body > HN_BLOB_MAX {
+            return .Some(HnRequest { op: "blob.put", hash: std.text.from_utf8_lossy(raw[hash..body]) })
+        }
+        return .Some(HnRequest {
+            op: "blob.put", url: std.text.from_utf8_lossy(raw[7u64..user]),
+            bearer: std.text.from_utf8_lossy(raw[user..hash]), hash: std.text.from_utf8_lossy(raw[hash..body]),
+            bytes: hs_copy(raw[body..raw.len()]),
+        })
+    }
+    let .Ok(d) = (try std.json.Doc.parse(p.text)) else { return .None }
+    let m = d.root()
+    let body = if p.op == "browser.revoke" {
+        "{\"token_sha256\":${doc.json_escape(hs_str(m, "tokenSha"))}}"
+    } else if m.get("body") is .Some(obj) { obj.encode() } else { "{}" }
+    .Some(HnRequest {
+        op: p.op.clone(), url: hs_str(m, "url"), hash: hs_str(m, "hash"), body,
+        bearer: if p.op == "browser.revoke" { hs_str(m, "owner") } else { hs_str(m, "cap") },
+        bid: hs_str(m, "bid"), pair: hs_str(m, "pairId"),
+    })
+}
+
+priv fn hn_fetch(r: HnRequest) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let .Some(origin) = hn_origin(r.url, false) else { return .None }
+    if !hn_endpoint(r.op, hn_path(r.url, origin, false)) || r.body.len() > 16_384u64 { return .None }
+    let bare = match r.op {
+        "blob.put" => http.ClientRequest.put(r.url),
+        "blob.get" => http.ClientRequest.get(r.url),
+        "blob.head" => http.ClientRequest.head(r.url),
+        _ => http.ClientRequest.post(r.url),
+    }
+    let .Ok(req) = (try http.ClientRequest.with_header(move bare, "Origin", origin)) else { return .None }
+    if r.op != "feedback.send" {
+        if r.bearer.is_empty() { return .None }
+        req = http.ClientRequest.with_bearer(move req, r.bearer) catch { _ => return .None }
+    }
+    if r.op == "blob.put" {
+        req = http.ClientRequest.with_header(move req, "Content-Type", "application/octet-stream") catch { _ => return .None }
+        req = http.ClientRequest.with_bytes_body(move req, r.bytes.clone())
+    } else if !r.op.starts_with("blob.") {
+        req = http.ClientRequest.with_json_body(move req, r.body)
+    }
+    let cap = if r.op == "blob.get" { HN_BLOB_MAX } else { 16_384u64 }
+    hn_execute(move req, origin.starts_with("http://"), cap, r.op == "feedback.send" || r.op == "browser.revoke")
+}
+
+priv fn hn_http(w: HsWorker) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    while (try w.jobs.recv()) is .Ok(p) {
+        if w.jobs.is_closed() { break }
+        let .Some(r) = hn_parse(p) else { continue }
+        let response = hn_fetch(r)
+        let status = 0u16; let ok = false; let size = 0u64; let uploading = false; let state = ""
+        if response is .Some(resp) {
+            status = resp.status; ok = resp.is_ok()
+            if r.op == "blob.get" && ok {
+                let b = std.bytes.Bytes.new()
+                b.push_byte(13u8); b.push_u16_le(r.hash.len().to_u16()); b.push_str(r.hash)
+                b.push_bytes(resp.body.view_of())
+                hs_bin(w, move b)
+                continue
+            }
+            uploading = resp.headers.get("X-Uploading") == .Some("1")
+            size = std.num.parse_u64(resp.headers.get("Content-Length") ?? "0") catch { _ => 0u64 }
+            if r.op == "blob.claim" && (try std.json.Doc.parse(std.text.from_utf8_lossy(resp.body.view_of()))) is .Ok(j) {
+                state = hs_str(j.root(), "status")
+            }
+        }
+        let fields = "\"status\":$status,\"ok\":$ok"
+        if r.op == "pair.claim" { hs_ext(w, "{\"op\":\"pair.claimed\",\"pairId\":${doc.json_escape(r.pair)},$fields}") }
+        else if r.op == "browser.revoke" { hs_ext(w, "{\"op\":\"browser.revoked\",\"bid\":${doc.json_escape(r.bid)},$fields}") }
+        else if r.op == "feedback.send" { hs_ext(w, "{\"op\":\"feedback.sent\",$fields}") }
+        else {
+            let action = r.op[5u64..r.op.len()]
+            hs_ext(w, "{\"op\":\"blob.status\",\"action\":\"$action\",\"hash\":${doc.json_escape(r.hash)},$fields,\"size\":$size,\"uploading\":$uploading,\"state\":${doc.json_escape(state)}}")
+        }
+    }
+}
+
+priv linear struct HnSocket {
+    id: u32
+    conn: http.WsConn
+}
+
+priv fn hn_closed(w: HsWorker, id: u32, code: u16, reason: str) {
+    if code == 1006u16 { hs_ext(w, "{\"op\":\"ws.err\",\"id\":$id}") }
+    hs_post(w, HsPacket { op: "ws.end", id, text: "{\"op\":\"ws.close\",\"id\":$id,\"code\":$code,\"reason\":${doc.json_escape(reason)}}" })
+}
+
+priv fn hn_dial(url: str) -> Option<http.WsConn>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let .Some(origin) = hn_origin(url, true) else { return .None }
+    if !hn_endpoint("ws.open", hn_path(url, origin, true)) { return .None }
+    let local = origin.starts_with("http://")
+    let cfg = http.WsDialConfig {
+        allow_insecure: local, allow_private_ips: local, connect_timeout_ms: 10_000u64,
+        client: http.WsClientConfig {
+            max_frame_bytes: 2_097_152u64, max_message_bytes: 4_194_304u64,
+            max_header_bytes: 16_384u64, auto_pong: true,
+        },
+    }
+    provide { http.DnsLookup } {
+        (try http.WsConn.connect(url, [("Origin", origin)], .None, cfg)).ok()
+    }
+}
+
+priv fn hn_abort(mut peers: Vec<HnSocket>, i: u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if (try peers.swap_remove(i)) is .Ok(s) {
+        let HnSocket { conn, .. } = move s
+        http.WsConn.abort(move conn)
+    }
+}
+
+priv fn hn_command(w: HsWorker, mut peers: Vec<HnSocket>, p: HsPacket)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let id = p.id
+    for i in 0u64..peers.len() {
+        if peers[i].id != id { continue }
+        if p.op == "ws.open" { hn_abort(mut peers, i); break }
+        if p.op == "ws.close" {
+            if (try peers.swap_remove(i)) is .Ok(s) {
+                let HnSocket { conn, .. } = move s
+                let close = http.WsClose.try_new(p.w.to_u16(), p.name) catch { _ => http.WsClose.normal() }
+                http.WsConn.close(move conn, close, 500u64)
+            }
+            return
+        }
+        let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+        let sent = if p.op == "ws.send_text" { (try peers[i].conn.send_text(p.text, dl)) is .Ok(_) }
+            else { (try peers[i].conn.send_binary(p.data.view_of()[5u64..p.data.len()], dl)) is .Ok(_) }
+        if !sent { hn_abort(mut peers, i); hn_closed(w, id, 1006u16, "") }
+        return
+    }
+    if p.op != "ws.open" { return }
+    if peers.len() < 16u64 && hn_dial(p.text) is .Some(conn) {
+        peers.push(HnSocket { id, conn: move conn })
+        hs_ext(w, "{\"op\":\"ws.open\",\"id\":$id}")
+    } else { hn_closed(w, id, 1006u16, "") }
+}
+
+priv fn hn_socket(w: HsWorker) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let peers: Vec<HnSocket> = []
+    defer { std.Vec.drain_with(move peers) { move s =>
+        let HnSocket { conn, .. } = move s
+        http.WsConn.abort(move conn)
+    } }
+    while !w.jobs.is_closed() {
+        if peers.is_empty() {
+            let .Ok(p) = (try w.jobs.recv()) else { break }
+            hn_command(w, mut peers, p)
+        }
+        for _ in 0u64..32u64 {
+            let .Ok(p) = w.jobs.try_recv() else { break }
+            hn_command(w, mut peers, p)
+        }
+        let i = peers.len()
+        while i > 0u64 {
+            i -= 1u64
+            let id = peers[i].id
+            let dl = http.read_deadline(std.sys.Clock.now(), if peers.len() == 1u64 { 8u64 } else { 2u64 })
+            match try peers[i].conn.next_event(dl) {
+                .Ok(.Some(.Message(.Text(text)))) => hs_ext(w, "{\"op\":\"ws.msg\",\"id\":$id,\"text\":${doc.json_escape(text)}}"),
+                .Ok(.Some(.Message(.Binary(data)))) => {
+                    let b = hs_id(2u8, id)
+                    b.push_bytes(data.view_of())
+                    hs_bin(w, move b)
+                }
+                .Ok(.Some(.Closed(.Clean(.Status { code, reason })))) => {
+                    hn_closed(w, id, code, reason)
+                    hn_abort(mut peers, i)
+                }
+                .Err(.Transport(.Timeout {})) => (),
+                .Err(_) | .Ok(.None) | .Ok(.Some(.Closed(_))) => {
+                    hn_closed(w, id, 1006u16, "")
+                    hn_abort(mut peers, i)
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+test "host AES-256-GCM tagged wire round-trip and authentication" {
+    let key: [u8; 32] = [7u8; 32]
+    let b = hs_id(5u8, 91u32)
+    b.push_u32_le(12u32); b.push_u32_le(3u32)
+    b.push_str("0123456789ab"); b.push_str("aad"); b.push_str("hello")
+    let .Some(enc) = hn_aes(key, b.view_of()) else { assert false; return }
+    assert enc.len() == 5u64 + 5u64 + 16u64
+    assert enc.byte(0u64) == 4u8 && hs_u32(enc.view_of(), 1u64) == 91u32
+    b.resize(28u64, 0u8)
+    b.set(0u64, 6u8); b.push_bytes(enc.view_of()[5u64..enc.len()])
+    let .Some(dec) = hn_aes(key, b.view_of()) else { assert false; return }
+    assert dec.byte(0u64) == 5u8 && hs_u32(dec.view_of(), 1u64) == 91u32
+    assert std.text.from_utf8_lossy(dec.view_of()[5u64..dec.len()]) == "hello"
+    b.set(25u64, 0u8)
+    assert hn_aes(key, b.view_of()) is .None
+}
+
+test "host relay policy and optional live health check" {
+    assert hn_origin("https://bleed.build.evil/healthz", false) is .None
+    assert hn_origin("https://bleed.build@host/healthz", false) is .None
+    assert hn_origin("http://bleed.build/healthz", false) is .None
+    assert hn_origin("ws://localhost:48995/ws/room/test", true) == .Some("http://localhost:48995")
+    assert hn_endpoint("ws.open", hn_path("wss://bleed.build/ws/agent/test", "https://bleed.build", true))
+    provide { std.sys.Host } {
+        if std.sys.Env.var_non_empty("BLEED_TEST_NETWORK") == .Some("1") {
+            let .Some(resp) = hn_execute(http.ClientRequest.get("https://bleed.build/healthz"), false, 16_384u64, true) else { assert false; return }
+            std.sys.Stdio.eprintln("Bleed HTTPS health check: ${resp.status}")
+            assert resp.is_ok()
+        }
+    }
+}

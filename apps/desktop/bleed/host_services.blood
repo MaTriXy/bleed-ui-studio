@@ -1,0 +1,468 @@
+/// Native host command router. Workers own the blocking services. Only the
+/// window thread may enter an editor handle, install bitmaps or touch Dawn.
+namespace bleed_desktop
+
+priv const HS_IO: u64 = 0u64
+priv const HS_IMAGES: u64 = 1u64
+priv const HS_FONTS: u64 = 2u64
+priv const HS_HTTP: u64 = 3u64
+priv const HS_AES: u64 = 4u64
+priv const HS_RTC: u64 = 5u64
+priv const HS_ROOM: u64 = 6u64
+priv const HS_AGENT: u64 = 7u64
+priv const HS_BROWSER: u64 = 8u64
+priv const HS_MODEL: u64 = 9u64
+
+priv struct HsPacket {
+    op: str
+    id: u32 = 0u32
+    name: str = ""
+    text: str = ""
+    data: Vec<u8> = []
+    w: u32 = 0u32
+    h: u32 = 0u32
+    fmt: u8 = 0u8
+    quality: u8 = 0u8
+    ok: bool = false
+    offset: u64 = 0u64
+}
+
+priv linear struct HsWorker {
+    jobs: std.sync.Receiver<HsPacket>
+    results: std.sync.Sink<HsPacket>
+    assets: str
+    root: str
+}
+
+pub linear struct HostServices {
+    priv assets: str
+    priv root: str
+    priv jobs: Vec<std.sync.Channel<HsPacket>>
+    priv results: std.sync.Channel<HsPacket>
+    priv peers: Vec<std.sync.Sink<HsPacket>>
+    priv sockets: Map<u32, u64> = Map.new<u32, u64>()
+    priv decodes: Set<u32> = Set.new<u32>()
+    priv exports: Map<u32, str> = Map.new<u32, str>()
+    priv bitmap_id: u32 = 0u32
+    priv channel: str = ""
+    priv dialogs: Vec<HsPacket> = []
+    priv presenting: bool = false
+    priv selected: bool = false
+    priv catalog: bool = false
+    priv ml: MlHost
+    priv ml_waiters: Vec<(u32, str)> = []
+    priv pending: u64 = 0u64
+    priv load_failed: bool = false
+    pub hash: str = ""
+    pub doc_id: str = ""
+    pub title: str = ""
+    pub headless: bool = false
+}
+
+pub fn HostServices.new(assets_dir: str, data_dir: str) -> HostServices {
+    let jobs: Vec<std.sync.Channel<HsPacket>> = []
+    for _ in 0u64..(HS_MODEL + 1u64) { jobs.push(std.sync.Channel.unbounded<HsPacket>()) }
+    HostServices {
+        ml: MlHost.new(assets_dir, data_dir),
+        assets: assets_dir.clone(), root: data_dir.clone(),
+        jobs: move jobs, results: std.sync.Channel.unbounded<HsPacket>(), peers: [],
+    }
+}
+
+priv fn hs_receiver(hs: HostServices, lane: u64) -> std.sync.Receiver<HsPacket> {
+    std.sync.Channel.with_receiver(hs.jobs[lane]) { r => r.share() }
+}
+
+priv fn hs_worker(rx: std.sync.Receiver<HsPacket>, tx: std.sync.Sink<HsPacket>, assets: str, root: str) -> HsWorker {
+    HsWorker { jobs: rx.share(), results: tx.share(), assets: assets.clone(), root: root.clone() }
+}
+
+priv fn hs_release(move worker: HsWorker) {
+    let HsWorker { jobs, results, .. } = move worker
+    std.sync.Receiver.release(move jobs)
+    std.sync.Sink.release(move results)
+}
+
+pub fn HostServices.shutdown(mut hs: HostServices) {
+    for i in 0u64..hs.jobs.len() { hs.jobs[i].close() }
+    hs.results.close()
+}
+
+pub fn HostServices.release(move hs: HostServices) {
+    let HostServices { jobs, results, peers, .. } = move hs
+    std.Vec.drain_with(move jobs) { move job => std.sync.Channel.release(move job) }
+    std.Vec.drain_with(move peers) { move peer => std.sync.Sink.release(move peer) }
+    std.sync.Channel.release(move results)
+}
+
+/// Connect each pair once when a second editor window joins this process.
+/// Never echo a broadcast to its sender. Only pairing policy crosses channels.
+pub fn HostServices.link(mut a: HostServices, mut b: HostServices) {
+    a.peers.push(b.results.sink())
+    b.peers.push(a.results.sink())
+}
+
+priv fn hs_send(hs: HostServices, lane: u64, move pkt: HsPacket) {
+    let _ = hs.jobs[lane].try_send(move pkt)
+}
+
+priv fn hs_post(w: HsWorker, move p: HsPacket) {
+    let _ = w.results.try_send(move p)
+}
+
+priv fn hs_ext(w: HsWorker, move json: str) {
+    hs_post(w, HsPacket { op: "ext", text: move json })
+}
+
+priv fn hs_bin(w: HsWorker, move b: std.bytes.Bytes) {
+    hs_post(w, HsPacket { op: "bin", data: std.bytes.Bytes.into_vec(move b) })
+}
+
+priv fn hs_id(tag: u8, id: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(tag); b.push_u32_le(id)
+    b
+}
+
+priv fn hs_copy(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn hs_u16(b: [u8], p: u64) -> u64 {
+    if p + 2u64 > b.len() { return 0u64 }
+    b[p].to_u64() | (b[p + 1u64].to_u64() << 8u64)
+}
+
+priv fn hs_u32(b: [u8], p: u64) -> u32 {
+    if p + 4u64 > b.len() { return 0u32 }
+    hs_u16(b, p).to_u32() | (hs_u16(b, p + 2u64).to_u32() << 16u32)
+}
+
+priv fn hs_str(m: std.json.DocNode, key: str) -> str {
+    if m.get(key) is .Some(f) && f.as_str() is .Some(v) { return v }
+    ""
+}
+
+priv fn hs_num(m: std.json.DocNode, key: str) -> u32 {
+    if m.get(key) is .Some(f) && f.as_u64() is .Some(v) && v <= 0xffff_ffffu64 { return v.to_u32() }
+    0u32
+}
+
+priv fn hs_bool(m: std.json.DocNode, key: str) -> bool {
+    if m.get(key) is .Some(f) && f.as_bool() is .Some(v) { return v }
+    false
+}
+
+priv fn hs_media(mut hs: HostServices, move p: HsPacket) {
+    hs.pending += 1u64
+    hs_send(hs, HS_IMAGES, move p)
+}
+
+priv fn hs_catalog(mut hs: HostServices) {
+    if hs.catalog { return }
+    hs.catalog = true
+    hs.pending += 1u64
+    hs_send(hs, HS_IO, HsPacket { op: "fonts.ensure" })
+}
+
+// HD and Ultra share one cache file. Keep one download in flight and answer
+// each request with its own model name and ID once the renderer can load it.
+priv fn hs_ml(mut hs: HostServices, ed: u64, host: u64, op: str, id: u32, requested: str) -> bool
+    needs { editor.BdHost, DawnHost, DawnCompute, std.sys.Fs }
+{
+    let (inst, dev, queue) = host_engine_dawn_handles(host)
+    if op == "ml.status" {
+        return editor.desktop_host_ext(ed, hs.ml.status_json(inst, dev, id))
+    }
+    let .Ok(model) = hs.ml.resolve_model(requested) else {
+        return editor.desktop_host_ext(ed, hs.ml.preload_json(inst, dev, id, requested, false))
+    }
+    if model == "hd" || model == "ultra" {
+        let status = hs.ml.status(inst, dev)
+        if !status.supported || hs.ml_waiters.len() >= 32u64 {
+            return editor.desktop_host_ext(ed, hs.ml.preload_json(inst, dev, id, model, false))
+        }
+        if !status.cached_hd || !hs.ml_waiters.is_empty() {
+            if hs.ml_waiters.is_empty() {
+                hs.pending += 1u64
+                hs_send(hs, HS_MODEL, HsPacket { op: "ml.fetch", name: model.clone() })
+            }
+            hs.ml_waiters.push((id, model))
+            return false
+        }
+    }
+    let ok = hs.ml.preload(inst, dev, queue, model)
+    editor.desktop_host_ext(ed, hs.ml.preload_json(inst, dev, id, model, ok))
+}
+
+priv fn hs_binary(mut hs: HostServices, ed: u64, host: u64, move data: Vec<u8>) -> bool
+    needs { editor.BdHost, OsHost, C2dHost, std.Unsafe, std.sys.Fs, DawnHost, DawnCompute, HostBridge }
+{
+    if data.is_empty() { return false }
+    let tag = data[0u64]
+    if tag == ML_TAG_SEG_RUN {
+        let (inst, dev, queue) = host_engine_dawn_handles(host)
+        let reply = hs.ml.handle_seg_run_bin(inst, dev, queue, data.view_of())
+        return !reply.is_empty() && editor.desktop_host_bin(ed, reply.view_of())
+    }
+    let id = hs_u32(data.view_of(), 1u64)
+    match tag {
+        1u8 => {
+            if hs.channel.is_empty() { return false }
+            for i in 0u64..hs.peers.len() {
+                let _ = hs.peers[i].try_send(HsPacket { op: "bc", name: hs.channel.clone(), data: data.clone() })
+            }
+        }
+        2u8 => {
+            if (try hs.sockets.get(id)) is .Ok(lane) && data.len() >= 5u64 {
+                hs_send(hs, lane, HsPacket { op: "ws.bin", id, data: move data })
+            }
+        }
+        3u8 | 12u8 => hs_send(hs, HS_RTC, HsPacket { op: "rtc.bin", id, data: move data }),
+        4u8 | 5u8 | 6u8 => hs_send(hs, HS_AES, HsPacket { op: "aes", id, data: move data }),
+        7u8 | 11u8 => hs_send(hs, HS_IO, HsPacket { op: "write", data: move data }),
+        8u8 => hs_media(mut hs, HsPacket { op: "img.put", data: move data }),
+        9u8 => {
+            hs.pending += 1u64
+            hs_send(hs, HS_FONTS, HsPacket { op: "font.bin", data: move data })
+        }
+        10u8 => {
+            let a = hs_u16(data.view_of(), 1u64)
+            let start = 5u64 + a + hs_u16(data.view_of(), 3u64)
+            if start <= data.len() {
+                let name = std.text.from_utf8_lossy(data.view_of()[5u64..(5u64 + a)])
+                let _ = ho_save(mut hs, name, move data, start)
+            }
+        }
+        13u8 => hs_send(hs, HS_HTTP, HsPacket { op: "blob.put", data: move data }),
+        14u8 => {
+            let meta = hs.exports.remove(id) ?? "{}"
+            if hi_c2d(data.view_of()) is .Some(img) {
+                hs_media(mut hs, HsPacket { op: "c2d", id, text: move meta, w: img.w, h: img.h, data: move img.pixels })
+            } else {
+                let _ = editor.desktop_host_ext(ed, "{\"op\":\"export.done\",\"reqId\":$id,\"ok\":false}")
+            }
+        }
+        _ => (),
+    }
+    false
+}
+
+priv fn hs_json(mut hs: HostServices, ed: u64, host: u64, json: str) -> bool needs { editor.BdHost, OsHost, DawnHost, DawnCompute, C2dHost, std.sys.Fs } {
+    let .Ok(d) = (try std.json.Doc.parse(json)) else { return false }
+    let m = d.root()
+    let op = hs_str(m, "op")
+    let id = hs_num(m, "reqId")
+    let key = hs_num(m, "id")
+    match op {
+        "frame" | "theme" | "ready" => return true,
+        "hash.set" => { hs.hash = hs_str(m, "hash") }
+        "url.set_doc" => { hs.doc_id = hs_str(m, "id") }
+        "shader.validate" => {
+            let (ok, msg) = host_engine_validate_shader(host, hs_str(m, "code"))
+            return editor.desktop_host_ext(ed, "{\"op\":\"shader.validate\",\"reqId\":$id,\"ok\":$ok,\"msg\":${doc.json_escape(msg)}}")
+        }
+        "img.cancel" => {
+            if m.get("reqIds") is .Some(ids) {
+                for i in 0u64..ids.len() {
+                    if ids.at(i) is .Some(v) && v.as_u64() is .Some(n) { let _ = hs.decodes.remove(n.to_u32()) }
+                }
+            }
+            hs_media(mut hs, HsPacket { op, text: json.clone() })
+        }
+        "img.clear" | "img.ensure" | "img.decode" | "img.rgba" => {
+            if op == "img.clear" { hs.decodes.clear() }
+            if op == "img.decode" { let _ = hs.decodes.insert(id) }
+            hs_media(mut hs, HsPacket { op, id, text: json.clone() })
+        }
+        "export.expect" => { hs.exports.insert(id, json.clone()) }
+        "fonts.ensure" => hs_catalog(mut hs),
+        "font.local" => return editor.desktop_host_ext(ed, hf_local()),
+        "font.fetch_css" | "font.face" => {
+            hs.pending += 1u64
+            hs_send(hs, HS_FONTS, HsPacket { op, id, text: json.clone() })
+        }
+        "sto.read" | "sto.remove" | "dir.unlink" | "dir.detach_all" | "dir.read" => {
+            hs.pending += 1u64
+            hs_send(hs, HS_IO, HsPacket { op, id, name: hs_str(m, "id"), text: json.clone() })
+        }
+        "dir.pick" | "pick.files" | "font.pick_match_img" | "url.open" | "download.text" | "clip.rich" =>
+            ho_command(mut hs, ed, m, op, id),
+        "eyedrop.open" => return editor.desktop_host_ext(ed, "{\"op\":\"eyedrop.fallback\"}"),
+        "ml.status" | "ml.preload" => return hs_ml(mut hs, ed, host, op, id, hs_str(m, "model")),
+        "aes.drop" => hs_send(hs, HS_AES, HsPacket { op, id: hs_num(m, "keyId") }),
+        "rtc.offer" | "rtc.accept_offer" | "rtc.accept_answer" | "rtc.close" =>
+            hs_send(hs, HS_RTC, HsPacket { op, id: key, text: hs_str(m, "sdp") }),
+        "blob.get" | "blob.head" | "blob.claim" | "pair.claim" | "browser.revoke" | "feedback.send" =>
+            hs_send(hs, HS_HTTP, HsPacket { op, text: json.clone() }),
+        "ws.open" => {
+            let url = hs_str(m, "url")
+            let lane = if url.contains("/ws/agent/") { HS_AGENT } else if url.contains("/ws/browser/") { HS_BROWSER } else { HS_ROOM }
+            hs.sockets.insert(key, lane)
+            hs_send(hs, lane, HsPacket { op, id: key, text: url })
+        }
+        "ws.close" | "ws.send_text" => {
+            if (try hs.sockets.get(key)) is .Ok(lane) {
+                hs_send(hs, lane, HsPacket { op: op.clone(), id: key, text: hs_str(m, "text"), name: hs_str(m, "reason"), w: hs_num(m, "code") })
+            }
+            if op == "ws.close" { let _ = hs.sockets.remove(key) }
+        }
+        "bc.open" => { hs.channel = hs_str(m, "name") }
+        "bc.close" => { hs.channel = "" }
+        "pair.sync" => {
+            if m.get("msg") is .Some(v) {
+                let kind = doc.json_escape(hs_str(v, "kind"))
+                let bid = doc.json_escape(hs_str(v, "bid"))
+                let value = hs_bool(v, "value")
+                for i in 0u64..hs.peers.len() {
+                    let _ = hs.peers[i].try_send(HsPacket { op: "ext", text: "{\"op\":\"pair.sync\",\"kind\":$kind,\"bid\":$bid,\"value\":$value}" })
+                }
+            }
+        }
+        // The shell owns its input controls, clock and pointer capture.
+        _ => (),
+    }
+    false
+}
+
+pub fn HostServices.handle_cmds(mut hs: HostServices, ed_h: u64, host_h: u64, move cmds: Vec<web.HostCmd>) -> bool
+    needs { editor.BdHost, OsHost, DawnHost, DawnCompute, HostBridge, C2dHost, std.Unsafe, std.sys.Fs }
+{
+    let frame = false
+    cmds.reverse()
+    while (try cmds.pop()) is .Ok(cmd) {
+        if cmd.kind == web.CMD_EXT {
+            if hs_json(mut hs, ed_h, host_h, std.text.from_utf8_lossy(cmd.payload.view_of())) { frame = true }
+        } else if cmd.kind == web.CMD_EXT_BIN {
+            if hs_binary(mut hs, ed_h, host_h, move cmd.payload) { frame = true }
+        } else if cmd.kind == web.CMD_CLIPBOARD_WRITE && !hs.headless {
+            let _ = OsHost.clip_write(cmd.payload.view_of(), [], [], [])
+        } else if cmd.kind == web.CMD_SET_TITLE {
+            hs.title = std.text.from_utf8_lossy(cmd.payload.view_of())
+        } else if cmd.kind == web.CMD_RAF { frame = true }
+    }
+    frame
+}
+
+pub fn HostServices.handle_rhi_events(mut hs: HostServices, ed_h: u64, move evs: Vec<RhiEvent>) -> bool needs { std.sys.Stdio } {
+    evs.reverse()
+    let frame = false
+    while (try evs.pop()) is .Ok(ev) {
+        match move ev {
+            .ShaderError { pipe_id, msg } => {
+                std.sys.Stdio.eprintln("bleed: shader error (pipe $pipe_id): $msg")
+                editor.desktop_on_shader_error(ed_h, pipe_id, msg)
+                frame = true
+            }
+            .PipelineReady { pipe_id } => { editor.desktop_on_pipeline_ready(ed_h, pipe_id); frame = true }
+            .ReadPixel { req_id, r, g, b, a } => { editor.desktop_on_read_pixel(ed_h, req_id, r, g, b, a); frame = true }
+            .ExportTex { req_id, w, h, fmt, quality, rgba } => {
+                let meta = hs.exports.remove(req_id) ?? "{}"
+                hs_media(mut hs, HsPacket { op: "export", id: req_id, w, h, fmt, quality, data: move rgba, text: move meta })
+            }
+        }
+    }
+    frame
+}
+
+pub fn HostServices.poll(mut hs: HostServices, ed_h: u64, host_h: u64) -> bool needs { editor.BdHost, OsHost, std.sys.Stdio, C2dHost, DawnHost, DawnCompute, std.sys.Fs } {
+    let dirty = ho_poll(mut hs, ed_h)
+    for _ in 0u64..64u64 {
+        let .Ok(p) = hs.results.try_recv() else { break }
+        let id = p.id
+        match p.op {
+            "done" => { if hs.pending > 0u64 { hs.pending -= 1u64 } }
+            "ml.ready" => {
+                let (inst, dev, queue) = host_engine_dawn_handles(host_h)
+                let waiting = std.mem.replace(mut hs.ml_waiters, [])
+                for (req, model) in waiting {
+                    let ok = p.ok && hs.ml.preload(inst, dev, queue, model)
+                    let reply = hs.ml.preload_json(inst, dev, req, model, ok)
+                    if editor.desktop_host_ext(ed_h, reply) { dirty = true }
+                }
+            }
+            "bin" => { if editor.desktop_host_bin(ed_h, p.data.view_of()) { dirty = true } }
+            "bc" => { if p.name == hs.channel && editor.desktop_host_bin(ed_h, p.data.view_of()) { dirty = true } }
+            "ext" => { if editor.desktop_host_ext(ed_h, p.text) { dirty = true } }
+            "ws.end" => {
+                let _ = hs.sockets.remove(id)
+                if editor.desktop_host_ext(ed_h, p.text) { dirty = true }
+            }
+            "bitmap" => {
+                if !hs.decodes.contains(id) { continue }
+                let _ = hs.decodes.remove(id)
+                let bitmap = 0u32
+                if p.w > 0u32 && p.h > 0u32 {
+                    hs.bitmap_id = if hs.bitmap_id == 0xffff_ffffu32 { 1u32 } else { hs.bitmap_id + 1u32 }
+                    bitmap = hs.bitmap_id
+                    host_engine_put_bitmap(host_h, bitmap, HostBitmap { w: p.w, h: p.h, premultiplied: false, rgba: move p.data })
+                }
+                if editor.bd_img_decoded(ed_h, id, bitmap, p.w, p.h) != 0u32 { dirty = true }
+            }
+            "catalog" => { let _ = editor.bd_load_fonts_catalog(ed_h, p.data.view_of()); dirty = true }
+            "vibe" => { let _ = editor.bd_load_fonts_vibe(ed_h, p.data.view_of()); dirty = true }
+            "font" => {
+                let ok = !p.name.is_empty() && !p.data.is_empty() && C2dHost.register_font_bytes(p.name, p.data.view_of()) != 0u32
+                let _ = editor.desktop_host_ext(ed_h, "{\"op\":\"font.loaded\",\"family\":${doc.json_escape(p.name)},${p.text},\"ok\":$ok}")
+                dirty = true
+            }
+            "file" => {
+                hs.load_failed = !editor.desktop_open_file_bytes(ed_h, p.name, ho_mime(p.name), p.data.view_of())
+                dirty = true
+            }
+            "open.err" => { hs.load_failed = true; std.sys.Stdio.eprintln("bleed: could not open file") }
+            "io.err" => std.sys.Stdio.eprintln("bleed: unable to write file"),
+            "sto.fallback" => hs_media(mut hs, move p),
+            "clip" | "download" => {
+                let ok = if p.op == "download" {
+                    if ho_save(mut hs, p.name, move p.data, 0u64, id) { continue }
+                    false
+                } else { !hs.headless && OsHost.clip_write([], [], [], p.data.view_of()) != 0u32 }
+                let _ = editor.desktop_host_ext(ed_h, "{\"op\":\"export.done\",\"reqId\":$id,\"ok\":$ok}")
+                dirty = true
+            }
+            _ => (),
+        }
+    }
+    dirty
+}
+
+priv fn hs_run(opts: CliOpts, assets: str) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Random, std.sys.Clock,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, std.tasks.Tasks, std.Unsafe, HstRename, HrHost,
+    ui.WindowHost, DawnHost, DawnCompute, C2dHost, HostBridge, editor.BdHost, OsHost,
+} {
+    let root = host_data_dir()
+    let hs = HostServices.new(assets, root)
+    let tx = hs.results.sink()
+    hs.headless = !opts.capture_path.is_empty()
+    let receivers = Vec.new_linear<std.sync.Receiver<HsPacket>>()
+    for lane in 0u64..hs.jobs.len() { receivers.push(hs_receiver(hs, lane)) }
+    let code = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for lane in 0u64..receivers.len() {
+            tasks.push(fork {
+                let w = hs_worker(receivers[lane], tx, assets, root)
+                if lane == HS_IO { hst_storage(w) }
+                else if lane == HS_IMAGES { hi_images(w) }
+                else if lane == HS_FONTS { hf_fonts(w) }
+                else if lane == HS_HTTP { hn_http(w) }
+                else if lane == HS_MODEL { hn_models(w) }
+                else if lane == HS_AES { hn_crypto(w) }
+                else if lane == HS_RTC { hr_rtc(w) }
+                else { hn_socket(w) }
+                hs_release(move w)
+            })
+        }
+        let rc = run_app(mut hs, opts, assets)
+        hs.shutdown()
+        std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
+        rc
+    }
+    std.sync.Sink.release(move tx)
+    std.Vec.drain_with(move receivers) { move r => std.sync.Receiver.release(move r) }
+    HostServices.release(move hs)
+    code
+}

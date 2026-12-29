@@ -1,0 +1,356 @@
+/// All names below a root are opened one component at a time. The descriptor
+/// stays pinned through stat, read, temporary-file creation and replacement.
+namespace bleed_desktop
+
+priv const HST_MAX_FILE: u64 = 536_870_912u64
+
+pub fn host_data_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        return if local.is_empty() { "" } else { "$local\\Bleed" }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if std.os.linux() {
+        let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        if xdg.starts_with("/") { return "$xdg/bleed" }
+        return if !home.starts_with("/") { "" } else { "$home/.local/share/bleed" }
+    }
+    if !home.starts_with("/") { "" } else { "$home/Library/Application Support/Bleed" }
+}
+
+priv fn hst_valid_path(name: str) -> bool {
+    if name.len() > 4096u64 || codec.sanitize_rel_path(name) is .None || name.contains(":") { return false }
+    let parts = std.text.split(name, "/")
+    for part in parts {
+        if part.len() > 255u64 || part.ends_with(".") || part.ends_with(" ") { return false }
+        if (try std.os.validate_single_leaf_bytes_in(true, part)) is .Err(_) { return false }
+        let end = part.find(".") catch { _ => part.len() }
+        let s = std.text.ascii_lower_str(part[0u64..end].trim())
+        if s == "aux" || s == "prn" || s == "con" || s == "nul" || s == "conin$" || s == "conout$" || s == "clock$" { return false }
+        if s.starts_with("com") || s.starts_with("lpt") {
+            let tail = s[3u64..s.len()]
+            if (tail.len() == 1u64 && tail.byte(0u64) >= '0' && tail.byte(0u64) <= '9') || tail == "¹" || tail == "²" || tail == "³" { return false }
+        }
+    }
+    true
+}
+
+priv fn hst_dir(root: str, rel: str, create: bool) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if root.is_empty() || (!rel.is_empty() && !hst_valid_path(rel)) { return .None }
+    let base = std.path.normalize_in(std.path.host_flavor(), root)
+    let anchor = if base.starts_with("/") { "/" } else { "." }
+    if std.os.windows() {
+        let prefix = std.path.parse_win_prefix(base)
+        if !(prefix.kind is .Relative | .Rooted | .DriveAbs) { return .None }
+        if prefix.has_root { anchor = base[0u64..prefix.root_end].clone() }
+        base = std.text.replace_ascii_byte(base[prefix.root_end..base.len()].clone(), '\\', '/')
+    }
+    let .Ok(cur) = (try std.os.DirFd.open_dir_nofollow(anchor)) else { return .None }
+    let parts = std.text.split("$base/$rel", "/")
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." || (try std.os.validate_single_leaf_bytes_in(std.os.windows(), part)) is .Err(_) {
+            std.os.DirFd.close_quiet(move cur)
+            return .None
+        }
+        let next: Option<std.os.DirFd> = match try cur.open_dir_at_nofollow(part) {
+            .Ok(child) => .Some(move child),
+            .Err(e) => {
+                if create && e.code == std.os.ENOENT {
+                    let _ = try cur.mkdir_at_bytes(part, 448u32)
+                    (try cur.open_dir_at_nofollow(part)).ok()
+                } else { .None }
+            }
+        }
+        std.os.DirFd.close_quiet(move cur)
+        let .Some(child) = move next else { return .None }
+        cur = move child
+    }
+    .Some(move cur)
+}
+
+priv fn hst_parent(root: str, rel: str, create: bool) -> Option<std.os.DirFd> needs { std.os.Libc } {
+    if !hst_valid_path(rel) { return .None }
+    let dir = dirname_of(rel)
+    hst_dir(root, if dir == "." { "" } else { dir }, create)
+}
+
+priv fn hst_read(root: str, rel: str, max_len: u64) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Fs } {
+    let .Some(parent) = hst_parent(root, rel, false) else { return .None }
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = basename_of(rel)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(leaf, flags, 0u32)) else { return .None }
+    defer std.os.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else { return .None }
+    if !(st.kind is .File) || st.nlink > 1u64 || st.len > max_len { return .None }
+    let .Ok(b) = (try std.sys.Fs.read_regular_bounded_fd(fd, max_len)) else { return .None }
+    .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+priv fn hst_asset(assets: str, url: str) -> Option<Vec<u8>> needs { std.os.Libc, std.sys.Fs } {
+    if !url.starts_with("/samples/") || url.contains("%") { return .None }
+    hst_read(assets, url[1u64..url.len()], HST_MAX_FILE)
+}
+
+priv fn hst_regular(parent: std.os.DirFd, leaf: str) -> bool needs { std.os.Libc } {
+    match try parent.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(st) => std.sys.stat_meta(st).kind is .File,
+        .Err(e) => e.code == std.os.ENOENT,
+    }
+}
+
+priv fn hst_remove(root: str, rel: str) -> bool needs { std.os.Libc } {
+    let .Some(parent) = hst_parent(root, rel, false) else { return false }
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = basename_of(rel)
+    hst_regular(parent, leaf) && (try parent.unlink_at(leaf, 0i32)) is .Ok(_)
+}
+
+@target(os: "windows")
+priv shareable extern service HstRename {
+    fn replace(root: u64, fd: u64, leaf: [u8]) -> u32 = "bd_os_replace"
+}
+
+priv fn hst_write(root: str, rel: str, data: [u8]) -> bool needs { std.os.Libc, HstRename, std.sys.Random } {
+    let .Some(parent) = hst_parent(root, rel, true) else { return false }
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = basename_of(rel)
+    if !hst_regular(parent, leaf) { return false }
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return false }
+    let tmp = ".bleed-${std.enc.hex_str(rand.view_of())}.tmp"
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(tmp, flags, 384u32)) else { return false }
+    let published = false
+    defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
+    let ok = (try std.os.write_all(fd, data)) is .Ok(_) && (try std.os.sync_ordered(fd)) is .Ok(_)
+    if std.os.target() is .Windows {
+        defer std.os.close_quiet(move fd)
+        if !ok { return false }
+        published = std.os.with_win32_handle<bool>(parent.borrow(), |dir: u64| -> bool {
+            std.os.with_win32_handle<bool>(fd.borrow(), |file: u64| -> bool {
+                HstRename.replace(dir, file, leaf) != 0u32
+            }) ?? false
+        }) ?? false
+        return published
+    }
+    let closed = try std.os.close(move fd)
+    if !ok || closed is .Err(_) || !hst_regular(parent, leaf) { return false }
+    published = (try parent.rename_at_bytes(tmp, parent, leaf)) is .Ok(_)
+    if published { let _ = try parent.sync() }
+    published
+}
+
+priv fn hst_read_reply(w: HsWorker, id: u32, data: [u8]) {
+    let b = hs_id(6u8, id)
+    b.push_byte(if data.is_empty() { 0u8 } else { 1u8 })
+    b.push_bytes(data)
+    hs_bin(w, move b)
+}
+
+priv struct HstFolder {
+    id: str
+    root: str
+    signature: str = ""
+}
+
+priv fn hst_folder_index(dirs: Vec<HstFolder>, id: str) -> Option<u64> {
+    for i in 0u64..dirs.len() { if dirs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn hst_scan(mut folder: HstFolder, read: bool, id: u32, w: HsWorker) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let root = folder.root.clone()
+    let paths: Vec<str> = []
+    for prefix in ["", "pages", "tiles", "assets"] {
+        let .Some(dir) = hst_dir(root, prefix, false) else {
+            if prefix.is_empty() { return false }
+            continue
+        }
+        defer std.os.DirFd.close_quiet(move dir)
+        let .Ok(entries) = (try dir.list_dir()) else { return false }
+        if entries.len() > 65536u64 { return false }
+        for e in entries {
+            let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+            if e.kind is .File && hst_valid_path(rel) && codec.is_bleed_owned_rel_path(rel) { paths.push(rel) }
+        }
+    }
+    paths.sort()
+    let b = hs_id(11u8, id)
+    b.push_u16_le(folder.id.len().to_u16()); b.push_str(folder.id)
+    b.push_u32_le(paths.len().to_u32())
+    let sig = std.bytes.Bytes.new()
+    for path in paths {
+        let .Some(parent) = hst_parent(root, path, false) else { return false }
+        defer std.os.DirFd.close_quiet(move parent)
+        let .Ok(st) = (try parent.fstatat(basename_of(path), std.os.AT_SYMLINK_NOFOLLOW)) else { return false }
+        let meta = std.sys.stat_meta(st)
+        if !(meta.kind is .File) { return false }
+        sig.push_str("$path:${meta.modified.ns}:${meta.len}\n")
+        if read {
+            if b.len() + meta.len > HST_MAX_FILE { return false }
+            let .Some(data) = hst_read(root, path, HST_MAX_FILE - b.len()) else { return false }
+            b.push_u16_le(path.len().to_u16()); b.push_str(path)
+            b.push_u32_le(data.len().to_u32()); b.push_bytes(data.view_of())
+        }
+    }
+    let next = std.enc.hex_str(std.crypto.sha256(sig.view_of()))
+    if read { hs_bin(w, move b) }
+    else if !folder.signature.is_empty() && next != folder.signature {
+        hs_ext(w, "{\"op\":\"dir.changed\",\"id\":${doc.json_escape(folder.id)}}")
+    }
+    folder.signature = next
+    true
+}
+
+priv fn hst_wire_path(b: [u8], mut pos: u64, is_path: bool = true) -> Result<str, str> {
+    let n = hs_u16(b, pos)
+    pos += 2u64
+    if n == 0u64 || pos + n > b.len() { return .Err("Invalid path") }
+    let path = std.text.from_utf8_slice(b[pos..(pos + n)]) catch { _ => return .Err("Invalid UTF-8") }
+    pos += n
+    if is_path && !hst_valid_path(path) { return .Err("Unsafe path") }
+    .Ok(path)
+}
+
+priv fn hst_store(w: HsWorker, mut dirs: Vec<HstFolder>, b: [u8]) -> Result<(), str>
+    needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random }
+{
+    let pos = 1u64
+    if b.len() < 3u64 || b.len() > HST_MAX_FILE || (b[0u64] != 7u8 && b[0u64] != 11u8) { return .Err("Invalid write") }
+    let name = hst_wire_path(b, mut pos, b[0u64] == 7u8)?
+    if b[0u64] == 7u8 {
+        if !hst_write(w.root, name, b[pos..b.len()]) { return .Err("Write failed") }
+        return .Ok(())
+    }
+    let .Some(idx) = hst_folder_index(dirs, name) else { return .Err("No folder") }
+    let root = dirs[idx].root.clone()
+    let writes: Vec<(str, u64, u64)> = []
+    let deletes: Vec<str> = []
+    if pos + 8u64 > b.len() { return .Err("Truncated folder batch") }
+    let wc = hs_u32(b, pos).to_u64(); pos += 4u64
+    if wc > 65536u64 { return .Err("Invalid write count") }
+    for _ in 0u64..wc {
+        let path = hst_wire_path(b, mut pos)?
+        if pos + 5u64 > b.len() { return .Err("Truncated write") }
+        pos += 1u64
+        let len = hs_u32(b, pos).to_u64(); pos += 4u64
+        if !codec.is_bleed_owned_rel_path(path) || pos + len > b.len() { return .Err("Invalid write") }
+        writes.push((path, pos, len))
+        pos += len
+    }
+    if pos + 4u64 > b.len() { return .Err("Truncated delete list") }
+    let dc = hs_u32(b, pos).to_u64(); pos += 4u64
+    if dc > 65536u64 { return .Err("Invalid delete count") }
+    for _ in 0u64..dc {
+        let path = hst_wire_path(b, mut pos)?
+        if !codec.is_bleed_owned_rel_path(path) { return .Err("Invalid delete") }
+        deletes.push(path)
+    }
+    if pos != b.len() { return .Err("Invalid folder batch") }
+    for item in writes {
+        let (path, start, len) = item
+        if !hst_write(root, path, b[start..(start + len)]) { return .Err("Folder write failed") }
+    }
+    for path in deletes { let _ = hst_remove(root, path) }
+    dirs[idx].signature = ""
+    let _ = hst_scan(mut dirs[idx], false, 0u32, w)
+    .Ok(())
+}
+
+priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, p: HsPacket) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    let id = p.id
+    match p.op {
+        "fonts.ensure" => {
+            if hst_read(w.assets, "data/fonts-catalog.json", 16_777_216u64) is .Some(data) {
+                hs_post(w, HsPacket { op: "catalog", data: move data })
+            }
+            if hst_read(w.assets, "data/fonts-vibe.bin", 16_777_216u64) is .Some(data) {
+                hs_post(w, HsPacket { op: "vibe", data: move data })
+            }
+        }
+        "open" | "pick.files" => {
+            let name = basename_of(p.text)
+            if hst_read(dirname_of(p.text), name, HST_MAX_FILE) is .Some(data) {
+                if p.op == "open" { hs_post(w, HsPacket { op: "file", name, data: move data }) }
+                else { hs_bin(w, ho_drop(name, ho_mime(name), data.view_of())) }
+            } else { hs_post(w, HsPacket { op: "open.err" }) }
+        }
+        "save" => {
+            let start = p.offset
+            let ok = start <= p.data.len() && hst_write(dirname_of(p.text), basename_of(p.text), p.data.view_of()[start..p.data.len()])
+            if !ok { hs_post(w, HsPacket { op: "io.err" }) }
+            if id != 0u32 { hs_ext(w, "{\"op\":\"export.done\",\"reqId\":$id,\"ok\":$ok}") }
+        }
+        "write" => {
+            if hst_store(w, mut dirs, p.data.view_of()) is .Err(_) { hs_post(w, HsPacket { op: "io.err" }) }
+        }
+        "sto.read" | "sto.remove" => {
+            let .Ok(d) = (try std.json.Doc.parse(p.text)) else { return }
+            let m = d.root()
+            let path = hs_str(m, "path")
+            if p.op == "sto.remove" { let _ = hst_remove(w.root, path); return }
+            let hash = hs_str(m, "hash")
+            if !path.is_empty() && hst_read(w.root, path, HST_MAX_FILE) is .Some(bytes) && !bytes.is_empty() {
+                hst_read_reply(w, id, bytes.view_of())
+            } else if hi_source(w.assets, hs_str(m, "url")) is .Some(blob) {
+                hst_read_reply(w, id, blob.data.view_of())
+            } else if !hash.is_empty() && hst_valid_path(path) {
+                hs_post(w, HsPacket { op: "sto.fallback", id, name: hash })
+            } else { hst_read_reply(w, id, []) }
+        }
+        "dir.detach_all" => dirs.clear(),
+        "dir.unlink" => {
+            if hst_folder_index(dirs, p.name) is .Some(i) { let _ = try dirs.swap_remove(i) }
+            hs_ext(w, "{\"op\":\"dir.unlinked\",\"id\":${doc.json_escape(p.name)}}")
+        }
+        "dir.pick" => {
+            if p.name.is_empty() || p.name.len() > 65535u64 {
+                hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
+                return
+            }
+            if hst_folder_index(dirs, p.name) is .Some(i) { let _ = try dirs.swap_remove(i) }
+            let .Some(chosen) = hst_dir(p.text, "", false) else {
+                hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
+                return
+            }
+            std.os.DirFd.close_quiet(move chosen)
+            dirs.push(HstFolder { id: p.name.clone(), root: p.text.clone() })
+            hs_ext(w, "{\"op\":\"dir.picked\",\"reqId\":$id,\"id\":${doc.json_escape(p.name)},\"name\":${doc.json_escape(basename_of(p.text))}}")
+        }
+        "dir.read" => {
+            if hst_folder_index(dirs, p.name) is .Some(i) && hst_scan(mut dirs[i], true, id, w) { return }
+            hs_ext(w, "{\"op\":\"dir.read_err\",\"reqId\":$id}")
+        }
+        _ => (),
+    }
+}
+
+priv fn hst_storage(w: HsWorker) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock } {
+    let dirs: Vec<HstFolder> = []
+    let last = std.sys.Clock.now()
+    loop {
+        match w.jobs.recv_timeout(3_000_000_000u64) {
+            .Ok(p) => {
+                hst_file_op(w, mut dirs, p)
+                if p.op == "open" || p.op == "fonts.ensure" || p.op.starts_with("sto.") || (p.op.starts_with("dir.") && p.op != "dir.pick") {
+                    hs_post(w, HsPacket { op: "done" })
+                }
+            }
+            .Err(_) => { if w.jobs.is_closed() { break } }
+        }
+        let now = std.sys.Clock.now()
+        if now >= last + 3_000_000_000u64 {
+            for i in 0u64..dirs.len() { let _ = hst_scan(mut dirs[i], false, 0u32, w) }
+            last = now
+        }
+    }
+}
+
+test "host storage traversal and device-name rejection" {
+    for bad in ["", "..", "../x", "a/./b", "a/../b", "/etc/passwd", "x\\..\\y", "a//b", ".git/config", "C:/x", "a:N", "nul.png", "LPT2", "x."] {
+        assert !hst_valid_path(bad)
+    }
+    assert hst_valid_path(codec.library_index_path())
+    assert hst_valid_path("assets/photo.png")
+}

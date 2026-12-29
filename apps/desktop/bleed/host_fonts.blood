@@ -1,0 +1,119 @@
+/// Font downloads and decompression run off the editor thread. Both the
+/// catalog URL and each URL parsed out of a stylesheet must pass this check.
+namespace bleed_desktop
+
+priv fn hf_allowed(url: str) -> bool {
+    let .Some(host) = ho_authority(url, "https://") else { return false }
+    if url.contains("#") || !url.starts_with("https://$host/") { return false }
+    match host {
+        "cdn.jsdelivr.net" | "fonts.bunny.net" | "fonts.googleapis.com" | "fonts.gstatic.com"
+        | "api.fontshare.com" | "cdn.fontshare.com" | "fontlibrary.org" => true,
+        _ => false,
+    }
+}
+
+priv fn hf_sfnt(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() < 12u64 || raw.len() > 33_554_432u64 { return .None }
+    match hw_be32(raw, 0u64) {
+        0x774f4632u32 => decode_woff2(raw).ok(),
+        0x00010000u32 | 0x4f54544fu32 | 0x74727565u32 | 0x74746366u32 => .Some(hs_copy(raw)),
+        _ => .None,
+    }
+}
+
+priv fn hf_fetch(w: HsWorker, url: str, css: bool) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.os.Libc, HstRename, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let limit = if css { 2_097_152u64 } else { 33_554_432u64 }
+    if !css && url.starts_with("/fonts/") {
+        let .Some(data) = hst_read(w.assets, url[1u64..url.len()], limit) else { return .None }
+        return hf_sfnt(data.view_of())
+    }
+    if !hf_allowed(url) { return .None }
+    let suffix = if css { "css" } else { "sfnt" }
+    let path = "font-cache/${std.enc.hex_str(std.crypto.sha256(url))}.$suffix"
+    if hst_read(w.root, path, if css { limit } else { HW_MAX }) is .Some(hit) && !hit.is_empty() {
+        return .Some(move hit)
+    }
+    let req = http.ClientRequest.get(url)
+    let .Ok(typed) = (try http.ClientRequest.with_header(move req, "Accept", if css { "text/css" } else { "font/woff2,font/ttf,font/otf,*/*" })) else { return .None }
+    let .Some(resp) = hn_execute(move typed, false, limit, true) else { return .None }
+    if resp.status != 200u16 || resp.body.is_empty() { return .None }
+    let data = if css {
+        hs_copy(resp.body.view_of())
+    } else {
+        let .Some(sfnt) = hf_sfnt(resp.body.view_of()) else { return .None }
+        move sfnt
+    }
+    let _ = hst_write(w.root, path, data.view_of())
+    .Some(move data)
+}
+
+priv fn hf_fonts(w: HsWorker)
+    needs { std.sys.Fs, std.os.Libc, HstRename, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    while (try w.jobs.recv()) is .Ok(p) {
+        if w.jobs.is_closed() { break }
+        defer hs_post(w, HsPacket { op: "done" })
+        if p.op == "font.bin" {
+            let end = 3u64 + hs_u16(p.data.view_of(), 1u64)
+            if end <= 3u64 || end > p.data.len() { continue }
+            let family = std.text.from_utf8_lossy(p.data.view_of()[3u64..end])
+            let data = hf_sfnt(p.data.view_of()[end..p.data.len()]) ?? []
+            hs_post(w, HsPacket { op: "font", name: family, text: "\"weight\":\"100 900\",\"style\":\"normal\"", data: move data })
+            continue
+        }
+        let .Ok(d) = (try std.json.Doc.parse(p.text)) else { continue }
+        let m = d.root()
+        let url = hs_str(m, "url")
+        let css = p.op == "font.fetch_css"
+        let data = hf_fetch(w, url, css) ?? []
+        if css {
+            let text = std.text.from_utf8_lossy(data.view_of())
+            hs_ext(w, "{\"op\":\"font.css\",\"reqId\":${p.id},\"url\":${doc.json_escape(url)},\"css\":${doc.json_escape(text)}}")
+        } else {
+            let weight = doc.json_escape(hs_str(m, "weight"))
+            let style = doc.json_escape(hs_str(m, "style"))
+            hs_post(w, HsPacket { op: "font", name: hs_str(m, "family"), text: "\"weight\":$weight,\"style\":$style", data: move data })
+        }
+    }
+}
+
+priv fn hf_local() -> str needs { C2dHost } {
+    let small: [u8; 1] = [0u8; 1]
+    let size = C2dHost.list_system_fonts(mut small).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"op\":\"font.local_list\",\"families\":[")
+    if size > 0u64 && size <= 8_388_608u64 {
+        let buf = std.buf.filled<u8>(size, 0u8)
+        let dst = std.buf.slice_u8_mut(mut buf, 0u64, size)
+        let count = C2dHost.list_system_fonts(mut dst).to_u64()
+        if count <= size {
+            let seen = Set.new<str>()
+            let list = std.text.split(std.text.from_utf8_lossy(dst[0u64..count]), "\n")
+            let first = true
+            for family in list {
+                if family.is_empty() || seen.contains(family) { continue }
+                let _ = seen.insert(family.clone())
+                if !first { out.push_byte(',') }
+                first = false
+                doc.push_json_str(mut out, family)
+            }
+        }
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "host font allowlist and native family enumeration" {
+    assert hf_allowed("https://fonts.googleapis.com/css2?family=Inter")
+    assert hf_allowed("https://fonts.gstatic.com/s/test.woff2")
+    for url in ["file:///font.ttf", "http://fonts.gstatic.com/a", "https://fonts.gstatic.com@evil.example/font",
+        "https://fonts.gstatic.com.evil.example/a", "https://cdn.jsdelivr.net:8080/a", "https://fontlibrary.org\\@other.example/a"] {
+        assert !hf_allowed(url)
+    }
+    provide { C2dHost } {
+        let .Ok(d) = (try std.json.Doc.parse(hf_local())) else { assert false; return }
+        assert d.root().get("families") is .Some(items) && items.len() > 0u64
+    }
+}

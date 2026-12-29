@@ -1,0 +1,258 @@
+/// Compressed assets live for one document. Cache full rasters separately so
+/// a tiled source is decoded once and resizing always starts with straight RGBA.
+namespace bleed_desktop
+
+priv struct HiBlob {
+    mime: str
+    data: Vec<u8>
+}
+priv struct HiRaster {
+    hash: str
+    src: image.Image
+}
+priv struct HiCache {
+    blobs: Map<str, HiBlob> = Map.new<str, HiBlob>()
+    rasters: Vec<HiRaster> = []
+    bytes: u64 = 0u64
+}
+
+priv fn hi_source(assets: str, url: str) -> Option<HiBlob> needs { std.sys.Fs, std.os.Libc } {
+    if url.starts_with("data:image/") && url.len() <= 67_108_864u64 {
+        let i = url.find(";base64,") catch { _ => return .None }
+        let .Ok(data) = (try std.enc.base64_decode_vec(url[(i + 8u64)..url.len()], .Standard)) else { return .None }
+        return .Some(HiBlob { mime: url[5u64..i].clone(), data: move data })
+    }
+    let .Some(data) = hst_asset(assets, url) else { return .None }
+    .Some(HiBlob { mime: ho_mime(url), data: move data })
+}
+
+priv fn hi_header(w: HsWorker, hash: str, blob: HiBlob) {
+    if !blob.mime.is_empty() && !blob.mime.starts_with("image/") { return }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(7u8)
+    b.push_u16_le(hash.len().to_u16())
+    b.push_u16_le(blob.mime.len().to_u16())
+    b.push_str(hash); b.push_str(blob.mime)
+    let size = if blob.data.len() > 65536u64 { 65536u64 } else { blob.data.len() }
+    b.push_bytes(blob.data.view_of()[0u64..size])
+    hs_bin(w, move b)
+}
+
+priv fn hi_decode(blob: HiBlob) -> Option<image.Image> {
+    if blob.mime == "image/svg+xml" {
+        let .Ok(vp) = (try svg.probe_svg_viewport(blob.data.view_of(), 0u64, 0u64)) else { return .None }
+        if vp.width > 16384u64 || vp.height > 16384u64 || vp.width * vp.height > 67_108_864u64 { return .None }
+        let .Ok(s) = (try svg.render(blob.data.view_of(), vp.width, vp.height)) else { return .None }
+        return .Some(image.Image { w: s.width.to_u32(), h: s.height.to_u32(), pixels: move s.pixels })
+    }
+    (try image.decode(blob.data.view_of(), image.Caps { max_pixels: 67_108_864u64 })).ok()
+}
+
+priv fn hi_size(src: image.Image, max_dim: u32) -> (u32, u32) {
+    let side = if src.w > src.h { src.w } else { src.h }
+    if max_dim == 0u32 || side <= max_dim { return (src.w, src.h) }
+    let n = side.to_u64()
+    let w = ((src.w.to_u64() * max_dim.to_u64() + n / 2u64) / n).to_u32()
+    let h = ((src.h.to_u64() * max_dim.to_u64() + n / 2u64) / n).to_u32()
+    (if w == 0u32 { 1u32 } else { w }, if h == 0u32 { 1u32 } else { h })
+}
+
+priv fn hi_region(src: image.Image, m: std.json.DocNode, rgba: bool) -> Option<image.Image> {
+    let limit = hs_num(m, "maxDim")
+    if rgba {
+        let (w, h) = hi_size(src, if limit == 0u32 { 8192u32 } else { limit })
+        return (try image.resample(src, w, h, .Lanczos)).ok()
+    }
+    let sx = hs_num(m, "sx").to_u64(); let sy = hs_num(m, "sy").to_u64()
+    let sw = hs_num(m, "sw").to_u64(); let sh = hs_num(m, "sh").to_u64()
+    let dw = hs_num(m, "dw"); let dh = hs_num(m, "dh")
+    if dw > 16384u32 || dh > 16384u32 || dw.to_u64() * dh.to_u64() > 67_108_864u64 { return .None }
+    if sw == 0u64 || sh == 0u64 || hs_bool(m, "isThumb") || (sx == 0u64 && sy == 0u64 && sw == src.w.to_u64() && sh == src.h.to_u64()) {
+        if dw == 0u32 || dh == 0u32 { let (x, y) = hi_size(src, limit); dw = x; dh = y }
+        return (try image.resample(src, dw, dh, .Lanczos)).ok()
+    }
+    if sx + sw > src.w.to_u64() || sy + sh > src.h.to_u64() { return .None }
+    let crop = std.bytes.Bytes.with_capacity(sw * sh * 4u64)
+    for row in sy..(sy + sh) {
+        let start = (row * src.w.to_u64() + sx) * 4u64
+        crop.push_bytes(src.pixels.view_of()[start..(start + sw * 4u64)])
+    }
+    let tile = image.Image { w: sw.to_u32(), h: sh.to_u32(), pixels: std.bytes.Bytes.into_vec(move crop) }
+    if dw == 0u32 || dh == 0u32 { let (x, y) = hi_size(tile, limit); dw = x; dh = y }
+    if tile.w == dw && tile.h == dh { return .Some(move tile) }
+    (try image.resample(tile, dw, dh, .Lanczos)).ok()
+}
+
+priv fn hi_request(w: HsWorker, mut cache: HiCache, p: HsPacket) -> Option<image.Image> needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(d) = (try std.json.Doc.parse(p.text)) else { return .None }
+    let m = d.root()
+    let hash = hs_str(m, "hash")
+    if hash.is_empty() || hash.len() > 65535u64 { return .None }
+    let fresh = !cache.blobs.contains(hash)
+    if fresh {
+        let .Some(blob) = hi_source(w.assets, hs_str(m, "url")) else {
+            hs_ext(w, "{\"op\":\"img.missing\",\"hash\":${doc.json_escape(hash)}}")
+            return .None
+        }
+        cache.blobs.insert(hash.clone(), move blob)
+    }
+    let .Some(blob) = cache.blobs.get_view(hash) else { return .None }
+    if fresh || p.op == "img.ensure" { hi_header(w, hash, blob) }
+    if p.op == "img.ensure" { return .None }
+    let rgba = p.op == "img.rgba"
+    for i in 0u64..cache.rasters.len() {
+        if cache.rasters[i].hash == hash { return hi_region(cache.rasters[i].src, m, rgba) }
+    }
+    let .Some(src) = hi_decode(blob) else { return .None }
+    let result = hi_region(src, m, rgba)
+    let size = src.pixels.len()
+    if size <= 134_217_728u64 {
+        while !cache.rasters.is_empty() && cache.bytes + size > 134_217_728u64 {
+            cache.bytes -= cache.rasters[0u64].src.pixels.len()
+            let _ = try cache.rasters.remove(0u64)
+        }
+        cache.bytes += size
+        cache.rasters.push(HiRaster { hash, src: move src })
+    }
+    result
+}
+
+priv fn hi_put(w: HsWorker, mut cache: HiCache, b: [u8]) {
+    let n = hs_u16(b, 1u64)
+    let end = 5u64 + n + hs_u16(b, 3u64)
+    if n == 0u64 || end > b.len() { return }
+    let key = std.text.from_utf8_lossy(b[5u64..(5u64 + n)])
+    let mime = std.text.from_utf8_lossy(b[(5u64 + n)..end])
+    let blob = HiBlob { mime, data: hs_copy(b[end..b.len()]) }
+    hi_header(w, key, blob)
+    for i in 0u64..cache.rasters.len() {
+        if cache.rasters[i].hash == key {
+            cache.bytes -= cache.rasters[i].src.pixels.len()
+            let _ = try cache.rasters.remove(i)
+            break
+        }
+    }
+    cache.blobs.insert(key, move blob)
+}
+
+priv fn hi_rgba(w: HsWorker, id: u32, width: u32, height: u32, data: [u8]) {
+    let b = hs_id(8u8, id)
+    b.push_u32_le(width); b.push_u32_le(height); b.push_bytes(data)
+    hs_bin(w, move b)
+}
+
+priv fn hi_match(w: HsWorker, path: str) needs { std.os.Libc, std.sys.Fs } {
+    let .Some(data) = hst_read(dirname_of(path), basename_of(path), 67_108_864u64) else { return }
+    let .Some(src) = hi_decode(HiBlob { mime: ho_mime(path), data: move data }) else { return }
+    let (width, height) = hi_size(src, 256u32)
+    let .Ok(s) = (try image.resample(src, width, height, .Lanczos)) else { return }
+    let b = hs_id(14u8, width)
+    b.push_u32_le(height); b.push_bytes(s.pixels.view_of())
+    hs_bin(w, move b)
+}
+
+priv fn hi_c2d(b: [u8]) -> Option<image.Image> needs { C2dHost, std.Unsafe } {
+    if b.len() < 29u64 { return .None }
+    let w = hs_u32(b, 5u64); let h = hs_u32(b, 9u64)
+    if w > 16384u32 || h > 16384u32 || w.to_u64() * h.to_u64() > 67_108_864u64 { return .None }
+    let engine = Bwc2Engine.new()
+    defer engine.destroy()
+    let .Some(px) = engine.raster_scratch(w, h, b[13u64..b.len()]) else { return .None }
+    if px.stride < 4u32 * w || C2dHost.height(engine.scratch) < h { return .None }
+    // The scratch surface owns the pointer until destroy; don't retain it.
+    let ptr = std.ffi.Ptr.from_raw<u8>(px.ptr)
+    let bytes = std.bytes.Bytes.with_capacity(4u64 * w.to_u64() * h.to_u64())
+    for y in 0u64..h.to_u64() {
+        let row = y * px.stride.to_u64()
+        for x in 0u64..(4u64 * w.to_u64()) { bytes.push_byte(ptr.read_at(row + x)) }
+    }
+    .Some(image.Image { w, h, pixels: std.bytes.Bytes.into_vec(move bytes) })
+}
+
+priv fn hi_export(w: HsWorker, move p: HsPacket) -> bool {
+    let id = p.id
+    let .Ok(d) = (try std.json.Doc.parse(p.text)) else { return false }
+    let m = d.root()
+    let mode = hs_str(m, "mode")
+    let src = if p.op == "c2d" {
+        image.Image { w: p.w, h: p.h, pixels: unpremul_rows(p.data.view_of(), 4u32 * p.w, p.w, p.h) }
+    } else {
+        image.Image { w: p.w, h: p.h, pixels: move p.data }
+    }
+    if mode == "rgba" { hi_rgba(w, id, src.w, src.h, src.pixels.view_of()); return true }
+    let fmt = if mode == "clip" { 0u8 } else { p.fmt }
+    let mime = if fmt == 1u8 { "image/jpeg" } else if fmt == 2u8 { "image/webp" } else { "image/png" }
+    let quality = if p.quality == 0u8 { 92u32 } else if p.quality > 100u8 { 100u32 } else { p.quality.to_u32() }
+    let result = match fmt {
+        1u8 => try image.jpeg_encode(src, quality),
+        2u8 => try image.webp_encode(src),
+        _ => try image.png_encode(src),
+    }
+    let .Ok(encoded) = result else { return false }
+    if mode == "download" || mode == "clip" {
+        hs_post(w, HsPacket { op: mode, id, name: hs_str(m, "name"), data: move encoded })
+    } else {
+        let b = hs_id(10u8, id)
+        b.push_u32_le(src.w); b.push_u32_le(src.h)
+        b.push_u16_le(mime.len().to_u16()); b.push_str(mime)
+        b.push_bytes(encoded.view_of())
+        hs_bin(w, move b)
+    }
+    true
+}
+
+priv fn hi_work(w: HsWorker, mut cache: HiCache, move p: HsPacket) needs { std.sys.Fs, std.os.Libc } {
+    let id = p.id
+    match p.op {
+        "img.clear" => { cache = HiCache {} }
+        "img.put" => hi_put(w, mut cache, p.data.view_of()),
+        "sto.fallback" => {
+            if cache.blobs.get_view(p.name) is .Some(blob) { hst_read_reply(w, id, blob.data.view_of()) }
+            else { hst_read_reply(w, id, []) }
+        }
+        "img.ensure" | "img.rgba" | "img.decode" => {
+            let result = hi_request(w, mut cache, p)
+            if p.op == "img.decode" {
+                if result is .Some(s) { hs_post(w, HsPacket { op: "bitmap", id, w: s.w, h: s.h, data: move s.pixels }) }
+                else { hs_post(w, HsPacket { op: "bitmap", id }) }
+            } else if p.op == "img.rgba" {
+                if result is .Some(s) { hi_rgba(w, id, s.w, s.h, s.pixels.view_of()) }
+                else { hi_rgba(w, id, 0u32, 0u32, []) }
+            }
+        }
+        "font.pick_match_img" => hi_match(w, p.text),
+        "c2d" | "export" => {
+            let ok = hi_export(w, move p)
+            if !ok { hs_ext(w, "{\"op\":\"export.done\",\"reqId\":$id,\"ok\":false}") }
+        }
+        _ => (),
+    }
+}
+
+priv fn hi_images(w: HsWorker) needs { std.sys.Fs, std.os.Libc } {
+    let cache = HiCache {}
+    let queue: Vec<HsPacket> = []
+    loop {
+        if queue.is_empty() {
+            let .Ok(p) = (try w.jobs.recv()) else { break }
+            queue.push(move p)
+        }
+        while w.jobs.try_recv() is .Ok(p) {
+            if p.op == "img.clear" || p.op == "img.cancel" {
+                let drop = Set.new<u32>()
+                if (try std.json.Doc.parse(p.text)) is .Ok(d) && d.root().get("reqIds") is .Some(ids) {
+                    for i in 0u64..ids.len() {
+                        if ids.at(i) is .Some(v) && v.as_u64() is .Some(n) { let _ = drop.insert(n.to_u32()) }
+                    }
+                }
+                for i in 0u64..queue.len() {
+                    if queue[i].op == "img.decode" && (p.op == "img.clear" || drop.contains(queue[i].id)) { queue[i].op = "skip" }
+                }
+            }
+            queue.push(move p)
+        }
+        let .Ok(next) = (try queue.remove(0u64)) else { continue }
+        hi_work(w, mut cache, move next)
+        hs_post(w, HsPacket { op: "done" })
+    }
+}

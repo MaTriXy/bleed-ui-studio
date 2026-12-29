@@ -36,6 +36,29 @@ function Assert-Sha256 {
     }
 }
 
+# Optional direct peer transport. Use the relay when the library is absent.
+if ($env:BLEED_DESKTOP_RTC -eq '1') {
+    $rtcRev = 'af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc'
+    $rtcSrc = Join-Path $CacheDir "libdatachannel-$rtcRev"
+    $rtcBuild = Join-Path $rtcSrc 'build'
+    $rtcDir = Split-Path -Parent $DestDir
+    New-Item -ItemType Directory -Force -Path $CacheDir, $rtcDir | Out-Null
+    if (!(Test-Path -LiteralPath (Join-Path $rtcSrc '.git') -PathType Container)) {
+        & git -c core.autocrlf=false clone --quiet --depth 1 --branch v0.25.0 https://github.com/paullouisageneau/libdatachannel.git $rtcSrc
+        if ($LASTEXITCODE) { throw 'fetch-desktop-deps: libdatachannel clone failed' }
+    }
+    $got = & git -C $rtcSrc rev-parse HEAD
+    if ($LASTEXITCODE -or $got -ne $rtcRev) { throw 'fetch-desktop-deps: unexpected libdatachannel revision' }
+    & git -C $rtcSrc submodule update --init --depth 1 -- deps/plog deps/libjuice deps/usrsctp
+    if ($LASTEXITCODE) { throw 'fetch-desktop-deps: libdatachannel dependencies failed' }
+    & cmake -S $rtcSrc -B $rtcBuild -A x64 "-DCMAKE_RUNTIME_OUTPUT_DIRECTORY_RELEASE=$rtcBuild\bin" `
+        -DBUILD_SHARED_LIBS=ON -DOPENSSL_USE_STATIC_LIBS=ON -DNO_MEDIA=ON -DNO_WEBSOCKET=ON -DNO_TESTS=ON -DNO_EXAMPLES=ON
+    if ($LASTEXITCODE) { throw 'fetch-desktop-deps: libdatachannel configuration failed' }
+    & cmake --build $rtcBuild --config Release --target datachannel --parallel 4
+    if ($LASTEXITCODE) { throw 'fetch-desktop-deps: libdatachannel build failed' }
+    Copy-Item -LiteralPath (Join-Path $rtcBuild 'bin\datachannel.dll') -Destination $rtcDir -Force
+}
+
 $Stamp = "${DawnTag}:windows-x86_64:${DawnSha256}"
 $StampFile = Join-Path $DestDir '.stamp'
 $MarkerLib = Join-Path $DestDir 'lib\webgpu_dawn.lib'

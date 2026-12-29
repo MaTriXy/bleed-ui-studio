@@ -125,7 +125,7 @@ Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
 Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse
 
 $archTar = Join-Path $StageDir '.blood-pkgs.tar'
-& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
+& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/brotli pkg/verify pkg/gpu pkg/svg pkg/ui
 if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
 & (Join-Path $env:WINDIR 'System32\tar.exe') -xf $archTar -C $StageDir
 if ($LASTEXITCODE) { throw "build-desktop: cannot unpack UI packages" }
@@ -219,6 +219,11 @@ try {
     } else {
         & $BloodBin --db $storeDir build bleed_desktop.main @profile -o $OutPath
         if ($LASTEXITCODE -ne 0) { throw "build-desktop: build failed ($LASTEXITCODE)" }
+        if ($env:BLEED_DESKTOP_RTC -eq '1') {
+            $rtcDir = Join-Path (Split-Path -Parent $OutPath) 'third_party'
+            New-Item -ItemType Directory -Force -Path $rtcDir | Out-Null
+            Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $DawnDir) 'datachannel.dll') -Destination $rtcDir -Force
+        }
         Write-Host "built $OutPath ($((Get-Item -LiteralPath $OutPath).Length) bytes)"
         if ($WithCli) {
             # Keep the command distinct on case-insensitive filesystems.
