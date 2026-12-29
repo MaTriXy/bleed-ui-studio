@@ -94,8 +94,10 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
   const hasLs = Boolean(mctx && "letterSpacing" in mctx);
   const hasCtxFeat = Boolean(mctx && "fontFeatureSettings" in mctx);
   let lastFont = "", lastLs = NaN, lastFeat = "";
-  let mspan = null;
+  let mspan = null, mbase = null, mbaseProbe = null;
+  let lastBaseKey = "", lastBaseVal = NaN, lastFmFont = "", lastFm = null;
   let ta = null, open = false, composing = false, armed = false, armTimer = 0;
+  let inlineState = null, lastInlineStyle = null;
   const addedFaces = new WeakSet();
   const fontSources = new Map(); // lower(family) -> Array<{ src, weight, style, unicodeRange }>
   const aliasState = new Map();    // aliasFamily -> "loading" | "loaded" | "failed"
@@ -163,6 +165,11 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     lastFont = "";
     lastLs = NaN;
     lastFeat = "";
+    lastBaseKey = "";
+    lastBaseVal = NaN;
+    lastFmFont = "";
+    lastFm = null;
+    if (open && ta && lastInlineStyle) updateInlineEditor(lastInlineStyle);
   };
 
   const notifyBaseLoaded = (baseFam, weight, style) => {
@@ -391,35 +398,253 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     try { return document.fonts.check(fontCss); } catch { return false; }
   }
 
+  // Mirrors `blood-canvas2d.js` opcode 56 so DOM OpenType settings match Canvas2D text runs.
+  function applyOpenTypeStyle(st, rawOt, baseCaps) {
+    const raw = String(rawOt || "").trim();
+    const num = [], lig = [];
+    let caps = "", kern = "auto", hasSmcp = false, hasC2sc = false, hasPcap = false, hasC2pc = false;
+    if (raw) {
+      const items = [];
+      for (const seg of raw.split(",")) {
+        const s = seg.trim();
+        if (!s) continue;
+        const m = /^["']?([a-zA-Z0-9]{4})["']?\s+(on|off|\d+)$/i.exec(s);
+        if (m) items.push(`${m[1]}=${m[2]}`);
+        else for (const p of s.split(/\s+/)) if (p) items.push(p);
+      }
+      for (const part of items) {
+        let on = true, tok = part.replace(/["']/g, "");
+        if (tok.startsWith("-")) { on = false; tok = tok.slice(1); }
+        else if (tok.startsWith("+")) { tok = tok.slice(1); }
+        const eq = tok.indexOf("=");
+        if (eq > 0) {
+          const rhs = tok.slice(eq + 1).toLowerCase();
+          tok = tok.slice(0, eq);
+          const val = rhs === "off" || rhs === "0" ? 0 : (Number.parseInt(rhs, 10) || 1);
+          on = val !== 0;
+        }
+        const tag = tok.toLowerCase();
+        if (!/^[a-z0-9]{4}$/.test(tag)) continue;
+        if (tag === "tnum" && on) num.push("tabular-nums");
+        else if (tag === "pnum" && on) num.push("proportional-nums");
+        else if (tag === "lnum" && on) num.push("lining-nums");
+        else if (tag === "onum" && on) num.push("oldstyle-nums");
+        else if (tag === "frac" && on) num.push("diagonal-fractions");
+        else if (tag === "afrc" && on) num.push("stacked-fractions");
+        else if (tag === "ordn" && on) num.push("ordinal");
+        else if (tag === "zero" && on) num.push("slashed-zero");
+        else if (tag === "smcp" && on) hasSmcp = true;
+        else if (tag === "c2sc" && on) hasC2sc = true;
+        else if (tag === "pcap" && on) hasPcap = true;
+        else if (tag === "c2pc" && on) hasC2pc = true;
+        else if (tag === "unic" && on) caps = "unicase";
+        else if (tag === "titl" && on) caps = "titling-caps";
+        else if (tag === "liga" || tag === "clig") lig.push(on ? "common-ligatures" : "no-common-ligatures");
+        else if (tag === "dlig") lig.push(on ? "discretionary-ligatures" : "no-discretionary-ligatures");
+        else if (tag === "hlig") lig.push(on ? "historical-ligatures" : "no-historical-ligatures");
+        else if (tag === "calt") lig.push(on ? "contextual" : "no-contextual");
+        else if (tag === "kern") kern = on ? "normal" : "none";
+      }
+      if (hasSmcp && hasC2sc) caps = "all-small-caps";
+      else if (hasSmcp) caps = "small-caps";
+      else if (hasPcap && hasC2pc) caps = "all-petite-caps";
+      else if (hasPcap) caps = "petite-caps";
+    }
+    const norm = raw ? normalizeFeatureSettings(raw) : null;
+    st.fontKerning = kern;
+    st.fontVariantCaps = caps || baseCaps || "normal";
+    st.fontVariantNumeric = num.length ? num.join(" ") : "normal";
+    st.fontVariantLigatures = lig.length ? lig.join(" ") : "normal";
+    st.fontFeatureSettings = norm ? norm.css : "normal";
+  }
+
+  function getInlineFontMetrics(fontCss, fsz) {
+    if (fontCss && fontCss === lastFmFont && lastFm) return lastFm;
+    const rm = fontCss ? measureRun(fontCss, "Hgqp", 0) : { ascent: 0, descent: 0 };
+    const hasAsc = rm.ascent > 0;
+    const asc = hasAsc ? rm.ascent : fsz * 0.88;
+    const desc = hasAsc && rm.descent >= 0 ? rm.descent : fsz * 0.24;
+    const sum = asc + desc;
+    const autoLh = hasAsc && sum > 0 ? sum : fsz * 1.2;
+    const capH = Math.min(asc, fsz * 0.72);
+    const fm = { asc, desc, autoLh, capH };
+    if (fontCss) { lastFmFont = fontCss; lastFm = fm; }
+    return fm;
+  }
+
+  // Measures the browser's actual CSS inline-box first-line baseline so we can cancel
+  // integer half-leading rounding differences against Canvas2D's float `baseline_offset`.
+  function measureDomBaseline(fontCss, fsz, lh, rawOt, baseCaps) {
+    if (typeof document === "undefined" || !document.body || !document.createElement) return NaN;
+    const key = `${fontCss}|${fsz}|${lh}|${rawOt}|${baseCaps}`;
+    if (key === lastBaseKey) return lastBaseVal;
+    if (!mbase) {
+      mbase = document.createElement("div");
+      mbase.setAttribute("aria-hidden", "true");
+      Object.assign(mbase.style, {
+        position: "fixed", left: "-100000px", top: "-100000px", visibility: "hidden",
+        pointerEvents: "none", whiteSpace: "pre", margin: "0", padding: "0", border: "0",
+        boxSizing: "content-box",
+      });
+      mbaseProbe = document.createElement("span");
+      Object.assign(mbaseProbe.style, {
+        display: "inline-block", width: "0", height: "0", margin: "0", padding: "0",
+        border: "0", verticalAlign: "baseline",
+      });
+      mbase.appendChild(document.createTextNode("H"));
+      mbase.appendChild(mbaseProbe);
+      document.body.appendChild(mbase);
+    }
+    const ms = mbase.style;
+    if (fontCss) ms.font = fontCss;
+    ms.fontSize = `${fsz}px`;
+    ms.lineHeight = `${lh}px`;
+    ms.fontOpticalSizing = "auto";
+    ms.fontVariationSettings = "normal";
+    ms.fontSynthesis = "weight style small-caps";
+    applyOpenTypeStyle(ms, rawOt, baseCaps);
+    const br = mbase.getBoundingClientRect();
+    const pr = mbaseProbe.getBoundingClientRect();
+    const val = br.height > 0 ? (pr.top - br.top) : NaN;
+    lastBaseKey = key;
+    lastBaseVal = Number.isFinite(val) ? val : NaN;
+    return lastBaseVal;
+  }
+
+  function layoutInlineEditor() {
+    const cur = inlineState;
+    if (!ta || !cur || ta.style.display === "none") return;
+    const st = ta.style;
+    st.padding = "0px";
+    let effW, boxW;
+    if (cur.isAutoWH) {
+      st.width = "1px";
+      const contentW = ta.value ? ta.scrollWidth : 0;
+      effW = Math.max(1, cur.rawW > 0 ? cur.rawW : Math.max(8, contentW));
+      // Keep exact node width when scrollWidth only differs by integer ceiling so center/right stay put.
+      boxW = contentW > effW + 1 ? contentW : effW;
+    } else {
+      effW = Math.max(1, cur.rawW > 0 ? cur.rawW : Math.max(8, cur.fsz));
+      boxW = effW;
+    }
+    st.width = `${boxW}px`;
+    st.height = "0px";
+    const rawScrollH = ta.scrollHeight;
+    const lineCount = Math.max(1, Math.round(rawScrollH / cur.lh));
+    const rawContentH = lineCount * cur.lh;
+
+    const topTrim = cur.trimCap ? Math.max(0, cur.canvasBaseline - cur.capH) : 0;
+    const botTrim = cur.trimCap ? Math.max(0, cur.lh - cur.canvasBaseline) : 0;
+    const layoutH = cur.trimCap ? Math.max(1, rawContentH - topTrim - botTrim) : rawContentH;
+    const effH = Math.max(1, cur.rawH > 0 ? cur.rawH : layoutH);
+    const offsetY = cur.alignV === "middle"
+      ? (effH - layoutH) * 0.5
+      : (cur.alignV === "bottom" ? (effH - layoutH) : 0);
+    const shiftY = offsetY - topTrim + cur.baselineDelta;
+
+    const extraW = Math.max(0, boxW - effW);
+    const shiftX = extraW > 0
+      ? (cur.align === "center" ? -extraW * 0.5 : (cur.align === "right" ? -extraW : 0))
+      : 0;
+
+    // `<textarea>` always clips to its padding box (`overflow: visible` computes to `auto`),
+    // so non-truncated nodes add transparent overhang padding offset in node-local space.
+    const caretSlack = Math.max(4, Math.ceil(2 / Math.max(0.1, cur.z)));
+    let padLeft = 0, padRight = 0, padTop = 0, padBottom = 0, localDx = shiftX, localDy = 0, boxH = effH;
+    if (cur.isTrunc) {
+      if (shiftY >= 0) {
+        const intShift = Math.floor(shiftY);
+        padTop = intShift;
+        localDy = shiftY - intShift;
+        boxH = Math.max(1, effH - intShift);
+      } else {
+        localDy = shiftY;
+        boxH = Math.max(1, effH);
+      }
+    } else {
+      const tightLead = Math.max(0, (cur.asc + cur.desc - cur.lh) * 0.5);
+      const padX = Math.ceil(Math.max(4, cur.fsz * 0.25, Math.abs(cur.ls) + 2));
+      const padY = Math.ceil(Math.max(4, cur.fsz * 0.35, tightLead + 4));
+      padLeft = padX;
+      padRight = padX + (cur.isAutoWH ? caretSlack : 2);
+      padBottom = padY;
+      localDx = shiftX - padLeft;
+      if (shiftY >= 0) {
+        // Keep padding-top integral and carry the fractional sub-pixel shift in the matrix transform.
+        const intShift = Math.floor(shiftY);
+        padTop = padY + intShift;
+        localDy = -padY + (shiftY - intShift);
+        boxH = Math.max(rawContentH, effH - intShift);
+      } else {
+        padTop = padY;
+        localDy = shiftY - padY;
+        boxH = Math.max(rawContentH, effH - shiftY);
+      }
+    }
+
+    st.padding = `${padTop}px ${padRight}px ${padBottom}px ${padLeft}px`;
+    st.height = `${boxH}px`;
+    const ex = cur.sx0 + cur.ma * localDx + cur.mc * localDy;
+    const ey = cur.sy0 + cur.mb * localDx + cur.md * localDy;
+    st.left = "0px";
+    st.top = "0px";
+    st.transform = `matrix(${cur.ma}, ${cur.mb}, ${cur.mc}, ${cur.md}, ${ex}, ${ey})`;
+    if (ta.scrollTop !== 0) ta.scrollTop = 0;
+    if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
+
+    cur.hitX0 = Math.min(0, shiftX);
+    cur.hitX1 = Math.max(effW, shiftX + boxW);
+    cur.hitY0 = Math.min(0, shiftY);
+    cur.hitY1 = cur.isTrunc ? effH : Math.max(effH, shiftY + rawContentH);
+  }
+
+  const isInsideInlineBox = (e) => {
+    const cur = inlineState;
+    const parent = ta?.parentElement;
+    if (!cur || !parent) return true;
+    const det = cur.ma * cur.md - cur.mb * cur.mc;
+    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return true;
+    const pr = parent.getBoundingClientRect();
+    const dx = e.clientX - pr.left - cur.sx0;
+    const dy = e.clientY - pr.top - cur.sy0;
+    const lx = (cur.md * dx - cur.mc * dy) / det;
+    const ly = (-cur.mb * dx + cur.ma * dy) / det;
+    const tol = 2 / Math.max(0.1, cur.z);
+    return lx >= cur.hitX0 - tol && lx <= cur.hitX1 + tol && ly >= cur.hitY0 - tol && ly <= cur.hitY1 + tol;
+  };
+
   const emit = (kind) => {
     if (ta) onTextEdit?.({ kind, text: ta.value, composing, selStart: ta.selectionStart ?? 0, selEnd: ta.selectionEnd ?? 0 });
   };
   const commitAndClose = () => { if (open) { emit("commit"); closeInlineEditor(); } };
   const onOutsideDown = (e) => {
-    if (open && armed && ta && e.target !== ta && !ta.contains(e.target)) commitAndClose();
+    if (!open || !armed || !ta) return;
+    if (e.target !== ta && !ta.contains(e.target)) commitAndClose();
+    else if (!isInsideInlineBox(e)) commitAndClose();
   };
 
   function ensureTextarea() {
     if (ta || typeof document === "undefined") return ta;
     ta = document.createElement("textarea");
     ta.className = "bd-inline-text-editor";
-    for (const [k, v] of [["spellcheck", "false"], ["autocapitalize", "off"], ["autocomplete", "off"], ["autocorrect", "off"], ["aria-label", "Edit text"]]) {
+    for (const [k, v] of [["rows", "1"], ["spellcheck", "false"], ["autocapitalize", "off"], ["autocomplete", "off"], ["autocorrect", "off"], ["aria-label", "Edit text"]]) {
       ta.setAttribute(k, v);
     }
     Object.assign(ta.style, {
-      position: "absolute", margin: "0", padding: "0", border: "0", outline: "none",
+      position: "absolute", left: "0px", top: "0px", margin: "0", padding: "0", border: "0", outline: "none",
       background: "transparent", resize: "none", overflow: "hidden", boxSizing: "content-box",
       transformOrigin: "0 0", caretColor: "var(--bd-cv-select, #e12631)", userSelect: "text",
       pointerEvents: "auto", zIndex: "25", display: "none", whiteSpace: "pre-wrap", overflowWrap: "break-word",
     });
-    const stop = (e) => e.stopPropagation();
-    const stopSel = (e) => { e.stopPropagation(); if (open) emit("select"); };
+    const stop = (e) => { if (open) e.stopPropagation(); };
+    const stopSel = (e) => { if (open) { e.stopPropagation(); emit("select"); } };
     ta.addEventListener("compositionstart", () => { composing = true; });
-    ta.addEventListener("compositionend", () => { composing = false; if (open) emit("change"); });
-    ta.addEventListener("input", () => { if (open) emit("change"); });
+    ta.addEventListener("compositionend", () => { composing = false; if (open) { layoutInlineEditor(); emit("change"); } });
+    ta.addEventListener("input", () => { if (open) { layoutInlineEditor(); emit("change"); } });
     ta.addEventListener("keydown", (e) => {
+      if (!open) return;
       e.stopPropagation();
-      if (!open || composing || e.isComposing || e.keyCode === 229) return;
+      if (composing || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) { e.preventDefault(); commitAndClose(); }
     });
     for (const ev of ["keypress", "pointerdown", "pointermove", "mousedown", "dblclick"]) ta.addEventListener(ev, stop);
@@ -432,25 +657,108 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
 
   function updateInlineEditor(s) {
     if (!ta || !s) return;
+    lastInlineStyle = s;
     const st = ta.style;
-    if (s.left !== undefined) st.left = `${s.left}px`;
-    if (s.top !== undefined) st.top = `${s.top}px`;
-    if (s.width !== undefined) st.width = `${s.width}px`;
-    if (s.height !== undefined) st.height = `${s.height}px`;
-    const rot = s.rot_deg ?? s.rotDeg, font = s.font_css ?? s.fontCss;
-    const fsz = s.font_size_px ?? s.fontSizePx, lh = s.line_height_px ?? s.lineHeightPx;
-    const col = s.color_css ?? s.colorCss;
-    const ot = s.open_type ?? s.openType ?? s.fontFeatureSettings;
-    if (rot !== undefined) st.transform = `rotate(${rot}deg)`;
-    if (font) st.font = font;
-    if (fsz !== undefined) st.fontSize = `${fsz}px`;
-    if (lh !== undefined) st.lineHeight = `${lh}px`;
-    if (col) st.color = col;
-    if (s.align) st.textAlign = s.align;
-    if (ot !== undefined) {
-      const norm = normalizeFeatureSettings(ot);
-      st.fontFeatureSettings = norm ? norm.css : "normal";
+    const num = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+
+    // Lay out in document space and scale with the exact world-to-screen affine matrix so
+    // variable-font `opsz`, kerning, tracking, and line-wrap breaks match Canvas2D at every zoom.
+    const docFsz = s.doc_font_size_px ?? s.docFontSizePx;
+    const zoomIn = s.zoom;
+    const docMode = typeof docFsz === "number" && Number.isFinite(docFsz) && docFsz > 0
+      && typeof zoomIn === "number" && Number.isFinite(zoomIn) && zoomIn > 0;
+    const z = docMode ? zoomIn : 1;
+
+    const sx0 = num(s.left, inlineState?.sx0 ?? 0);
+    const sy0 = num(s.top, inlineState?.sy0 ?? 0);
+    const rawW = docMode ? num(s.doc_width ?? s.docWidth, 0) : num(s.width, 0);
+    const rawH = docMode ? num(s.doc_height ?? s.docHeight, 0) : num(s.height, 0);
+
+    const xa = s.xf_a ?? s.xfA, xb = s.xf_b ?? s.xfB, xc = s.xf_c ?? s.xfC, xd = s.xf_d ?? s.xfD;
+    let ma, mb, mc, md;
+    if ([xa, xb, xc, xd].every((v) => typeof v === "number" && Number.isFinite(v))) {
+      ma = xa * z; mb = xb * z; mc = xc * z; md = xd * z;
+    } else {
+      const rad = num(s.rot_deg ?? s.rotDeg, 0) * (Math.PI / 180);
+      const cs = Math.cos(rad), sn = Math.sin(rad);
+      ma = cs * z; mb = sn * z; mc = -sn * z; md = cs * z;
     }
+
+    const font = (docMode ? (s.doc_font_css ?? s.docFontCss) : null) || s.font_css || s.fontCss || "";
+    const fsz = Math.max(0.5, docMode ? docFsz : num(s.font_size_px ?? s.fontSizePx, 14));
+    const fm = getInlineFontMetrics(font, fsz);
+    const lhAuto = Boolean(s.line_height_auto ?? s.lineHeightAuto);
+    const lhRaw = docMode ? (s.doc_line_height_px ?? s.docLineHeightPx) : (s.line_height_px ?? s.lineHeightPx);
+    const lh = Math.max(1, lhAuto ? fm.autoLh : num(lhRaw, fm.autoLh));
+    const ls = docMode
+      ? num(s.doc_letter_spacing_px ?? s.docLetterSpacingPx, 0)
+      : num(s.letter_spacing_px ?? s.letterSpacingPx, 0);
+    const pi = Math.max(0, docMode
+      ? num(s.doc_text_indent_px ?? s.docTextIndentPx, 0)
+      : num(s.text_indent_px ?? s.textIndentPx, 0));
+    const ot = String(s.open_type ?? s.openType ?? s.fontFeatureSettings ?? "").trim();
+    const textTransform = s.text_transform ?? s.textTransform ?? "none";
+    const baseCaps = s.font_variant_caps ?? s.fontVariantCaps ?? "normal";
+    const textDecor = s.text_decoration ?? s.textDecoration ?? "none";
+    const col = s.color_css ?? s.colorCss ?? "#FFFFFF";
+    const opacity = Math.max(0, Math.min(1, num(s.opacity, 1)));
+    const align = s.align || "left";
+    const alignV = s.align_v ?? s.alignV ?? "top";
+    const autoResize = s.auto_resize ?? s.autoResize ?? "fixed";
+    const trimCap = Boolean(s.trim_cap ?? s.trimCap);
+    const isAutoWH = autoResize === "width-and-height";
+    const isTrunc = autoResize === "truncate";
+
+    // Always set `font` shorthand first, then explicitly write and reset every sub-property
+    // so nothing leaks from `body` defaults or a previously edited text node.
+    if (font) st.font = font;
+    st.fontSize = `${fsz}px`;
+    st.lineHeight = `${lh}px`;
+    st.fontOpticalSizing = "auto";
+    st.fontVariationSettings = "normal";
+    st.fontSynthesis = "weight style small-caps";
+    applyOpenTypeStyle(st, ot, baseCaps);
+    st.letterSpacing = `${ls}px`;
+    st.textTransform = textTransform;
+    st.textDecoration = textDecor;
+    if (textDecor && textDecor !== "none") {
+      const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
+      const invScale = 1 / Math.max(1, z * dpr);
+      st.textDecorationSkipInk = "none";
+      st.textDecorationThickness = `${Math.max(invScale, fsz * 0.065)}px`;
+      st.textUnderlineOffset = `${Math.max(1.2, fsz * 0.12)}px`;
+    } else {
+      st.textDecorationSkipInk = "auto";
+      st.textDecorationThickness = "auto";
+      st.textUnderlineOffset = "auto";
+    }
+    st.textIndent = pi > 0 ? `${pi}px` : "0px";
+    if (pi > 0) st.textIndent = `${pi}px each-line`;
+    st.color = col;
+    st.setProperty("--bd-edit-color", col);
+    st.opacity = String(opacity);
+    st.textAlign = align;
+    st.whiteSpace = isAutoWH ? "pre" : "pre-wrap";
+    st.overflowWrap = isAutoWH ? "normal" : "break-word";
+    st.wordBreak = "normal";
+    st.overflow = "hidden";
+    st.boxSizing = "content-box";
+    st.transformOrigin = "0 0";
+
+    const canvasBaseline = (lh - (fm.asc + fm.desc)) * 0.5 + fm.asc;
+    const domBaseline = measureDomBaseline(font, fsz, lh, ot, baseCaps);
+    const rawDelta = Number.isFinite(domBaseline) ? (canvasBaseline - domBaseline) : 0;
+    const baselineDelta = Math.abs(rawDelta) <= fsz ? rawDelta : 0;
+
+    inlineState = {
+      sx0, sy0, ma, mb, mc, md, z,
+      rawW, rawH, fsz, lh, ls,
+      asc: fm.asc, desc: fm.desc, capH: fm.capH,
+      canvasBaseline, baselineDelta,
+      align, alignV, isAutoWH, isTrunc, trimCap,
+      hitX0: 0, hitX1: Math.max(1, rawW), hitY0: 0, hitY1: Math.max(1, rawH),
+    };
+    layoutInlineEditor();
   }
 
   function openInlineEditor(container, styleObj, text = "") {
@@ -460,8 +768,8 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     if (el.parentNode !== container) container.appendChild(el);
     composing = armed = false;
     el.value = text ?? "";
-    updateInlineEditor(styleObj);
     el.style.display = "block";
+    updateInlineEditor(styleObj);
     open = true;
     el.focus({ preventScroll: true });
     el.select();
@@ -474,6 +782,8 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
 
   function closeInlineEditor() {
     open = composing = armed = false;
+    inlineState = null;
+    lastInlineStyle = null;
     if (typeof window !== "undefined") {
       if (armTimer) { window.clearTimeout(armTimer); armTimer = 0; }
       window.removeEventListener("pointerdown", onOutsideDown, true);
@@ -488,11 +798,16 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
       delete window.__bw_caps.featureFont;
     }
     mspan?.parentNode?.removeChild(mspan);
+    mbase?.parentNode?.removeChild(mbase);
     ta?.parentNode?.removeChild(ta);
-    mspan = ta = mctx = mcanvas = null;
+    mspan = mbase = mbaseProbe = ta = mctx = mcanvas = null;
     lastFont = "";
     lastLs = NaN;
     lastFeat = "";
+    lastBaseKey = "";
+    lastBaseVal = NaN;
+    lastFmFont = "";
+    lastFm = null;
   }
 
   return {
