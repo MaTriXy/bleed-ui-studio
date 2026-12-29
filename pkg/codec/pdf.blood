@@ -579,7 +579,7 @@ priv fn pdf_emit_text(
     let fname = pdf_intern_font(mut w, mut res, base_name)
     let is_mono = base_name.starts_with("Courier")
 
-    let col = if ts.has_color { ts.color } else { geom.Color.black() }
+    let col = if ts.has_color || ts.color_var_id.is_some() { d.resolve_text_style_color(ts, n.id) } else { geom.Color.black() }
     let pop = 1.0
     for i in 0u64..n.fills.len() {
         if n.fills[i].visible && !(n.fills[i].kind is .Image) {
@@ -805,6 +805,121 @@ pub fn export_pdf(d: doc.Doc, ids: [geom.NodeId]) -> Vec<u8> {
     pdf_finish(w, catalog_id, info_id)
 }
 
+priv fn pdf_str_has_non_winansi(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (s.byte(i + 1u64) & 0x3fu8).to_u32()
+            if pdf_cp_to_winansi(cp) == '?' { return true }
+            i += 2u64
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+                | ((s.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32)
+                | (s.byte(i + 2u64) & 0x3fu8).to_u32()
+            if pdf_cp_to_winansi(cp) == '?' { return true }
+            i += 3u64
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            return true
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pdf_node_has_non_winansi(d: doc.Doc, id: geom.NodeId, depth: u32, mut visited: u64) -> bool {
+    if depth > 128u32 || visited >= 65_536u64 { return false }
+    let .Some(ni) = d.idx_of(id) else { return false }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible { return false }
+    visited += 1u64
+    if n.kind is .Text && n.text is .Some(td) {
+        if pdf_str_has_non_winansi(td.content) { return true }
+    }
+    for i in 0u64..n.children.len() {
+        if pdf_node_has_non_winansi(d, n.children[i], depth + 1u32, mut visited) { return true }
+    }
+    false
+}
+
+/// Returns true when any visible text node under `ids` contains characters outside PDF Base-14
+/// `WinAnsiEncoding` (for example Arabic, Hebrew, Cyrillic, Greek, CJK, or emoji).
+pub fn pdf_has_non_winansi_text(d: doc.Doc, ids: [geom.NodeId]) -> bool {
+    let visited: u64 = 0u64
+    for i in 0u64..ids.len() {
+        if pdf_node_has_non_winansi(d, ids[i], 0u32, mut visited) { return true }
+    }
+    false
+}
+
+/// Wraps straight RGBA8 pixels in a single-page PDF 1.7 using lossless `/FlateDecode` RGB
+/// (plus a `/DeviceGray` `/SMask` when any pixel is translucent). Used by the editor when
+/// exporting frames with non-WinAnsi text so shaped glyphs and loaded fonts never become `?`.
+pub fn export_pdf_with_rgba(w_pt: f64, h_pt: f64, px_w: u32, px_h: u32, rgba: [u8]) -> Vec<u8> {
+    if px_w == 0u32 || px_h == 0u32 { return [] }
+    let npx = px_w.to_u64() * px_h.to_u64()
+    if npx > 33_554_432u64 || rgba.len() < npx * 4u64 { return [] }
+    let pw = geom.max_f64(1.0, geom.finite_or(w_pt, px_w.to_f64()))
+    let ph = geom.max_f64(1.0, geom.finite_or(h_pt, px_h.to_f64()))
+
+    let rgb = std.bytes.Bytes.with_capacity(npx * 3u64)
+    let has_alpha = false
+    let i: u64 = 0u64
+    while i < npx {
+        let o = i * 4u64
+        rgb.push_byte(rgba[o])
+        rgb.push_byte(rgba[o + 1u64])
+        rgb.push_byte(rgba[o + 2u64])
+        if rgba[o + 3u64] < 255u8 { has_alpha = true }
+        i += 1u64
+    }
+    let rgb_v = std.bytes.Bytes.into_vec(move rgb)
+
+    let w = PdfWriter {}
+    let catalog_id = pdf_alloc(mut w)
+    let pages_id = pdf_alloc(mut w)
+    let page_id = pdf_alloc(mut w)
+    let img_id = pdf_alloc(mut w)
+    let smask_id: u32 = if has_alpha { pdf_alloc(mut w) } else { 0u32 }
+    let content_id = pdf_alloc(mut w)
+    let info_id = pdf_alloc(mut w)
+
+    if has_alpha {
+        let ab = std.bytes.Bytes.with_capacity(npx)
+        let k: u64 = 0u64
+        while k < npx {
+            ab.push_byte(rgba[k * 4u64 + 3u64])
+            k += 1u64
+        }
+        let av = std.bytes.Bytes.into_vec(move ab)
+        let sm_dict = "/Type /XObject /Subtype /Image /Width $px_w /Height $px_h /ColorSpace /DeviceGray /BitsPerComponent 8"
+        pdf_set_bytes(mut w, smask_id, pdf_make_stream_obj(sm_dict, av.view_of(), true))
+    }
+
+    let img_dict = if has_alpha {
+        "/Type /XObject /Subtype /Image /Width $px_w /Height $px_h /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask $smask_id 0 R"
+    } else {
+        "/Type /XObject /Subtype /Image /Width $px_w /Height $px_h /ColorSpace /DeviceRGB /BitsPerComponent 8"
+    }
+    pdf_set_bytes(mut w, img_id, pdf_make_stream_obj(img_dict, rgb_v.view_of(), true))
+
+    let ws = cc_fmt_f(pw, 3u32)
+    let hs = cc_fmt_f(ph, 3u32)
+    let draw = "q\n$ws 0 0 $hs 0 0 cm\n/Im0 Do\nQ\n"
+    pdf_set_bytes(mut w, content_id, pdf_make_stream_obj("", draw, false))
+
+    pdf_set_str(mut w, page_id, "<< /Type /Page /Parent $pages_id 0 R /MediaBox [0 0 $ws $hs] /Resources << /XObject << /Im0 $img_id 0 R >> >> /Contents $content_id 0 R >>")
+    pdf_set_str(mut w, pages_id, "<< /Type /Pages /Kids [$page_id 0 R] /Count 1 >>")
+    pdf_set_str(mut w, catalog_id, "<< /Type /Catalog /Pages $pages_id 0 R >>")
+    pdf_set_str(mut w, info_id, "<< /Producer (Bleed) >>")
+
+    pdf_finish(w, catalog_id, info_id)
+}
+
 /// Wraps an already-encoded JPEG image in a single-page PDF 1.7 using `/DCTDecode` passthrough
 /// (zero re-encoding) for crisp high-resolution rasterized PDF export.
 pub fn export_pdf_with_jpeg(w_pt: f64, h_pt: f64, px_w: u32, px_h: u32, jpeg: [u8]) -> Vec<u8> {
@@ -965,4 +1080,13 @@ test "pdf export produces valid PDF 1.7 with exact xref offsets and multi-page" 
     assert jtxt.contains("/Filter /DCTDecode")
     assert jtxt.contains("/Width 600 /Height 400")
     assert jtxt.contains("/MediaBox [0 0 300 200]")
+
+    // Lossless RGBA PDF (with /SMask for translucent pixels) & non-WinAnsi detection.
+    let rgba: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 128u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8]
+    let rpdf = export_pdf_with_rgba(100.0, 50.0, 2u32, 2u32, rgba.view_of())
+    assert pdf_test_verify_xref(rpdf.view_of())
+    let rtxt = std.text.from_utf8_lossy(rpdf.view_of())
+    assert rtxt.contains("/SMask ") && rtxt.contains("/MediaBox [0 0 100 50]")
+    assert !pdf_str_has_non_winansi("Hello — €100, café?")
+    assert pdf_str_has_non_winansi("تجربة نص عربي")
 }
