@@ -107,7 +107,9 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 tar -xzf "$TAR_PATH" -C "$TMP_DIR"
 
 SRC="${TMP_DIR}/${PREFIX}"
-if [[ ! -f "$SRC/lib/libwebgpu_dawn.a" ]]; then
+LIB="$SRC/lib"
+if [[ "$PLATFORM" == linux-x86_64 ]]; then LIB="$SRC/lib64"; fi
+if [[ ! -f "$LIB/libwebgpu_dawn.a" ]]; then
     echo "error: libwebgpu_dawn.a missing from ${ARCHIVE}" >&2
     exit 1
 fi
@@ -116,9 +118,9 @@ if [[ -L "$DEST_DIR" ]]; then rm -f "$DEST_DIR"; else rm -rf "$DEST_DIR"; fi
 mkdir -p "$DEST_DIR/include" "$DEST_DIR/lib"
 cp -RL "$SRC/include/dawn" "$DEST_DIR/include/dawn"
 cp -RL "$SRC/include/webgpu" "$DEST_DIR/include/webgpu"
-cp -fL "$SRC/lib/libwebgpu_dawn.a" "$DEST_DIR/lib/libwebgpu_dawn.a"
-if [[ -d "$SRC/lib/cmake" ]]; then
-    cp -RL "$SRC/lib/cmake" "$DEST_DIR/lib/cmake"
+cp -fL "$LIB/libwebgpu_dawn.a" "$DEST_DIR/lib/libwebgpu_dawn.a"
+if [[ -d "$LIB/cmake" ]]; then
+    cp -RL "$LIB/cmake" "$DEST_DIR/lib/cmake"
 fi
 
 # Verify zero symlinks remain inside the staged directory.

@@ -16,6 +16,7 @@ BLOOD_SRC="${BLOOD_SRC:-}"
 PROFILE=(--release --opt 2)
 SKIP_DEPS=0
 CHECK_ONLY=0
+WITH_CLI=0
 
 while (($#)); do
     case "$1" in
@@ -27,8 +28,9 @@ while (($#)); do
         --out|-o) OUT_PATH="${2:?expected output binary path}"; shift ;;
         --skip-deps) SKIP_DEPS=1 ;;
         --check) CHECK_ONLY=1 ;;
+        --with-cli) WITH_CLI=1 ;;
         -h|--help)
-            echo "usage: scripts/build-desktop.sh [--release|--dev|--opt N] [--stage-dir DIR] [--blood-src DIR] [--out PATH] [--skip-deps] [--check]"
+            echo "usage: scripts/build-desktop.sh [--release|--dev|--opt N] [--stage-dir DIR] [--blood-src DIR] [--out PATH] [--skip-deps] [--check] [--with-cli]"
             exit 0
             ;;
         *) echo "error: unknown argument: $1" >&2; exit 2 ;;
@@ -67,7 +69,8 @@ if [[ -z "${BLOOD_CC:-}" ]]; then
             export BLOOD_CC="/usr/bin/clang"
         fi
     else
-        export BLOOD_CC="$(command -v clang)"
+        BLOOD_CC="$(command -v clang)" || { echo "error: clang is required" >&2; exit 1; }
+        export BLOOD_CC
     fi
 fi
 
@@ -99,11 +102,13 @@ if ! git -C "$BLOOD_SRC" cat-file -e "${BLOOD_COMMIT}^{commit}" 2>/dev/null; the
     echo "error: BLOOD_SRC (${BLOOD_SRC}) does not contain commit ${BLOOD_COMMIT}" >&2
     exit 1
 fi
+BLOOD_SRC="$(cd "$BLOOD_SRC" && pwd)"
 export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC"
 export BLOOD_PKG_ALLOW_LOCAL=1
 
 # 3. Stage workspace (keep .blood/store across incremental rebuilds).
 mkdir -p "$STAGE_DIR"
+STAGE_DIR="$(cd "$STAGE_DIR" && pwd)"
 rm -rf "${STAGE_DIR}/pkg" "${STAGE_DIR}/apps" "${STAGE_DIR}/workspace.blood" "${STAGE_DIR}/package.lock"
 mkdir -p "${STAGE_DIR}/apps/desktop/bleed"
 
@@ -121,6 +126,7 @@ cp "${ROOT}/apps/desktop/bleed/stage/editor_desktop_api.blood" "${STAGE_DIR}/app
 
 # Copy apps/desktop/bleed (excluding stage/ so Blood does not compile stage/*.blood into bleed_desktop).
 cp "${ROOT}/apps/desktop/bleed"/*.blood "${STAGE_DIR}/apps/desktop/bleed/"
+cp "${ROOT}/apps/desktop/packaging/windows/Bleed.ico" "${STAGE_DIR}/apps/desktop/bleed/"
 cp -R "${ROOT}/apps/desktop/bleed/c" "${STAGE_DIR}/apps/desktop/bleed/c"
 mkdir -p "${STAGE_DIR}/apps/desktop/bleed/third_party"
 cp -RL "$DAWN_DIR" "${STAGE_DIR}/apps/desktop/bleed/third_party/dawn"
@@ -148,6 +154,15 @@ s = open(ui_pkg, "r", encoding="utf-8").read()
 s = s.replace('Dep { name: "color" },', 'Dep { name: "color", source: .Blood },')
 s = s.replace('Dep { name: "motion" },', 'Dep { name: "motion", source: .Blood },')
 if host_os == "Linux":
+    # Ubuntu 24.04's Clang 18 accepts -std=c23 but predates #embed. Materialize
+    # the same bytes from the patched shader in the staged header.
+    linux_dir = os.path.join(stage, "pkg/ui/linux")
+    shader = open(os.path.join(linux_dir, "shaders.wgsl.inc"), "rb").read()
+    header = os.path.join(linux_dir, "shaders_wgsl.h")
+    src = open(header, encoding="utf-8").read()
+    rows = [",".join(map(str, shader[i:i+32])) + "," for i in range(0, len(shader), 32)]
+    src = src.replace('#embed "shaders.wgsl.inc" suffix(,)', "\n".join(rows))
+    open(header, "w", encoding="utf-8").write(src)
     s = s.replace(
         'include_dirs: ["linux", "linux/third_party", "mac"]',
         'include_dirs: ["linux", "linux/third_party", "mac", "third_party/dawn/include"]',
@@ -226,10 +241,7 @@ mkdir -p "$STORE_DIR" "$(dirname "$OUT_PATH")"
 [[ "$OUT_PATH" == /* ]] || OUT_PATH="${PWD}/${OUT_PATH}"
 
 cd "$STAGE_DIR"
-if [[ ! -f "${STAGE_DIR}/.blood/pkg-fetched" ]] || ! cmp -s "${STAGE_DIR}/package.lock" "${STAGE_DIR}/.blood/pkg-fetched"; then
-    "$BLOOD" pkg fetch
-    cp "${STAGE_DIR}/package.lock" "${STAGE_DIR}/.blood/pkg-fetched"
-fi
+"$BLOOD" pkg fetch
 if (( CHECK_ONLY )); then
     nice -n 19 "$BLOOD" --db "$STORE_DIR" check bleed_desktop
     echo "checked bleed_desktop (stage: $STAGE_DIR)"
@@ -238,3 +250,8 @@ fi
 
 nice -n 19 "$BLOOD" --db "$STORE_DIR" build bleed_desktop.main "${PROFILE[@]}" -o "$OUT_PATH"
 echo "built $OUT_PATH ($(wc -c < "$OUT_PATH" | tr -d ' ') bytes)"
+if (( WITH_CLI )); then
+    CLI="$(dirname "$OUT_PATH")/bleed"
+    nice -n 19 "$BLOOD" --db "$STORE_DIR" build server.main "${PROFILE[@]}" -o "$CLI"
+    echo "built $CLI ($(wc -c < "$CLI" | tr -d ' ') bytes)"
+fi

@@ -1,10 +1,9 @@
 // Linux Cairo + Pango/HarfBuzz/FreeType/Fontconfig implementation of c2d_abi.h.
-// Status: written against c2d_abi.h; to be compiled and verified on Linux.
 // Cairo CAIRO_FORMAT_ARGB32 stores native-endian premultiplied 0xAARRGGBB
 // (BGRA8 on little-endian x86_64); bd_c2d_pixels_ptr swizzles into a tightly
 // packed premultiplied RGBA8 mirror buffer when dirty.
-#if !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
 #endif
 
 #include "c2d_abi.h"
@@ -12,6 +11,8 @@
 #include <cairo/cairo.h>
 #include <fontconfig/fontconfig.h>
 #include <pango/pangocairo.h>
+#include <errno.h>
+#include <sys/mman.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -59,7 +60,6 @@ typedef struct BdC2d {
 } BdC2d;
 
 static pthread_mutex_t g_fc_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint32_t        g_font_seq = 0;
 
 static void state_default(C2dState *st) {
     memset(st, 0, sizeof(*st));
@@ -445,8 +445,8 @@ void bd_c2d_put_rgba(uint64_t hs, uint32_t x, uint32_t y, uint32_t w, uint32_t h
     cairo_surface_flush(s->surf);
     uint8_t *data = cairo_image_surface_get_data(s->surf);
     int cs = cairo_image_surface_get_stride(s->surf);
-    uint32_t cw = x + w > s->w ? s->w - x : w;
-    uint32_t ch = y + h > s->h ? s->h - y : h;
+    uint32_t cw = w > s->w - x ? s->w - x : w;
+    uint32_t ch = h > s->h - y ? s->h - y : h;
     for (uint32_t row = 0; row < ch; row++) {
         uint8_t *dr = data + (size_t)(y + row) * (size_t)cs + (size_t)x * 4u;
         for (uint32_t col = 0; col < cw; col++) {
@@ -475,6 +475,19 @@ void bd_c2d_draw_surface(uint64_t hdst, uint64_t hsrc, float dx, float dy, float
     cairo_paint_with_alpha(dst->cr, dst->stack[dst->top].alpha);
     cairo_restore(dst->cr);
     dst->dirty = 1;
+}
+
+// Text is rasterized into transparent textures, often scaled again at present.
+// LCD subpixel coverage creates colored fringes here; keep measurement and
+// drawing on the same unhinted fractional advances.
+static void configure_text(PangoContext *ctx) {
+    cairo_font_options_t *options = cairo_font_options_create();
+    cairo_font_options_set_antialias(options, CAIRO_ANTIALIAS_GRAY);
+    cairo_font_options_set_hint_style(options, CAIRO_HINT_STYLE_NONE);
+    cairo_font_options_set_hint_metrics(options, CAIRO_HINT_METRICS_OFF);
+    pango_cairo_context_set_font_options(ctx, options);
+    pango_context_set_round_glyph_positions(ctx, FALSE);
+    cairo_font_options_destroy(options);
 }
 
 static PangoFontDescription *make_pango_desc(const char *families, float size_px, uint32_t weight, uint32_t flags) {
@@ -538,6 +551,7 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
     if (!s || !s->cr || !text || len == 0) return;
     C2dState *st = &s->stack[s->top];
     PangoLayout *lay = pango_cairo_create_layout(s->cr);
+    configure_text(pango_layout_get_context(lay));
     PangoFontDescription *desc = make_pango_desc(st->families, st->font_size, st->font_weight, st->font_flags);
     pango_layout_set_font_description(lay, desc);
     pango_layout_set_single_paragraph_mode(lay, TRUE);
@@ -590,6 +604,7 @@ uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len,
 
     PangoFontMap *fm = pango_cairo_font_map_get_default();
     PangoContext *pc = pango_font_map_create_context(fm);
+    configure_text(pc);
     PangoFontDescription *desc = make_pango_desc(fam, size_px, weight, flags);
     PangoFontMetrics *m = pango_context_get_metrics(pc, desc, NULL);
     float ascent = m ? (float)pango_font_metrics_get_ascent(m) / (float)PANGO_SCALE : size_px * 0.8f;
@@ -620,17 +635,24 @@ uint32_t bd_c2d_register_font_bytes(const uint8_t *alias, size_t alias_len,
                                     const uint8_t *data, size_t data_len) {
     (void)alias; (void)alias_len;
     if (!data || data_len < 4) return 0u;
+    // Fontconfig opens the font again when shaping. Keep an anonymous backing
+    // file alive for the process, without leaving font data on disk.
+    int fd = memfd_create("bleed-font", MFD_CLOEXEC);
+    if (fd < 0) return 0u;
+    size_t n = 0;
+    while (n < data_len) {
+        ssize_t written = write(fd, data + n, data_len - n);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) { close(fd); return 0u; }
+        n += (size_t)written;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
     pthread_mutex_lock(&g_fc_mu);
-    char path[256];
-    snprintf(path, sizeof(path), "/tmp/bleed-font-%ld-%u.ttf", (long)getpid(), ++g_font_seq);
-    FILE *fp = fopen(path, "wb");
-    if (!fp) { pthread_mutex_unlock(&g_fc_mu); return 0u; }
-    size_t wr = fwrite(data, 1, data_len, fp);
-    fclose(fp);
-    if (wr != data_len) { unlink(path); pthread_mutex_unlock(&g_fc_mu); return 0u; }
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)path) : FcFalse;
-    if (ok) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(pango_cairo_font_map_get_default()));
+    if (ok) pango_font_map_changed(pango_cairo_font_map_get_default());
+    else close(fd);
     pthread_mutex_unlock(&g_fc_mu);
     return ok ? 1u : 0u;
 }
@@ -645,7 +667,7 @@ uint32_t bd_c2d_register_font_file(const uint8_t *alias, size_t alias_len,
     pthread_mutex_lock(&g_fc_mu);
     FcConfig *cfg = FcConfigGetCurrent();
     FcBool ok = cfg ? FcConfigAppFontAddFile(cfg, (const FcChar8 *)cpath) : FcFalse;
-    if (ok) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(pango_cairo_font_map_get_default()));
+    if (ok) pango_font_map_changed(pango_cairo_font_map_get_default());
     pthread_mutex_unlock(&g_fc_mu);
     return ok ? 1u : 0u;
 }

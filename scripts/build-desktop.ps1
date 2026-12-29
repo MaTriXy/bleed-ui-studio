@@ -4,15 +4,16 @@
 # remain untouched for the WASM web build.
 [CmdletBinding()]
 param(
-    [switch]$Dev,
-    [switch]$Release,
+    [Alias('-dev')][switch]$Dev,
+    [Alias('-release')][switch]$Release,
     [int]$Opt = 2,
     [string]$StageDir = '',
     [string]$BloodSrc = $env:BLOOD_SRC,
     [string]$BloodBin = $env:BLOOD_BIN,
     [string]$OutPath = '',
     [switch]$SkipDeps,
-    [switch]$Check
+    [Alias('-with-cli')][switch]$WithCli,
+    [Alias('-check')][switch]$Check
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,12 +26,15 @@ $BloodRepoUrl = 'https://github.com/anomalyco/blood.git'
 
 if ([string]::IsNullOrWhiteSpace($StageDir)) { $StageDir = Join-Path $Root '.blood\desktop-ws' }
 if ([string]::IsNullOrWhiteSpace($OutPath)) { $OutPath = Join-Path $Root 'target\desktop\Bleed.exe' }
-$OutPath = [System.IO.Path]::GetFullPath($OutPath)
+$OutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutPath)
+$StageDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($StageDir)
 
 if ([string]::IsNullOrWhiteSpace($BloodBin)) {
-    $cand = Join-Path $Root '.toolchain\blood-0.0.25\blood.exe'
+    $cand = Join-Path $Root '.toolchain\blood-0.0.25\bin\blood.exe'
     $BloodBin = if (Test-Path -LiteralPath $cand -PathType Leaf) { $cand } else { (Get-Command blood.exe).Source }
 }
+$env:BLOOD_TOOLCHAIN = 'local'
+$BloodBin = (Get-Command $BloodBin -CommandType Application).Source
 $ver = (& $BloodBin --version)
 if ($ver -notlike 'blood 0.0.25 *') {
     throw "build-desktop: expected Blood 0.0.25, got: $ver"
@@ -45,13 +49,14 @@ if (-not $SkipDeps) {
 
 # Resolve LLVM (clang, clang++, llvm-ar) for Blood and the two small C++20 Windows shims.
 $clang = if ($env:BLOOD_CC) { $env:BLOOD_CC } else { (Get-Command clang.exe).Source }
+$clang = (Get-Command $clang -CommandType Application).Source
 $llvmDir = Split-Path -Parent $clang
 $clangPp = Join-Path $llvmDir 'clang++.exe'
 $llvmAr = Join-Path $llvmDir 'llvm-ar.exe'
 if (-not (Test-Path -LiteralPath $clangPp -PathType Leaf) -or -not (Test-Path -LiteralPath $llvmAr -PathType Leaf)) {
     throw "build-desktop: clang++.exe and llvm-ar.exe required next to $clang"
 }
-$env:BLOOD_TOOLCHAIN = 'local'
+$env:Path = "$llvmDir;$env:Path"
 $env:BLOOD_CC = $clang
 
 # Build bd_dawn_win.lib (dawn_win.cpp) and bd_c2d_win.lib (c2d_win.c as C++20 for D2D1/DWrite headers).
@@ -85,11 +90,13 @@ if ([string]::IsNullOrWhiteSpace($BloodSrc)) {
     $BloodSrc = Join-Path $Root ".blood\deps-cache\blood-$BloodTag"
     if (-not (Test-Path -LiteralPath (Join-Path $BloodSrc '.git') -PathType Container)) {
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BloodSrc) | Out-Null
-        & git clone --depth 1 --branch $BloodTag $BloodRepoUrl $BloodSrc
+        & git -c core.autocrlf=false clone --quiet --depth 1 --branch $BloodTag $BloodRepoUrl $BloodSrc
         if ($LASTEXITCODE -ne 0) { throw "build-desktop: git clone blood failed" }
     }
 }
-$env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
+& git -C $BloodSrc cat-file -e "$BloodCommit^{commit}"
+if ($LASTEXITCODE) { throw "build-desktop: Blood source missing $BloodCommit" }
+$env:BLOOD_PKG_OFFICIAL_REPO = (Resolve-Path -LiteralPath $BloodSrc).Path
 $env:BLOOD_PKG_ALLOW_LOCAL = '1'
 
 # Stage workspace.
@@ -113,6 +120,7 @@ Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor_desktop
 $bleedDst = Join-Path $StageDir 'apps\desktop\bleed'
 New-Item -ItemType Directory -Force -Path (Join-Path $bleedDst 'third_party') | Out-Null
 Copy-Item -Path (Join-Path $Root 'apps\desktop\bleed\*.blood') -Destination $bleedDst
+Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\packaging\windows\Bleed.ico') -Destination $bleedDst
 Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
 Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse
 
@@ -120,6 +128,7 @@ $archTar = Join-Path $StageDir '.blood-pkgs.tar'
 & git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
 if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
 & (Join-Path $env:WINDIR 'System32\tar.exe') -xf $archTar -C $StageDir
+if ($LASTEXITCODE) { throw "build-desktop: cannot unpack UI packages" }
 Remove-Item -LiteralPath $archTar -Force
 
 $patch = Join-Path $Root 'apps\desktop\patches\pkg-ui-external-tex.patch'
@@ -133,6 +142,9 @@ try {
     $env:GIT_CEILING_DIRECTORIES = $prevCeil
 }
 
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\window\shell.blood') -SimpleMatch 'note_external_bound')) {
+    throw 'build-desktop: UI patch was skipped'
+}
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)
 $uiTxt = $uiTxt.Replace('Dep { name: "color" },', 'Dep { name: "color", source: .Blood },')
@@ -208,6 +220,15 @@ try {
         & $BloodBin --db $storeDir build bleed_desktop.main @profile -o $OutPath
         if ($LASTEXITCODE -ne 0) { throw "build-desktop: build failed ($LASTEXITCODE)" }
         Write-Host "built $OutPath ($((Get-Item -LiteralPath $OutPath).Length) bytes)"
+        if ($WithCli) {
+            # Keep the command distinct on case-insensitive filesystems.
+            $cliDir = Join-Path (Split-Path -Parent $OutPath) 'cli'
+            New-Item -ItemType Directory -Force -Path $cliDir | Out-Null
+            $cli = Join-Path $cliDir 'bleed.exe'
+            & $BloodBin --db $storeDir build server.main @profile -o $cli
+            if ($LASTEXITCODE) { throw "build-desktop: CLI build failed ($LASTEXITCODE)" }
+            Write-Host "built $cli ($((Get-Item -LiteralPath $cli).Length) bytes)"
+        }
     }
 } finally {
     Pop-Location

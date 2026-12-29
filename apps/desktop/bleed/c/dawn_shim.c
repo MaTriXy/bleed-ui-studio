@@ -41,6 +41,7 @@ extern uint64_t blood_win_set_external_d3d12_handle_synced(
 #elif defined(__linux__)
 extern uint64_t blood_linux_wgpu_instance(uint64_t host);
 extern uint64_t blood_linux_wgpu_device(uint64_t host);
+extern uint32_t blood_linux_wgpu_errors(uint64_t host);
 extern uint64_t blood_linux_set_external_wgpu_texture(
     uint64_t host, uint64_t slot, uint64_t wgpu_tex_view,
     uint64_t w, uint64_t h, uint64_t flags);
@@ -230,7 +231,16 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
             g->queue = wgpuDeviceGetQueue(dev);
             g->owns_device = 0;
             g->present_mode = BD_DAWN_PRESENT_WGPU_VIEW;
-            snprintf(g->adapter_name, sizeof(g->adapter_name), "shared-ui-dawn");
+            WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
+            if (wgpuDeviceGetAdapterInfo(dev, &info) == WGPUStatus_Success) {
+                WGPUStringView name = info.device.length ? info.device : info.description;
+                if (name.data && name.length) {
+                    size_t n = name.length < sizeof(g->adapter_name) ? name.length : sizeof(g->adapter_name) - 1;
+                    memcpy(g->adapter_name, name.data, n);
+                    g->adapter_name[n] = '\0';
+                }
+                wgpuAdapterInfoFreeMembers(info);
+            }
             fill_limits(g);
             return H(g);
         }
@@ -404,10 +414,21 @@ uint32_t bd_dawn_max_tex_dim(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->max_
 uint64_t bd_dawn_max_buf_size(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->max_buf_size : 0u; }
 uint64_t bd_dawn_max_storage_size(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->max_storage_size : 0u; }
 uint32_t bd_dawn_is_lost(uint64_t ctx) {
+#if defined(__linux__)
+    if (ctx && !P(BdDawn *, ctx)->owns_device) {
+        BdDawn *g = P(BdDawn *, ctx);
+        return blood_linux_wgpu_device(g->ui_host) != H(g->device);
+    }
+#endif
     return ctx ? atomic_load_explicit(&P(BdDawn *, ctx)->lost, memory_order_acquire) : 1u;
 }
 uint32_t bd_dawn_error_count(uint64_t ctx) {
-    return ctx ? atomic_load_explicit(&P(BdDawn *, ctx)->err_count, memory_order_relaxed) : 0u;
+    if (!ctx) return 0u;
+    BdDawn *g = P(BdDawn *, ctx);
+#if defined(__linux__)
+    if (!g->owns_device) return blood_linux_wgpu_errors(g->ui_host);
+#endif
+    return atomic_load_explicit(&g->err_count, memory_order_relaxed);
 }
 uint32_t bd_dawn_present_mode(uint64_t ctx) { return ctx ? P(BdDawn *, ctx)->present_mode : 0u; }
 uint32_t bd_dawn_swap_format(uint64_t ctx) { (void)ctx; return BD_DAWN_FMT_RGBA8; }
@@ -1050,6 +1071,12 @@ static int init_iosurface_slot(BdDawn *g, PresentSlot *s, uint32_t w, uint32_t h
 static int init_dxgi_slot(BdDawn *g, PresentSlot *s, uint32_t w, uint32_t h) {
     ID3D12Device *ui_dev = P(ID3D12Device *, blood_win_d3d12_device(g->ui_host));
     if (!ui_dev) return 0;
+    // Dawn imports a typed UNORM texture. The UI samples it through an sRGB
+    // SRV, which requires fully typed format casting on this D3D12 device.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS3 options = {0};
+    if (FAILED(ID3D12Device_CheckFeatureSupport(ui_dev, D3D12_FEATURE_D3D12_OPTIONS3,
+                                               &options, sizeof(options))) ||
+        !options.CastingFullyTypedFormatSupported) return 0;
     D3D12_HEAP_PROPERTIES hp;
     memset(&hp, 0, sizeof(hp));
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1145,6 +1172,7 @@ uint64_t bd_dawn_present_begin(uint64_t ctx) {
     uint32_t idx = g->pres_cursor % BD_PRESENT_RING;
     if (g->present_mode == BD_DAWN_PRESENT_READBACK) {
         idx = 0;
+        if (g->ring[0].shared) free_present_slot(&g->ring[0]);
     }
 #if defined(__APPLE__)
     else if (g->present_mode == BD_DAWN_PRESENT_IOSURFACE) {
@@ -1175,6 +1203,7 @@ uint64_t bd_dawn_present_begin(uint64_t ctx) {
                 fprintf(stderr, "bleed-dawn: IOSurface import failed; falling back to readback\n");
                 g->present_mode = BD_DAWN_PRESENT_READBACK;
                 idx = 0; s = &g->ring[0];
+                free_present_slot(s);
             }
         }
 #elif defined(_WIN32)
@@ -1184,6 +1213,7 @@ uint64_t bd_dawn_present_begin(uint64_t ctx) {
                 fprintf(stderr, "bleed-dawn: DXGI shared handle failed; falling back to readback\n");
                 g->present_mode = BD_DAWN_PRESENT_READBACK;
                 idx = 0; s = &g->ring[0];
+                free_present_slot(s);
             }
         }
 #endif
@@ -1201,6 +1231,7 @@ uint64_t bd_dawn_present_begin(uint64_t ctx) {
         if (wgpuSharedTextureMemoryBeginAccess(s->shared, s->tex, &ba) != WGPUStatus_Success) {
             fprintf(stderr, "bleed-dawn: SharedTextureMemory BeginAccess failed\n");
             free_present_slot(s);
+            if (idx != 0) free_present_slot(&g->ring[0]);
             g->present_mode = BD_DAWN_PRESENT_READBACK;
             if (!init_plain_slot(g, &g->ring[0], g->pres_w, g->pres_h, 0)) return 0;
             g->pres_active = 0;
@@ -1225,7 +1256,7 @@ uint32_t bd_dawn_present_end_and_bind(uint64_t ctx, uint64_t ui_host, uint32_t s
 #if defined(_WIN32)
         uint64_t fence_handle = 0;
         uint64_t fence_val = 0;
-        if (ok && end.fenceCount > 0 && end.fences && end.signaledValues) {
+        if (ok && end.fenceCount == 1 && end.fences && end.signaledValues) {
             WGPUSharedFenceDXGISharedHandleExportInfo dx_fi =
                 WGPU_SHARED_FENCE_DXGI_SHARED_HANDLE_EXPORT_INFO_INIT;
             WGPUSharedFenceExportInfo fi = WGPU_SHARED_FENCE_EXPORT_INFO_INIT;
@@ -1237,16 +1268,24 @@ uint32_t bd_dawn_present_end_and_bind(uint64_t ctx, uint64_t ui_host, uint32_t s
             }
         }
         uint32_t bound = 0;
-        if (ok && ui_host && s->shared_handle) {
-            if (!fence_handle) (void)bd_dawn_wait_idle(ctx);
+        if (ok && ui_host && s->shared_handle && (fence_handle || bd_dawn_wait_idle(ctx))) {
             bound = (uint32_t)blood_win_set_external_d3d12_handle_synced(
                 ui_host, slot, H(s->shared_handle), g->pres_w, g->pres_h,
                 BD_UI_EXT_PREMULTIPLIED, fence_handle, fence_val);
         }
         wgpuSharedTextureMemoryEndAccessStateFreeMembers(end);
         s->initialized = ok;
-        g->pres_active = -1;
-        if (bound) return BD_DAWN_BIND_ZEROCOPY;
+        if (bound) {
+            g->pres_active = -1;
+            return BD_DAWN_BIND_ZEROCOPY;
+        }
+        // Keep this slot for the current frame's readback. Next frame starts
+        // with a plain texture even if another shared slot was already live.
+        g->present_mode = BD_DAWN_PRESENT_READBACK;
+        if (!ok) {
+            g->pres_active = -1;
+            return BD_DAWN_BIND_ERR;
+        }
         return BD_DAWN_BIND_READBACK;
 #elif defined(__APPLE__)
         wgpuSharedTextureMemoryEndAccessStateFreeMembers(end);
@@ -1291,8 +1330,9 @@ uint32_t bd_dawn_present_end_and_bind(uint64_t ctx, uint64_t ui_host, uint32_t s
 uint32_t bd_dawn_present_readback(uint64_t ctx, uint8_t *out_rgba, size_t out_len) {
     BdDawn *g = P(BdDawn *, ctx);
     if (!g || !g->device || !out_rgba || g->pres_w == 0 || g->pres_h == 0) return 0u;
-    int idx = g->pres_active >= 0 ? g->pres_active : 0;
-    PresentSlot *s = &g->ring[idx];
+    if (g->pres_active < 0) return 0u;
+    PresentSlot *s = &g->ring[g->pres_active];
+    g->pres_active = -1;
     if (!s->tex) return 0u;
     uint32_t w = g->pres_w, h = g->pres_h;
     if ((uint64_t)w * (uint64_t)h * 4u > (uint64_t)out_len) return 0u;
@@ -1310,8 +1350,25 @@ uint32_t bd_dawn_present_readback(uint64_t ctx, uint8_t *out_rgba, size_t out_le
     }
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g->device, NULL);
     if (!enc) return 0u;
+    // A failed UI bind follows EndAccess. Obtain a new read lease before
+    // copying the initialized shared image, then release it after submission.
+    if (s->shared) {
+        WGPUSharedTextureMemoryBeginAccessDescriptor ba = WGPU_SHARED_TEXTURE_MEMORY_BEGIN_ACCESS_DESCRIPTOR_INIT;
+        ba.initialized = 1;
+        if (!s->initialized || !bd_dawn_wait_idle(ctx) ||
+            wgpuSharedTextureMemoryBeginAccess(s->shared, s->tex, &ba) != WGPUStatus_Success) {
+            wgpuCommandEncoderRelease(enc);
+            return 0u;
+        }
+    }
     bd_dawn_enc_copy_tex_to_buf(H(enc), H(s->tex), 0, 0, H(g->readback_buf), bpr, h, w, h);
     bd_dawn_enc_submit(ctx, H(enc));
+    if (s->shared) {
+        WGPUSharedTextureMemoryEndAccessState end = WGPU_SHARED_TEXTURE_MEMORY_END_ACCESS_STATE_INIT;
+        WGPUStatus status = wgpuSharedTextureMemoryEndAccess(s->shared, s->tex, &end);
+        wgpuSharedTextureMemoryEndAccessStateFreeMembers(end);
+        if (status != WGPUStatus_Success) return 0u;
+    }
 
     uint32_t ok = 0u;
     WGPUBufferMapCallbackInfo cb = {
@@ -1320,13 +1377,11 @@ uint32_t bd_dawn_present_readback(uint64_t ctx, uint8_t *out_rgba, size_t out_le
         .userdata1 = &ok,
     };
     if (!wait_future(g->instance, wgpuBufferMapAsync(g->readback_buf, WGPUMapMode_Read, 0, (size_t)need, cb)) || !ok) {
-        g->pres_active = -1;
         return 0u;
     }
     const uint8_t *src = (const uint8_t *)wgpuBufferGetConstMappedRange(g->readback_buf, 0, (size_t)need);
     if (!src) {
         wgpuBufferUnmap(g->readback_buf);
-        g->pres_active = -1;
         return 0u;
     }
     // Convert premultiplied RGBA8 to straight RGBA8 for Window.upload_external.
@@ -1354,6 +1409,5 @@ uint32_t bd_dawn_present_readback(uint64_t ctx, uint8_t *out_rgba, size_t out_le
         }
     }
     wgpuBufferUnmap(g->readback_buf);
-    g->pres_active = -1;
     return 1u;
 }

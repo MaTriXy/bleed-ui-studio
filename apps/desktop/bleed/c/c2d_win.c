@@ -1,5 +1,4 @@
 // Windows Direct2D + DirectWrite + WIC implementation of c2d_abi.h.
-// Status: written against c2d_abi.h; to be compiled and verified on Windows.
 // Because the Windows SDK d2d1.h and dwrite_3.h headers are C++-only,
 // scripts/build-desktop.ps1 compiles this file with `clang++ -x c++ -std=c++20`
 // into bd_c2d_win.lib and exports the flat `extern "C"` c2d_abi.h entry points.
@@ -104,8 +103,45 @@ struct State {
     float font_size = 10.0f;
     uint32_t font_weight = 400u;
     uint32_t font_flags = 0u;
-    int clip_layers = 0;
+    uint32_t composite = BD_C2D_COMP_SOURCE_OVER;
+    size_t clip_depth = 0;
 };
+
+// Input and output are premultiplied BGRA. Keep the products at 16-bit
+// precision until both Porter-Duff contributions have been added.
+void composite_pixel(BYTE *src, const BYTE *dst, uint32_t op, int coverage) {
+    const int a = src[3], b = dst[3];
+    int fs = 255, fd = 255 - a;
+    switch (op) {
+        case BD_C2D_COMP_SOURCE_IN:   fs = b; fd = 0; break;
+        case BD_C2D_COMP_SOURCE_OUT:  fs = 255 - b; fd = 0; break;
+        case BD_C2D_COMP_SOURCE_ATOP: fs = b; break;
+        case BD_C2D_COMP_DEST_OVER:   fs = 255 - b; fd = 255; break;
+        case BD_C2D_COMP_DEST_IN:     fs = 0; fd = a; break;
+        case BD_C2D_COMP_DEST_OUT:    fs = 0; break;
+        case BD_C2D_COMP_DEST_ATOP:   fs = 255 - b; fd = a; break;
+        case BD_C2D_COMP_LIGHTER:     fd = 255; break;
+        case BD_C2D_COMP_COPY:        fd = 0; break;
+        case BD_C2D_COMP_XOR:         fs = 255 - b; break;
+    }
+    for (int ch = 0; ch < 4; ++ch) {
+        const int s = src[ch], d = dst[ch];
+        int v = s * fs + d * fd;
+        if (ch < 3 && op >= BD_C2D_COMP_MULTIPLY) {
+            v = s * (255 - b) + d * (255 - a);
+            switch (op) {
+                case BD_C2D_COMP_MULTIPLY:   v += s * d; break;
+                case BD_C2D_COMP_SCREEN:     v += s * b + d * a - s * d; break;
+                case BD_C2D_COMP_OVERLAY:    v += 2*d <= b ? 2*s*d : a*b - 2*(a-s)*(b-d); break;
+                case BD_C2D_COMP_DARKEN:     v += std::min(s * b, d * a); break;
+                case BD_C2D_COMP_LIGHTEN:    v += std::max(s * b, d * a); break;
+                case BD_C2D_COMP_DIFFERENCE: v += std::abs(s * b - d * a); break;
+            }
+        }
+        const int c = std::clamp((v + 127) / 255, 0, 255);
+        src[ch] = BYTE((c * coverage + d * (255 - coverage) + 127) / 255);
+    }
+}
 
 struct BdC2d {
     uint32_t w = 0, h = 0, stride = 0;
@@ -119,14 +155,83 @@ struct BdC2d {
     bool dirty = true;
     std::vector<uint8_t> rgba;
     std::vector<State> stack;
+    // Transparent layers composite over existing pixels when popped. A clear
+    // inside such a layer cannot erase the reused scratch bitmap underneath.
+    // Use native axis-aligned clips for pixel-aligned rectangular paths.
+    struct Clip {
+        ComPtr<ID2D1Geometry> mask;
+        D2D1_RECT_F rect{};
+        void push(ID2D1RenderTarget *target) const {
+            if (mask) target->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), mask.Get()), nullptr);
+            else target->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        void pop(ID2D1RenderTarget *target) const {
+            if (mask) target->PopLayer();
+            else target->PopAxisAlignedClip();
+        }
+    };
+    std::vector<Clip> clips;
+    bool rect_path = false;
 
     State &st() { return stack.back(); }
 
+    void push_clips() {
+        rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        for (const auto &clip : clips) clip.push(rt.Get());
+    }
+    void pop_clips() {
+        for (auto it = clips.rbegin(); it != clips.rend(); ++it) it->pop(rt.Get());
+    }
     void begin_draw() {
-        if (!drawing && rt) { rt->BeginDraw(); drawing = true; }
+        if (!drawing && rt) { rt->BeginDraw(); push_clips(); drawing = true; }
     }
     void end_draw() {
-        if (drawing && rt) { (void)rt->EndDraw(); drawing = false; }
+        if (drawing && rt) { pop_clips(); (void)rt->EndDraw(); drawing = false; }
+    }
+    // WIC render targets only support source-over. For the other operations,
+    // rasterize one isolated source, combine premultiplied channels, and apply
+    // clip coverage to the result (even transparent source pixels can erase).
+    template<class Draw> void paint(Draw draw) { paint(draw, st().composite); }
+    template<class Draw> void paint(Draw draw, uint32_t op) {
+        dirty = true;
+        if (op == BD_C2D_COMP_SOURCE_OVER) {
+            begin_draw();
+            draw();
+            return;
+        }
+        end_draw();
+        if (FAILED(bmp->CopyPixels(nullptr, stride, UINT(rgba.size()), rgba.data()))) return;
+        std::vector<uint8_t> mask;
+        if (!clips.empty()) {
+            mask.resize(rgba.size());
+            ComPtr<ID2D1SolidColorBrush> white;
+            if (FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &white))) return;
+            rt->BeginDraw();
+            rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+            push_clips();
+            rt->FillRectangle(D2D1::RectF(0, 0, float(w), float(h)), white.Get());
+            pop_clips();
+            if (FAILED(rt->EndDraw()) || FAILED(bmp->CopyPixels(nullptr, stride, UINT(mask.size()), mask.data()))) return;
+        }
+        rt->BeginDraw();
+        rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        draw();
+        HRESULT hr = rt->EndDraw();
+        ComPtr<IWICBitmapLock> lock;
+        if (FAILED(bmp->Lock(nullptr, WICBitmapLockRead | WICBitmapLockWrite, &lock))) return;
+        UINT pitch, len;
+        BYTE *data = nullptr;
+        if (FAILED(lock->GetStride(&pitch)) || FAILED(lock->GetDataPointer(&len, &data))) return;
+        for (uint32_t y = 0; y < h; ++y) {
+            BYTE *row = data + size_t(y) * pitch;
+            size_t start = size_t(y) * stride;
+            if (FAILED(hr)) { std::memcpy(row, rgba.data() + start, stride); continue; }
+            for (uint32_t x = 0; x < stride; x += 4) {
+                const BYTE *dst = rgba.data() + start + x;
+                int coverage = mask.empty() ? 255 : mask[start + x + 3];
+                composite_pixel(row + x, dst, op, coverage);
+            }
+        }
     }
     void close_sink() {
         if (sink && !sink_closed) {
@@ -137,14 +242,26 @@ struct BdC2d {
         }
     }
     void ensure_sink() {
-        if (!geom || sink_closed) {
-            geom.Reset(); sink.Reset();
-            if (SUCCEEDED(g_d2d->CreatePathGeometry(&geom))) {
-                (void)geom->Open(&sink);
-                sink_closed = false;
-                fig_open = false;
-            }
-        }
+        rect_path = false;
+        if (sink) return;
+        ComPtr<ID2D1PathGeometry> path;
+        if (FAILED(g_d2d->CreatePathGeometry(&path)) || FAILED(path->Open(&sink))) return;
+        sink->SetFillMode(D2D1_FILL_MODE_WINDING);
+        // A previous fill or stroke finalized the path. Retain its subpaths.
+        if (geom) geom->Stream(sink.Get());
+        geom = path;
+        sink_closed = false;
+        fig_open = false;
+    }
+    ComPtr<ID2D1Geometry> fill_geometry(bool evenodd) {
+        close_sink();
+        if (!geom || !evenodd) return geom;
+        // SetFillMode must precede BeginFigure; a group can apply the requested
+        // rule to the same immutable path without changing later fills.
+        ID2D1Geometry *path = geom.Get();
+        ComPtr<ID2D1GeometryGroup> group;
+        g_d2d->CreateGeometryGroup(D2D1_FILL_MODE_ALTERNATE, &path, 1, &group);
+        return group;
     }
     D2D1_POINT_2F xf(float x, float y) {
         return D2D1::Matrix3x2F::ReinterpretBaseType(&st().ctm)->TransformPoint(D2D1::Point2F(x, y));
@@ -179,17 +296,11 @@ struct BdC2d {
         g_d2d->CreateStrokeStyle(&p, st().has_dash ? d : nullptr, st().has_dash ? 2 : 0, &ss);
         return ss;
     }
-    void pop_all_clips() {
-        if (!rt) return;
-        for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
-            while (it->clip_layers > 0) { rt->PopLayer(); it->clip_layers--; }
-        }
-    }
     bool rebuild(uint32_t nw, uint32_t nh) {
         if (!ensure_factories()) return false;
         nw = std::max(1u, nw); nh = std::max(1u, nh);
         if (nw > 16384u || nh > 16384u) return false;
-        if (drawing) { pop_all_clips(); end_draw(); }
+        end_draw(); clips.clear();
         close_sink(); geom.Reset(); rt.Reset(); bmp.Reset();
         if (FAILED(g_wic->CreateBitmap(nw, nh, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp))) return false;
         D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
@@ -290,7 +401,7 @@ uint64_t bd_c2d_create(uint32_t w, uint32_t h) {
     return H(s);
 }
 void bd_c2d_destroy(uint64_t hs) {
-    if (auto *s = S(hs)) { if (s->drawing) { s->pop_all_clips(); s->end_draw(); } delete s; }
+    if (auto *s = S(hs)) { s->end_draw(); delete s; }
 }
 uint32_t bd_c2d_resize(uint64_t hs, uint32_t w, uint32_t h, uint32_t grow_only) {
     auto *s = S(hs); if (!s) return 0u;
@@ -303,7 +414,7 @@ uint32_t bd_c2d_resize(uint64_t hs, uint32_t w, uint32_t h, uint32_t grow_only) 
 }
 void bd_c2d_reset_state(uint64_t hs) {
     auto *s = S(hs); if (!s) return;
-    s->begin_draw(); s->pop_all_clips(); s->close_sink(); s->geom.Reset();
+    s->end_draw(); s->clips.clear(); s->close_sink(); s->geom.Reset();
     s->stack.clear(); s->stack.emplace_back();
 }
 uint32_t bd_c2d_width(uint64_t hs) { return hs ? S(hs)->w : 0u; }
@@ -311,7 +422,6 @@ uint32_t bd_c2d_height(uint64_t hs) { return hs ? S(hs)->h : 0u; }
 uint32_t bd_c2d_stride(uint64_t hs) { return hs ? S(hs)->stride : 0u; }
 uint64_t bd_c2d_pixels_ptr(uint64_t hs) {
     auto *s = S(hs); if (!s || !s->bmp) return 0;
-    s->pop_all_clips();
     s->end_draw();
     if (s->dirty) {
         WICRect rc = { 0, 0, static_cast<INT>(s->w), static_cast<INT>(s->h) };
@@ -324,12 +434,14 @@ uint64_t bd_c2d_pixels_ptr(uint64_t hs) {
 }
 void bd_c2d_save(uint64_t hs) {
     auto *s = S(hs); if (!s || s->stack.size() >= 64) return;
-    State cp = s->st(); cp.clip_layers = 0; s->stack.push_back(std::move(cp));
+    State cp = s->st(); cp.clip_depth = s->clips.size(); s->stack.push_back(std::move(cp));
 }
 void bd_c2d_restore(uint64_t hs) {
     auto *s = S(hs); if (!s || s->stack.size() <= 1) return;
-    s->begin_draw();
-    while (s->st().clip_layers > 0) { s->rt->PopLayer(); s->st().clip_layers--; }
+    while (s->clips.size() > s->st().clip_depth) {
+        if (s->drawing) s->clips.back().pop(s->rt.Get());
+        s->clips.pop_back();
+    }
     s->stack.pop_back();
 }
 void bd_c2d_translate(uint64_t hs, float tx, float ty) { if (auto *s = S(hs)) s->st().ctm = D2D1::Matrix3x2F::Translation(tx, ty) * s->st().ctm; }
@@ -340,47 +452,64 @@ void bd_c2d_set_transform(uint64_t hs, float a, float b, float c, float d, float
 
 void bd_c2d_clear_rect(uint64_t hs, float x, float y, float w, float h) {
     auto *s = S(hs); if (!s || !s->rt) return;
+    if (!w || !h) return;
+    if (w < 0) { x += w; w = -w; }
+    if (h < 0) { y += h; h = -h; }
+    const auto &m = s->st().ctm;
+    auto rect = D2D1::RectF(x, y, x + w, y + h);
+    if (m._12 || m._21 || std::any_of(s->clips.begin(), s->clips.end(),
+                                      [](const auto &clip) { return clip.mask != nullptr; })) {
+        // Apply the clip mask to a destination-out operation on the actual
+        // bitmap. clearRect ignores the current brush, opacity and blend mode.
+        ComPtr<ID2D1SolidColorBrush> erase;
+        if (FAILED(s->rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &erase))) return;
+        s->paint([&] {
+            s->rt->SetTransform(m);
+            s->rt->FillRectangle(rect, erase.Get());
+        }, BD_C2D_COMP_DEST_OUT);
+        return;
+    }
     s->begin_draw();
-    s->rt->SetTransform(s->st().ctm);
-    s->rt->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+    s->rt->SetTransform(m);
+    s->rt->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
     s->rt->Clear(D2D1::ColorF(0, 0, 0, 0));
     s->rt->PopAxisAlignedClip();
     s->dirty = true;
 }
 void bd_c2d_fill_rect(uint64_t hs, float x, float y, float w, float h) {
     auto *s = S(hs); if (!s || !s->rt) return;
-    s->begin_draw();
-    s->rt->SetTransform(s->st().ctm);
-    if (auto b = s->make_fill_brush()) s->rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), b.Get());
-    s->dirty = true;
+    s->paint([&] {
+        s->rt->SetTransform(s->st().ctm);
+        if (auto b = s->make_fill_brush()) s->rt->FillRectangle(D2D1::RectF(x, y, x + w, y + h), b.Get());
+    });
 }
 void bd_c2d_stroke_rect(uint64_t hs, float x, float y, float w, float h) {
     auto *s = S(hs); if (!s || !s->rt) return;
-    s->begin_draw();
-    s->rt->SetTransform(s->st().ctm);
-    auto b = s->make_stroke_brush(); auto ss = s->make_stroke_style();
-    if (b) s->rt->DrawRectangle(D2D1::RectF(x, y, x + w, y + h), b.Get(), s->st().line_width, ss.Get());
-    s->dirty = true;
+    s->paint([&] {
+        s->rt->SetTransform(s->st().ctm);
+        auto b = s->make_stroke_brush(); auto ss = s->make_stroke_style();
+        if (b) s->rt->DrawRectangle(D2D1::RectF(x, y, x + w, y + h), b.Get(), s->st().line_width, ss.Get());
+    });
 }
 void bd_c2d_begin_path(uint64_t hs) { auto *s = S(hs); if (!s) return; s->close_sink(); s->geom.Reset(); }
 void bd_c2d_close_path(uint64_t hs) { auto *s = S(hs); if (s && s->sink && s->fig_open) { s->sink->EndFigure(D2D1_FIGURE_END_CLOSED); s->fig_open = false; } }
 void bd_c2d_move_to(uint64_t hs, float x, float y) {
-    auto *s = S(hs); if (!s) return; s->ensure_sink();
+    auto *s = S(hs); if (!s) return; s->ensure_sink(); if (!s->sink) return;
     if (s->fig_open) s->sink->EndFigure(D2D1_FIGURE_END_OPEN);
     s->sink->BeginFigure(s->xf(x, y), D2D1_FIGURE_BEGIN_FILLED); s->fig_open = true;
 }
 void bd_c2d_line_to(uint64_t hs, float x, float y) {
-    auto *s = S(hs); if (!s) return; s->ensure_sink();
+    auto *s = S(hs); if (!s) return; s->ensure_sink(); if (!s->sink) return;
     if (!s->fig_open) { s->sink->BeginFigure(s->xf(x, y), D2D1_FIGURE_BEGIN_FILLED); s->fig_open = true; }
     else s->sink->AddLine(s->xf(x, y));
 }
 void bd_c2d_quad_to(uint64_t hs, float cx, float cy, float x, float y) {
-    auto *s = S(hs); if (!s) return; s->ensure_sink();
+    auto *s = S(hs); if (!s) return; s->ensure_sink(); if (!s->sink) return;
     if (!s->fig_open) { s->sink->BeginFigure(s->xf(cx, cy), D2D1_FIGURE_BEGIN_FILLED); s->fig_open = true; }
     s->sink->AddQuadraticBezier(D2D1::QuadraticBezierSegment(s->xf(cx, cy), s->xf(x, y)));
 }
 void bd_c2d_bezier_to(uint64_t hs, float c1x, float c1y, float c2x, float c2y, float x, float y) {
-    auto *s = S(hs); if (!s) return; s->ensure_sink();
+    auto *s = S(hs); if (!s) return; s->ensure_sink(); if (!s->sink) return;
     if (!s->fig_open) { s->sink->BeginFigure(s->xf(c1x, c1y), D2D1_FIGURE_BEGIN_FILLED); s->fig_open = true; }
     s->sink->AddBezier(D2D1::BezierSegment(s->xf(c1x, c1y), s->xf(c2x, c2y), s->xf(x, y)));
 }
@@ -415,9 +544,12 @@ void bd_c2d_arc(uint64_t hs, float x, float y, float r, float start, float end, 
     bd_c2d_ellipse(hs, x, y, r, r, 0.0f, start, end, ccw);
 }
 void bd_c2d_rect(uint64_t hs, float x, float y, float w, float h) {
+    auto *s = S(hs); if (!s) return;
+    bool simple = !s->geom && !s->st().ctm._12 && !s->st().ctm._21;
     bd_c2d_move_to(hs, x, y); bd_c2d_line_to(hs, x + w, y);
     bd_c2d_line_to(hs, x + w, y + h); bd_c2d_line_to(hs, x, y + h);
     bd_c2d_close_path(hs);
+    s->rect_path = simple;
 }
 void bd_c2d_round_rect(uint64_t hs, float x, float y, float w, float h, float tl, float tr, float br, float bl) {
     if (w < 0) { x += w; w = -w; }
@@ -438,32 +570,36 @@ void bd_c2d_round_rect(uint64_t hs, float x, float y, float w, float h, float tl
     bd_c2d_close_path(hs);
 }
 void bd_c2d_fill(uint64_t hs, uint32_t evenodd) {
-    (void)evenodd;
     auto *s = S(hs); if (!s || !s->rt) return;
-    s->close_sink(); if (!s->geom) return;
-    s->begin_draw();
-    s->rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    if (auto b = s->make_fill_brush()) s->rt->FillGeometry(s->geom.Get(), b.Get());
-    s->dirty = true;
+    auto shape = s->fill_geometry(evenodd != 0); if (!shape) return;
+    s->paint([&] {
+        s->rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        if (auto b = s->make_fill_brush()) s->rt->FillGeometry(shape.Get(), b.Get());
+    });
 }
 void bd_c2d_stroke(uint64_t hs) {
     auto *s = S(hs); if (!s || !s->rt) return;
     s->close_sink(); if (!s->geom) return;
-    s->begin_draw();
-    s->rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    float sx = std::hypot(s->st().ctm._11, s->st().ctm._12);
-    auto b = s->make_stroke_brush(); auto ss = s->make_stroke_style();
-    if (b) s->rt->DrawGeometry(s->geom.Get(), b.Get(), s->st().line_width * std::max(0.01f, sx), ss.Get());
-    s->dirty = true;
+    s->paint([&] {
+        s->rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        float sx = std::hypot(s->st().ctm._11, s->st().ctm._12);
+        auto b = s->make_stroke_brush(); auto ss = s->make_stroke_style();
+        if (b) s->rt->DrawGeometry(s->geom.Get(), b.Get(), s->st().line_width * std::max(0.01f, sx), ss.Get());
+    });
 }
 void bd_c2d_clip(uint64_t hs, uint32_t evenodd) {
-    (void)evenodd;
     auto *s = S(hs); if (!s || !s->rt) return;
-    s->close_sink(); if (!s->geom) return;
+    auto shape = s->fill_geometry(evenodd != 0); if (!shape) return;
     s->begin_draw();
     s->rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    s->rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), s->geom.Get()), nullptr);
-    s->st().clip_layers++;
+    BdC2d::Clip clip{shape};
+    if (s->rect_path && SUCCEEDED(shape->GetBounds(nullptr, &clip.rect))) {
+        const auto &r = clip.rect;
+        if (r.left == std::floor(r.left) && r.top == std::floor(r.top) &&
+            r.right == std::floor(r.right) && r.bottom == std::floor(r.bottom)) clip.mask.Reset();
+    }
+    clip.push(s->rt.Get());
+    s->clips.push_back(std::move(clip));
 }
 void bd_c2d_set_fill_rgba(uint64_t hs, float r, float g, float b, float a) { if (auto *s = S(hs)) { s->st().grad.Reset(); s->st().fill = D2D1::ColorF(r, g, b, a); } }
 void bd_c2d_set_stroke_rgba(uint64_t hs, float r, float g, float b, float a) { if (auto *s = S(hs)) s->st().stroke = D2D1::ColorF(r, g, b, a); }
@@ -493,7 +629,9 @@ void bd_c2d_set_line_join(uint64_t hs, uint32_t j) { if (auto *s = S(hs)) s->st(
 void bd_c2d_set_line_dash(uint64_t hs, float a, float b) { if (auto *s = S(hs)) { s->st().has_dash = (a > 0 || b > 0); s->st().dash[0] = std::max(0.0f, a); s->st().dash[1] = std::max(0.0f, b); } }
 void bd_c2d_set_line_dash_offset(uint64_t hs, float off) { if (auto *s = S(hs)) if (std::isfinite(off)) s->st().dash_offset = off; }
 void bd_c2d_set_global_alpha(uint64_t hs, float a) { if (auto *s = S(hs)) if (std::isfinite(a)) s->st().alpha = std::clamp(a, 0.0f, 1.0f); }
-void bd_c2d_set_composite(uint64_t hs, uint32_t op) { (void)hs; (void)op; }
+void bd_c2d_set_composite(uint64_t hs, uint32_t op) {
+    if (auto *s = S(hs); s && op <= BD_C2D_COMP_DIFFERENCE) s->st().composite = op;
+}
 void bd_c2d_set_shadow(uint64_t hs, float blur, float ox, float oy, float r, float g, float b, float a) { (void)hs; (void)blur; (void)ox; (void)oy; (void)r; (void)g; (void)b; (void)a; }
 
 void bd_c2d_put_rgba(uint64_t hs, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint8_t *rgba, size_t len) {
@@ -522,12 +660,13 @@ void bd_c2d_put_rgba(uint64_t hs, uint32_t x, uint32_t y, uint32_t w, uint32_t h
 }
 void bd_c2d_draw_surface(uint64_t hdst, uint64_t hsrc, float dx, float dy, float dw, float dh) {
     auto *dst = S(hdst), *src = S(hsrc); if (!dst || !src || !dst->rt || !src->bmp) return;
-    src->end_draw(); dst->begin_draw();
+    src->end_draw();
     ComPtr<ID2D1Bitmap> b;
     if (FAILED(dst->rt->CreateBitmapFromWicBitmap(src->bmp.Get(), &b))) return;
-    dst->rt->SetTransform(dst->st().ctm);
-    dst->rt->DrawBitmap(b.Get(), D2D1::RectF(dx, dy, dx + dw, dy + dh), dst->st().alpha);
-    dst->dirty = true;
+    dst->paint([&] {
+        dst->rt->SetTransform(dst->st().ctm);
+        dst->rt->DrawBitmap(b.Get(), D2D1::RectF(dx, dy, dx + dw, dy + dh), dst->st().alpha);
+    });
 }
 void bd_c2d_set_font(uint64_t hs, const uint8_t *families, size_t fam_len, float size_px, uint32_t weight, uint32_t flags, const uint8_t *features, size_t feat_len) {
     auto *s = S(hs); if (!s) return;
@@ -559,11 +698,11 @@ void bd_c2d_draw_text(uint64_t hs, const uint8_t *text, size_t len, float x, flo
     if (s->st().baseline == BD_C2D_BASE_TOP) dy = y;
     else if (s->st().baseline == BD_C2D_BASE_MIDDLE) dy = y - lm.height * 0.5f;
     else if (s->st().baseline == BD_C2D_BASE_BOTTOM) dy = y - lm.height;
-    s->begin_draw();
-    s->rt->SetTransform(s->st().ctm);
-    ComPtr<ID2D1Brush> br = is_stroke ? ComPtr<ID2D1Brush>(s->make_stroke_brush()) : s->make_fill_brush();
-    if (br) s->rt->DrawTextLayout(D2D1::Point2F(dx, dy), lay.Get(), br.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-    s->dirty = true;
+    s->paint([&] {
+        s->rt->SetTransform(s->st().ctm);
+        ComPtr<ID2D1Brush> br = is_stroke ? ComPtr<ID2D1Brush>(s->make_stroke_brush()) : s->make_fill_brush();
+        if (br) s->rt->DrawTextLayout(D2D1::Point2F(dx, dy), lay.Get(), br.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    });
 }
 
 uint32_t bd_c2d_measure_run(const uint8_t *families, size_t fam_len, float size_px, uint32_t weight, uint32_t flags,
