@@ -122,7 +122,12 @@ export function applyCanvas2d(canvas, bytes, growOnly = false, ox = 0, oy = 0) {
       case 32: { const a = f(), b = f(); ctx.setLineDash(a === 0 && b === 0 ? [] : [a, b]); break; }
       case 33: ctx.globalAlpha = f(); break;
       case 34: ctx.globalCompositeOperation = sref(); break;
-      case 35: ctx.font = sref(); break;
+      case 35: {
+        const fs = sref();
+        const rf = (fs.includes("__bd_va_") || fs.includes("__bd_ot_") || ctx.__bdHasVa) && typeof window !== "undefined" ? window.__bw_caps?.resolveFont : null;
+        ctx.font = rf ? rf(fs, ctx) : fs;
+        break;
+      }
       case 36: ctx.textAlign = ALIGNS[u8()] || "left"; break;
       case 37: ctx.textBaseline = BASELINES[u8()] || "alphabetic"; break;
       case 38: { const t = sref(), x = f(), y = f(); ctx.fillText(t, x, y); break; }

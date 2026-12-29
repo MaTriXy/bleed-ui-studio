@@ -5,6 +5,51 @@
 
 const cleanFamily = (s) => String(s || "").trim().replace(/^(['"])(.*)\1$/, "$2").trim();
 const OT_ALIAS_MARK = "__bd_ot_";
+const VA_ALIAS_MARK = "__bd_va_";
+const isAliasFamily = (s) => s.includes(OT_ALIAS_MARK) || s.includes(VA_ALIAS_MARK);
+const unescapeAlias = (s) => String(s || "").replace(/\\(["\\])/g, "$1").trim();
+
+/// Splits a font family name carrying optional `__bd_ot_<features>` and/or `__bd_va_<axes>` suffixes.
+function parseAliasFamily(first) {
+  const s = String(first || "");
+  const oi = s.indexOf(OT_ALIAS_MARK);
+  const vi = s.indexOf(VA_ALIAS_MARK);
+  if (oi < 0 && vi < 0) return { baseFam: s, rawOt: "", rawVa: "", hasAlias: false };
+  if (oi >= 0 && (vi < 0 || oi < vi)) {
+    const baseFam = s.slice(0, oi);
+    const rawOt = unescapeAlias(vi >= 0 ? s.slice(oi + OT_ALIAS_MARK.length, vi) : s.slice(oi + OT_ALIAS_MARK.length));
+    const rawVa = vi >= 0 ? unescapeAlias(s.slice(vi + VA_ALIAS_MARK.length)) : "";
+    return { baseFam, rawOt, rawVa, hasAlias: true };
+  }
+  const baseFam = s.slice(0, vi);
+  const rawVa = unescapeAlias(oi >= 0 ? s.slice(vi + VA_ALIAS_MARK.length, oi) : s.slice(vi + VA_ALIAS_MARK.length));
+  const rawOt = oi >= 0 ? unescapeAlias(s.slice(oi + OT_ALIAS_MARK.length)) : "";
+  return { baseFam, rawOt, rawVa, hasAlias: true };
+}
+
+/// Normalizes a `var_axes` list (e.g. `"SOFT=100,opsz=72"`, `'"SOFT" 100, "opsz" 72'`,
+/// `"SOFT: 100"`, or slug `"SOFT=100_opsz=72"`) while preserving exact 4-char OpenType tag case.
+export function normalizeVariationSettings(raw) {
+  const txt = String(raw || "").trim();
+  if (!txt) return null;
+  const map = new Map();
+  for (const seg of txt.split(/[,_;]/)) {
+    const s = seg.trim();
+    if (!s) continue;
+    const m = /^["']?([A-Za-z0-9]{4})["']?(?:\s*[=:]\s*|\s+)([+-]?(?:\d+\.?\d*|\.\d+))$/.exec(s);
+    if (!m) continue;
+    const val = Number(m[2]);
+    if (!Number.isFinite(val)) continue;
+    const clean = Object.is(val, -0) ? 0 : Math.round(val * 1000) / 1000;
+    map.set(m[1], clean);
+  }
+  if (!map.size) return null;
+  const entries = [...map.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return {
+    css: entries.map(([k, v]) => `"${k}" ${v}`).join(", "),
+    slug: entries.map(([k, v]) => `${k}=${v}`).join("_"),
+  };
+}
 
 const BUNDLED_FONT_SOURCES = new Map([
   ["inter variable", [
@@ -127,11 +172,12 @@ function makeMeasureCanvas() {
   return null;
 }
 
-export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.document?.body } = {}) {
+export function createTextShim({ onFontLoaded, onFontOp, onTextEdit, hostEl = globalThis.document?.body } = {}) {
   let mcanvas = makeMeasureCanvas();
   let mctx = mcanvas ? mcanvas.getContext("2d") : null;
   const hasLs = Boolean(mctx && "letterSpacing" in mctx);
   const hasCtxFeat = Boolean(mctx && "fontFeatureSettings" in mctx);
+  const hasFaceVar = typeof FontFace !== "undefined" && "variationSettings" in FontFace.prototype;
   let lastFont = "", lastLs = NaN, lastFeat = "";
   const addedFaces = new WeakSet();
   const fontSources = new Map(); // lower(family) -> Array<{ src, weight, style, unicodeRange }>
@@ -140,6 +186,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
   const aliasSeen = new Map();     // aliasFamily -> Set<sourceEntry> already queued for this alias
   const aliasMeta = new Map();     // aliasFamily -> { baseFam, rawFeatures, key }
   const aliasInFlight = new Map(); // aliasFamily -> count of in-flight load batches
+  const aliasPromise = new Map();  // aliasFamily -> active Promise
   let scannedSheets = false;
 
   const recordSource = (family, src, weight, style, unicodeRange) => {
@@ -155,7 +202,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
         const canon = key === "inter" ? "inter variable" : key;
         for (const [alias, meta] of aliasMeta) {
           if (meta.key === key || meta.key === canon) {
-            ensureFeatureFont(meta.baseFam, meta.rawFeatures, alias, true);
+            ensureFeatureFont(meta.baseFam, meta.rawFeatures, alias, true, meta.rawVariations || "");
           }
         }
       }
@@ -173,7 +220,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
         if (!r || r.type !== 5 || !r.style) continue; // CSSFontFaceRule
         const fam = cleanFamily(r.style.getPropertyValue("font-family"));
         const src = r.style.getPropertyValue("src");
-        if (!fam || !src || fam.includes(OT_ALIAS_MARK)) continue;
+        if (!fam || !src || isAliasFamily(fam)) continue;
         recordSource(
           fam,
           src,
@@ -196,6 +243,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     if (mctx) {
       mctx.font = "10px sans-serif";
       setMeasureFeatures(mctx, "");
+      applyCanvasVariations(mctx, "");
     }
     lastFont = "";
     lastLs = NaN;
@@ -209,35 +257,77 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     }
   };
 
-  /// Registers and loads a `FontFace` alias carrying `featureSettings` for `family`.
-  /// Returns `{ alias, status }` where `status` is `"loaded" | "loading" | "failed"`.
-  function ensureFeatureFont(family, rawFeatures, explicitAlias = "", notify = true) {
-    const baseFam = cleanFamily(family);
-    const norm = normalizeFeatureSettings(rawFeatures);
-    if (!baseFam || !norm || typeof FontFace === "undefined" || typeof document === "undefined" || !document.fonts) {
-      return { alias: "", status: "failed", css: "" };
+  // WebKit lacks FontFace.variationSettings and ctx.fontVariationSettings, so apply
+  // font-variation-settings via CSS on a hidden DOM-connected <canvas> element instead.
+  let vaHost = null;
+  function applyCanvasVariations(ctx, vaCss) {
+    if (!ctx) return;
+    if ("fontVariationSettings" in ctx) {
+      ctx.fontVariationSettings = vaCss || "normal";
+      ctx.__bdHasVa = Boolean(vaCss);
+      return;
     }
-    const alias = explicitAlias || `${baseFam}${OT_ALIAS_MARK}${norm.slug}`;
+    if (hasFaceVar) return;
+    const cv = ctx.canvas;
+    if (!cv || !cv.style) return;
+    if (vaCss) {
+      if (!cv.isConnected && typeof document !== "undefined" && document.body) {
+        if (!vaHost) {
+          vaHost = document.createElement("div");
+          vaHost.setAttribute("aria-hidden", "true");
+          vaHost.style.cssText = "position:fixed;left:-9999px;top:0;width:0;height:0;overflow:hidden;pointer-events:none;visibility:hidden";
+          document.body.appendChild(vaHost);
+        }
+        vaHost.appendChild(cv);
+      }
+      if (cv.style.fontVariationSettings !== vaCss) cv.style.fontVariationSettings = vaCss;
+      ctx.__bdHasVa = true;
+    } else if (ctx.__bdHasVa) {
+      cv.style.fontVariationSettings = "normal";
+      ctx.__bdHasVa = false;
+    }
+  }
+
+  /// Registers and loads a `FontFace` alias carrying `featureSettings` and/or `variationSettings`.
+  /// Returns `{ alias, status, css, vaCss, promise }` where `status` is `"loaded" | "loading" | "failed"`.
+  function ensureFeatureFont(family, rawFeatures, explicitAlias = "", notify = true, rawVariations = "") {
+    const baseFam = cleanFamily(family);
+    const normOt = normalizeFeatureSettings(rawFeatures);
+    const normVa = normalizeVariationSettings(rawVariations);
+    const wantOt = Boolean(normOt && !hasCtxFeat);
+    const wantVa = Boolean(normVa && hasFaceVar);
+    if (!baseFam || (!normOt && !normVa) || typeof FontFace === "undefined" || typeof document === "undefined" || !document.fonts) {
+      return { alias: "", status: "failed", css: "", vaCss: "", promise: null };
+    }
+    if (!wantOt && !wantVa) {
+      return { alias: "", status: "loaded", css: normOt?.css || "", vaCss: normVa?.css || "", promise: null };
+    }
+    const alias = explicitAlias || `${baseFam}${wantOt ? OT_ALIAS_MARK + normOt.slug : ""}${wantVa ? VA_ALIAS_MARK + normVa.slug : ""}`;
     const cur = aliasState.get(alias);
+    const rawKey = baseFam.toLowerCase();
+    const metaKey = rawKey === "inter" ? "inter variable" : rawKey;
     const srcs = lookupSources(baseFam);
     if (!srcs || !srcs.length) {
-      return { alias, status: cur || "failed", css: norm.css };
+      // Remember the alias so recordSource builds it as soon as the base face loads.
+      aliasMeta.set(alias, { baseFam, rawFeatures: wantOt ? rawFeatures : "", rawVariations: wantVa ? rawVariations : "", key: metaKey });
+      return { alias, status: cur || "failed", css: normOt?.css || "", vaCss: normVa?.css || "", promise: null };
     }
     let seen = aliasSeen.get(alias);
     if (!seen) { seen = new Set(); aliasSeen.set(alias, seen); }
     const pending = srcs.filter((entry) => !seen.has(entry));
     if (!pending.length && cur) {
       if ((cur === "loading" || (aliasInFlight.get(alias) || 0) > 0) && notify) aliasNotify.add(alias);
-      return { alias, status: cur, css: norm.css };
+      return { alias, status: cur, css: normOt?.css || "", vaCss: normVa?.css || "", promise: aliasPromise.get(alias) || null };
     }
     for (const entry of pending) seen.add(entry);
-    const rawKey = baseFam.toLowerCase();
-    aliasMeta.set(alias, { baseFam, rawFeatures, key: rawKey === "inter" ? "inter variable" : rawKey });
+    aliasMeta.set(alias, { baseFam, rawFeatures: wantOt ? rawFeatures : "", rawVariations: wantVa ? rawVariations : "", key: metaKey });
     if (cur !== "loaded") aliasState.set(alias, "loading");
     if (notify) aliasNotify.add(alias);
     aliasInFlight.set(alias, (aliasInFlight.get(alias) || 0) + 1);
     const loads = pending.map(async (entry) => {
-      const desc = { weight: entry.weight, style: entry.style, featureSettings: norm.css };
+      const desc = { weight: entry.weight, style: entry.style };
+      if (wantOt) desc.featureSettings = normOt.css;
+      if (wantVa) desc.variationSettings = normVa.css;
       if (entry.unicodeRange) desc.unicodeRange = entry.unicodeRange;
       const face = new FontFace(alias, entry.src, desc);
       addedFaces.add(face);
@@ -245,9 +335,10 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
       document.fonts.add(face);
       return entry;
     });
-    Promise.allSettled(loads).then((res) => {
+    const prevP = aliasPromise.get(alias);
+    const batchP = Promise.allSettled(loads).then((res) => {
       const left = Math.max(0, (aliasInFlight.get(alias) || 1) - 1);
-      if (left) aliasInFlight.set(alias, left); else aliasInFlight.delete(alias);
+      if (left) aliasInFlight.set(alias, left); else { aliasInFlight.delete(alias); aliasPromise.delete(alias); }
       const fulfilled = res.filter((r) => r.status === "fulfilled");
       const shouldNotify = left === 0 ? aliasNotify.delete(alias) : aliasNotify.has(alias);
       if (fulfilled.length) {
@@ -261,21 +352,36 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
         resetMeasureFont();
       }
     });
-    return { alias, status: aliasState.get(alias) || "loading", css: norm.css };
+    const joined = prevP ? Promise.all([prevP, batchP]) : batchP;
+    aliasPromise.set(alias, joined);
+    onFontOp?.(batchP);
+    return { alias, status: aliasState.get(alias) || "loading", css: normOt?.css || "", vaCss: normVa?.css || "", promise: joined };
   }
 
-  /// Rewrites a CSS `font` shorthand to prepend (or strip) the `featureSettings` `FontFace` alias.
-  function resolveFeatureFont(fontCss, rawFeatures) {
+  /// Resolves inline `__bd_ot_` / `__bd_va_` alias suffixes on a CSS `font` shorthand
+  /// (and applies `font-variation-settings` on `ctx` when `FontFace.variationSettings` is absent).
+  function resolveFont(fontCss, ctx = null, overrideOt = null) {
     const parsed = splitFontCss(fontCss);
-    if (!parsed || !parsed.first) return fontCss;
-    const markIdx = parsed.first.indexOf(OT_ALIAS_MARK);
-    const baseFam = markIdx >= 0 ? parsed.first.slice(0, markIdx) : parsed.first;
-    const baseList = markIdx >= 0 ? (parsed.rest || JSON.stringify(baseFam)) : parsed.list;
-    const norm = normalizeFeatureSettings(rawFeatures);
-    if (!norm) return `${parsed.prefix}${baseList}`;
-    const info = ensureFeatureFont(baseFam, rawFeatures);
+    if (!parsed || !parsed.first) {
+      if (ctx) applyCanvasVariations(ctx, "");
+      return fontCss;
+    }
+    const { baseFam, rawOt, rawVa, hasAlias } = parseAliasFamily(parsed.first);
+    const effOt = overrideOt !== null ? overrideOt : rawOt;
+    const baseList = hasAlias ? (parsed.rest || JSON.stringify(baseFam)) : parsed.list;
+    const normVa = normalizeVariationSettings(rawVa);
+    if (ctx) applyCanvasVariations(ctx, normVa ? normVa.css : "");
+    const normOt = normalizeFeatureSettings(effOt);
+    if (!normOt && !normVa) return hasAlias ? `${parsed.prefix}${baseList}` : fontCss;
+    const info = ensureFeatureFont(baseFam, effOt, "", true, rawVa);
     if (!info.alias || info.status === "failed") return `${parsed.prefix}${baseList}`;
     return `${parsed.prefix}${JSON.stringify(info.alias)}, ${baseList}`;
+  }
+
+  /// Rewrites a CSS `font` shorthand to prepend (or strip) the `featureSettings` `FontFace` alias
+  /// while preserving any active `__bd_va_` variable-axis alias.
+  function resolveFeatureFont(fontCss, rawFeatures) {
+    return resolveFont(fontCss, null, rawFeatures || "");
   }
 
   const onFontsDone = (ev) => {
@@ -285,7 +391,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     for (const f of faces) {
       if (!f || addedFaces.has(f) || f.status !== "loaded") continue;
       const fam = cleanFamily(f.family);
-      if (fam && !fam.includes(OT_ALIAS_MARK)) {
+      if (fam && !isAliasFamily(fam)) {
         onFontLoaded?.(fam, String(f.weight || "400"), String(f.style || "normal"), true);
       }
     }
@@ -299,7 +405,9 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     ensureFeatureFont("Inter Variable", "tnum", "", false);
   }
   if (typeof window !== "undefined") {
-    (window.__bw_caps ||= {}).featureFont = resolveFeatureFont;
+    const caps = (window.__bw_caps ||= {});
+    caps.featureFont = resolveFeatureFont;
+    caps.resolveFont = resolveFont;
   }
 
   function measureRun(fontCss, text, lsPx = 0, outF32 = null, features = "") {
@@ -309,16 +417,24 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     }
     const fontChanged = fontCss !== lastFont || features !== lastFeat;
     let raw = features;
+    let rawVa = "";
     if (fontChanged) {
-      // The WASM measurement ABI embeds the feature list in the first family.
-      if (!raw && fontCss.includes(OT_ALIAS_MARK)) {
+      // The WASM measurement ABI embeds OpenType features and variable axes in the first family.
+      const hasMark = isAliasFamily(fontCss);
+      if (hasMark) {
         const first = splitFontCss(fontCss)?.first || "";
-        const mark = first.indexOf(OT_ALIAS_MARK);
-        if (mark >= 0) raw = first.slice(mark + OT_ALIAS_MARK.length).replace(/\\(["\\])/g, "$1").trim();
+        const ap = parseAliasFamily(first);
+        if (!raw) raw = ap.rawOt;
+        rawVa = ap.rawVa;
       }
       // Reset before setting the shorthand so its own small-caps survives.
       if (!raw && (lastFeat || lastFont.includes(OT_ALIAS_MARK))) setMeasureFeatures(mctx, "");
-      mctx.font = fontCss;
+      if (hasMark || raw || mctx.__bdHasVa) {
+        // Apply variations before assigning mctx.font so WebKit resolves the updated style.
+        mctx.font = resolveFont(fontCss, mctx, raw);
+      } else {
+        mctx.font = fontCss;
+      }
       lastFont = fontCss;
       lastFeat = features;
     }
@@ -326,8 +442,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
     if (hasLs && (fontChanged || ls !== lastLs)) { mctx.letterSpacing = `${ls}px`; lastLs = ls; }
     if (fontChanged && raw) {
       setMeasureFeatures(mctx, raw);
-      if (!hasCtxFeat) {
-        // Use the painter's alias and fallback list even while the face is loading.
+      if (!hasCtxFeat && !rawVa) {
         const effFont = resolveFeatureFont(mctx.font, raw);
         if (effFont && effFont !== mctx.font) mctx.font = effFont;
       }
@@ -357,7 +472,7 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
       addedFaces.add(face);
       await face.load();
       document.fonts.add(face);
-      if (!norm && !fam.includes(OT_ALIAS_MARK)) {
+      if (!norm && !isAliasFamily(fam)) {
         recordSource(fam, src, w, st, unicodeRange);
       }
       resetMeasureFont();
@@ -726,8 +841,12 @@ export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.d
       ta.parentNode?.removeChild(ta);
     }
     fontSet?.removeEventListener?.("loadingdone", onFontsDone);
+    if (vaHost) { vaHost.parentNode?.removeChild(vaHost); vaHost = null; }
     if (typeof window !== "undefined" && window.__bw_caps?.featureFont === resolveFeatureFont) {
       delete window.__bw_caps.featureFont;
+    }
+    if (typeof window !== "undefined" && window.__bw_caps?.resolveFont === resolveFont) {
+      delete window.__bw_caps.resolveFont;
     }
     ta = mctx = mcanvas = null;
   }
