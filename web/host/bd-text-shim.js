@@ -98,8 +98,11 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
   let ta = null, open = false, composing = false, armed = false, armTimer = 0;
   const addedFaces = new WeakSet();
   const fontSources = new Map(); // lower(family) -> Array<{ src, weight, style, unicodeRange }>
-  const aliasState = new Map();  // aliasFamily -> "loading" | "loaded" | "failed"
-  const aliasNotify = new Set(); // aliases whose completion should trigger onFontLoaded
+  const aliasState = new Map();    // aliasFamily -> "loading" | "loaded" | "failed"
+  const aliasNotify = new Set();   // aliases whose completion should trigger onFontLoaded
+  const aliasSeen = new Map();     // aliasFamily -> Set<sourceEntry> already queued for this alias
+  const aliasMeta = new Map();     // aliasFamily -> { baseFam, rawFeatures, key }
+  const aliasInFlight = new Map(); // aliasFamily -> count of in-flight load batches
   let scannedSheets = false;
 
   const recordSource = (family, src, weight, style, unicodeRange) => {
@@ -110,6 +113,15 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     const w = String(weight || "400"), st = String(style || "normal"), ur = String(unicodeRange || "");
     if (!arr.some((e) => e.weight === w && e.style === st && e.unicodeRange === ur && e.src === src)) {
       arr.push({ src, weight: w, style: st, unicodeRange: ur });
+      // Attach newly arrived weights/styles to any OpenType feature alias already built for this family.
+      if (aliasMeta.size) {
+        const canon = key === "inter" ? "inter variable" : key;
+        for (const [alias, meta] of aliasMeta) {
+          if (meta.key === key || meta.key === canon) {
+            ensureFeatureFont(meta.baseFam, meta.rawFeatures, alias, true);
+          }
+        }
+      }
     }
   };
 
@@ -170,17 +182,24 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     }
     const alias = explicitAlias || `${baseFam}${OT_ALIAS_MARK}${norm.slug}`;
     const cur = aliasState.get(alias);
-    if (cur) {
-      if (cur === "loading" && notify) aliasNotify.add(alias);
-      return { alias, status: cur, css: norm.css };
-    }
     const srcs = lookupSources(baseFam);
     if (!srcs || !srcs.length) {
-      return { alias, status: "failed", css: norm.css };
+      return { alias, status: cur || "failed", css: norm.css };
     }
-    aliasState.set(alias, "loading");
+    let seen = aliasSeen.get(alias);
+    if (!seen) { seen = new Set(); aliasSeen.set(alias, seen); }
+    const pending = srcs.filter((entry) => !seen.has(entry));
+    if (!pending.length && cur) {
+      if ((cur === "loading" || (aliasInFlight.get(alias) || 0) > 0) && notify) aliasNotify.add(alias);
+      return { alias, status: cur, css: norm.css };
+    }
+    for (const entry of pending) seen.add(entry);
+    const rawKey = baseFam.toLowerCase();
+    aliasMeta.set(alias, { baseFam, rawFeatures, key: rawKey === "inter" ? "inter variable" : rawKey });
+    if (cur !== "loaded") aliasState.set(alias, "loading");
     if (notify) aliasNotify.add(alias);
-    const loads = srcs.map(async (entry) => {
+    aliasInFlight.set(alias, (aliasInFlight.get(alias) || 0) + 1);
+    const loads = pending.map(async (entry) => {
       const desc = { weight: entry.weight, style: entry.style, featureSettings: norm.css };
       if (entry.unicodeRange) desc.unicodeRange = entry.unicodeRange;
       const face = new FontFace(alias, entry.src, desc);
@@ -190,17 +209,21 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
       return entry;
     });
     Promise.allSettled(loads).then((res) => {
-      const ok = res.find((r) => r.status === "fulfilled");
-      const shouldNotify = aliasNotify.delete(alias);
-      if (ok) {
+      const left = Math.max(0, (aliasInFlight.get(alias) || 1) - 1);
+      if (left) aliasInFlight.set(alias, left); else aliasInFlight.delete(alias);
+      const fulfilled = res.filter((r) => r.status === "fulfilled");
+      const shouldNotify = left === 0 ? aliasNotify.delete(alias) : aliasNotify.has(alias);
+      if (fulfilled.length) {
         aliasState.set(alias, "loaded");
         resetMeasureFont();
-        if (shouldNotify) notifyBaseLoaded(baseFam, ok.value.weight, ok.value.style);
-      } else {
+        if (shouldNotify) {
+          for (const r of fulfilled) notifyBaseLoaded(baseFam, r.value.weight, r.value.style);
+        }
+      } else if (left === 0 && aliasState.get(alias) !== "loaded") {
         aliasState.set(alias, "failed");
       }
     });
-    return { alias, status: "loading", css: norm.css };
+    return { alias, status: aliasState.get(alias) || "loading", css: norm.css };
   }
 
   /// Rewrites a CSS `font` shorthand to prepend (or strip) the `featureSettings` `FontFace` alias.
