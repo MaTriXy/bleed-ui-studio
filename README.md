@@ -21,6 +21,8 @@ People and agents can work on the same file.
 
 Bleed is free and needs no account. Your files stay on your computer, in browser storage, a folder, or a `.bleed` file. It is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
 
+**Desktop (alpha).** Native builds for [macOS](https://bleed.build/download/macos-arm64) (Apple silicon), [Windows](https://bleed.build/download/windows-x86_64) (x64), and [Linux](https://bleed.build/download/linux-x86_64) (x64), with the `bleed` command included. See [Releases](https://github.com/R44VC0RP/bleed/releases) for signing and install notes.
+
 ## One canvas, four ways to work
 
 <table>
@@ -165,6 +167,8 @@ export BLEED_DIST="$PWD/dist"
 ./scripts/build-macos-app.sh --adhoc    # writes target/Bleed.app
 ```
 
+To build the native desktop app on macOS or Linux, run `./scripts/build-desktop.sh`. It writes `target/desktop/bleed-desktop`. On Windows, use `scripts\build-desktop.ps1`.
+
 A source build leaves out the 43 MB cutout model. Background removal still works with the smaller one.
 
 ## What's in the repo
@@ -174,7 +178,7 @@ apps/
   editor/       the editor, compiled to WebAssembly
   server/       web server, relay, MCP, and command line
   site_build/   landing page and static site
-  desktop/      Mac app
+  desktop/      Native desktop app (macOS, Windows, Linux)
 pkg/
   doc  scene  layout  vector  geom         the document and its geometry
   render  raster  shaders  photo  fonts    pixels and type
