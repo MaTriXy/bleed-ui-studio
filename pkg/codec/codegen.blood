@@ -39,20 +39,24 @@ priv fn cg_emit_css_node(
     parent_mode: doc.LayoutMode,
     is_root: bool,
     depth: u32,
-    mut used: Set<str>,
+    mut used: CcNames,
+    mut budget: CcBudget,
     mut out: std.bytes.Bytes,
 ) {
-    if depth > 64u32 { return }
+    if depth > 64u32 || budget.truncated { return }
     let .Some(ni) = d.idx_of(id) else { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
     if n.kind is .Page {
+        if n.children.is_empty() { return }
         let kids = cc_sorted_children(d, id)
         for i in 0u64..kids.len() {
-            cg_emit_css_node(d, kids[i], .Free, true, depth, mut used, mut out)
+            cg_emit_css_node(d, kids[i], .Free, true, depth, mut used, mut budget, mut out)
+            if budget.truncated { break }
         }
         return
     }
+    if !cc_budget_try_take(mut budget, out.len()) { return }
     let cls = cc_unique_class_name(n.name, n.kind, mut used)
     let decls = cc_node_css_decls(d, n, parent_mode, is_root, true)
     if !decls.is_empty() {
@@ -63,21 +67,35 @@ priv fn cg_emit_css_node(
         }
         out.push_str("}\n")
     }
-    if !cc_node_is_vector_like(n) {
+    if !cc_node_is_vector_like(n) && !n.children.is_empty() {
+        if cc_budget_at_limit(budget, out.len()) {
+            if cc_has_visible_child(d, n) { budget.truncated = true }
+            return
+        }
         let cm = if n.kind.is_frame_like() { n.layout.mode } else { doc.LayoutMode.Free }
         let kids = cc_sorted_children(d, id)
         for i in 0u64..kids.len() {
-            cg_emit_css_node(d, kids[i], cm, false, depth + 1u32, mut used, mut out)
+            cg_emit_css_node(d, kids[i], cm, false, depth + 1u32, mut used, mut budget, mut out)
+            if budget.truncated { break }
         }
     }
 }
 
+priv fn cg_gen_css_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32) -> str {
+    let used = cc_names_new()
+    let budget = cc_budget_new(max_nodes)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    cg_emit_css_node(d, id, .Free, true, 0u32, mut used, mut budget, mut out)
+    if budget.truncated {
+        if !out.is_empty() { out.push_byte('\n') }
+        out.push_str("/* ${cc_trunc_msg(budget)} */\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Generates clean, standalone CSS rules for `id` and its visible subtree (with `var(--token, fallback)`).
 pub fn gen_css(d: doc.Doc, id: geom.NodeId) -> str {
-    let used: Set<str> = Set.new()
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    cg_emit_css_node(d, id, .Free, true, 0u32, mut used, mut out)
-    std.bytes.Bytes.into_str_lossy(move out)
+    cg_gen_css_limited(d, id, 0u32)
 }
 
 // ============================================================================
@@ -460,12 +478,14 @@ priv fn cg_emit_tw_node(
     in_inter: bool,
     jsx: bool,
     depth: u32,
+    mut budget: CcBudget,
     mut out: std.bytes.Bytes,
 ) {
-    if depth > 64u32 { return }
+    if depth > 64u32 || budget.truncated { return }
     let .Some(ni) = d.idx_of(id) else { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
+    if !cc_budget_try_take(mut budget, out.len()) { return }
     let attr_name = if jsx { "className" } else { "class" }
     let cls = cg_tw_classes(d, n, parent_mode, is_root)
     cc_push_indent(mut out, depth, 2u32)
@@ -503,6 +523,23 @@ priv fn cg_emit_tw_node(
         out.push_str("</$tag>\n")
         return
     }
+    if n.children.is_empty() {
+        out.push_str(if jsx { " />\n" } else { "></$tag>\n" })
+        return
+    }
+    if cc_budget_at_limit(budget, out.len()) {
+        if cc_has_visible_child(d, n) { budget.truncated = true }
+        if jsx && is_root && budget.truncated {
+            out.push_str(">\n")
+            cc_push_indent(mut out, depth + 1u32, 2u32)
+            out.push_str("{/* ${cc_trunc_msg(budget)} */}\n")
+            cc_push_indent(mut out, depth, 2u32)
+            out.push_str("</$tag>\n")
+        } else {
+            out.push_str(if jsx { " />\n" } else { "></$tag>\n" })
+        }
+        return
+    }
     let kids = cc_sorted_children(d, id)
     if kids.is_empty() {
         out.push_str(if jsx { " />\n" } else { "></$tag>\n" })
@@ -512,25 +549,38 @@ priv fn cg_emit_tw_node(
     let cm = if n.kind.is_frame_like() { n.layout.mode } else { doc.LayoutMode.Free }
     let ci = in_inter || tag == "button" || tag == "a"
     for i in 0u64..kids.len() {
-        cg_emit_tw_node(d, kids[i], cm, false, ci, jsx, depth + 1u32, mut out)
+        cg_emit_tw_node(d, kids[i], cm, false, ci, jsx, depth + 1u32, mut budget, mut out)
+        if budget.truncated { break }
+    }
+    if jsx && is_root && budget.truncated {
+        cc_push_indent(mut out, depth + 1u32, 2u32)
+        out.push_str("{/* ${cc_trunc_msg(budget)} */}\n")
     }
     cc_push_indent(mut out, depth, 2u32)
     out.push_str("</$tag>\n")
 }
 
-/// Generates semantic HTML styled with Tailwind CSS v4 utility classes.
-pub fn gen_tailwind(d: doc.Doc, id: geom.NodeId) -> str {
+priv fn cg_gen_tailwind_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32) -> str {
+    let budget = cc_budget_new(max_nodes)
     let out = std.bytes.Bytes.with_capacity(256u64)
-    cg_emit_tw_node(d, id, .Free, true, false, false, 0u32, mut out)
+    cg_emit_tw_node(d, id, .Free, true, false, false, 0u32, mut budget, mut out)
+    if budget.truncated {
+        out.push_str("<!-- ${cc_trunc_msg(budget)} -->\n")
+    }
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Generates a React TSX component using Tailwind CSS v4 `className` utilities.
-pub fn gen_react(d: doc.Doc, id: geom.NodeId) -> str {
+/// Generates semantic HTML styled with Tailwind CSS v4 utility classes.
+pub fn gen_tailwind(d: doc.Doc, id: geom.NodeId) -> str {
+    cg_gen_tailwind_limited(d, id, 0u32)
+}
+
+priv fn cg_gen_react_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32) -> str {
     let .Some(ni) = d.idx_of(id) else { return "" }
     let n = d.nodes[ni]
     if n.deleted { return "" }
     let comp = cg_pascal_ident(n.name, "Component")
+    let budget = cc_budget_new(max_nodes)
     let out = std.bytes.Bytes.with_capacity(512u64)
     if !n.component_props.is_empty() {
         out.push_str("export interface ${comp}Props {\n")
@@ -545,9 +595,14 @@ pub fn gen_react(d: doc.Doc, id: geom.NodeId) -> str {
         out.push_str("export function $comp() {\n")
     }
     out.push_str("  return (\n")
-    cg_emit_tw_node(d, id, .Free, true, false, true, 2u32, mut out)
+    cg_emit_tw_node(d, id, .Free, true, false, true, 2u32, mut budget, mut out)
     out.push_str("  );\n}\n")
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Generates a React TSX component using Tailwind CSS v4 `className` utilities.
+pub fn gen_react(d: doc.Doc, id: geom.NodeId) -> str {
+    cg_gen_react_limited(d, id, 0u32)
 }
 
 // ============================================================================
@@ -684,11 +739,12 @@ priv fn cg_swift_modifiers(d: doc.Doc, n: doc.Node, depth: u32, is_shape: bool, 
     }
 }
 
-priv fn cg_emit_swift_node(d: doc.Doc, id: geom.NodeId, depth: u32, mut out: std.bytes.Bytes) {
-    if depth > 48u32 { return }
+priv fn cg_emit_swift_node(d: doc.Doc, id: geom.NodeId, depth: u32, mut budget: CcBudget, mut out: std.bytes.Bytes) {
+    if depth > 48u32 || budget.truncated { return }
     let .Some(ni) = d.idx_of(id) else { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
+    if !cc_budget_try_take(mut budget, out.len()) { return }
 
     if n.kind is .Text {
         let td = if n.text is .Some(t) { t.clone() } else { doc.TextData {} }
@@ -742,21 +798,32 @@ priv fn cg_emit_swift_node(d: doc.Doc, id: geom.NodeId, depth: u32, mut out: std
             },
             .Free => out.push_str("ZStack(alignment: .topLeading) {\n"),
         }
-        let kids = cc_sorted_children(d, id)
-        if kids.is_empty() {
+        if n.children.is_empty() {
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("EmptyView()\n")
+        } else if cc_budget_at_limit(budget, out.len()) {
+            if cc_has_visible_child(d, n) { budget.truncated = true }
             cc_push_indent(mut out, depth + 1u32, 4u32)
             out.push_str("EmptyView()\n")
         } else {
-            for i in 0u64..kids.len() {
-                cg_emit_swift_node(d, kids[i], depth + 1u32, mut out)
-                if lp.mode is .Free {
-                    if d.idx_of(kids[i]) is .Some(ci) {
-                        let kn = d.nodes[ci]
-                        if std.f64.abs(kn.x) > 0.01 || std.f64.abs(kn.y) > 0.01 {
-                            cc_push_indent(mut out, depth + 2u32, 4u32)
-                            out.push_str(".offset(x: ${cc_fmt_f(kn.x, 1u32)}, y: ${cc_fmt_f(kn.y, 1u32)})\n")
+            let kids = cc_sorted_children(d, id)
+            if kids.is_empty() {
+                cc_push_indent(mut out, depth + 1u32, 4u32)
+                out.push_str("EmptyView()\n")
+            } else {
+                for i in 0u64..kids.len() {
+                    let before = budget.emitted
+                    cg_emit_swift_node(d, kids[i], depth + 1u32, mut budget, mut out)
+                    if budget.emitted > before && lp.mode is .Free {
+                        if d.idx_of(kids[i]) is .Some(ci) {
+                            let kn = d.nodes[ci]
+                            if std.f64.abs(kn.x) > 0.01 || std.f64.abs(kn.y) > 0.01 {
+                                cc_push_indent(mut out, depth + 2u32, 4u32)
+                                out.push_str(".offset(x: ${cc_fmt_f(kn.x, 1u32)}, y: ${cc_fmt_f(kn.y, 1u32)})\n")
+                            }
                         }
                     }
+                    if budget.truncated { break }
                 }
             }
         }
@@ -789,17 +856,25 @@ priv fn cg_emit_swift_node(d: doc.Doc, id: geom.NodeId, depth: u32, mut out: std
     cg_swift_modifiers(d, n, depth + 1u32, true, mut out)
 }
 
-/// Generates a SwiftUI `View` struct for `id` and its visible subtree.
-pub fn gen_swiftui(d: doc.Doc, id: geom.NodeId) -> str {
+priv fn cg_gen_swiftui_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32) -> str {
     let .Some(ni) = d.idx_of(id) else { return "" }
     let n = d.nodes[ni]
     if n.deleted { return "" }
     let name = cg_pascal_ident(n.name, "DesignView")
+    let budget = cc_budget_new(max_nodes)
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("import SwiftUI\n\nstruct $name: View {\n    var body: some View {\n")
-    cg_emit_swift_node(d, id, 2u32, mut out)
+    cg_emit_swift_node(d, id, 2u32, mut budget, mut out)
     out.push_str("    }\n}\n")
+    if budget.truncated {
+        out.push_str("// ${cc_trunc_msg(budget)}\n")
+    }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Generates a SwiftUI `View` struct for `id` and its visible subtree.
+pub fn gen_swiftui(d: doc.Doc, id: geom.NodeId) -> str {
+    cg_gen_swiftui_limited(d, id, 0u32)
 }
 
 // ============================================================================
@@ -937,13 +1012,15 @@ priv fn cg_emit_blood_node(
     id: geom.NodeId,
     depth: u32,
     mut seq: u32,
-    mut used_keys: Set<str>,
+    mut used_keys: CcNames,
+    mut budget: CcBudget,
     mut out: std.bytes.Bytes,
 ) {
-    if depth > 48u32 { return }
+    if depth > 48u32 || budget.truncated { return }
     let .Some(ni) = d.idx_of(id) else { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
+    if !cc_budget_try_take(mut budget, out.len()) { return }
 
     let key = cc_unique_class_name(n.name, n.kind, mut used_keys)
     let sexpr = cg_blood_style_expr(d, n)
@@ -1023,13 +1100,23 @@ priv fn cg_emit_blood_node(
             }
             out.push_str("v.$method(${cg_blood_str(key)}, $box_s) { mut v =>\n")
         }
-        let kids = cc_sorted_children(d, id)
-        if kids.is_empty() {
+        if n.children.is_empty() {
+            cc_push_indent(mut out, depth + 1u32, 4u32)
+            out.push_str("let _ = v.node_count()\n")
+        } else if cc_budget_at_limit(budget, out.len()) {
+            if cc_has_visible_child(d, n) { budget.truncated = true }
             cc_push_indent(mut out, depth + 1u32, 4u32)
             out.push_str("let _ = v.node_count()\n")
         } else {
-            for i in 0u64..kids.len() {
-                cg_emit_blood_node(d, kids[i], depth + 1u32, mut seq, mut used_keys, mut out)
+            let kids = cc_sorted_children(d, id)
+            if kids.is_empty() {
+                cc_push_indent(mut out, depth + 1u32, 4u32)
+                out.push_str("let _ = v.node_count()\n")
+            } else {
+                for i in 0u64..kids.len() {
+                    cg_emit_blood_node(d, kids[i], depth + 1u32, mut seq, mut used_keys, mut budget, mut out)
+                    if budget.truncated { break }
+                }
             }
         }
         cc_push_indent(mut out, depth, 4u32)
@@ -1041,8 +1128,7 @@ priv fn cg_emit_blood_node(
     out.push_str("v.rect(${cg_blood_str(key)}, $box_s)\n")
 }
 
-/// Generates valid Blood 0.0.25 `pkg/ui` view code for `id` and its visible subtree.
-pub fn gen_blood_ui(d: doc.Doc, id: geom.NodeId) -> str {
+priv fn cg_gen_blood_ui_limited(d: doc.Doc, id: geom.NodeId, max_nodes: u32) -> str {
     let .Some(ni) = d.idx_of(id) else { return "" }
     let n = d.nodes[ni]
     if n.deleted { return "" }
@@ -1050,31 +1136,47 @@ pub fn gen_blood_ui(d: doc.Doc, id: geom.NodeId) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("pub fn draw_$fn_name<Msg>(mut v: ui.View<Msg>) {\n")
     let seq: u32 = 0u32
-    let used_keys: Set<str> = Set.new()
-    cg_emit_blood_node(d, id, 1u32, mut seq, mut used_keys, mut out)
+    let used_keys = cc_names_new()
+    let budget = cc_budget_new(max_nodes)
+    cg_emit_blood_node(d, id, 1u32, mut seq, mut used_keys, mut budget, mut out)
     out.push_str("}\n")
+    if budget.truncated {
+        out.push_str("// ${cc_trunc_msg(budget)}\n")
+    }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Generates valid Blood 0.0.25 `pkg/ui` view code for `id` and its visible subtree.
+pub fn gen_blood_ui(d: doc.Doc, id: geom.NodeId) -> str {
+    cg_gen_blood_ui_limited(d, id, 0u32)
 }
 
 // ============================================================================
 // 5. Unified dispatcher
 // ============================================================================
 
+/// Generates code for `id` in the requested target language, stopping cleanly after
+/// `max_nodes` visible layers (and a preview byte guard) with a language-appropriate
+/// comment when truncated. `max_nodes == 0` disables all limits (identical to `gen_code`).
+pub fn gen_code_limited(d: doc.Doc, id: geom.NodeId, lang: str, max_nodes: u32) -> str {
+    let lo = std.text.ascii_lower_str(lang.trim())
+    match lo {
+        "css" => cg_gen_css_limited(d, id, max_nodes),
+        "html" => htm_export_limited(d, id, false, max_nodes),
+        "tailwind" | "tw" => cg_gen_tailwind_limited(d, id, max_nodes),
+        "react" | "tsx" | "jsx" => cg_gen_react_limited(d, id, max_nodes),
+        "swiftui" | "swift" => cg_gen_swiftui_limited(d, id, max_nodes),
+        "blood" | "blood-ui" | "blood_ui" => cg_gen_blood_ui_limited(d, id, max_nodes),
+        "tokens" | "css-vars" | "css_vars" => export_css_vars(d),
+        "dtcg" => export_dtcg(d),
+        _ => cg_gen_css_limited(d, id, max_nodes),
+    }
+}
+
 /// Generates code for `id` in the requested target language:
 /// `"css" | "html" | "tailwind" | "react" | "swiftui" | "blood" | "tokens"`.
 pub fn gen_code(d: doc.Doc, id: geom.NodeId, lang: str) -> str {
-    let lo = std.text.ascii_lower_str(lang.trim())
-    match lo {
-        "css" => gen_css(d, id),
-        "html" => export_html(d, id, false),
-        "tailwind" | "tw" => gen_tailwind(d, id),
-        "react" | "tsx" | "jsx" => gen_react(d, id),
-        "swiftui" | "swift" => gen_swiftui(d, id),
-        "blood" | "blood-ui" | "blood_ui" => gen_blood_ui(d, id),
-        "tokens" | "css-vars" | "css_vars" => export_css_vars(d),
-        "dtcg" => export_dtcg(d),
-        _ => gen_css(d, id),
-    }
+    gen_code_limited(d, id, lang, 0u32)
 }
 
 // ============================================================================
@@ -1167,4 +1269,176 @@ test "gen_code produces non-empty valid output for all 7 targets" {
     assert gen_code(d, mid, "tailwind").contains("font-['JetBrains_Mono']")
     assert gen_code(d, mid, "react").contains("font-['JetBrains_Mono']")
     assert gen_code(d, mid, "blood").contains("family: \"JetBrains Mono\"")
+}
+
+priv fn cg_test_count_sub(hay: str, needle: str) -> u64 {
+    let n = needle.len()
+    if n == 0u64 || hay.len() < n { return 0u64 }
+    let cnt: u64 = 0u64
+    let i: u64 = 0u64
+    while i + n <= hay.len() {
+        if std.text.matches_at(hay, i, needle) {
+            cnt += 1u64
+            i += n
+        } else {
+            i += 1u64
+        }
+    }
+    cnt
+}
+
+test "gen_code_limited truncates cleanly and matches gen_code at 0" {
+    let d = doc.Doc.new("cg2", "Limited", 1u64)
+    let page = d.pages[0u64]
+
+    let board = doc.Node.new(geom.NodeId.none(), .Frame, "Board")
+    board.w = 400.0; board.h = 300.0
+    board.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x1c1c20u32)))
+    let bid = d.add_node(page, move board)
+
+    let grp = doc.Node.new(geom.NodeId.none(), .Frame, "Group")
+    grp.x = 10.0; grp.y = 12.0; grp.w = 200.0; grp.h = 100.0
+    let gid = d.add_node(bid, move grp)
+
+    // Hidden child must not consume the visible-node budget.
+    let hid = doc.Node.new(geom.NodeId.none(), .Rect, "Hidden")
+    hid.visible = false
+    hid.x = 5.0; hid.y = 5.0; hid.w = 20.0; hid.h = 20.0
+    let _ = d.add_node(gid, move hid)
+
+    for i in 0u64..4u64 {
+        let c = doc.Node.new(geom.NodeId.none(), .Rect, "Card")
+        c.x = (i + 1u64).to_f64() * 16.0; c.y = 8.0; c.w = 40.0; c.h = 24.0
+        c.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x34353cu32)))
+        let _ = d.add_node(gid, move c)
+    }
+
+    let tail = doc.Node.new(geom.NodeId.none(), .Rect, "Tail")
+    tail.x = 30.0; tail.y = 140.0; tail.w = 50.0; tail.h = 20.0
+    let _ = d.add_node(bid, move tail)
+
+    let langs: [str; 8] = ["css", "html", "tailwind", "react", "swiftui", "blood", "tokens", "dtcg"]
+    for i in 0u64..langs.len() {
+        let full = gen_code(d, bid, langs[i])
+        assert gen_code_limited(d, bid, langs[i], 0u32) == full
+        assert gen_code_limited(d, bid, langs[i], 100u32) == full
+    }
+
+    let note4 = "Preview truncated at 4 layers. Select a smaller layer to inspect more."
+    let css4 = gen_code_limited(d, bid, "css", 4u32)
+    assert css4.contains(".board {") && css4.contains(".group {")
+    assert css4.contains(".card {") && css4.contains(".card-2 {")
+    assert !css4.contains(".card-3") && !css4.contains(".tail")
+    assert css4.ends_with("/* $note4 */\n")
+    assert cg_test_count_sub(css4, "{") == cg_test_count_sub(css4, "}")
+
+    let htm4 = gen_code_limited(d, bid, "html", 4u32)
+    assert htm4.contains("class=\"card-2\"") && !htm4.contains("card-3") && !htm4.contains("tail")
+    assert htm4.ends_with("<!-- $note4 -->\n")
+    assert cg_test_count_sub(htm4, "<div") == 4u64
+    assert cg_test_count_sub(htm4, "</div>") == 4u64
+
+    let tw4 = gen_code_limited(d, bid, "tailwind", 4u32)
+    assert tw4.ends_with("<!-- $note4 -->\n")
+    assert cg_test_count_sub(tw4, "<div") == 4u64
+    assert cg_test_count_sub(tw4, "</div>") == 4u64
+
+    let rx4 = gen_code_limited(d, bid, "react", 4u32)
+    assert rx4.contains("{/* $note4 */}")
+    assert rx4.ends_with("  );\n}\n")
+    assert cg_test_count_sub(rx4, "<div") == 4u64
+    assert cg_test_count_sub(rx4, "</div>") == 2u64
+    assert cg_test_count_sub(rx4, "/>") == 2u64
+    assert cg_test_count_sub(rx4, "{") == cg_test_count_sub(rx4, "}")
+
+    let sw4 = gen_code_limited(d, bid, "swiftui", 4u32)
+    assert sw4.ends_with("// $note4\n")
+    assert cg_test_count_sub(sw4, "Rectangle()") == 2u64
+    assert !sw4.contains("x: 48") && !sw4.contains("y: 140")
+    assert cg_test_count_sub(sw4, "{") == cg_test_count_sub(sw4, "}")
+
+    let bl4 = gen_code_limited(d, bid, "blood", 4u32)
+    assert bl4.contains("\"card-2\"") && !bl4.contains("\"card-3\"") && !bl4.contains("\"tail\"")
+    assert bl4.ends_with("// $note4\n")
+    assert cg_test_count_sub(bl4, "{") == cg_test_count_sub(bl4, "}")
+
+    // max_nodes == 1 closes the root container cleanly without sorting/emitting children.
+    let note1 = "Preview truncated at 1 layer. Select a smaller layer to inspect more."
+    assert gen_code_limited(d, bid, "css", 1u32).ends_with("/* $note1 */\n")
+    assert gen_code_limited(d, bid, "html", 1u32).ends_with("<!-- $note1 -->\n")
+    assert gen_code_limited(d, bid, "tailwind", 1u32).ends_with("<!-- $note1 -->\n")
+    let rx1 = gen_code_limited(d, bid, "react", 1u32)
+    assert rx1.contains("{/* $note1 */}") && rx1.ends_with("  );\n}\n")
+    let sw1 = gen_code_limited(d, bid, "swiftui", 1u32)
+    assert sw1.contains("EmptyView()") && sw1.ends_with("// $note1\n")
+    let bl1 = gen_code_limited(d, bid, "blood", 1u32)
+    assert bl1.contains("let _ = v.node_count()") && bl1.ends_with("// $note1\n")
+
+    // Exact suffix collision ordering matches prior behavior.
+    let names = cc_names_new()
+    assert cc_unique_class_name("Card", .Rect, mut names) == "card"
+    assert cc_unique_class_name("Card 2", .Rect, mut names) == "card-2"
+    assert cc_unique_class_name("Card", .Rect, mut names) == "card-3"
+    assert cc_unique_class_name("Card 2", .Rect, mut names) == "card-2-2"
+    assert cc_unique_class_name("Card", .Rect, mut names) == "card-4"
+}
+
+test "gen_code deduplicates 3000 identical Card names and sorts out-of-order children" {
+    let count: u64 = 3000u64
+    let d = doc.Doc.empty("cg-stress", "Stress", 1u64)
+    d.nodes = Vec.with_capacity(count + 2u64)
+    d.index = Map.with_capacity(count + 2u64)
+
+    let page_id = geom.NodeId.new(1u64, 1u64)
+    let page = doc.Node.new(page_id, .Page, "Grid")
+    page.order_key = geom.frac_for_index(0u64)
+    d.nodes.push(move page)
+    d.index.insert(page_id, 0u64)
+    d.pages.push(page_id)
+
+    let bid = geom.NodeId.new(1u64, 2u64)
+    let board = doc.Node.new(bid, .Frame, "Board 1")
+    board.parent = page_id
+    board.order_key = geom.frac_for_index(0u64)
+    board.w = 1000.0; board.h = 600.0
+    board.children = Vec.with_capacity(count)
+    d.nodes.push(move board)
+    d.index.insert(bid, 1u64)
+    d.nodes[0u64].children.push(bid)
+
+    // Insert in reverse order_key to exercise the O(N log N) merge sort path too.
+    for i in 0u64..count {
+        let cid = geom.NodeId.new(1u64, 3u64 + i)
+        let c = doc.Node.new(cid, .Rect, "Card")
+        c.parent = bid
+        c.order_key = geom.frac_for_index(count - 1u64 - i)
+        c.x = (count - 1u64 - i).to_f64()
+        c.y = 0.0; c.w = 56.0; c.h = 40.0
+        c.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x232327u32)))
+        let ci = d.nodes.len()
+        d.nodes.push(move c)
+        d.index.insert(cid, ci)
+        d.nodes[1u64].children.push(cid)
+    }
+    d.next_seq = 3u64 + count
+
+    let sorted = cc_sorted_children(d, bid)
+    assert sorted.len() == count
+    assert sorted[0u64] == geom.NodeId.new(1u64, 2u64 + count)
+    assert sorted[count - 1u64] == geom.NodeId.new(1u64, 3u64)
+
+    let css = gen_code(d, bid, "css")
+    assert css.contains(".card {\n") && css.contains(".card-2 {\n") && css.contains(".card-3000 {\n")
+    assert !css.contains(".card-3001")
+
+    let htm = gen_code(d, bid, "html")
+    assert htm.contains("class=\"card-3000\"") && !htm.contains("card-3001")
+
+    let bl = gen_code(d, bid, "blood")
+    assert bl.contains("\"card-3000\"") && !bl.contains("\"card-3001\"")
+
+    // Page-level limited CSS skips counting the Page node itself (1 board + 24 cards = 25).
+    let lim = gen_code_limited(d, page_id, "css", 25u32)
+    assert lim.contains(".board-1 {") && lim.contains(".card-24 {") && !lim.contains(".card-25")
+    assert lim.contains("Preview truncated at 25 layers.")
 }

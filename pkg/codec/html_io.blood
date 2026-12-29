@@ -63,20 +63,91 @@ priv fn cc_semantic_tag(n: doc.Node, in_interactive: bool) -> str {
     "div"
 }
 
-priv fn cc_unique_class_name(name: str, kind: doc.NodeKind, mut used: Set<str>) -> str {
+/// O(1) amortized unique class/key name allocator preserving exact suffix order.
+priv struct CcNames {
+    pub used: Set<str>
+    pub next: Map<str, u64>
+}
+
+priv fn cc_names_new() -> CcNames {
+    CcNames { used: Set.new(), next: Map.new() }
+}
+
+/// Maximum preview bytes emitted before stopping when `gen_code_limited` has `max_nodes > 0`.
+priv const CC_LIMITED_MAX_BYTES: u64 = 524288u64
+
+/// Optional node/byte cap for preview codegen (`max_nodes == 0` disables both caps).
+priv struct CcBudget {
+    pub max_nodes: u32 = 0u32
+    pub max_bytes: u64 = 0u64
+    pub emitted: u32 = 0u32
+    pub truncated: bool = false
+}
+
+priv fn cc_budget_new(max_nodes: u32) -> CcBudget {
+    CcBudget {
+        max_nodes,
+        max_bytes: if max_nodes == 0u32 { 0u64 } else { CC_LIMITED_MAX_BYTES },
+        emitted: 0u32,
+        truncated: false,
+    }
+}
+
+priv fn cc_budget_at_limit(b: CcBudget, cur_bytes: u64) -> bool {
+    if b.max_nodes == 0u32 { return false }
+    b.truncated || b.emitted >= b.max_nodes || (b.max_bytes > 0u64 && cur_bytes >= b.max_bytes)
+}
+
+priv fn cc_budget_try_take(mut b: CcBudget, cur_bytes: u64) -> bool {
+    if b.max_nodes == 0u32 {
+        b.emitted += 1u32
+        return true
+    }
+    if b.truncated || b.emitted >= b.max_nodes || (b.max_bytes > 0u64 && cur_bytes >= b.max_bytes) {
+        b.truncated = true
+        return false
+    }
+    b.emitted += 1u32
+    true
+}
+
+priv fn cc_trunc_msg(b: CcBudget) -> str {
+    let unit = if b.emitted == 1u32 { "layer" } else { "layers" }
+    "Preview truncated at ${b.emitted} $unit. Select a smaller layer to inspect more."
+}
+
+priv fn cc_has_visible_child(d: doc.Doc, n: doc.Node) -> bool {
+    for i in 0u64..n.children.len() {
+        if d.idx_of(n.children[i]) is .Some(ci) {
+            let c = d.nodes[ci]
+            if !c.deleted && c.visible && !(c.kind is .Slice) && !(c.kind is .Adjustment) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn cc_unique_class_name(name: str, kind: doc.NodeKind, mut names: CcNames) -> str {
     let raw = if name.trim().is_empty() { kind.tag() } else { slugify(name) }
     let base = if raw.is_empty() || !std.text.is_ascii_alpha(raw.byte(0u64)) {
         "el-$raw"
     } else {
         raw
     }
-    let cand = base.clone()
-    let n: u64 = 2u64
-    while used.contains(cand) {
+    if !names.used.contains(base) {
+        let _ = names.used.insert(base.clone())
+        return base
+    }
+    let n: u64 = names.next.lookup(base) ?? 2u64
+    let cand = "$base-$n"
+    n += 1u64
+    while names.used.contains(cand) {
         cand = "$base-$n"
         n += 1u64
     }
-    let _ = used.insert(cand.clone())
+    names.next.insert(base, n)
+    let _ = names.used.insert(cand.clone())
     cand
 }
 
@@ -628,23 +699,28 @@ priv fn htm_emit_node(
     is_root: bool,
     in_interactive: bool,
     depth: u32,
-    mut used_cls: Set<str>,
+    mut used_cls: CcNames,
+    mut budget: CcBudget,
     mut css: std.bytes.Bytes,
     mut body: std.bytes.Bytes,
     mut uses_var: bool,
 ) {
-    if depth > HTM_MAX_DEPTH { return }
+    if depth > HTM_MAX_DEPTH || budget.truncated { return }
     let .Some(ni) = d.idx_of(id) else { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
 
     if n.kind is .Page {
+        if n.children.is_empty() { return }
         let kids = cc_sorted_children(d, id)
         for i in 0u64..kids.len() {
-            htm_emit_node(d, kids[i], .Free, true, false, depth, mut used_cls, mut css, mut body, mut uses_var)
+            htm_emit_node(d, kids[i], .Free, true, false, depth, mut used_cls, mut budget, mut css, mut body, mut uses_var)
+            if budget.truncated { break }
         }
         return
     }
+
+    if !cc_budget_try_take(mut budget, css.len() + body.len()) { return }
 
     let cls = cc_unique_class_name(n.name, n.kind, mut used_cls)
     let decls = cc_node_css_decls(d, n, parent_mode, is_root, false)
@@ -715,39 +791,49 @@ priv fn htm_emit_node(
     body.push_str("<$tag class=\"$cls\"")
     if tag == "button" { body.push_str(" type=\"button\"") }
     body.push_byte('>')
-    let kids = cc_sorted_children(d, n.id)
-    let has_vis_kid = false
-    for i in 0u64..kids.len() {
-        if d.idx_of(kids[i]) is .Some(ci) && d.nodes[ci].visible && !(d.nodes[ci].kind is .Slice) && !(d.nodes[ci].kind is .Adjustment) {
-            has_vis_kid = true
-            break
+    if !n.children.is_empty() {
+        if cc_budget_at_limit(budget, css.len() + body.len()) {
+            if cc_has_visible_child(d, n) { budget.truncated = true }
+        } else {
+            let kids = cc_sorted_children(d, n.id)
+            let has_vis_kid = false
+            for i in 0u64..kids.len() {
+                if d.idx_of(kids[i]) is .Some(ci) && d.nodes[ci].visible && !(d.nodes[ci].kind is .Slice) && !(d.nodes[ci].kind is .Adjustment) {
+                    has_vis_kid = true
+                    break
+                }
+            }
+            if has_vis_kid {
+                body.push_byte('\n')
+                let child_inter = in_interactive || tag == "button" || tag == "a"
+                let child_mode = if n.kind.is_frame_like() { n.layout.mode } else { doc.LayoutMode.Free }
+                for i in 0u64..kids.len() {
+                    htm_emit_node(d, kids[i], child_mode, false, child_inter, depth + 1u32, mut used_cls, mut budget, mut css, mut body, mut uses_var)
+                    if budget.truncated { break }
+                }
+                cc_push_indent(mut body, depth, 2u32)
+            }
         }
-    }
-    if has_vis_kid {
-        body.push_byte('\n')
-        let child_inter = in_interactive || tag == "button" || tag == "a"
-        let child_mode = if n.kind.is_frame_like() { n.layout.mode } else { doc.LayoutMode.Free }
-        for i in 0u64..kids.len() {
-            htm_emit_node(d, kids[i], child_mode, false, child_inter, depth + 1u32, mut used_cls, mut css, mut body, mut uses_var)
-        }
-        cc_push_indent(mut body, depth, 2u32)
     }
     body.push_str("</$tag>\n")
 }
 
-/// Exports `node_id` (and its subtree) as clean, semantic HTML5 + CSS using real
-/// `display: flex` / `display: grid` and CSS custom properties for bound tokens.
-pub fn export_html(d: doc.Doc, node_id: geom.NodeId, standalone: bool) -> str {
+priv fn htm_export_limited(d: doc.Doc, node_id: geom.NodeId, standalone: bool, max_nodes: u32) -> str {
     let .Some(ni) = d.idx_of(node_id) else { return "" }
     if d.nodes[ni].deleted { return "" }
     let title = if !d.nodes[ni].name.is_empty() { d.nodes[ni].name.clone() } else if !d.name.is_empty() { d.name.clone() } else { "Export" }
 
-    let used_cls: Set<str> = Set.new()
+    let used_cls = cc_names_new()
+    let budget = cc_budget_new(max_nodes)
     let css = std.bytes.Bytes.with_capacity(512u64)
     let body = std.bytes.Bytes.with_capacity(512u64)
     let uses_var = false
     let base_depth = if standalone { 1u32 } else { 0u32 }
-    htm_emit_node(d, node_id, .Free, true, false, base_depth, mut used_cls, mut css, mut body, mut uses_var)
+    htm_emit_node(d, node_id, .Free, true, false, base_depth, mut used_cls, mut budget, mut css, mut body, mut uses_var)
+    if budget.truncated {
+        cc_push_indent(mut body, base_depth, 2u32)
+        body.push_str("<!-- ${cc_trunc_msg(budget)} -->\n")
+    }
 
     let has_live_vars = false
     for i in 0u64..d.variables.len() {
@@ -774,6 +860,12 @@ pub fn export_html(d: doc.Doc, node_id: geom.NodeId, standalone: bool) -> str {
         out.push_bytes(body.view_of())
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Exports `node_id` (and its subtree) as clean, semantic HTML5 + CSS using real
+/// `display: flex` / `display: grid` and CSS custom properties for bound tokens.
+pub fn export_html(d: doc.Doc, node_id: geom.NodeId, standalone: bool) -> str {
+    htm_export_limited(d, node_id, standalone, 0u32)
 }
 
 // ============================================================================
