@@ -1,0 +1,1208 @@
+/// Pure-Blood local-first Dawn (WebGPU) neural segmentation engine for Bleed.
+/// Runs "fast" (U2-Netp 320x320, BDU2 v1, Apache-2.0) and "hd"/"ultra"
+/// (BiRefNet_lite 512x512 / 1024x1024, BDML v1, MIT) using portable core WGSL
+/// on the caller's existing DawnHost.{instance,device,queue} handles.
+///
+/// Attributions (see web/public/data/models/LICENSES.txt):
+/// - U^2-Net (xuebinqin/U-2-Net), Qin et al., Pattern Recognition 2020, Apache-2.0.
+/// - BiRefNet_lite (ZhengPeng7/BiRefNet_lite), Zheng et al., CAAI AIR 2024, MIT.
+namespace bleed_desktop
+
+/// Outbound / inbound `HOST_EXT_BIN` tag matching `HI_OB_SEG_RUN` and `HI_IB_SEG_MASK`.
+pub const ML_TAG_SEG_RUN: u8 = 15u8
+pub const ML_TAG_SEG_MASK: u8 = 15u8
+
+/// Wire model codes matching `apps/editor/host_io.blood` and `web/host/bd-boot.js`.
+pub const ML_MODEL_AUTO: u8 = 0u8
+pub const ML_MODEL_FAST: u8 = 1u8
+pub const ML_MODEL_HD: u8 = 2u8
+pub const ML_MODEL_ULTRA: u8 = 3u8
+
+/// Canonical model filenames, download URLs, and expected uncompressed byte sizes.
+pub const ML_FAST_FILE: str = "u2netp-q8.bin"
+pub const ML_FAST_URL: str = "https://bleed.build/data/u2netp-q8.bin?v=38d80cb6"
+pub const ML_FAST_BYTES: u64 = 1_342_480u64
+
+pub const ML_HD_FILE: str = "birefnet-lite-q8.bin"
+pub const ML_HD_URL: str = "https://bleed.build/data/models/birefnet-lite-q8.bin?v=12f0572c"
+pub const ML_HD_BYTES: u64 = 45_364_048u64
+
+priv const ML_BDU2_MAGIC: u32 = 0x3255_4442u32 // "BDU2" little-endian
+priv const ML_U2_SIZE: u32 = 320u32
+priv const ML_U2_NPX: u64 = 102_400u64 // 320 * 320
+priv const ML_MIN_STORAGE_LIMIT: u64 = 134_217_728u64 // 128 MiB
+priv const ML_MIN_WG_STORAGE: u32 = 16_384u32 // 16 KiB (swin_attn uses 12,740 B)
+priv const ML_MIN_STORAGE_PER_STAGE: u32 = 7u32 // U2-Netp fuse uses 7 storage buffers
+
+/// Minimal C-ABI compute wrapper implemented in `c/dawn_compute.c`.
+pub extern service DawnCompute {
+    fn limits(dev: u64, mut max_buf: u64, mut max_storage: u64,
+              mut min_ubo_align: u32, mut max_wg_storage: u32,
+              mut max_storage_per_stage: u32) -> u32 = "bd_dawn_cmp_limits"
+
+    fn buf_create(dev: u64, size: u64, usage: u32) -> u64 = "bd_dawn_cmp_buf_create"
+    fn buf_write(queue: u64, buf: u64, offset: u64, data: [u8]) = "bd_dawn_cmp_buf_write"
+    fn buf_release(buf: u64) = "bd_dawn_cmp_buf_release"
+    fn buf_destroy(buf: u64) = "bd_dawn_cmp_buf_destroy"
+    fn buf_read_sync(inst: u64, dev: u64, buf: u64, mut out: [u8]) -> u32 = "bd_dawn_cmp_buf_read_sync"
+
+    fn push_val_scope(dev: u64) = "bd_dawn_cmp_push_val_scope"
+    fn pop_val_scope(inst: u64, dev: u64, mut err_out: [u8], mut err_len: u32) -> u32 = "bd_dawn_cmp_pop_val_scope"
+
+    fn shader_create(inst: u64, dev: u64, wgsl: [u8], mut err_out: [u8], mut err_len: u32) -> u64 = "bd_dawn_cmp_shader_create"
+    fn shader_release(mod_h: u64) = "bd_dawn_cmp_shader_release"
+    fn pipeline_create(inst: u64, dev: u64, mod_h: u64, entry: [u8], mut err_out: [u8], mut err_len: u32) -> u64 = "bd_dawn_cmp_pipeline_create"
+    fn pipeline_bgl(pipe: u64, group_idx: u32) -> u64 = "bd_dawn_cmp_pipeline_bgl"
+    fn pipeline_release(pipe: u64) = "bd_dawn_cmp_pipeline_release"
+    fn bgl_release(bgl: u64) = "bd_dawn_cmp_bgl_release"
+
+    fn bg_create(dev: u64, bgl: u64, ubo_buf: u64, ubo_off: u64, ubo_size: u64,
+                 storage_count: u32,
+                 b1: u64, b2: u64, b3: u64, b4: u64,
+                 b5: u64, b6: u64, b7: u64) -> u64 = "bd_dawn_cmp_bg_create"
+    fn bg_release(bg: u64) = "bd_dawn_cmp_bg_release"
+
+    fn enc_create(dev: u64) -> u64 = "bd_dawn_cmp_enc_create"
+    fn enc_copy_buf(enc: u64, src: u64, src_off: u64, dst: u64, dst_off: u64, size: u64) = "bd_dawn_cmp_enc_copy_buf"
+    fn enc_submit(queue: u64, enc: u64) = "bd_dawn_cmp_enc_submit"
+    fn enc_discard(enc: u64) = "bd_dawn_cmp_enc_discard"
+
+    fn pass_begin(enc: u64) -> u64 = "bd_dawn_cmp_pass_begin"
+    fn pass_set_pipeline(pass: u64, pipe: u64) = "bd_dawn_cmp_pass_set_pipeline"
+    fn pass_set_bg(pass: u64, group_idx: u32, bg: u64) = "bd_dawn_cmp_pass_set_bg"
+    fn pass_dispatch(pass: u64, gx: u32, gy: u32, gz: u32) = "bd_dawn_cmp_pass_dispatch"
+    fn pass_end(pass: u64) = "bd_dawn_cmp_pass_end"
+
+    fn wait_idle(inst: u64, dev: u64, queue: u64) -> u32 = "bd_dawn_cmp_wait_idle"
+}
+
+@derive(Copy, Eq, Show)
+pub struct MlStatus {
+    pub supported: bool = false
+    pub cached_fast: bool = false
+    pub cached_hd: bool = false
+    pub loaded_fast: bool = false
+    pub loaded_hd: bool = false
+}
+
+/// Full segmentation output including resolved model, matte dimensions, and runtime.
+pub struct MlSegResult {
+    pub model: str
+    pub model_code: u8
+    pub mask_w: u32
+    pub mask_h: u32
+    pub ms: u32
+    pub mask: Vec<u8>
+}
+
+@derive(Copy)
+priv struct MlU2Step {
+    pub pipe: u64 = 0u64
+    pub bg: u64 = 0u64
+    pub gx: u32 = 0u32
+    pub gy: u32 = 0u32
+    pub gz: u32 = 0u32
+}
+
+priv struct MlU2Model {
+    pub loaded: bool = false
+    pub p_d1: MlPipe = MlPipe {}
+    pub p_gen: MlPipe = MlPipe {}
+    pub p_pool: MlPipe = MlPipe {}
+    pub p_fuse: MlPipe = MlPipe {}
+    pub bufs: Vec<u64> = []
+    pub plan: Vec<MlU2Step> = []
+    pub in_buf: u64 = 0u64
+    pub out_buf: u64 = 0u64
+    pub rb_buf: u64 = 0u64
+    pub gpu_bytes: u64 = 0u64
+}
+
+priv struct MlBdu2Header {
+    pub slots: Vec<u32>
+    pub n_slots: u32
+    pub n_ops: u32
+    pub in_slot: u32
+    pub out_slot: u32
+    pub w_cnt: u32
+    pub sb_cnt: u32
+    pub op_off: u64
+    pub w_off: u64
+    pub sb_off: u64
+}
+
+priv struct MlTriKernel {
+    pub off: Vec<u32>
+    pub len: Vec<u32>
+    pub wt: Vec<f32>
+    pub max_k: u64
+}
+
+@derive(Copy)
+priv struct MlDevLimits {
+    pub ok: bool = false
+    pub max_buf: u64 = 0u64
+    pub max_storage: u64 = 0u64
+    pub u_stride: u64 = 256u64
+    pub max_wg_storage: u32 = 0u32
+    pub max_storage_per_stage: u32 = 0u32
+}
+
+/// Native desktop ML segmentation host. Owns compiled compute pipelines and
+/// resident model GPU buffers, lazily loaded on first `preload` or `segment`.
+pub struct MlHost {
+    pub assets_dir: str
+    pub cache_dir: str
+    priv bound_dev: u64 = 0u64
+    priv u2: MlU2Model = MlU2Model {}
+    priv biref: MlBirefModel = MlBirefModel {}
+    priv err: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Shared utilities (CRC-32 slice-by-4, byte writes, shader compile, limits)
+// ---------------------------------------------------------------------------
+
+priv fn ml_ceil_div(a: u32, b: u32) -> u32 {
+    if a == 0u32 { 1u32 } else { (a + b - 1u32) / b }
+}
+
+priv fn ml_put_u32_le(mut dst: Vec<u8>, off: u64, v: u32) {
+    dst[off] = (v & 0xffu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+/// IEEE 802.3 CRC-32 (slice-by-4 for fast 43 MiB BDML verification).
+priv fn ml_crc32(data: [u8]) -> u32 {
+    let t0: [u32; 256] = [0u32; 256]
+    let t1: [u32; 256] = [0u32; 256]
+    let t2: [u32; 256] = [0u32; 256]
+    let t3: [u32; 256] = [0u32; 256]
+    for i in 0u64..256u64 {
+        let c = i.to_u32()
+        for _k in 0u32..8u32 {
+            c = if (c & 1u32) != 0u32 { 0xedb8_8320u32 ^ (c >> 1u32) } else { c >> 1u32 }
+        }
+        t0[i] = c
+    }
+    for i in 0u64..256u64 {
+        let c0 = t0[i]
+        let c1 = (c0 >> 8u32) ^ t0[(c0 & 0xffu32).to_u64()]
+        let c2 = (c1 >> 8u32) ^ t0[(c1 & 0xffu32).to_u64()]
+        let c3 = (c2 >> 8u32) ^ t0[(c2 & 0xffu32).to_u64()]
+        t1[i] = c1
+        t2[i] = c2
+        t3[i] = c3
+    }
+    let c: u32 = 0xffff_ffffu32
+    let n = data.len()
+    let n4 = n & (0xffff_ffff_ffff_ffffu64 ^ 3u64)
+    let i: u64 = 0u64
+    while i < n4 {
+        let d0 = ((c ^ data[i].to_u32()) & 0xffu32).to_u64()
+        let d1 = (((c >> 8u32) ^ data[i + 1u64].to_u32()) & 0xffu32).to_u64()
+        let d2 = (((c >> 16u32) ^ data[i + 2u64].to_u32()) & 0xffu32).to_u64()
+        let d3 = (((c >> 24u32) ^ data[i + 3u64].to_u32()) & 0xffu32).to_u64()
+        c = t3[d0] ^ t2[d1] ^ t1[d2] ^ t0[d3]
+        i += 4u64
+    }
+    while i < n {
+        c = t0[((c ^ data[i].to_u32()) & 0xffu32).to_u64()] ^ (c >> 8u32)
+        i += 1u64
+    }
+    c ^ 0xffff_ffffu32
+}
+
+priv fn ml_pop_val_scope(inst: u64, dev: u64) -> str needs { DawnCompute } {
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let err_len: u32 = 0u32
+    if DawnCompute.pop_val_scope(inst, dev, mut err_buf, mut err_len) != 0u32 {
+        return ""
+    }
+    let n = if err_len.to_u64() > 2048u64 { 2048u64 } else { err_len.to_u64() }
+    if n > 0u64 { std.text.from_utf8_lossy(err_buf[0u64..n]) } else { "validation error" }
+}
+
+priv fn ml_compile_from_mod(inst: u64, dev: u64, label: str, mod_h: u64, entry: str) -> Result<MlPipe, str> needs { DawnCompute } {
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let err_len: u32 = 0u32
+    let pipe = DawnCompute.pipeline_create(inst, dev, mod_h, entry, mut err_buf, mut err_len)
+    if pipe == 0u64 {
+        let n = if err_len.to_u64() > 2048u64 { 2048u64 } else { err_len.to_u64() }
+        let msg = if n > 0u64 { std.text.from_utf8_lossy(err_buf[0u64..n]) } else { "compute pipeline creation failed" }
+        return .Err("pipeline '${label}': ${msg}")
+    }
+    let bgl = DawnCompute.pipeline_bgl(pipe, 0u32)
+    if bgl == 0u64 {
+        DawnCompute.pipeline_release(pipe)
+        return .Err("pipeline '${label}': missing bind group layout 0")
+    }
+    .Ok(MlPipe { pipe, bgl })
+}
+
+priv fn ml_compile_shader(inst: u64, dev: u64, label: str, wgsl: str) -> Result<u64, str> needs { DawnCompute } {
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let err_len: u32 = 0u32
+    let mod_h = DawnCompute.shader_create(inst, dev, wgsl, mut err_buf, mut err_len)
+    if mod_h == 0u64 {
+        let n = if err_len.to_u64() > 2048u64 { 2048u64 } else { err_len.to_u64() }
+        let msg = if n > 0u64 { std.text.from_utf8_lossy(err_buf[0u64..n]) } else { "WGSL compilation failed" }
+        return .Err("shader '${label}': ${msg}")
+    }
+    .Ok(mod_h)
+}
+
+priv fn ml_compile_one(inst: u64, dev: u64, label: str, wgsl: str, entry: str) -> Result<MlPipe, str> needs { DawnCompute } {
+    let mod_h = match ml_compile_shader(inst, dev, label, wgsl) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(e),
+    }
+    let res = ml_compile_from_mod(inst, dev, label, mod_h, entry)
+    DawnCompute.shader_release(mod_h)
+    res
+}
+
+priv fn ml_query_limits(inst: u64, dev: u64) -> MlDevLimits needs { DawnCompute } {
+    if inst == 0u64 || dev == 0u64 { return MlDevLimits {} }
+    let max_buf: u64 = 0u64
+    let max_storage: u64 = 0u64
+    let min_ubo: u32 = 256u32
+    let max_wg: u32 = 0u32
+    let max_sps: u32 = 0u32
+    if DawnCompute.limits(dev, mut max_buf, mut max_storage, mut min_ubo, mut max_wg, mut max_sps) == 0u32 {
+        return MlDevLimits {}
+    }
+    let align = if min_ubo == 0u32 { 256u64 } else { min_ubo.to_u64() }
+    let u_stride = if align >= 256u64 { align } else { ((256u64 + align - 1u64) / align) * align }
+    let eff_storage = if max_storage < max_buf { max_storage } else { max_buf }
+    let ok = eff_storage >= ML_MIN_STORAGE_LIMIT
+        && max_wg >= ML_MIN_WG_STORAGE
+        && max_sps >= ML_MIN_STORAGE_PER_STAGE
+    MlDevLimits {
+        ok,
+        max_buf,
+        max_storage: eff_storage,
+        u_stride,
+        max_wg_storage: max_wg,
+        max_storage_per_stage: max_sps,
+    }
+}
+
+priv fn ml_file_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else { return false }
+    st.len > 0u64 && st.len <= ML_MAX_MODEL_BYTES
+}
+
+priv fn ml_strip_trailing_slash(dir: str) -> str {
+    let n = dir.len()
+    while n > 1u64 && (dir.byte(n - 1u64) == '/' || dir.byte(n - 1u64) == '\\') {
+        n -= 1u64
+    }
+    dir[0u64..n].clone()
+}
+
+priv fn ml_find_model_path(assets_dir: str, cache_dir: str, is_hd: bool) -> Option<str> needs { std.sys.Fs } {
+    let file = if is_hd { ML_HD_FILE } else { ML_FAST_FILE }
+    if !assets_dir.is_empty() {
+        let a = ml_strip_trailing_slash(assets_dir)
+        let p1 = if is_hd { "${a}/data/models/${file}" } else { "${a}/data/${file}" }
+        if ml_file_nonempty(p1) { return .Some(p1) }
+        let p2 = if is_hd { "${a}/data/${file}" } else { "${a}/data/models/${file}" }
+        if ml_file_nonempty(p2) { return .Some(p2) }
+    }
+    if !cache_dir.is_empty() {
+        let c = ml_strip_trailing_slash(cache_dir)
+        let p3 = "${c}/models/${file}"
+        if ml_file_nonempty(p3) { return .Some(p3) }
+    }
+    .None
+}
+
+priv fn ml_bool_str(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+// ---------------------------------------------------------------------------
+// U2-Netp ("fast", 320x320, BDU2 v1) parser, preprocess, init, and runner
+// ---------------------------------------------------------------------------
+
+priv fn ml_f32_to_f16(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let s = (b >> 16u32) & 0x8000u32
+    let e = (b >> 23u32) & 255u32
+    let m = b & 0x007f_ffffu32
+    if e <= 112u32 { return s.to_u16() }
+    if e >= 143u32 { return (s | 0x7bffu32).to_u16() }
+    let mag = ((e - 112u32) << 10u32) + ((m + 0x0fffu32 + ((m >> 13u32) & 1u32)) >> 13u32)
+    let clamped = if mag > 0x7bffu32 { 0x7bffu32 } else { mag }
+    (s | clamped).to_u16()
+}
+
+priv fn ml_mk_tri(in_len: u32, out_len: u32) -> MlTriKernel {
+    let in_f = in_len.to_f64()
+    let out_f = out_len.to_f64()
+    let sc = in_f / out_f
+    let fs = if sc > 1.0 { sc } else { 1.0 }
+    let inv = 1.0 / fs
+    let max_k = std.f64.ceil(fs * 2.0).to_u64() + 2u64
+    let ol = out_len.to_u64()
+    let in_i = in_len.to_i64()
+
+    let off: Vec<u32> = Vec.filled(ol, 0u32)
+    let len: Vec<u32> = Vec.filled(ol, 0u32)
+    let wt: Vec<f32> = Vec.filled(ol * max_k, 0.0f32)
+
+    for i in 0u64..ol {
+        let c = (i.to_f64() + 0.5) * sc
+        let x0_raw = std.f64.floor(c - fs + 0.5).to_i64()
+        let x1_raw = std.f64.floor(c + fs + 0.5).to_i64()
+        let x0 = if x0_raw < 0i64 { 0i64 } else { x0_raw }
+        let x1 = if x1_raw > in_i { in_i } else { x1_raw }
+        let base = i * max_k
+        let sum = 0.0
+        let n: u64 = 0u64
+        let x = x0
+        while x < x1 && n < max_k {
+            let d = std.f64.abs(x.to_f64() + 0.5 - c) * inv
+            let v = if d >= 1.0 { 0.0 } else { 1.0 - d }
+            wt[base + n] = v.to_f32()
+            sum += v
+            n += 1u64
+            x += 1i64
+        }
+        if n == 0u64 || sum <= 0.0 {
+            let ci = std.f64.floor(c).to_i64()
+            let cc = if ci < 0i64 { 0i64 } else if ci >= in_i { in_i - 1i64 } else { ci }
+            off[i] = cc.to_u32()
+            len[i] = 1u32
+            wt[base] = 1.0f32
+        } else {
+            off[i] = x0.to_u32()
+            len[i] = n.to_u32()
+            for k in 0u64..n {
+                wt[base + k] = (wt[base + k].to_f64() / sum).to_f32()
+            }
+        }
+    }
+    MlTriKernel { off: move off, len: move len, wt: move wt, max_k }
+}
+
+/// Separable triangle-filter resize to 320x320 + straight-alpha composite over
+/// 128 gray + ImageNet normalization -> packed f16x4 (vec2u) bytes.
+priv fn ml_u2_preprocess(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
+    let sz = ML_U2_SIZE.to_u64()
+    let kx = ml_mk_tri(w, ML_U2_SIZE)
+    let ky = ml_mk_tri(h, ML_U2_SIZE)
+    let acc: Vec<f32> = Vec.filled(ML_U2_NPX * 3u64, 0.0f32)
+    let row: Vec<f32> = Vec.filled(sz * 3u64, 0.0f32)
+    let w64 = w.to_u64()
+    let inv255 = 1.0 / 255.0
+
+    let oy_lo: u64 = 0u64
+    for sy in 0u32..h {
+        while oy_lo < sz && ky.off[oy_lo] + ky.len[oy_lo] <= sy {
+            oy_lo += 1u64
+        }
+        if oy_lo >= sz || ky.off[oy_lo] > sy { continue }
+        let r_base = sy.to_u64() * w64 * 4u64
+        for ox in 0u64..sz {
+            let sx0 = kx.off[ox].to_u64()
+            let n = kx.len[ox].to_u64()
+            let wb = ox * kx.max_k
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            for k in 0u64..n {
+                let p = r_base + (sx0 + k) * 4u64
+                let wk = kx.wt[wb + k].to_f64()
+                let a = rgba[p + 3u64]
+                if a == 255u8 {
+                    r += rgba[p].to_f64() * wk
+                    g += rgba[p + 1u64].to_f64() * wk
+                    b += rgba[p + 2u64].to_f64() * wk
+                } else {
+                    let af = a.to_f64() * inv255
+                    let bg = 128.0 * (1.0 - af)
+                    r += (rgba[p].to_f64() * af + bg) * wk
+                    g += (rgba[p + 1u64].to_f64() * af + bg) * wk
+                    b += (rgba[p + 2u64].to_f64() * af + bg) * wk
+                }
+            }
+            let o = ox * 3u64
+            row[o] = r.to_f32()
+            row[o + 1u64] = g.to_f32()
+            row[o + 2u64] = b.to_f32()
+        }
+        let oy = oy_lo
+        while oy < sz && ky.off[oy] <= sy {
+            let d = sy - ky.off[oy]
+            if d < ky.len[oy] {
+                let wy = ky.wt[oy * ky.max_k + d.to_u64()]
+                if wy != 0.0f32 {
+                    let ab = oy * sz * 3u64
+                    for i in 0u64..(sz * 3u64) {
+                        acc[ab + i] = acc[ab + i] + row[i] * wy
+                    }
+                }
+            }
+            oy += 1u64
+        }
+    }
+
+    let m0 = 0.485
+    let m1 = 0.456
+    let m2 = 0.406
+    let s0 = 1.0 / 0.229
+    let s1 = 1.0 / 0.224
+    let s2 = 1.0 / 0.225
+    let dst = std.bytes.Bytes.with_capacity(ML_U2_NPX * 8u64)
+    for i in 0u64..ML_U2_NPX {
+        let s = i * 3u64
+        let rn = ((acc[s].to_f64() * inv255 - m0) * s0).to_f32()
+        let gn = ((acc[s + 1u64].to_f64() * inv255 - m1) * s1).to_f32()
+        let bn = ((acc[s + 2u64].to_f64() * inv255 - m2) * s2).to_f32()
+        dst.push_u16_le(ml_f32_to_f16(rn))
+        dst.push_u16_le(ml_f32_to_f16(gn))
+        dst.push_u16_le(ml_f32_to_f16(bn))
+        dst.push_u16_le(0u16)
+    }
+    std.bytes.Bytes.into_vec(move dst)
+}
+
+priv fn ml_parse_bdu2(data: [u8]) -> Result<MlBdu2Header, str> {
+    let blen = data.len()
+    if blen < 48u64 || blen > ML_MAX_MODEL_BYTES {
+        return .Err("invalid BDU2 byte length")
+    }
+    let magic = std.bytes.load_u32_le(data, 0u64)
+    let ver = std.bytes.load_u32_le(data, 4u64)
+    let flags = std.bytes.load_u32_le(data, 8u64)
+    let in_sz = std.bytes.load_u32_le(data, 12u64)
+    let n_slots = std.bytes.load_u32_le(data, 16u64)
+    let n_ops = std.bytes.load_u32_le(data, 20u64)
+    let in_slot = std.bytes.load_u32_le(data, 24u64)
+    let out_slot = std.bytes.load_u32_le(data, 28u64)
+    let w_cnt = std.bytes.load_u32_le(data, 32u64)
+    let sb_cnt = std.bytes.load_u32_le(data, 36u64)
+    let total = std.bytes.load_u32_le(data, 40u64).to_u64()
+    let want_crc = std.bytes.load_u32_le(data, 44u64)
+
+    if magic != ML_BDU2_MAGIC || ver != 1u32 || flags != 1u32 || in_sz != ML_U2_SIZE || total != blen {
+        return .Err("invalid BDU2 header")
+    }
+    if n_slots == 0u32 || n_slots > 128u32 || n_ops == 0u32 || n_ops > 1024u32
+        || in_slot >= n_slots || out_slot >= n_slots || (sb_cnt & 3u32) != 0u32 {
+        return .Err("invalid BDU2 table counts")
+    }
+    let op_off = 48u64 + n_slots.to_u64() * 4u64
+    let w_off = op_off + n_ops.to_u64() * 40u64
+    let sb_off = w_off + w_cnt.to_u64() * 4u64
+    if sb_off + sb_cnt.to_u64() * 4u64 != total {
+        return .Err("truncated or misaligned BDU2 payload")
+    }
+    if ml_crc32(data[48u64..total]) != want_crc {
+        return .Err("BDU2 CRC mismatch")
+    }
+    let slots: Vec<u32> = []
+    for i in 0u64..n_slots.to_u64() {
+        let sz = std.bytes.load_u32_le(data, 48u64 + i * 4u64)
+        if sz == 0u32 { return .Err("zero-sized BDU2 slot") }
+        slots.push(sz)
+    }
+    if slots[in_slot.to_u64()].to_u64() < ML_U2_NPX * 8u64
+        || slots[out_slot.to_u64()].to_u64() < ML_U2_NPX * 4u64 {
+        return .Err("BDU2 I/O slot too small")
+    }
+    .Ok(MlBdu2Header {
+        slots: move slots, n_slots, n_ops, in_slot, out_slot, w_cnt, sb_cnt,
+        op_off, w_off, sb_off,
+    })
+}
+
+priv fn ml_u2_destroy(mut m: MlU2Model) needs { DawnCompute } {
+    for i in 0u64..m.plan.len() {
+        if m.plan[i].bg != 0u64 { DawnCompute.bg_release(m.plan[i].bg) }
+    }
+    m.plan.clear()
+    for i in 0u64..m.bufs.len() {
+        if m.bufs[i] != 0u64 { DawnCompute.buf_release(m.bufs[i]) }
+    }
+    m.bufs.clear()
+    ml_pipe_release(mut m.p_d1)
+    ml_pipe_release(mut m.p_gen)
+    ml_pipe_release(mut m.p_pool)
+    ml_pipe_release(mut m.p_fuse)
+    m.in_buf = 0u64
+    m.out_buf = 0u64
+    m.rb_buf = 0u64
+    m.gpu_bytes = 0u64
+    m.loaded = false
+}
+
+priv fn ml_u2_load(
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    data: [u8],
+    u_stride: u64,
+    max_storage: u64,
+) -> Result<MlU2Model, str> needs { DawnCompute } {
+    let hdr = match ml_parse_bdu2(data) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let m = MlU2Model {}
+    let cm = match ml_compile_shader(inst, dev, "u2_conv", ML_WGSL_U2_CONV) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    match ml_compile_from_mod(inst, dev, "u2_conv_d1", cm, "conv_d1") {
+        .Ok(p) => { m.p_d1 = p },
+        .Err(e) => { DawnCompute.shader_release(cm); ml_u2_destroy(mut m); return .Err(e) },
+    }
+    match ml_compile_from_mod(inst, dev, "u2_conv_gen", cm, "conv_gen") {
+        .Ok(p) => { m.p_gen = p },
+        .Err(e) => { DawnCompute.shader_release(cm); ml_u2_destroy(mut m); return .Err(e) },
+    }
+    DawnCompute.shader_release(cm)
+    match ml_compile_one(inst, dev, "u2_pool", ML_WGSL_U2_POOL, "main") {
+        .Ok(p) => { m.p_pool = p },
+        .Err(e) => { ml_u2_destroy(mut m); return .Err(e) },
+    }
+    match ml_compile_one(inst, dev, "u2_fuse", ML_WGSL_U2_FUSE, "main") {
+        .Ok(p) => { m.p_fuse = p },
+        .Err(e) => { ml_u2_destroy(mut m); return .Err(e) },
+    }
+
+    let w_bytes = hdr.w_cnt.to_u64() * 4u64
+    let sb_bytes = hdr.sb_cnt.to_u64() * 4u64
+    let u_bytes = hdr.n_ops.to_u64() * u_stride
+    if w_bytes > max_storage || sb_bytes > max_storage {
+        ml_u2_destroy(mut m)
+        return .Err("U2-Netp weights exceed device maxStorageBufferBindingSize")
+    }
+
+    DawnCompute.push_val_scope(dev)
+    let build_err = ""
+    let sb: Vec<u64> = []
+    for i in 0u64..hdr.n_slots.to_u64() {
+        let sz = hdr.slots[i].to_u64()
+        if sz > max_storage { build_err = "U2-Netp slot exceeds maxStorageBufferBindingSize"; break }
+        let usage = DAWN_BUF_STORAGE
+        if i == hdr.in_slot.to_u64() { usage = usage | DAWN_BUF_COPY_DST }
+        if i == hdr.out_slot.to_u64() { usage = usage | DAWN_BUF_COPY_SRC }
+        let b = DawnCompute.buf_create(dev, sz, usage)
+        if b == 0u64 { build_err = "failed to allocate U2-Netp slot buffer"; break }
+        m.bufs.push(b)
+        m.gpu_bytes += ml_pad4_u64(sz)
+        sb.push(b)
+    }
+
+    let w_buf: u64 = 0u64
+    let sb_buf: u64 = 0u64
+    let u_buf: u64 = 0u64
+    let rb_buf: u64 = 0u64
+    if build_err.is_empty() {
+        w_buf = DawnCompute.buf_create(dev, w_bytes, DAWN_BUF_STORAGE | DAWN_BUF_COPY_DST)
+        sb_buf = DawnCompute.buf_create(dev, sb_bytes, DAWN_BUF_STORAGE | DAWN_BUF_COPY_DST)
+        u_buf = DawnCompute.buf_create(dev, u_bytes, DAWN_BUF_UNIFORM | DAWN_BUF_COPY_DST)
+        rb_buf = DawnCompute.buf_create(dev, ML_U2_NPX * 4u64, DAWN_BUF_MAP_READ | DAWN_BUF_COPY_DST)
+        if w_buf != 0u64 { m.bufs.push(w_buf); m.gpu_bytes += w_bytes }
+        if sb_buf != 0u64 { m.bufs.push(sb_buf); m.gpu_bytes += sb_bytes }
+        if u_buf != 0u64 { m.bufs.push(u_buf); m.gpu_bytes += u_bytes }
+        if rb_buf != 0u64 { m.bufs.push(rb_buf); m.gpu_bytes += ML_U2_NPX * 4u64 }
+        if w_buf == 0u64 || sb_buf == 0u64 || u_buf == 0u64 || rb_buf == 0u64 {
+            build_err = "failed to allocate U2-Netp parameter buffers"
+        }
+    }
+
+    let u_cpu = if build_err.is_empty() { Vec.zeroed_u8(u_bytes) } else { [] }
+    if build_err.is_empty() {
+        for i in 0u64..hdr.n_ops.to_u64() {
+            let k = hdr.op_off + i * 40u64
+            let o0 = std.bytes.load_u32_le(data, k)
+            let o1 = std.bytes.load_u32_le(data, k + 4u64)
+            let o2 = std.bytes.load_u32_le(data, k + 8u64)
+            let o3 = std.bytes.load_u32_le(data, k + 12u64)
+            let o4 = std.bytes.load_u32_le(data, k + 16u64)
+            let o5 = std.bytes.load_u32_le(data, k + 20u64)
+            let o6 = std.bytes.load_u32_le(data, k + 24u64)
+            let o7 = std.bytes.load_u32_le(data, k + 28u64)
+            let o8 = std.bytes.load_u32_le(data, k + 32u64)
+            let o9 = std.bytes.load_u32_le(data, k + 36u64)
+
+            let kind = o0 & 255u32
+            let fl = (o0 >> 8u32) & 255u32
+            let dil = (o0 >> 16u32) & 255u32
+            let out_s = o1 & 0xffffu32
+            let i0 = o1 >> 16u32
+            let i1 = o2 & 0xffffu32
+            let rs = o2 >> 16u32
+            let oh = o3 & 0xffffu32
+            let ow = o3 >> 16u32
+            let ih = o4 & 0xffffu32
+            let iw = o4 >> 16u32
+            let u_off = i * u_stride
+
+            if out_s >= hdr.n_slots || i0 >= hdr.n_slots || out_s == i0 {
+                build_err = "invalid BDU2 op ${i} slot index"
+                break
+            }
+            if kind == 0u32 {
+                let ic0 = o5 & 0xffffu32
+                let ic1 = o5 >> 16u32
+                let oc4 = o6 & 0xffffu32
+                let wo = o7
+                let sbo = o8
+                let b1 = if (fl & 2u32) != 0u32 { i1 } else { i0 }
+                let br = if (fl & 4u32) != 0u32 { rs } else { i0 }
+                let mul = if (fl & 16u32) != 0u32 { 2u64 } else { 1u64 }
+                let w_need = oc4.to_u64() * (ic0.to_u64() + ic1.to_u64()) * 36u64 * mul
+                if b1 >= hdr.n_slots || br >= hdr.n_slots || b1 == out_s || br == out_s
+                    || wo.to_u64() + w_need > hdr.w_cnt.to_u64()
+                    || sbo.to_u64() + oc4.to_u64() * 8u64 > hdr.sb_cnt.to_u64() {
+                    build_err = "invalid BDU2 conv op ${i}"
+                    break
+                }
+                let vals: [u32; 12] = [oh, ow, ih, iw, ic0, ic1, oc4, fl, dil, wo, sbo >> 2u32, 0u32]
+                for vi in 0u64..12u64 { ml_put_u32_le(mut u_cpu, u_off + vi * 4u64, vals[vi]) }
+                let fast = dil == 1u32 && oc4 >= 4u32 && (oc4 & 3u32) == 0u32
+                let p = if fast { m.p_d1 } else { m.p_gen }
+                let ts = if fast { 16u32 } else { 8u32 }
+                let bg = DawnCompute.bg_create(
+                    dev, p.bgl, u_buf, u_off, 64u64, 6u32,
+                    w_buf, sb_buf, sb[i0.to_u64()], sb[b1.to_u64()], sb[br.to_u64()], sb[out_s.to_u64()], 0u64,
+                )
+                if bg == 0u64 { build_err = "failed to create U2-Netp conv bind group"; break }
+                m.plan.push(MlU2Step {
+                    pipe: p.pipe, bg,
+                    gx: ml_ceil_div(ow, ts),
+                    gy: ml_ceil_div(oh, ts),
+                    gz: if fast { oc4 >> 2u32 } else { oc4 },
+                })
+            } else if kind == 1u32 {
+                let c4 = o5 & 0xffffu32
+                let vals: [u32; 8] = [oh, ow, ih, iw, c4, 0u32, 0u32, 0u32]
+                for vi in 0u64..8u64 { ml_put_u32_le(mut u_cpu, u_off + vi * 4u64, vals[vi]) }
+                let bg = DawnCompute.bg_create(
+                    dev, m.p_pool.bgl, u_buf, u_off, 64u64, 2u32,
+                    sb[i0.to_u64()], sb[out_s.to_u64()], 0u64, 0u64, 0u64, 0u64, 0u64,
+                )
+                if bg == 0u64 { build_err = "failed to create U2-Netp pool bind group"; break }
+                m.plan.push(MlU2Step {
+                    pipe: m.p_pool.pipe, bg,
+                    gx: ml_ceil_div(ow, 8u32),
+                    gy: ml_ceil_div(oh, 8u32),
+                    gz: c4,
+                })
+            } else if kind == 2u32 {
+                let ss: [u32; 6] = [i0, i1, rs, o7 & 0xffffu32, o7 >> 16u32, o9 & 0xffffu32]
+                let sbo = o8
+                let bad = sbo.to_u64() + 8u64 > hdr.sb_cnt.to_u64()
+                for si in 0u64..6u64 {
+                    if ss[si] >= hdr.n_slots || ss[si] == out_s { bad = true }
+                }
+                if bad { build_err = "invalid BDU2 fuse op ${i}"; break }
+                let vals: [u32; 8] = [oh, ow, ih, iw, o5 & 0xffffu32, o5 >> 16u32, o6 & 0xffffu32, o6 >> 16u32]
+                for vi in 0u64..8u64 { ml_put_u32_le(mut u_cpu, u_off + vi * 4u64, vals[vi]) }
+                let fsrc = hdr.sb_off + sbo.to_u64() * 4u64
+                for bi in 0u64..32u64 { u_cpu[u_off + 32u64 + bi] = data[fsrc + bi] }
+                let bg = DawnCompute.bg_create(
+                    dev, m.p_fuse.bgl, u_buf, u_off, 64u64, 7u32,
+                    sb[ss[0u64].to_u64()], sb[ss[1u64].to_u64()], sb[ss[2u64].to_u64()],
+                    sb[ss[3u64].to_u64()], sb[ss[4u64].to_u64()], sb[ss[5u64].to_u64()],
+                    sb[out_s.to_u64()],
+                )
+                if bg == 0u64 { build_err = "failed to create U2-Netp fuse bind group"; break }
+                m.plan.push(MlU2Step {
+                    pipe: m.p_fuse.pipe, bg,
+                    gx: ml_ceil_div(ow, 16u32),
+                    gy: ml_ceil_div(oh, 16u32),
+                    gz: 1u32,
+                })
+            } else {
+                build_err = "unknown BDU2 op kind ${kind}"
+                break
+            }
+        }
+    }
+
+    if build_err.is_empty() {
+        DawnCompute.buf_write(queue, w_buf, 0u64, data[hdr.w_off..(hdr.w_off + w_bytes)])
+        DawnCompute.buf_write(queue, sb_buf, 0u64, data[hdr.sb_off..(hdr.sb_off + sb_bytes)])
+        DawnCompute.buf_write(queue, u_buf, 0u64, u_cpu.view_of())
+    }
+    let verr = ml_pop_val_scope(inst, dev)
+    if !build_err.is_empty() || !verr.is_empty() {
+        ml_u2_destroy(mut m)
+        return .Err(if !build_err.is_empty() { build_err } else { "U2-Netp init validation error: ${verr}" })
+    }
+    m.in_buf = sb[hdr.in_slot.to_u64()]
+    m.out_buf = sb[hdr.out_slot.to_u64()]
+    m.rb_buf = rb_buf
+    m.loaded = true
+    .Ok(move m)
+}
+
+priv fn ml_u2_run(inst: u64, dev: u64, queue: u64, m: MlU2Model, rgba: [u8], w: u32, h: u32) -> Result<Vec<u8>, str> needs { DawnCompute } {
+    let in_cpu = ml_u2_preprocess(rgba, w, h)
+    let rb_bytes = ML_U2_NPX * 4u64
+
+    DawnCompute.push_val_scope(dev)
+    DawnCompute.buf_write(queue, m.in_buf, 0u64, in_cpu.view_of())
+    let enc = DawnCompute.enc_create(dev)
+    if enc == 0u64 {
+        let _ = ml_pop_val_scope(inst, dev)
+        return .Err("failed to create U2-Netp command encoder")
+    }
+    let pass = DawnCompute.pass_begin(enc)
+    if pass == 0u64 {
+        DawnCompute.enc_discard(enc)
+        let _ = ml_pop_val_scope(inst, dev)
+        return .Err("failed to begin U2-Netp compute pass")
+    }
+    for i in 0u64..m.plan.len() {
+        let st = m.plan[i]
+        DawnCompute.pass_set_pipeline(pass, st.pipe)
+        DawnCompute.pass_set_bg(pass, 0u32, st.bg)
+        DawnCompute.pass_dispatch(pass, st.gx, st.gy, st.gz)
+    }
+    DawnCompute.pass_end(pass)
+    DawnCompute.enc_copy_buf(enc, m.out_buf, 0u64, m.rb_buf, 0u64, rb_bytes)
+    DawnCompute.enc_submit(queue, enc)
+    let verr = ml_pop_val_scope(inst, dev)
+    if !verr.is_empty() {
+        return .Err("U2-Netp Dawn validation error: ${verr}")
+    }
+
+    let raw_buf: buf<u8> = std.buf.filled<u8>(rb_bytes, 0u8)
+    let read_ok = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw_buf, 0u64, rb_bytes)
+        DawnCompute.buf_read_sync(inst, dev, m.rb_buf, mut dst) != 0u32
+    }
+    if !read_ok { return .Err("U2-Netp readback map failed") }
+
+    let view: [u8] = std.buf.slice_u8_mut(mut raw_buf, 0u64, rb_bytes)
+    let mn: f32 = 1.0f32
+    let mx: f32 = 0.0f32
+    for i in 0u64..ML_U2_NPX {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64))
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 {
+            return .Err("U2-Netp produced out-of-range output")
+        }
+        if v < mn { mn = v }
+        if v > mx { mx = v }
+    }
+    let span = (mx - mn).to_f64()
+    let stretch = span > 0.05
+    let inv = if stretch { 255.0 / (if span > 1.0e-6 { span } else { 1.0e-6 }) } else { 255.0 }
+    let lo = if stretch { mn.to_f64() } else { 0.0 }
+
+    let mask = Vec.zeroed_u8(ML_U2_NPX)
+    for i in 0u64..ML_U2_NPX {
+        let v = std.f32.from_bits(std.bytes.load_u32_le(view, i * 4u64)).to_f64()
+        let q = std.f64.round((v - lo) * inv)
+        let b = if q <= 0.0 { 0u8 } else if q >= 255.0 { 255u8 } else { q.to_u8() }
+        mask[i] = b
+    }
+    .Ok(move mask)
+}
+
+// ---------------------------------------------------------------------------
+// Public model metadata & wire helpers
+// ---------------------------------------------------------------------------
+
+/// Maps a wire model code (0..3) to its canonical name.
+pub fn ml_model_name(code: u8) -> str {
+    match code {
+        1u8 => "fast",
+        2u8 => "hd",
+        3u8 => "ultra",
+        _ => "auto",
+    }
+}
+
+/// Maps a canonical model name to its wire model code (0..3).
+pub fn ml_model_code(model: str) -> u8 {
+    match model {
+        "fast" => ML_MODEL_FAST,
+        "hd" => ML_MODEL_HD,
+        "ultra" => ML_MODEL_ULTRA,
+        _ => ML_MODEL_AUTO,
+    }
+}
+
+/// Returns the HTTPS download URL for a model so `host_net.blood` can fetch
+/// missing weights without duplicating HTTP logic here.
+pub fn ml_model_url(model: str) -> Option<str> {
+    match model {
+        "fast" => .Some(ML_FAST_URL),
+        "hd" | "ultra" => .Some(ML_HD_URL),
+        _ => .None,
+    }
+}
+
+/// Returns the expected uncompressed byte size of a model binary, or 0 if unknown.
+pub fn ml_model_expected_bytes(model: str) -> u64 {
+    match model {
+        "fast" => ML_FAST_BYTES,
+        "hd" | "ultra" => ML_HD_BYTES,
+        _ => 0u64,
+    }
+}
+
+/// Formats an `ml.progress` JSON message for `editor.desktop_host_ext`.
+pub fn ml_progress_json(model: str, phase: str, pct: u32, loaded: u64, total: u64) -> str {
+    let cp = if pct > 100u32 { 100u32 } else { pct }
+    "{\"op\":\"ml.progress\",\"model\":${doc.json_escape(model)},\"phase\":${doc.json_escape(phase)},\"pct\":${cp},\"loaded\":${loaded},\"total\":${total}}"
+}
+
+/// Encodes a failed `HI_IB_SEG_MASK` (tag 15, 15 bytes) response for `req_id`.
+pub fn ml_encode_seg_fail(req_id: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(15u64)
+    b.push_byte(ML_TAG_SEG_MASK)
+    b.push_u32_le(req_id)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes a successful `HI_IB_SEG_MASK` (tag 15, 15-byte header + matte) response.
+pub fn ml_encode_seg_ok(req_id: u32, used_code: u8, mask_w: u32, mask_h: u32, ms: u32, mask: [u8]) -> Vec<u8> {
+    if mask_w == 0u32 || mask_h == 0u32 || mask_w > 65535u32 || mask_h > 65535u32
+        || mask.len() != mask_w.to_u64() * mask_h.to_u64() {
+        return ml_encode_seg_fail(req_id)
+    }
+    let uc = if used_code >= 1u8 && used_code <= 3u8 { used_code } else { ML_MODEL_FAST }
+    let b = std.bytes.Bytes.with_capacity(15u64 + mask.len())
+    b.push_byte(ML_TAG_SEG_MASK)
+    b.push_u32_le(req_id)
+    b.push_byte(1u8)
+    b.push_byte(uc)
+    b.push_u16_le(mask_w.to_u16())
+    b.push_u16_le(mask_h.to_u16())
+    b.push_u32_le(ms)
+    b.push_bytes(mask)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// MlHost public API
+// ---------------------------------------------------------------------------
+
+pub fn MlHost.new(assets_dir: str, cache_dir: str) -> MlHost {
+    MlHost { assets_dir: assets_dir.clone(), cache_dir: cache_dir.clone() }
+}
+
+pub fn MlHost.last_error(h: MlHost) -> str {
+    h.err.clone()
+}
+
+pub fn MlHost.gpu_bytes(h: MlHost) -> u64 {
+    let total = h.u2.gpu_bytes
+    if h.biref.loaded {
+        total += h.biref.weights_bytes + h.biref.u_stride * ML_BATCH_DISPATCH_LIMIT
+    }
+    total
+}
+
+/// Releases all resident Dawn buffers, bind groups, bind group layouts, and
+/// compute pipelines. Does not destroy the caller-owned Dawn device/queue.
+pub fn MlHost.shutdown(mut h: MlHost) needs { DawnCompute } {
+    ml_u2_destroy(mut h.u2)
+    ml_biref_destroy(mut h.biref)
+    h.bound_dev = 0u64
+}
+
+priv fn ml_bind_device(mut h: MlHost, dev: u64) needs { DawnCompute } {
+    if h.bound_dev != 0u64 && h.bound_dev != dev {
+        h.shutdown()
+    }
+    h.bound_dev = dev
+}
+
+pub fn MlHost.status(h: MlHost, inst: u64, dev: u64) -> MlStatus needs { std.sys.Fs, DawnCompute } {
+    let lim = ml_query_limits(inst, dev)
+    let same_dev = dev != 0u64 && h.bound_dev == dev
+    let lf = same_dev && h.u2.loaded
+    let lh = same_dev && h.biref.loaded
+    let cf = lf || (ml_find_model_path(h.assets_dir, h.cache_dir, false) is .Some(_))
+    let ch = lh || (ml_find_model_path(h.assets_dir, h.cache_dir, true) is .Some(_))
+    MlStatus {
+        supported: lim.ok,
+        cached_fast: cf,
+        cached_hd: ch,
+        loaded_fast: lf,
+        loaded_hd: lh,
+    }
+}
+
+/// Deterministic `"auto"` resolution matching `bd-ml.js`: `"hd"` when
+/// BiRefNet_lite is loaded or cached locally, otherwise `"fast"`.
+pub fn MlHost.resolve_model(h: MlHost, model: str) -> Result<str, str> needs { std.sys.Fs } {
+    if model.is_empty() || model == "auto" {
+        if h.biref.loaded || (ml_find_model_path(h.assets_dir, h.cache_dir, true) is .Some(_)) {
+            return .Ok("hd")
+        }
+        return .Ok("fast")
+    }
+    if model == "fast" || model == "hd" || model == "ultra" {
+        return .Ok(model.clone())
+    }
+    .Err("unknown model '${model}'")
+}
+
+/// Validates downloaded model bytes (magic, version, bounds, CRC-32) and saves
+/// them under `<cache_dir>/models/<file>`. Returns the installed file path.
+pub fn MlHost.install_model_bytes(mut h: MlHost, model: str, bytes: [u8]) -> Result<str, str> needs { std.sys.Fs } {
+    let is_hd = match model {
+        "fast" => false,
+        "hd" | "ultra" => true,
+        _ => {
+            let msg = "unknown model '${model}'"
+            h.err = msg.clone()
+            return .Err(msg)
+        }
+    }
+    if h.cache_dir.is_empty() {
+        let msg = "cache_dir is empty; cannot install model '${model}'"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    if is_hd {
+        if ml_parse_bdml(bytes, "birefnet-lite") is .Err(e) {
+            h.err = e.clone()
+            return .Err(e)
+        }
+    } else {
+        if ml_parse_bdu2(bytes) is .Err(e) {
+            h.err = e.clone()
+            return .Err(e)
+        }
+    }
+    let dir = "${ml_strip_trailing_slash(h.cache_dir)}/models"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        let msg = "failed to create model cache directory '${dir}'"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    let file = if is_hd { ML_HD_FILE } else { ML_FAST_FILE }
+    let dst = "${dir}/${file}"
+    let copy = std.bytes.Bytes.with_capacity(bytes.len())
+    copy.push_bytes(bytes)
+    if (try std.sys.Fs.write(dst, std.bytes.Bytes.into_vec(move copy))) is .Err(_) {
+        let msg = "failed to write model file '${dst}'"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    h.err = ""
+    .Ok(dst)
+}
+
+/// Loads and compiles the requested model (`"auto"`, `"fast"`, `"hd"`, `"ultra"`)
+/// from `<assets_dir>/data/...` or `<cache_dir>/models/...`. Returns the
+/// resolved model name or an error message.
+pub fn MlHost.preload_result(mut h: MlHost, inst: u64, dev: u64, queue: u64, model: str) -> Result<str, str> needs { std.sys.Fs, DawnCompute } {
+    if inst == 0u64 || dev == 0u64 || queue == 0u64 {
+        let msg = "Dawn WebGPU handles are unavailable"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    let lim = ml_query_limits(inst, dev)
+    if !lim.ok {
+        let msg = "Dawn device does not meet minimum compute limits (need >=128 MiB storage, >=16 KiB workgroup, >=7 storage buffers/stage)"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    ml_bind_device(mut h, dev)
+    let id = match h.resolve_model(model) {
+        .Ok(s) => s,
+        .Err(e) => { h.err = e.clone(); return .Err(e) },
+    }
+    let is_hd = id != "fast"
+    if (!is_hd && h.u2.loaded) || (is_hd && h.biref.loaded) {
+        h.err = ""
+        return .Ok(id)
+    }
+    let .Some(path) = ml_find_model_path(h.assets_dir, h.cache_dir, is_hd) else {
+        let file = if is_hd { ML_HD_FILE } else { ML_FAST_FILE }
+        let msg = "model '${id}' (${file}) not found in assets or cache"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else {
+        let msg = "failed to read model file '${path}'"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    if is_hd {
+        match ml_biref_load(inst, dev, queue, bytes.view_of(), lim.u_stride, lim.max_storage) {
+            .Ok(m) => { h.biref = move m; h.err = ""; .Ok(id) }
+            .Err(e) => { h.err = e.clone(); .Err(e) }
+        }
+    } else {
+        match ml_u2_load(inst, dev, queue, bytes.view_of(), lim.u_stride, lim.max_storage) {
+            .Ok(m) => { h.u2 = move m; h.err = ""; .Ok(id) }
+            .Err(e) => { h.err = e.clone(); .Err(e) }
+        }
+    }
+}
+
+pub fn MlHost.preload(mut h: MlHost, inst: u64, dev: u64, queue: u64, model: str) -> bool needs { std.sys.Fs, DawnCompute } {
+    h.preload_result(inst, dev, queue, model) is .Ok(_)
+}
+
+priv fn ml_segment_inner(
+    mut h: MlHost,
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    model: str,
+    rgba: [u8],
+    w: u32,
+    h_px: u32,
+) -> Result<(str, u32, Vec<u8>), str> needs { std.sys.Fs, DawnCompute } {
+    if w == 0u32 || h_px == 0u32 {
+        let msg = "invalid image dimensions ${w}x${h_px}"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    if w.to_u64() * h_px.to_u64() > rgba.len() / 4u64 {
+        let msg = "rgba buffer smaller than w * h * 4"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    let id = match h.preload_result(inst, dev, queue, model) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if id == "fast" {
+        match ml_u2_run(inst, dev, queue, h.u2, rgba, w, h_px) {
+            .Ok(mask) => { h.err = ""; .Ok((id, ML_U2_SIZE, move mask)) }
+            .Err(e) => { h.err = e.clone(); .Err(e) }
+        }
+    } else {
+        let size = if id == "ultra" { 1024u32 } else { 512u32 }
+        match ml_biref_run(inst, dev, queue, h.biref, rgba, w, h_px, size) {
+            .Ok(mask) => { h.err = ""; .Ok((id, size, move mask)) }
+            .Err(e) => { h.err = e.clone(); .Err(e) }
+        }
+    }
+}
+
+/// Runs neural segmentation and returns the raw 1-byte-per-pixel alpha matte
+/// expected by `apps/editor/host_io.blood` (320x320 for `fast`, 512x512 for
+/// `hd`, 1024x1024 for `ultra`).
+pub fn MlHost.segment(
+    mut h: MlHost,
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    model: str,
+    rgba: [u8],
+    w: u32,
+    h_px: u32,
+) -> Result<Vec<u8>, str> needs { std.sys.Fs, DawnCompute } {
+    match ml_segment_inner(mut h, inst, dev, queue, model, rgba, w, h_px) {
+        .Ok((_, _, mask)) => .Ok(move mask),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Runs neural segmentation and returns the matte together with resolved model
+/// id/code, square matte dimensions, and inference latency in milliseconds
+/// (excluding one-time model load/compile, matching `bd-ml.js`).
+pub fn MlHost.segment_full(
+    mut h: MlHost,
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    model: str,
+    rgba: [u8],
+    w: u32,
+    h_px: u32,
+) -> Result<MlSegResult, str> needs { std.sys.Fs, DawnCompute, HostBridge } {
+    if w == 0u32 || h_px == 0u32 {
+        let msg = "invalid image dimensions ${w}x${h_px}"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    if w.to_u64() * h_px.to_u64() > rgba.len() / 4u64 {
+        let msg = "rgba buffer smaller than w * h * 4"
+        h.err = msg.clone()
+        return .Err(msg)
+    }
+    let id = match h.preload_result(inst, dev, queue, model) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let t0 = HostBridge.mono_ns()
+    let res = if id == "fast" {
+        ml_u2_run(inst, dev, queue, h.u2, rgba, w, h_px)
+    } else {
+        let size = if id == "ultra" { 1024u32 } else { 512u32 }
+        ml_biref_run(inst, dev, queue, h.biref, rgba, w, h_px, size)
+    }
+    let dt_ns = HostBridge.mono_ns() - t0
+    let ms_u64 = (dt_ns + 500_000u64) / 1_000_000u64
+    let ms = if ms_u64 > 0xffff_ffffu64 { 0xffff_ffffu32 } else { ms_u64.to_u32() }
+    let size = if id == "fast" { ML_U2_SIZE } else if id == "ultra" { 1024u32 } else { 512u32 }
+    match res {
+        .Ok(mask) => {
+            h.err = ""
+            let code = ml_model_code(id)
+            .Ok(MlSegResult { model: id, model_code: code, mask_w: size, mask_h: size, ms, mask: move mask })
+        }
+        .Err(e) => { h.err = e.clone(); .Err(e) }
+    }
+}
+
+/// Handles an outbound `HI_OB_SEG_RUN` (tag 15) payload and returns the encoded
+/// `HI_IB_SEG_MASK` (tag 15) reply (or an empty Vec when `payload.len() < 14`).
+/// Falls back to `"fast"` if a non-fast model fails, matching `bd-boot.js`.
+pub fn MlHost.handle_seg_run_bin(
+    mut h: MlHost,
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    payload: [u8],
+) -> Vec<u8> needs { std.sys.Fs, DawnCompute, HostBridge } {
+    if payload.len() < 14u64 || payload[0u64] != ML_TAG_SEG_RUN {
+        return []
+    }
+    let rid = std.bytes.load_u32_le(payload, 1u64)
+    let mc = payload[5u64]
+    let w = std.bytes.load_u32_le(payload, 6u64)
+    let h_px = std.bytes.load_u32_le(payload, 10u64)
+    let rgba = payload[14u64..payload.len()]
+    if w == 0u32 || h_px == 0u32 || w.to_u64() * h_px.to_u64() > rgba.len() / 4u64 {
+        return ml_encode_seg_fail(rid)
+    }
+    let model = ml_model_name(mc)
+    let r = h.segment_full(inst, dev, queue, model, rgba, w, h_px)
+    if (r is .Err(_)) && model != "fast" {
+        r = h.segment_full(inst, dev, queue, "fast", rgba, w, h_px)
+    }
+    match r {
+        .Ok(seg) => ml_encode_seg_ok(rid, seg.model_code, seg.mask_w, seg.mask_h, seg.ms, seg.mask.view_of()),
+        .Err(_) => ml_encode_seg_fail(rid),
+    }
+}
+
+/// Formats an `ml.status` JSON reply for `editor.desktop_host_ext`.
+pub fn MlHost.status_json(h: MlHost, inst: u64, dev: u64, req_id: u32) -> str needs { std.sys.Fs, DawnCompute } {
+    let s = h.status(inst, dev)
+    "{\"op\":\"ml.status\",\"reqId\":${req_id},\"supported\":${ml_bool_str(s.supported)},\"cachedFast\":${ml_bool_str(s.cached_fast)},\"cachedHd\":${ml_bool_str(s.cached_hd)},\"loadedFast\":${ml_bool_str(s.loaded_fast)},\"loadedHd\":${ml_bool_str(s.loaded_hd)}}"
+}
+
+/// Formats an `ml.preload` JSON reply for `editor.desktop_host_ext`.
+pub fn MlHost.preload_json(h: MlHost, inst: u64, dev: u64, req_id: u32, model: str, ok: bool) -> str needs { std.sys.Fs, DawnCompute } {
+    let s = h.status(inst, dev)
+    "{\"op\":\"ml.preload\",\"reqId\":${req_id},\"model\":${doc.json_escape(model)},\"ok\":${ml_bool_str(ok)},\"supported\":${ml_bool_str(s.supported)},\"cachedFast\":${ml_bool_str(s.cached_fast)},\"cachedHd\":${ml_bool_str(s.cached_hd)},\"loadedFast\":${ml_bool_str(s.loaded_fast)},\"loadedHd\":${ml_bool_str(s.loaded_hd)}}"
+}

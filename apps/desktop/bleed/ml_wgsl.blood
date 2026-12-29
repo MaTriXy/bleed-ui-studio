@@ -1,0 +1,962 @@
+/// Portable core WGSL compute shaders for Bleed's native neural segmentation
+/// engine (no optional WebGPU extensions, <= 7 storage buffers per stage,
+/// <= 12.5 KiB workgroup storage).
+/// Math is identical to web/host/bd-seg-webgpu.js (U2-Netp, Apache-2.0) and
+/// web/public/js/bd-ml.js (BiRefNet_lite, MIT).
+namespace bleed_desktop
+
+// GEMM / Conv2d uniform flags (matching bd-ml.js).
+priv const ML_F_RELU: u32 = 1u32
+priv const ML_F_GELU: u32 = 2u32
+priv const ML_F_SIGMOID: u32 = 4u32
+priv const ML_F_HAS_BIAS: u32 = 8u32
+priv const ML_F_W_F32: u32 = 16u32
+priv const ML_F_ACC_INPLACE: u32 = 32u32
+
+// ---------------------------------------------------------------------------
+// U2-Netp ("fast", 320x320, BDU2 v1) shaders
+// ---------------------------------------------------------------------------
+
+priv const ML_WGSL_U2_CONV: str = r#"
+struct P { h:u32, w:u32, ih:u32, iw:u32, ic0:u32, ic1:u32, oc4:u32, flags:u32, dil:u32, wOff:u32, sbOff:u32, pad:u32 }
+@group(0) @binding(0) var<uniform> p: P; @group(0) @binding(1) var<storage, read> W: array<u32>; @group(0) @binding(2) var<storage, read> SB: array<vec4f>;
+@group(0) @binding(3) var<storage, read> in0: array<vec2u>; @group(0) @binding(4) var<storage, read> in1: array<vec2u>;
+@group(0) @binding(5) var<storage, read> res: array<vec2u>; @group(0) @binding(6) var<storage, read_write> out: array<vec2u>;
+fn up4(v: vec2u) -> vec4f { return vec4f(unpack2x16float(v.x), unpack2x16float(v.y)); }
+fn pk4(v: vec4f) -> vec2u { let c = clamp(v, vec4f(-65504.0), vec4f(65504.0)); return vec2u(pack2x16float(c.xy), pack2x16float(c.zw)); }
+fn rd0(i: u32, f: bool) -> vec4f { if (f) { return vec4f(bitcast<vec2f>(in0[i*2u]), bitcast<vec2f>(in0[i*2u+1u])); } return up4(in0[i]); }
+fn lw(base: u32, k: u32, i16: bool) -> vec4f {
+  if (i16) { let a = W[base+k*2u]; let b = W[base+k*2u+1u]; return vec4f(f32(bitcast<i32>(a<<16u)>>16), f32(bitcast<i32>(a)>>16), f32(bitcast<i32>(b<<16u)>>16), f32(bitcast<i32>(b)>>16)); }
+  let a = W[base+k]; return vec4f(f32(bitcast<i32>(a<<24u)>>24), f32(bitcast<i32>(a<<16u)>>24), f32(bitcast<i32>(a<<8u)>>24), f32(bitcast<i32>(a)>>24));
+}
+fn samp(ic: u32, x: i32, y: i32) -> vec4f {
+  if (x < 0 || y < 0 || u32(x) >= p.w || u32(y) >= p.h) { return vec4f(0.0); }
+  let ux = u32(x); let uy = u32(y);
+  if (ic >= p.ic0) { return up4(in1[(ic-p.ic0)*p.h*p.w + uy*p.w + ux]); }
+  let f = (p.flags & 32u) != 0u;
+  if ((p.flags & 8u) == 0u) { return rd0(ic*p.h*p.w + uy*p.w + ux, f); }
+  let fx = clamp((f32(ux)+0.5)*(f32(p.iw)/f32(p.w))-0.5, 0.0, f32(p.iw-1u)); let fy = clamp((f32(uy)+0.5)*(f32(p.ih)/f32(p.h))-0.5, 0.0, f32(p.ih-1u));
+  let x0 = u32(fx); let y0 = u32(fy); let x1 = min(x0+1u, p.iw-1u); let y1 = min(y0+1u, p.ih-1u); let b = ic*p.ih*p.iw; let tx = fx-f32(x0);
+  return mix(mix(rd0(b+y0*p.iw+x0,f), rd0(b+y0*p.iw+x1,f), tx), mix(rd0(b+y1*p.iw+x0,f), rd0(b+y1*p.iw+x1,f), tx), fy-f32(y0));
+}
+fn storeOut(oc: u32, x: u32, y: u32, acc: vec4f) {
+  if (x >= p.w || y >= p.h) { return; }
+  let i = oc*p.h*p.w + y*p.w + x; var v = acc * SB[p.sbOff+oc] + SB[p.sbOff+p.oc4+oc];
+  if ((p.flags & 1u) != 0u) { v = max(v, vec4f(0.0)); } if ((p.flags & 4u) != 0u) { v += up4(res[i]); }
+  if ((p.flags & 64u) != 0u) { out[i*2u] = bitcast<vec2u>(v.xy); out[i*2u+1u] = bitcast<vec2u>(v.zw); } else { out[i] = pk4(v); }
+}
+var<workgroup> tile: array<vec4f, 324>; var<workgroup> wt: array<vec4f, 144>;
+@compute @workgroup_size(8, 8, 1)
+fn conv_d1(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
+  let tid = lid.y*8u+lid.x; let bx = i32(wid.x*16u)-1; let by = i32(wid.y*16u)-1; let tx = lid.x*2u; let ty = lid.y*2u;
+  let icT = p.ic0+p.ic1; let i16 = (p.flags & 16u) != 0u; let step = select(144u, 288u, i16);
+  var a0 = array<vec4f,4>(); var a1 = array<vec4f,4>(); var a2 = array<vec4f,4>(); var a3 = array<vec4f,4>();
+  for (var ic = 0u; ic < icT; ic++) {
+    for (var i = tid; i < 324u; i += 64u) { tile[i] = samp(ic, bx + i32(i%18u), by + i32(i/18u)); }
+    let wb = p.wOff + (wid.z*icT + ic)*step;
+    for (var i = tid; i < 144u; i += 64u) { wt[i] = lw(wb, i, i16); }
+    workgroupBarrier();
+    for (var ky = 0u; ky < 3u; ky++) { for (var kx = 0u; kx < 3u; kx++) {
+      let r = (ty+ky)*18u + tx + kx; let tap = (ky*3u+kx)*4u;
+      let q0 = tile[r]; let q1 = tile[r+1u]; let q2 = tile[r+18u]; let q3 = tile[r+19u];
+      for (var g = 0u; g < 4u; g++) { let o = g*36u+tap; let m = mat4x4f(wt[o],wt[o+1u],wt[o+2u],wt[o+3u]); a0[g]+=m*q0; a1[g]+=m*q1; a2[g]+=m*q2; a3[g]+=m*q3; }
+    }}
+    workgroupBarrier();
+  }
+  let ox = wid.x*16u+tx; let oy = wid.y*16u+ty;
+  for (var g = 0u; g < 4u; g++) { let oc = wid.z*4u+g; storeOut(oc,ox,oy,a0[g]); storeOut(oc,ox+1u,oy,a1[g]); storeOut(oc,ox,oy+1u,a2[g]); storeOut(oc,ox+1u,oy+1u,a3[g]); }
+}
+@compute @workgroup_size(8, 8, 1)
+fn conv_gen(@builtin(global_invocation_id) gid: vec3u) {
+  let x = gid.x; let y = gid.y; let oc = gid.z; if (x >= p.w || y >= p.h || oc >= p.oc4) { return; }
+  let icT = p.ic0+p.ic1; let i16 = (p.flags & 16u) != 0u; let gSz = min(p.oc4, 4u); let d = i32(p.dil); let mul = select(1u, 2u, i16);
+  var acc = vec4f(0.0);
+  for (var ic = 0u; ic < icT; ic++) {
+    let wb = p.wOff + ((((oc>>2u)*icT + ic)*gSz + (oc&3u))*36u)*mul;
+    for (var ky = 0u; ky < 3u; ky++) { for (var kx = 0u; kx < 3u; kx++) {
+      let q = samp(ic, i32(x)+(i32(kx)-1)*d, i32(y)+(i32(ky)-1)*d); let t = (ky*3u+kx)*4u;
+      acc += mat4x4f(lw(wb,t,i16), lw(wb,t+1u,i16), lw(wb,t+2u,i16), lw(wb,t+3u,i16)) * q;
+    }}
+  }
+  storeOut(oc, x, y, acc);
+}"#
+
+priv const ML_WGSL_U2_POOL: str = r#"
+struct P { oh:u32, ow:u32, ih:u32, iw:u32, c4:u32, a:u32, b:u32, c:u32 }
+@group(0) @binding(0) var<uniform> p: P; @group(0) @binding(1) var<storage, read> src: array<vec2u>; @group(0) @binding(2) var<storage, read_write> dst: array<vec2u>;
+fn up(i: u32) -> vec4f { let v = src[i]; return vec4f(unpack2x16float(v.x), unpack2x16float(v.y)); }
+@compute @workgroup_size(8, 8, 1)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  if (g.x >= p.ow || g.y >= p.oh || g.z >= p.c4) { return; }
+  let x0 = g.x*2u; let y0 = g.y*2u; let x1 = min(x0+1u, p.iw-1u); let y1 = min(y0+1u, p.ih-1u); let b = g.z*p.ih*p.iw;
+  let m = max(max(up(b+y0*p.iw+x0), up(b+y0*p.iw+x1)), max(up(b+y1*p.iw+x0), up(b+y1*p.iw+x1)));
+  dst[g.z*p.oh*p.ow + g.y*p.ow + g.x] = vec2u(pack2x16float(m.xy), pack2x16float(m.zw));
+}"#
+
+priv const ML_WGSL_U2_FUSE: str = r#"
+struct FP { d0: vec4u, d1: vec4u, w0: vec4f, w1: vec4f }
+@group(0) @binding(0) var<uniform> p: FP;
+@group(0) @binding(1) var<storage, read> s0: array<vec2u>; @group(0) @binding(2) var<storage, read> s1: array<vec2u>;
+@group(0) @binding(3) var<storage, read> s2: array<vec2u>; @group(0) @binding(4) var<storage, read> s3: array<vec2u>;
+@group(0) @binding(5) var<storage, read> s4: array<vec2u>; @group(0) @binding(6) var<storage, read> s5: array<vec2u>;
+@group(0) @binding(7) var<storage, read_write> out: array<f32>;
+fn rd(k: u32, i: u32) -> f32 {
+  var u = 0u; switch k { case 0u:{u=s0[i].x;} case 1u:{u=s1[i].x;} case 2u:{u=s2[i].x;} case 3u:{u=s3[i].x;} case 4u:{u=s4[i].x;} default:{u=s5[i].x;} }
+  return unpack2x16float(u).x;
+}
+fn bl(k: u32, n: u32, x: u32, y: u32, sz: u32) -> f32 {
+  if (n == sz) { return rd(k, y*n + x); }
+  let sc = f32(n)/f32(sz); let fx = clamp((f32(x)+0.5)*sc-0.5, 0.0, f32(n-1u)); let fy = clamp((f32(y)+0.5)*sc-0.5, 0.0, f32(n-1u));
+  let x0 = u32(fx); let y0 = u32(fy); let x1 = min(x0+1u, n-1u); let y1 = min(y0+1u, n-1u); let tx = fx-f32(x0);
+  return mix(mix(rd(k,y0*n+x0), rd(k,y0*n+x1), tx), mix(rd(k,y1*n+x0), rd(k,y1*n+x1), tx), fy-f32(y0));
+}
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) g: vec3u) {
+  let sz = p.d0.x; if (g.x >= sz || g.y >= sz) { return; }
+  let z = p.w1.z + p.w0.x*bl(0u,p.d0.z,g.x,g.y,sz) + p.w0.y*bl(1u,p.d0.w,g.x,g.y,sz) + p.w0.z*bl(2u,p.d1.x,g.x,g.y,sz)
+    + p.w0.w*bl(3u,p.d1.y,g.x,g.y,sz) + p.w1.x*bl(4u,p.d1.z,g.x,g.y,sz) + p.w1.y*bl(5u,p.d1.w,g.x,g.y,sz);
+  out[g.y*sz + g.x] = 1.0 / (1.0 + exp(-clamp(z, -80.0, 80.0)));
+}"#
+
+// ---------------------------------------------------------------------------
+// BiRefNet_lite ("hd" 512 / "ultra" 1024, BDML v1) shaders
+// ---------------------------------------------------------------------------
+
+priv const ML_WGSL_COMMON: str = r#"
+fn unpack_i8x4(v: u32) -> vec4f {
+  // Portable sign-extension without packed_4x8_integer_dot_product.
+  let s = bitcast<vec4i>(vec4u(v) << vec4u(24u, 16u, 8u, 0u)) >> vec4u(24u);
+  return vec4f(s);
+}
+
+
+fn sigmoid1(x: f32) -> f32 {
+  return 1.0 / (1.0 + exp(-clamp(x, -60.0, 60.0)));
+}
+
+fn sigmoid4(x: vec4f) -> vec4f {
+  return vec4f(1.0) / (vec4f(1.0) + exp(-clamp(x, vec4f(-60.0), vec4f(60.0))));
+}
+
+// Exact GELU via Abramowitz & Stegun 7.1.26 erf approximation (max err ~1.5e-7).
+fn gelu4(x: vec4f) -> vec4f {
+  let z = x * 0.7071067811865475;
+  let az = min(abs(z), vec4f(10.0));
+  let t = vec4f(1.0) / (vec4f(1.0) + 0.3275911 * az);
+  let poly = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+  let e = vec4f(1.0) - poly * exp(-az * az);
+  let erf_z = select(-e, e, z >= vec4f(0.0));
+  return 0.5 * x * (vec4f(1.0) + erf_z);
+}
+"#
+
+priv const ML_WGSL_DEFORM_CONV_BODY: str = r#"
+
+struct Params {
+  H: u32, W: u32, Ci4: u32, N4: u32,
+  kSize: u32, pad: u32, omStride: u32, wOff: u32,
+  sOff: u32, bOff: u32, flags: u32, M: u32,
+}
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read> OM: array<f32>;
+@group(0) @binding(3) var<storage, read> W: array<u32>;
+@group(0) @binding(4) var<storage, read_write> Y: array<vec4f>;
+
+var<workgroup> sCoord: array<vec4f, 32>;  // (iy, ix, 2*sigmoid(mod), valid)
+var<workgroup> tileX: array<vec4f, 128>;  // 32 pixels * 4 vec4f (16 ch) = 2 KB
+var<workgroup> tileW: array<vec4f, 512>;  // 16 k * 32 vec4f (128 ch) = 8 KB
+
+@compute @workgroup_size(32, 8, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3u,
+  @builtin(local_invocation_id) l3: vec3u,
+) {
+  let ltx = l3.x; // 0..31 (n4)
+  let lty = l3.y; // 0..7  (m/4)
+  let lid = lty * 32u + ltx; // 0..255
+  let n4_0 = wid.x * 32u;
+  let m0 = wid.y * 32u;
+  let isF32 = (P.flags & 16u) != 0u;
+  let k2 = P.kSize * P.kSize;
+  let ciTotal = P.Ci4 * 4u;
+  let Hf = f32(P.H);
+  let Wf = f32(P.W);
+  let Hi = i32(P.H);
+  let Wi = i32(P.W);
+  let padf = f32(P.pad);
+
+  var acc0 = vec4f(0.0);
+  var acc1 = vec4f(0.0);
+  var acc2 = vec4f(0.0);
+  var acc3 = vec4f(0.0);
+
+  for (var tap = 0u; tap < k2; tap++) {
+    let kh = tap / P.kSize;
+    let kw = tap - kh * P.kSize;
+    if (lid < 32u) {
+      let gm = m0 + lid;
+      if (gm < P.M) {
+        let oy = gm / P.W;
+        let ox = gm - oy * P.W;
+        let obase = gm * P.omStride;
+        let offY = OM[obase + tap * 2u];
+        let offX = OM[obase + tap * 2u + 1u];
+        let modL = OM[obase + k2 * 2u + tap];
+        let iy = f32(oy) - padf + f32(kh) + offY;
+        let ix = f32(ox) - padf + f32(kw) + offX;
+        let ok = select(0.0, 1.0, iy > -1.0 && iy < Hf && ix > -1.0 && ix < Wf);
+        sCoord[lid] = vec4f(iy, ix, 2.0 * sigmoid1(modL), ok);
+      } else {
+        sCoord[lid] = vec4f(0.0);
+      }
+    }
+    workgroupBarrier();
+
+    let wRowBase = tap * ciTotal;
+    for (var c4_0 = 0u; c4_0 < P.Ci4; c4_0 += 4u) {
+      if (lid < 128u) {
+        let rm = lid >> 2u;
+        let rk = lid & 3u;
+        let gc4 = c4_0 + rk;
+        let cd = sCoord[rm];
+        var xv = vec4f(0.0);
+        if (cd.w > 0.5 && gc4 < P.Ci4) {
+          let y0 = i32(floor(cd.x));
+          let x0 = i32(floor(cd.y));
+          let y1 = y0 + 1;
+          let x1 = x0 + 1;
+          let ly = cd.x - f32(y0);
+          let lx = cd.y - f32(x0);
+          let hy = 1.0 - ly;
+          let hx = 1.0 - lx;
+          if (y0 >= 0 && y0 < Hi) {
+            let r0 = u32(y0) * P.W;
+            if (x0 >= 0 && x0 < Wi) { xv = fma(X[(r0 + u32(x0)) * P.Ci4 + gc4], vec4f(hy * hx), xv); }
+            if (x1 >= 0 && x1 < Wi) { xv = fma(X[(r0 + u32(x1)) * P.Ci4 + gc4], vec4f(hy * lx), xv); }
+          }
+          if (y1 >= 0 && y1 < Hi) {
+            let r1 = u32(y1) * P.W;
+            if (x0 >= 0 && x0 < Wi) { xv = fma(X[(r1 + u32(x0)) * P.Ci4 + gc4], vec4f(ly * hx), xv); }
+            if (x1 >= 0 && x1 < Wi) { xv = fma(X[(r1 + u32(x1)) * P.Ci4 + gc4], vec4f(ly * lx), xv); }
+          }
+          xv = xv * cd.z;
+        }
+        tileX[lid] = xv;
+      }
+
+      let kBase = c4_0 * 4u;
+      for (var wi = 0u; wi < 2u; wi++) {
+        let wIdx = lid + wi * 256u;
+        let wk = wIdx >> 5u;
+        let wn = wIdx & 31u;
+        let gn4 = n4_0 + wn;
+        let gk = kBase + wk;
+        var wv = vec4f(0.0);
+        if (gk < ciTotal && gn4 < P.N4) {
+          let row = wRowBase + gk;
+          if (isF32) {
+            let p = P.wOff + (row * P.N4 + gn4) * 4u;
+            wv = vec4f(bitcast<f32>(W[p]), bitcast<f32>(W[p + 1u]), bitcast<f32>(W[p + 2u]), bitcast<f32>(W[p + 3u]));
+          } else {
+            wv = unpack_i8x4(W[P.wOff + row * P.N4 + gn4]);
+          }
+        }
+        tileW[wIdx] = wv;
+      }
+      workgroupBarrier();
+
+      let aBase = lty * 16u;
+      for (var k4 = 0u; k4 < 4u; k4++) {
+        let a0 = tileX[aBase + k4];
+        let a1 = tileX[aBase + 4u + k4];
+        let a2 = tileX[aBase + 8u + k4];
+        let a3 = tileX[aBase + 12u + k4];
+        let wb = k4 * 128u + ltx;
+        let b0 = tileW[wb];
+        let b1 = tileW[wb + 32u];
+        let b2 = tileW[wb + 64u];
+        let b3 = tileW[wb + 96u];
+        acc0 = fma(vec4f(a0.x), b0, fma(vec4f(a0.y), b1, fma(vec4f(a0.z), b2, fma(vec4f(a0.w), b3, acc0))));
+        acc1 = fma(vec4f(a1.x), b0, fma(vec4f(a1.y), b1, fma(vec4f(a1.z), b2, fma(vec4f(a1.w), b3, acc1))));
+        acc2 = fma(vec4f(a2.x), b0, fma(vec4f(a2.y), b1, fma(vec4f(a2.z), b2, fma(vec4f(a2.w), b3, acc2))));
+        acc3 = fma(vec4f(a3.x), b0, fma(vec4f(a3.y), b1, fma(vec4f(a3.z), b2, fma(vec4f(a3.w), b3, acc3))));
+      }
+      workgroupBarrier();
+    }
+  }
+
+  let gn4 = n4_0 + ltx;
+  if (gn4 >= P.N4) { return; }
+  var sc = vec4f(1.0);
+  if (!isF32) {
+    let sp = P.sOff + gn4 * 4u;
+    sc = vec4f(bitcast<f32>(W[sp]), bitcast<f32>(W[sp + 1u]), bitcast<f32>(W[sp + 2u]), bitcast<f32>(W[sp + 3u]));
+  }
+  let bp = P.bOff + gn4 * 4u;
+  let bi = vec4f(bitcast<f32>(W[bp]), bitcast<f32>(W[bp + 1u]), bitcast<f32>(W[bp + 2u]), bitcast<f32>(W[bp + 3u]));
+  let doRelu = (P.flags & 1u) != 0u;
+  let r0 = m0 + lty * 4u;
+  if (r0 < P.M) {
+    let v = fma(acc0, sc, bi);
+    Y[r0 * P.N4 + gn4] = select(v, max(v, vec4f(0.0)), doRelu);
+  }
+  if (r0 + 1u < P.M) {
+    let v = fma(acc1, sc, bi);
+    Y[(r0 + 1u) * P.N4 + gn4] = select(v, max(v, vec4f(0.0)), doRelu);
+  }
+  if (r0 + 2u < P.M) {
+    let v = fma(acc2, sc, bi);
+    Y[(r0 + 2u) * P.N4 + gn4] = select(v, max(v, vec4f(0.0)), doRelu);
+  }
+  if (r0 + 3u < P.M) {
+    let v = fma(acc3, sc, bi);
+    Y[(r0 + 3u) * P.N4 + gn4] = select(v, max(v, vec4f(0.0)), doRelu);
+  }
+}
+"#
+
+priv const ML_WGSL_LAYER_NORM: str = r#"
+struct Params {
+  M: u32, C4: u32, gOff: u32, bOff: u32,
+  gridX: u32, _p0: u32, _p1: u32, _p2: u32,
+}
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<vec4f>;
+
+var<workgroup> sRed: array<f32, 64>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let m = wid.y * P.gridX + wid.x;
+  let tid = l3.x;
+  let valid = m < P.M;
+  let base = m * P.C4;
+  let invC = 1.0 / f32(P.C4 * 4u);
+
+  var sum = 0.0;
+  if (valid) {
+    for (var c = tid; c < P.C4; c += 64u) {
+      let v = X[base + c];
+      sum += v.x + v.y + v.z + v.w;
+    }
+  }
+  sRed[tid] = sum;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) { sRed[tid] += sRed[tid + s]; }
+    workgroupBarrier();
+  }
+  let mean = sRed[0] * invC;
+  workgroupBarrier();
+
+  var vsum = 0.0;
+  if (valid) {
+    for (var c = tid; c < P.C4; c += 64u) {
+      let d = X[base + c] - vec4f(mean);
+      vsum += dot(d, d);
+    }
+  }
+  sRed[tid] = vsum;
+  workgroupBarrier();
+  for (var s = 32u; s > 0u; s >>= 1u) {
+    if (tid < s) { sRed[tid] += sRed[tid + s]; }
+    workgroupBarrier();
+  }
+  let rstd = inverseSqrt(sRed[0] * invC + 1e-5);
+
+  if (valid) {
+    for (var c = tid; c < P.C4; c += 64u) {
+      let gp = P.gOff + c * 4u;
+      let bp = P.bOff + c * 4u;
+      let g = vec4f(bitcast<f32>(W[gp]), bitcast<f32>(W[gp + 1u]), bitcast<f32>(W[gp + 2u]), bitcast<f32>(W[gp + 3u]));
+      let b = vec4f(bitcast<f32>(W[bp]), bitcast<f32>(W[bp + 1u]), bitcast<f32>(W[bp + 2u]), bitcast<f32>(W[bp + 3u]));
+      Y[base + c] = fma((X[base + c] - vec4f(mean)) * rstd, g, b);
+    }
+  }
+}
+"#
+
+priv const ML_WGSL_SWIN_ATTN: str = r#"
+struct Params {
+  H: u32, W: u32, Hp: u32, Wp: u32,
+  nWx: u32, numHeads: u32, shift: u32, rpbOff: u32,
+  qkvBiasOff: u32, _p0: u32, _p1: u32, _p2: u32,
+}
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> QKV: array<vec4f>;
+@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(3) var<storage, read_write> OUT: array<vec4f>;
+
+var<workgroup> sK: array<vec4f, 392>; // 49 * 8
+var<workgroup> sV: array<vec4f, 392>; // 49 * 8
+var<workgroup> sReg: array<u32, 49>;
+
+fn load_bias4(c4: u32) -> vec4f {
+  let p = P.qkvBiasOff + c4 * 4u;
+  return vec4f(bitcast<f32>(W[p]), bitcast<f32>(W[p + 1u]), bitcast<f32>(W[p + 2u]), bitcast<f32>(W[p + 3u]));
+}
+
+fn region_of(sy: u32, sx: u32, Hp: u32, Wp: u32, sh: u32) -> u32 {
+  let hr = select(select(2u, 1u, sy < Hp - sh), 0u, sy < Hp - 7u);
+  let wr = select(select(2u, 1u, sx < Wp - sh), 0u, sx < Wp - 7u);
+  return hr * 3u + wr;
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let winIdx = wid.x;
+  let head = wid.y;
+  let tid = l3.x;
+  let wy = winIdx / P.nWx;
+  let wx = winIdx - wy * P.nWx;
+  let C4 = P.numHeads * 8u;
+  let hOff = head * 8u;
+
+  var q0 = vec4f(0.0); var q1 = vec4f(0.0); var q2 = vec4f(0.0); var q3 = vec4f(0.0);
+  var q4 = vec4f(0.0); var q5 = vec4f(0.0); var q6 = vec4f(0.0); var q7 = vec4f(0.0);
+  var py = 0u;
+  var px = 0u;
+  var inImg = false;
+  var iy = 0u;
+  var ix = 0u;
+  var myReg = 0u;
+
+  if (tid < 49u) {
+    iy = tid / 7u;
+    ix = tid - iy * 7u;
+    let sy = wy * 7u + iy;
+    let sx = wx * 7u + ix;
+    py = (sy + P.shift) % P.Hp;
+    px = (sx + P.shift) % P.Wp;
+    inImg = (py < P.H) && (px < P.W);
+    if (P.shift > 0u) {
+      myReg = region_of(sy, sx, P.Hp, P.Wp, P.shift);
+    }
+    sReg[tid] = myReg;
+    let kvBase = tid * 8u;
+    if (inImg) {
+      let tBase = (py * P.W + px) * (3u * C4) + hOff;
+      let scale = 0.17677669529663687; // 1 / sqrt(32)
+      q0 = QKV[tBase + 0u] * scale; q1 = QKV[tBase + 1u] * scale;
+      q2 = QKV[tBase + 2u] * scale; q3 = QKV[tBase + 3u] * scale;
+      q4 = QKV[tBase + 4u] * scale; q5 = QKV[tBase + 5u] * scale;
+      q6 = QKV[tBase + 6u] * scale; q7 = QKV[tBase + 7u] * scale;
+      let kBase = tBase + C4;
+      let vBase = tBase + 2u * C4;
+      for (var d = 0u; d < 8u; d++) {
+        sK[kvBase + d] = QKV[kBase + d];
+        sV[kvBase + d] = QKV[vBase + d];
+      }
+    } else {
+      // Zero-padded input token after qkv linear equals qkv_bias (q is unused since cropped).
+      for (var d = 0u; d < 8u; d++) {
+        sK[kvBase + d] = load_bias4(C4 + hOff + d);
+        sV[kvBase + d] = load_bias4(2u * C4 + hOff + d);
+      }
+    }
+  }
+  workgroupBarrier();
+
+  if (!inImg) { return; }
+
+  var o0 = vec4f(0.0); var o1 = vec4f(0.0); var o2 = vec4f(0.0); var o3 = vec4f(0.0);
+  var o4 = vec4f(0.0); var o5 = vec4f(0.0); var o6 = vec4f(0.0); var o7 = vec4f(0.0);
+  var mMax = -1e30;
+  var lSum = 0.0;
+  let hasShift = P.shift > 0u;
+
+  for (var j = 0u; j < 49u; j++) {
+    let jb = j * 8u;
+    var sc = dot(q0, sK[jb + 0u]) + dot(q1, sK[jb + 1u])
+           + dot(q2, sK[jb + 2u]) + dot(q3, sK[jb + 3u])
+           + dot(q4, sK[jb + 4u]) + dot(q5, sK[jb + 5u])
+           + dot(q6, sK[jb + 6u]) + dot(q7, sK[jb + 7u]);
+    let jy = j / 7u;
+    let jx = j - jy * 7u;
+    let relIdx = (iy + 6u - jy) * 13u + (ix + 6u - jx);
+    sc += bitcast<f32>(W[P.rpbOff + relIdx * P.numHeads + head]);
+    if (hasShift && sReg[j] != myReg) {
+      sc -= 100.0;
+    }
+    let mNew = max(mMax, sc);
+    let alpha = exp(mMax - mNew);
+    let wj = exp(sc - mNew);
+    lSum = lSum * alpha + wj;
+    let va = vec4f(alpha);
+    let vw = vec4f(wj);
+    o0 = fma(sV[jb + 0u], vw, o0 * va);
+    o1 = fma(sV[jb + 1u], vw, o1 * va);
+    o2 = fma(sV[jb + 2u], vw, o2 * va);
+    o3 = fma(sV[jb + 3u], vw, o3 * va);
+    o4 = fma(sV[jb + 4u], vw, o4 * va);
+    o5 = fma(sV[jb + 5u], vw, o5 * va);
+    o6 = fma(sV[jb + 6u], vw, o6 * va);
+    o7 = fma(sV[jb + 7u], vw, o7 * va);
+    mMax = mNew;
+  }
+
+  let invL = vec4f(1.0 / max(lSum, 1e-30));
+  let oBase = (py * P.W + px) * C4 + hOff;
+  OUT[oBase + 0u] = o0 * invL; OUT[oBase + 1u] = o1 * invL;
+  OUT[oBase + 2u] = o2 * invL; OUT[oBase + 3u] = o3 * invL;
+  OUT[oBase + 4u] = o4 * invL; OUT[oBase + 5u] = o5 * invL;
+  OUT[oBase + 6u] = o6 * invL; OUT[oBase + 7u] = o7 * invL;
+}
+"#
+
+priv const ML_WGSL_PATCH_MERGE: str = r#"
+struct Params { H: u32, W: u32, oH: u32, oW: u32, C4: u32, gridX: u32, _p0: u32, _p1: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let idx = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  let total = P.oH * P.oW * P.C4;
+  if (idx >= total) { return; }
+  let c4 = idx % P.C4;
+  let m = idx / P.C4;
+  let oy = m / P.oW;
+  let ox = m - oy * P.oW;
+  let y0 = oy * 2u; let y1 = y0 + 1u;
+  let x0 = ox * 2u; let x1 = x0 + 1u;
+  let ob = m * (4u * P.C4) + c4;
+  Y[ob] = X[(y0 * P.W + x0) * P.C4 + c4];
+  var v1 = vec4f(0.0); if (y1 < P.H) { v1 = X[(y1 * P.W + x0) * P.C4 + c4]; }
+  var v2 = vec4f(0.0); if (x1 < P.W) { v2 = X[(y0 * P.W + x1) * P.C4 + c4]; }
+  var v3 = vec4f(0.0); if (y1 < P.H && x1 < P.W) { v3 = X[(y1 * P.W + x1) * P.C4 + c4]; }
+  Y[ob + P.C4] = v1;
+  Y[ob + 2u * P.C4] = v2;
+  Y[ob + 3u * P.C4] = v3;
+}
+"#
+
+priv const ML_WGSL_RESIZE: str = r#"
+struct Params {
+  inH: u32, inW: u32, outH: u32, outW: u32,
+  C4: u32, dstC4: u32, dstOff4: u32, alignCorners: u32,
+  gridX: u32, _p0: u32, _p1: u32, _p2: u32,
+}
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let idx = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  let total = P.outH * P.outW * P.C4;
+  if (idx >= total) { return; }
+  let c4 = idx % P.C4;
+  let m = idx / P.C4;
+  let oy = m / P.outW;
+  let ox = m - oy * P.outW;
+
+  var sy = 0.0;
+  var sx = 0.0;
+  if (P.alignCorners != 0u) {
+    if (P.outH > 1u) { sy = f32(oy) * f32(P.inH - 1u) / f32(P.outH - 1u); }
+    if (P.outW > 1u) { sx = f32(ox) * f32(P.inW - 1u) / f32(P.outW - 1u); }
+  } else {
+    if (P.outH > 1u) { sy = clamp((f32(oy) + 0.5) * f32(P.inH) / f32(P.outH) - 0.5, 0.0, f32(P.inH - 1u)); }
+    if (P.outW > 1u) { sx = clamp((f32(ox) + 0.5) * f32(P.inW) / f32(P.outW) - 0.5, 0.0, f32(P.inW - 1u)); }
+  }
+  let y0 = u32(floor(sy));
+  let x0 = u32(floor(sx));
+  let y1 = min(y0 + 1u, P.inH - 1u);
+  let x1 = min(x0 + 1u, P.inW - 1u);
+  let wy = sy - f32(y0);
+  let wx = sx - f32(x0);
+  let v00 = X[(y0 * P.inW + x0) * P.C4 + c4];
+  let v01 = X[(y0 * P.inW + x1) * P.C4 + c4];
+  let v10 = X[(y1 * P.inW + x0) * P.C4 + c4];
+  let v11 = X[(y1 * P.inW + x1) * P.C4 + c4];
+  let top = mix(v00, v01, wx);
+  let bot = mix(v10, v11, wx);
+  Y[m * P.dstC4 + P.dstOff4 + c4] = mix(top, bot, wy);
+}
+"#
+
+priv const ML_WGSL_CAT2: str = r#"
+struct Params { M: u32, A4: u32, B4: u32, gridX: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> A: array<vec4f>;
+@group(0) @binding(2) var<storage, read> B: array<vec4f>;
+@group(0) @binding(3) var<storage, read_write> Y: array<vec4f>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let idx = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  let C4 = P.A4 + P.B4;
+  if (idx >= P.M * C4) { return; }
+  let c4 = idx % C4;
+  let m = idx / C4;
+  if (c4 < P.A4) { Y[idx] = A[m * P.A4 + c4]; }
+  else { Y[idx] = B[m * P.B4 + (c4 - P.A4)]; }
+}
+"#
+
+priv const ML_WGSL_BIN_INPLACE: str = r#"
+struct Params { M: u32, C4: u32, mode: u32, gridX: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> B: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let idx = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  if (idx >= P.M * P.C4) { return; }
+  if (P.mode == 0u) {
+    Y[idx] = Y[idx] + B[idx];
+  } else if (P.mode == 1u) {
+    let c4 = idx % P.C4;
+    Y[idx] = max(Y[idx] + B[c4], vec4f(0.0));
+  } else {
+    let m = idx / P.C4;
+    Y[idx] = Y[idx] * B[m].x;
+  }
+}
+"#
+
+priv const ML_WGSL_GAP: str = r#"
+struct Params { M: u32, C4: u32, _p0: u32, _p1: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+
+var<workgroup> sSum: array<vec4f, 256>;
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let c4 = wid.x;
+  let tid = l3.x;
+  var acc = vec4f(0.0);
+  for (var m = tid; m < P.M; m += 256u) {
+    acc += X[m * P.C4 + c4];
+  }
+  sSum[tid] = acc;
+  workgroupBarrier();
+  for (var s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) { sSum[tid] += sSum[tid + s]; }
+    workgroupBarrier();
+  }
+  if (tid == 0u) { Y[c4] = sSum[0] / f32(P.M); }
+}
+"#
+
+priv const ML_WGSL_IMG2PATCHES: str = r#"
+struct Params { inW: u32, h: u32, w: u32, hg: u32, wg: u32, C4: u32, gridX: u32, _p0: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> IMG: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+
+fn pick_ch(v: vec4f, c: u32) -> f32 {
+  if (c == 0u) { return v.x; }
+  if (c == 1u) { return v.y; }
+  return v.z;
+}
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let idx = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  if (idx >= P.h * P.w * P.C4) { return; }
+  let c4 = idx % P.C4;
+  let m = idx / P.C4;
+  let y = m / P.w;
+  let x = m - y * P.w;
+  let oc0 = c4 * 4u;
+  let gx0 = oc0 % P.wg;
+  let tmp = oc0 / P.wg;
+  let gy = tmp % P.hg;
+  let ch = tmp / P.hg;
+  let row = (gy * P.h + y) * P.inW + x;
+  let v0 = pick_ch(IMG[row + gx0 * P.w], ch);
+  let v1 = pick_ch(IMG[row + (gx0 + 1u) * P.w], ch);
+  let v2 = pick_ch(IMG[row + (gx0 + 2u) * P.w], ch);
+  let v3 = pick_ch(IMG[row + (gx0 + 3u) * P.w], ch);
+  Y[idx] = vec4f(v0, v1, v2, v3);
+}
+"#
+
+priv const ML_WGSL_DOT_TO_1: str = r#"
+struct Params { M: u32, C4: u32, wOff: u32, gridX: u32 }
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<f32>;
+
+@compute @workgroup_size(128, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) l3: vec3u) {
+  let m = (wid.y * P.gridX + wid.x) * 128u + l3.x;
+  if (m >= P.M) { return; }
+  let base = m * P.C4;
+  var acc = 0.0;
+  for (var c = 0u; c < P.C4; c++) {
+    let wp = P.wOff + c * 4u;
+    let wv = vec4f(bitcast<f32>(W[wp]), bitcast<f32>(W[wp + 1u]), bitcast<f32>(W[wp + 2u]), bitcast<f32>(W[wp + 3u]));
+    acc += dot(X[base + c], wv);
+  }
+  Y[m] = acc;
+}
+"#
+
+priv const ML_WGSL_BIREF_FINAL_BODY: str = r#"
+
+struct Params {
+  H: u32, W: u32, pH: u32, pW: u32,
+  mOff: u32, k5Off: u32, bOff: u32, _p0: u32,
+}
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> P1: array<f32>;
+@group(0) @binding(2) var<storage, read> IMG: array<vec4f>;
+@group(0) @binding(3) var<storage, read> W: array<u32>;
+@group(0) @binding(4) var<storage, read_write> OUT: array<u32>;
+
+fn wf4(off: u32) -> vec4f {
+  return vec4f(bitcast<f32>(W[off]), bitcast<f32>(W[off + 1u]), bitcast<f32>(W[off + 2u]), bitcast<f32>(W[off + 3u]));
+}
+
+fn eval_px(y: u32, x: u32) -> u32 {
+  let sy = f32(y) * f32(P.pH - 1u) / f32(P.H - 1u);
+  let sx = f32(x) * f32(P.pW - 1u) / f32(P.W - 1u);
+  let y0 = u32(floor(sy)); let x0 = u32(floor(sx));
+  let y1 = min(y0 + 1u, P.pH - 1u); let x1 = min(x0 + 1u, P.pW - 1u);
+  let wy = sy - f32(y0); let wx = sx - f32(x0);
+  let pTop = mix(P1[y0 * P.pW + x0], P1[y0 * P.pW + x1], wx);
+  let pBot = mix(P1[y1 * P.pW + x0], P1[y1 * P.pW + x1], wx);
+  var logit = mix(pTop, pBot, wy);
+
+  if (y >= 2u && y + 2u < P.H && x >= 2u && x + 2u < P.W) {
+    var acc = bitcast<f32>(W[P.bOff + 10u]);
+    for (var dy = 0u; dy < 5u; dy++) {
+      let row = (y + dy - 2u) * P.W + (x - 2u);
+      let kb = P.k5Off + dy * 20u;
+      acc += dot(IMG[row + 0u], wf4(kb + 0u));
+      acc += dot(IMG[row + 1u], wf4(kb + 4u));
+      acc += dot(IMG[row + 2u], wf4(kb + 8u));
+      acc += dot(IMG[row + 3u], wf4(kb + 12u));
+      acc += dot(IMG[row + 4u], wf4(kb + 16u));
+    }
+    logit += acc;
+  } else {
+    let Hi = i32(P.H);
+    let Wi = i32(P.W);
+    var acc = bitcast<f32>(W[P.bOff + 9u]);
+    for (var i = 0u; i < 3u; i++) {
+      let ny = i32(y) + i32(i) - 1;
+      if (ny < 0 || ny >= Hi) { continue; }
+      for (var j = 0u; j < 3u; j++) {
+        let nx = i32(x) + i32(j) - 1;
+        if (nx < 0 || nx >= Wi) { continue; }
+        let ij = i * 3u + j;
+        acc += bitcast<f32>(W[P.bOff + ij]);
+        let mb = P.mOff + ij * 36u;
+        for (var k = 0u; k < 3u; k++) {
+          let my = ny + i32(k) - 1;
+          if (my < 0 || my >= Hi) { continue; }
+          for (var l = 0u; l < 3u; l++) {
+            let mx = nx + i32(l) - 1;
+            if (mx < 0 || mx >= Wi) { continue; }
+            acc += dot(IMG[u32(my) * P.W + u32(mx)], wf4(mb + (k * 3u + l) * 4u));
+          }
+        }
+      }
+    }
+    logit += acc;
+  }
+  return u32(clamp(round(sigmoid1(logit) * 255.0), 0.0, 255.0));
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3u) {
+  let x4 = gid.x;
+  let y = gid.y;
+  let w4 = P.W >> 2u;
+  if (x4 >= w4 || y >= P.H) { return; }
+  let x = x4 * 4u;
+  let b0 = eval_px(y, x);
+  let b1 = eval_px(y, x + 1u);
+  let b2 = eval_px(y, x + 2u);
+  let b3 = eval_px(y, x + 3u);
+  OUT[y * w4 + x4] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+"#
+
+priv const ML_WGSL_GEMM_PARAMS: str = r#"
+struct Params {
+  M: u32, K4: u32, N4: u32, wOff: u32,
+  sOff: u32, bOff: u32, flags: u32, _pad: u32,
+}"#
+
+priv const ML_WGSL_CONV_PARAMS: str = r#"
+struct Params {
+  inH: u32, inW: u32, outH: u32, outW: u32,
+  Ci4: u32, N4: u32, kSize: u32, stride: u32,
+  pad: u32, dil: u32, wOff: u32, sOff: u32,
+  bOff: u32, flags: u32, M: u32, _pad: u32,
+}"#
+
+priv const ML_WGSL_GEMM_BINDINGS: str = r#"
+@group(0) @binding(0) var<uniform> P: Params;
+@group(0) @binding(1) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read> W: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Y: array<vec4f>;
+"#
+
+priv const ML_WGSL_GEMM_EPILOGUE: str = r#"
+fn epilogue(v_in: vec4f, sc: vec4f, bi: vec4f, outIdx: u32, flags: u32) -> vec4f {
+  var v = fma(v_in, sc, bi);
+  if ((flags & 32u) != 0u) { v = v + Y[outIdx]; }
+  if ((flags & 1u) != 0u) { v = max(v, vec4f(0.0)); }
+  else if ((flags & 2u) != 0u) { v = gelu4(v); }
+  else if ((flags & 4u) != 0u) { v = sigmoid4(v); }
+  return v;
+}
+"#
+
+priv const ML_WGSL_GEMM_TAIL: str = r#"
+  let gn4 = n4_0 + ltx;
+  if (gn4 >= P.N4) { return; }
+  var sc = vec4f(1.0);
+  if (!isF32) {
+    let sp = P.sOff + gn4 * 4u;
+    sc = vec4f(bitcast<f32>(W[sp]), bitcast<f32>(W[sp + 1u]), bitcast<f32>(W[sp + 2u]), bitcast<f32>(W[sp + 3u]));
+  }
+  var bi = vec4f(0.0);
+  if ((P.flags & 8u) != 0u) {
+    let bp = P.bOff + gn4 * 4u;
+    bi = vec4f(bitcast<f32>(W[bp]), bitcast<f32>(W[bp + 1u]), bitcast<f32>(W[bp + 2u]), bitcast<f32>(W[bp + 3u]));
+  }
+  let r0 = m0 + lty * 4u;
+  if (r0 < P.M) { let i0 = r0 * P.N4 + gn4; Y[i0] = epilogue(acc0, sc, bi, i0, P.flags); }
+  if (r0 + 1u < P.M) { let i1 = (r0 + 1u) * P.N4 + gn4; Y[i1] = epilogue(acc1, sc, bi, i1, P.flags); }
+  if (r0 + 2u < P.M) { let i2 = (r0 + 2u) * P.N4 + gn4; Y[i2] = epilogue(acc2, sc, bi, i2, P.flags); }
+  if (r0 + 3u < P.M) { let i3 = (r0 + 3u) * P.N4 + gn4; Y[i3] = epilogue(acc3, sc, bi, i3, P.flags); }
+}
+"#
+
+priv fn ml_wgsl_deform_conv() -> str {
+    "${ML_WGSL_COMMON}${ML_WGSL_DEFORM_CONV_BODY}"
+}
+
+priv fn ml_wgsl_biref_final() -> str {
+    "${ML_WGSL_COMMON}${ML_WGSL_BIREF_FINAL_BODY}"
+}
+
+/// Builds the tiled GEMM or implicit-GEMM Conv2d WGSL (4x4 output tile per thread, TK = 16).
+priv fn ml_make_gemm_wgsl(tx: u32, ty: u32, is_conv: bool) -> str {
+    let tm = ty * 4u32
+    let n_threads = tx * ty
+    let tile_x_vecs = tm * 4u32
+    let tile_w_vecs = 16u32 * tx
+    let x_loads = tile_x_vecs / n_threads
+    let w_loads = tile_w_vecs / n_threads
+    let tx2 = tx * 2u32
+    let tx3 = tx * 3u32
+    let tx4 = tx * 4u32
+
+    let b = std.bytes.Bytes.with_capacity(6144u64)
+    b.push_bytes(ML_WGSL_COMMON)
+    b.push_bytes(if is_conv { ML_WGSL_CONV_PARAMS } else { ML_WGSL_GEMM_PARAMS })
+    b.push_bytes(ML_WGSL_GEMM_BINDINGS)
+    b.push_bytes("\nvar<workgroup> tileX: array<vec4f, ${tile_x_vecs}>;\nvar<workgroup> tileW: array<vec4f, ${tile_w_vecs}>;\n")
+    b.push_bytes(ML_WGSL_GEMM_EPILOGUE)
+    b.push_bytes("\n@compute @workgroup_size(${tx}, ${ty}, 1)\nfn main(\n  @builtin(workgroup_id) wid: vec3u,\n  @builtin(local_invocation_id) l3: vec3u,\n) {\n  let ltx = l3.x;\n  let lty = l3.y;\n  let lid = lty * ${tx}u + ltx;\n  let n4_0 = wid.x * ${tx}u;\n  let m0 = wid.y * ${tm}u;\n  let isF32 = (P.flags & 16u) != 0u;\n\n  var acc0 = vec4f(0.0);\n  var acc1 = vec4f(0.0);\n  var acc2 = vec4f(0.0);\n  var acc3 = vec4f(0.0);\n")
+
+    if is_conv {
+        b.push_bytes(r#"
+  let kLimit = P.Ci4 * 4u;
+  let k2 = P.kSize * P.kSize;
+  let inHi = i32(P.inH);
+  let inWi = i32(P.inW);
+  let padi = i32(P.pad);
+  for (var tap = 0u; tap < k2; tap++) {
+    let kh = tap / P.kSize;
+    let kw = tap % P.kSize;
+    let dy = i32(kh * P.dil) - padi;
+    let dx = i32(kw * P.dil) - padi;
+    let wRowBase = tap * kLimit;
+    for (var c4_0 = 0u; c4_0 < P.Ci4; c4_0 += 4u) {
+      let kBase = c4_0 * 4u;
+"#)
+        b.push_bytes("      for (var xi = 0u; xi < ${x_loads}u; xi++) {\n        let xIdx = lid + xi * ${n_threads}u;\n")
+        b.push_bytes(r#"        let rm = xIdx >> 2u;
+        let rk = xIdx & 3u;
+        let gm = m0 + rm;
+        let gc4 = c4_0 + rk;
+        var xv = vec4f(0.0);
+        if (gm < P.M && gc4 < P.Ci4) {
+          let oy = gm / P.outW;
+          let ox = gm - oy * P.outW;
+          let iy = i32(oy * P.stride) + dy;
+          let ix = i32(ox * P.stride) + dx;
+          if (iy >= 0 && iy < inHi && ix >= 0 && ix < inWi) {
+            xv = X[(u32(iy) * P.inW + u32(ix)) * P.Ci4 + gc4];
+          }
+        }
+        tileX[xIdx] = xv;
+      }
+"#)
+    } else {
+        b.push_bytes(r#"
+  let kLimit = P.K4 * 4u;
+  let wRowBase = 0u;
+  for (var c4_0 = 0u; c4_0 < P.K4; c4_0 += 4u) {
+    let kBase = c4_0 * 4u;
+"#)
+        b.push_bytes("    for (var xi = 0u; xi < ${x_loads}u; xi++) {\n      let xIdx = lid + xi * ${n_threads}u;\n")
+        b.push_bytes(r#"      let rm = xIdx >> 2u;
+      let rk = xIdx & 3u;
+      let gm = m0 + rm;
+      let gc4 = c4_0 + rk;
+      var xv = vec4f(0.0);
+      if (gm < P.M && gc4 < P.K4) {
+        xv = X[gm * P.K4 + gc4];
+      }
+      tileX[xIdx] = xv;
+    }
+"#)
+    }
+
+    b.push_bytes("    for (var wi = 0u; wi < ${w_loads}u; wi++) {\n      let wIdx = lid + wi * ${n_threads}u;\n      let wk = wIdx / ${tx}u;\n      let wn = wIdx % ${tx}u;\n")
+    b.push_bytes(r#"      let gn4 = n4_0 + wn;
+      let gk = kBase + wk;
+      var wv = vec4f(0.0);
+      if (gk < kLimit && gn4 < P.N4) {
+        let row = wRowBase + gk;
+        if (isF32) {
+          let p = P.wOff + (row * P.N4 + gn4) * 4u;
+          wv = vec4f(bitcast<f32>(W[p]), bitcast<f32>(W[p + 1u]), bitcast<f32>(W[p + 2u]), bitcast<f32>(W[p + 3u]));
+        } else {
+          wv = unpack_i8x4(W[P.wOff + row * P.N4 + gn4]);
+        }
+      }
+      tileW[wIdx] = wv;
+    }
+    workgroupBarrier();
+    let aBase = lty * 16u;
+    for (var k4 = 0u; k4 < 4u; k4++) {
+      let a0 = tileX[aBase + k4];
+      let a1 = tileX[aBase + 4u + k4];
+      let a2 = tileX[aBase + 8u + k4];
+      let a3 = tileX[aBase + 12u + k4];
+"#)
+    b.push_bytes("      let wb = k4 * ${tx4}u + ltx;\n      let b0 = tileW[wb];\n      let b1 = tileW[wb + ${tx}u];\n      let b2 = tileW[wb + ${tx2}u];\n      let b3 = tileW[wb + ${tx3}u];\n")
+    b.push_bytes(r#"      acc0 = fma(vec4f(a0.x), b0, fma(vec4f(a0.y), b1, fma(vec4f(a0.z), b2, fma(vec4f(a0.w), b3, acc0))));
+      acc1 = fma(vec4f(a1.x), b0, fma(vec4f(a1.y), b1, fma(vec4f(a1.z), b2, fma(vec4f(a1.w), b3, acc1))));
+      acc2 = fma(vec4f(a2.x), b0, fma(vec4f(a2.y), b1, fma(vec4f(a2.z), b2, fma(vec4f(a2.w), b3, acc2))));
+      acc3 = fma(vec4f(a3.x), b0, fma(vec4f(a3.y), b1, fma(vec4f(a3.z), b2, fma(vec4f(a3.w), b3, acc3))));
+    }
+    workgroupBarrier();
+"#)
+    if is_conv {
+        b.push_bytes("    }\n  }\n")
+    } else {
+        b.push_bytes("  }\n")
+    }
+    b.push_bytes(ML_WGSL_GEMM_TAIL)
+    std.bytes.Bytes.into_str_lossy(move b)
+}

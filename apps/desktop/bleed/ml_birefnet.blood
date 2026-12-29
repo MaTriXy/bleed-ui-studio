@@ -1,0 +1,1098 @@
+/// Pure-Blood BDML v1 parser and BiRefNet_lite ("hd" 512 / "ultra" 1024)
+/// Dawn WebGPU compute runner for Bleed's native desktop app.
+/// Model: BiRefNet_lite (ZhengPeng7/BiRefNet_lite), Zheng et al., CAAI AIR 2024, MIT.
+/// Third-party model notices: web/public/data/models/LICENSES.txt.
+namespace bleed_desktop
+
+priv const ML_BDML_MAGIC: u32 = 0x4c4d_4442u32 // "BDML" little-endian
+priv const ML_BDML_VERSION: u32 = 1u32
+priv const ML_MAX_HEADER_BYTES: u64 = 16_777_216u64 // 16 MiB
+priv const ML_MAX_MODEL_BYTES: u64 = 100_663_296u64 // 96 MiB
+priv const ML_MAX_WG_DIM: u32 = 65535u32
+priv const ML_BATCH_DISPATCH_LIMIT: u64 = 40u64
+
+priv const ML_DTYPE_Q8: u8 = 0u8
+priv const ML_DTYPE_F32: u8 = 1u8
+priv const ML_DTYPE_F16: u8 = 2u8
+
+@derive(Copy)
+priv struct MlTensorMeta {
+    pub dtype: u8 = 0u8
+    pub w_off: u32 = 0u32
+    pub s_off: u32 = 0u32
+}
+
+priv struct MlBdmlParsed {
+    pub tensors: Map<str, MlTensorMeta>
+    pub pay_off: u64
+    pub pay_len: u64
+}
+
+@derive(Copy)
+priv struct MlPipe {
+    pub pipe: u64 = 0u64
+    pub bgl: u64 = 0u64
+}
+
+priv struct MlBirefPipes {
+    pub gemm64x64: MlPipe = MlPipe {}
+    pub gemm64x16: MlPipe = MlPipe {}
+    pub gemm16x64: MlPipe = MlPipe {}
+    pub conv64x64: MlPipe = MlPipe {}
+    pub conv64x16: MlPipe = MlPipe {}
+    pub conv16x64: MlPipe = MlPipe {}
+    pub resize: MlPipe = MlPipe {}
+    pub cat2: MlPipe = MlPipe {}
+    pub bin_inplace: MlPipe = MlPipe {}
+    pub deform_conv: MlPipe = MlPipe {}
+    pub layer_norm: MlPipe = MlPipe {}
+    pub swin_attn: MlPipe = MlPipe {}
+    pub patch_merge: MlPipe = MlPipe {}
+    pub gap: MlPipe = MlPipe {}
+    pub img2patches: MlPipe = MlPipe {}
+    pub dot_to_1: MlPipe = MlPipe {}
+    pub biref_final: MlPipe = MlPipe {}
+}
+
+priv struct MlBirefModel {
+    pub loaded: bool = false
+    pub weights_buf: u64 = 0u64
+    pub weights_bytes: u64 = 0u64
+    pub ubuf: u64 = 0u64
+    pub u_stride: u64 = 256u64
+    pub tensors: Map<str, MlTensorMeta> = Map.new<str, MlTensorMeta>()
+    pub pipes: MlBirefPipes = MlBirefPipes {}
+}
+
+@derive(Copy)
+priv struct MlArenaEntry {
+    pub buf: u64 = 0u64
+    pub size: u64 = 0u64
+}
+
+priv struct MlBufArena {
+    pub dev: u64
+    pub free: Vec<MlArenaEntry> = []
+    pub all: Vec<MlArenaEntry> = []
+    pub total_bytes: u64 = 0u64
+    pub peak_bytes: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct MlTensor {
+    pub buf: u64 = 0u64
+    pub size: u64 = 0u64
+    pub h: u32 = 0u32
+    pub w: u32 = 0u32
+    pub c: u32 = 0u32
+    pub c4: u32 = 0u32
+}
+
+priv struct MlExecCtx {
+    pub dev: u64
+    pub queue: u64
+    pub weights_buf: u64
+    pub ubuf: u64
+    pub u_stride: u64
+    pub u_cpu: Vec<u8>
+    pub arena: MlBufArena
+    pub batch_bgs: Vec<u64> = []
+    pub enc: u64 = 0u64
+    pub pass: u64 = 0u64
+    pub count: u64 = 0u64
+    pub submitted: bool = false
+    pub err: str = ""
+}
+
+priv fn ml_pad4_u64(n: u64) -> u64 {
+    (n + 3u64) & (0xffff_ffff_ffff_ffffu64 ^ 3u64)
+}
+
+priv fn ml_split_grid_1d(total_wg: u32) -> (u32, u32) {
+    if total_wg <= ML_MAX_WG_DIM {
+        return (if total_wg == 0u32 { 1u32 } else { total_wg }, 1u32)
+    }
+    let gx = 4096u32
+    (gx, ml_ceil_div(total_wg, gx))
+}
+
+priv fn ml_pipe_release(mut p: MlPipe) needs { DawnCompute } {
+    if p.bgl != 0u64 { DawnCompute.bgl_release(p.bgl); p.bgl = 0u64 }
+    if p.pipe != 0u64 { DawnCompute.pipeline_release(p.pipe); p.pipe = 0u64 }
+}
+
+priv fn ml_biref_pipes_release(mut ps: MlBirefPipes) needs { DawnCompute } {
+    ml_pipe_release(mut ps.gemm64x64)
+    ml_pipe_release(mut ps.gemm64x16)
+    ml_pipe_release(mut ps.gemm16x64)
+    ml_pipe_release(mut ps.conv64x64)
+    ml_pipe_release(mut ps.conv64x16)
+    ml_pipe_release(mut ps.conv16x64)
+    ml_pipe_release(mut ps.resize)
+    ml_pipe_release(mut ps.cat2)
+    ml_pipe_release(mut ps.bin_inplace)
+    ml_pipe_release(mut ps.deform_conv)
+    ml_pipe_release(mut ps.layer_norm)
+    ml_pipe_release(mut ps.swin_attn)
+    ml_pipe_release(mut ps.patch_merge)
+    ml_pipe_release(mut ps.gap)
+    ml_pipe_release(mut ps.img2patches)
+    ml_pipe_release(mut ps.dot_to_1)
+    ml_pipe_release(mut ps.biref_final)
+}
+
+priv fn ml_biref_destroy(mut m: MlBirefModel) needs { DawnCompute } {
+    ml_biref_pipes_release(mut m.pipes)
+    if m.ubuf != 0u64 { DawnCompute.buf_release(m.ubuf); m.ubuf = 0u64 }
+    if m.weights_buf != 0u64 { DawnCompute.buf_release(m.weights_buf); m.weights_buf = 0u64 }
+    m.weights_bytes = 0u64
+    m.tensors.clear()
+    m.loaded = false
+}
+
+/// Validates and parses a BDML v1 container (magic, version, flags, alignment,
+/// header & payload IEEE CRC-32, strict UTF-8 JSON, and per-tensor bounds).
+priv fn ml_parse_bdml(data: [u8], expected_arch: str) -> Result<MlBdmlParsed, str> {
+    let total = data.len()
+    if total < 32u64 || total > ML_MAX_MODEL_BYTES {
+        return .Err("invalid BDML byte length")
+    }
+    if std.bytes.load_u32_le(data, 0u64) != ML_BDML_MAGIC {
+        return .Err("bad BDML magic")
+    }
+    let version = std.bytes.load_u32_le(data, 4u64)
+    if version != ML_BDML_VERSION {
+        return .Err("unsupported BDML version ${version}")
+    }
+    let flags = std.bytes.load_u32_le(data, 8u64)
+    if flags != 0u32 {
+        return .Err("unsupported BDML flags ${flags}")
+    }
+    let hdr_len = std.bytes.load_u32_le(data, 12u64).to_u64()
+    let pay_off = std.bytes.load_u32_le(data, 16u64).to_u64()
+    let pay_len = std.bytes.load_u32_le(data, 20u64).to_u64()
+    let hdr_crc = std.bytes.load_u32_le(data, 24u64)
+    let pay_crc = std.bytes.load_u32_le(data, 28u64)
+
+    if hdr_len == 0u64 || hdr_len > ML_MAX_HEADER_BYTES {
+        return .Err("invalid BDML header length")
+    }
+    if (pay_off & 15u64) != 0u64 || pay_off < 32u64 + hdr_len || pay_off > total {
+        return .Err("invalid BDML payload offset")
+    }
+    if (pay_len & 15u64) != 0u64 || pay_len == 0u64 || pay_len != total - pay_off {
+        return .Err("truncated or misaligned BDML payload")
+    }
+
+    let hdr_slice = data[32u64..(32u64 + hdr_len)]
+    if ml_crc32(hdr_slice) != hdr_crc {
+        return .Err("BDML header CRC mismatch")
+    }
+    let pay_slice = data[pay_off..(pay_off + pay_len)]
+    if ml_crc32(pay_slice) != pay_crc {
+        return .Err("BDML payload CRC mismatch")
+    }
+    if !std.bytes.is_valid_utf8(hdr_slice) {
+        return .Err("BDML header is not valid UTF-8")
+    }
+    let hdr_str = std.text.from_utf8_lossy(hdr_slice)
+    let .Ok(jd) = (try std.json.Doc.parse(hdr_str)) else {
+        return .Err("malformed BDML header JSON")
+    }
+    let root = jd.root()
+    if !root.is_object() { return .Err("malformed BDML header JSON") }
+    let fmt_ok = match root.get("format") {
+        .Some(v) => match v.as_str() { .Some(s) => s == "bdml", .None => false },
+        .None => false,
+    }
+    let ver_ok = match root.get("version") {
+        .Some(v) => match v.as_u64() { .Some(n) => n == ML_BDML_VERSION.to_u64(), .None => false },
+        .None => false,
+    }
+    if !fmt_ok || !ver_ok { return .Err("malformed BDML header JSON") }
+    if !expected_arch.is_empty() {
+        let got_arch = match root.get("arch") {
+            .Some(v) => v.as_str() ?? "",
+            .None => "",
+        }
+        if got_arch != expected_arch {
+            return .Err("expected BDML arch '${expected_arch}', got '${got_arch}'")
+        }
+    }
+    let .Some(tnode) = root.get("tensors") else { return .Err("missing BDML tensors object") }
+    if !tnode.is_object() { return .Err("malformed BDML tensors object") }
+
+    let tensors = Map.new<str, MlTensorMeta>()
+    let it = tnode.fields()
+    while it.next(tnode) is .Some(f) {
+        let name = f.key_str()
+        let entry = f.value
+        if !entry.is_array() || entry.len() != 5u64 {
+            return .Err("malformed BDML tensor entry '${name}'")
+        }
+        let .Some(e0) = entry.at(0u64) else { return .Err("malformed BDML tensor '${name}'") }
+        let .Some(e1) = entry.at(1u64) else { return .Err("malformed BDML tensor '${name}'") }
+        let .Some(e2) = entry.at(2u64) else { return .Err("malformed BDML tensor '${name}'") }
+        let .Some(e3) = entry.at(3u64) else { return .Err("malformed BDML tensor '${name}'") }
+        let .Some(e4) = entry.at(4u64) else { return .Err("malformed BDML tensor '${name}'") }
+
+        let .Some(dtype_s) = e0.as_str() else { return .Err("invalid dtype for '${name}'") }
+        let dtype: u8 = if dtype_s == "q8" {
+            ML_DTYPE_Q8
+        } else if dtype_s == "f32" {
+            ML_DTYPE_F32
+        } else if dtype_s == "f16" {
+            ML_DTYPE_F16
+        } else {
+            return .Err("unsupported tensor dtype '${dtype_s}' for '${name}'")
+        }
+        let .Some(off) = e1.as_u64() else { return .Err("invalid offset for '${name}'") }
+        let .Some(tlen) = e2.as_u64() else { return .Err("invalid length for '${name}'") }
+        if (off & 15u64) != 0u64 || off > pay_len || tlen > pay_len - off {
+            return .Err("out-of-bounds tensor '${name}'")
+        }
+        if !e3.is_array() { return .Err("invalid shape for '${name}'") }
+        let slen = e3.len()
+        for si in 0u64..slen {
+            let .Some(dv) = e3.at(si) else { return .Err("invalid shape for '${name}'") }
+            if dv.as_u64() is .None { return .Err("invalid shape dim for '${name}'") }
+        }
+        let s_word: u32 = 0u32
+        if dtype == ML_DTYPE_Q8 {
+            if slen != 2u64 { return .Err("q8 tensor '${name}' must be 2D") }
+            let .Some(d0v) = e3.at(0u64) else { return .Err("invalid shape for '${name}'") }
+            let .Some(d1v) = e3.at(1u64) else { return .Err("invalid shape for '${name}'") }
+            let d0 = d0v.as_u64() ?? 0u64
+            let d1 = d1v.as_u64() ?? 0u64
+            if d0 > pay_len || d1 > pay_len { return .Err("invalid q8 shape for '${name}'") }
+            let np4 = ml_pad4_u64(d1)
+            if np4 > 0u64 && d0 > tlen / np4 {
+                return .Err("short q8 tensor '${name}'")
+            }
+            let .Some(s_off) = e4.as_u64() else {
+                return .Err("out-of-bounds scale for '${name}'")
+            }
+            let s_bytes = np4 * 4u64
+            if (s_off & 15u64) != 0u64 || s_off > pay_len || s_bytes > pay_len - s_off {
+                return .Err("out-of-bounds scale for '${name}'")
+            }
+            s_word = (s_off >> 2u64).to_u32()
+        } else if dtype == ML_DTYPE_F32 {
+            if (tlen & 3u64) != 0u64 { return .Err("misaligned f32 tensor '${name}'") }
+        }
+        tensors.insert(name.clone(), MlTensorMeta {
+            dtype,
+            w_off: (off >> 2u64).to_u32(),
+            s_off: s_word,
+        })
+    }
+    .Ok(MlBdmlParsed { tensors: move tensors, pay_off, pay_len })
+}
+
+priv fn ml_compile_into(inst: u64, dev: u64, label: str, code: str, mut dst: MlPipe) -> str needs { DawnCompute } {
+    match ml_compile_one(inst, dev, label, code, "main") {
+        .Ok(p) => { dst = p; "" }
+        .Err(e) => e
+    }
+}
+
+priv fn ml_compile_biref_pipes(inst: u64, dev: u64) -> Result<MlBirefPipes, str> needs { DawnCompute } {
+    let ps = MlBirefPipes {}
+    let e = ml_compile_into(inst, dev, "gemm64x64", ml_make_gemm_wgsl(16u32, 16u32, false), mut ps.gemm64x64)
+    if e.is_empty() { e = ml_compile_into(inst, dev, "gemm64x16", ml_make_gemm_wgsl(4u32, 16u32, false), mut ps.gemm64x16) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "gemm16x64", ml_make_gemm_wgsl(16u32, 4u32, false), mut ps.gemm16x64) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "conv64x64", ml_make_gemm_wgsl(16u32, 16u32, true), mut ps.conv64x64) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "conv64x16", ml_make_gemm_wgsl(4u32, 16u32, true), mut ps.conv64x16) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "conv16x64", ml_make_gemm_wgsl(16u32, 4u32, true), mut ps.conv16x64) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "resize", ML_WGSL_RESIZE, mut ps.resize) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "cat2", ML_WGSL_CAT2, mut ps.cat2) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "binInplace", ML_WGSL_BIN_INPLACE, mut ps.bin_inplace) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "deformConv", ml_wgsl_deform_conv(), mut ps.deform_conv) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "layerNorm", ML_WGSL_LAYER_NORM, mut ps.layer_norm) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "swinAttn", ML_WGSL_SWIN_ATTN, mut ps.swin_attn) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "patchMerge", ML_WGSL_PATCH_MERGE, mut ps.patch_merge) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "gap", ML_WGSL_GAP, mut ps.gap) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "img2patches", ML_WGSL_IMG2PATCHES, mut ps.img2patches) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "dotTo1", ML_WGSL_DOT_TO_1, mut ps.dot_to_1) }
+    if e.is_empty() { e = ml_compile_into(inst, dev, "birefFinal", ml_wgsl_biref_final(), mut ps.biref_final) }
+    if !e.is_empty() {
+        ml_biref_pipes_release(mut ps)
+        return .Err(e)
+    }
+    .Ok(move ps)
+}
+
+priv fn ml_biref_load(
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    data: [u8],
+    u_stride: u64,
+    max_storage: u64,
+) -> Result<MlBirefModel, str> needs { DawnCompute } {
+    let parsed = match ml_parse_bdml(data, "birefnet-lite") {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    if parsed.pay_len > max_storage {
+        return .Err("BiRefNet weights exceed device maxStorageBufferBindingSize")
+    }
+    let pipes = match ml_compile_biref_pipes(inst, dev) {
+        .Ok(ps) => ps,
+        .Err(e) => return .Err(e),
+    }
+    DawnCompute.push_val_scope(dev)
+    let wbuf = DawnCompute.buf_create(dev, parsed.pay_len, DAWN_BUF_STORAGE | DAWN_BUF_COPY_DST)
+    let ubuf = DawnCompute.buf_create(dev, u_stride * ML_BATCH_DISPATCH_LIMIT, DAWN_BUF_UNIFORM | DAWN_BUF_COPY_DST)
+    if wbuf != 0u64 {
+        let pay = data[parsed.pay_off..(parsed.pay_off + parsed.pay_len)]
+        DawnCompute.buf_write(queue, wbuf, 0u64, pay)
+    }
+    let verr = ml_pop_val_scope(inst, dev)
+    if wbuf == 0u64 || ubuf == 0u64 || !verr.is_empty() {
+        if wbuf != 0u64 { DawnCompute.buf_release(wbuf) }
+        if ubuf != 0u64 { DawnCompute.buf_release(ubuf) }
+        ml_biref_pipes_release(mut pipes)
+        return .Err(if !verr.is_empty() { verr } else { "failed to allocate BiRefNet GPU buffers" })
+    }
+    .Ok(MlBirefModel {
+        loaded: true,
+        weights_buf: wbuf,
+        weights_bytes: parsed.pay_len,
+        ubuf,
+        u_stride,
+        tensors: move parsed.tensors,
+        pipes: move pipes,
+    })
+}
+
+/// Bilinear resize (align_corners=false) + straight-alpha composite over 128 gray
+/// + ImageNet normalization -> NHWC4 little-endian f32 bytes (matching bd-ml.js).
+priv fn ml_preprocess_biref(rgba: [u8], src_w: u32, src_h: u32, size: u32) -> Vec<u8> {
+    let sz = size.to_u64()
+    let cw = src_w.to_u64()
+    let ch = src_h.to_u64()
+    let cwf = cw.to_f64()
+    let chf = ch.to_f64()
+    let szf = sz.to_f64()
+    let sx_scale = cwf / szf
+    let sy_scale = chf / szf
+    let max_x = (cw - 1u64).to_f64()
+    let max_y = (ch - 1u64).to_f64()
+
+    let x0_arr: Vec<u64> = Vec.filled(sz, 0u64)
+    let x1_arr: Vec<u64> = Vec.filled(sz, 0u64)
+    let wx_arr: Vec<f32> = Vec.filled(sz, 0.0f32)
+    for ox in 0u64..sz {
+        let sx = (ox.to_f64() + 0.5) * sx_scale - 0.5
+        if sx < 0.0 { sx = 0.0 }
+        else if sx > max_x { sx = max_x }
+        let x0 = std.f64.floor(sx).to_u64()
+        let x1 = if x0 + 1u64 < cw { x0 + 1u64 } else { cw - 1u64 }
+        x0_arr[ox] = x0 * 4u64
+        x1_arr[ox] = x1 * 4u64
+        wx_arr[ox] = (sx - x0.to_f64()).to_f32()
+    }
+
+    let inv255 = 1.0 / 255.0
+    let m0 = 0.485
+    let m1 = 0.456
+    let m2 = 0.406
+    let s0 = 1.0 / 0.229
+    let s1 = 1.0 / 0.224
+    let s2 = 1.0 / 0.225
+    let row_stride = cw * 4u64
+
+    let out = std.bytes.Bytes.with_capacity(sz * sz * 16u64)
+    for oy in 0u64..sz {
+        let sy = (oy.to_f64() + 0.5) * sy_scale - 0.5
+        if sy < 0.0 { sy = 0.0 }
+        else if sy > max_y { sy = max_y }
+        let y0 = std.f64.floor(sy).to_u64()
+        let y1 = if y0 + 1u64 < ch { y0 + 1u64 } else { ch - 1u64 }
+        let wy = sy - y0.to_f64()
+        let iwy = 1.0 - wy
+        let r0 = y0 * row_stride
+        let r1 = y1 * row_stride
+        for ox in 0u64..sz {
+            let ix0 = x0_arr[ox]
+            let ix1 = x1_arr[ox]
+            let wx = wx_arr[ox].to_f64()
+            let iwx = 1.0 - wx
+            let p00 = r0 + ix0
+            let p01 = r0 + ix1
+            let p10 = r1 + ix0
+            let p11 = r1 + ix1
+            let w00 = iwy * iwx
+            let w01 = iwy * wx
+            let w10 = wy * iwx
+            let w11 = wy * wx
+            let a00 = rgba[p00 + 3u64]
+            let a01 = rgba[p01 + 3u64]
+            let a10 = rgba[p10 + 3u64]
+            let a11 = rgba[p11 + 3u64]
+            let r = 0.0
+            let g = 0.0
+            let b = 0.0
+            if (a00 & a01 & a10 & a11) == 255u8 {
+                r = (rgba[p00].to_f64() * w00 + rgba[p01].to_f64() * w01 + rgba[p10].to_f64() * w10 + rgba[p11].to_f64() * w11) * inv255
+                g = (rgba[p00 + 1u64].to_f64() * w00 + rgba[p01 + 1u64].to_f64() * w01 + rgba[p10 + 1u64].to_f64() * w10 + rgba[p11 + 1u64].to_f64() * w11) * inv255
+                b = (rgba[p00 + 2u64].to_f64() * w00 + rgba[p01 + 2u64].to_f64() * w01 + rgba[p10 + 2u64].to_f64() * w10 + rgba[p11 + 2u64].to_f64() * w11) * inv255
+            } else {
+                let f00 = a00.to_f64() * inv255
+                let f01 = a01.to_f64() * inv255
+                let f10 = a10.to_f64() * inv255
+                let f11 = a11.to_f64() * inv255
+                let g00 = 128.0 * (1.0 - f00)
+                let g01 = 128.0 * (1.0 - f01)
+                let g10 = 128.0 * (1.0 - f10)
+                let g11 = 128.0 * (1.0 - f11)
+                r = ((rgba[p00].to_f64() * f00 + g00) * w00 + (rgba[p01].to_f64() * f01 + g01) * w01 + (rgba[p10].to_f64() * f10 + g10) * w10 + (rgba[p11].to_f64() * f11 + g11) * w11) * inv255
+                g = ((rgba[p00 + 1u64].to_f64() * f00 + g00) * w00 + (rgba[p01 + 1u64].to_f64() * f01 + g01) * w01 + (rgba[p10 + 1u64].to_f64() * f10 + g10) * w10 + (rgba[p11 + 1u64].to_f64() * f11 + g11) * w11) * inv255
+                b = ((rgba[p00 + 2u64].to_f64() * f00 + g00) * w00 + (rgba[p01 + 2u64].to_f64() * f01 + g01) * w01 + (rgba[p10 + 2u64].to_f64() * f10 + g10) * w10 + (rgba[p11 + 2u64].to_f64() * f11 + g11) * w11) * inv255
+            }
+            out.push_u32_le(std.f32.to_bits(((r - m0) * s0).to_f32()))
+            out.push_u32_le(std.f32.to_bits(((g - m1) * s1).to_f32()))
+            out.push_u32_le(std.f32.to_bits(((b - m2) * s2).to_f32()))
+            out.push_u32_le(0u32)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Pooled GPUBuffer arena & batched compute encoder
+// ---------------------------------------------------------------------------
+
+priv fn ml_arena_alloc(mut a: MlBufArena, raw_bytes: u64) -> MlArenaEntry needs { DawnCompute } {
+    let aligned = (raw_bytes + 4095u64) & (0xffff_ffff_ffff_ffffu64 ^ 4095u64)
+    let need = if aligned < 256u64 { 256u64 } else { aligned }
+    let cap_add = need + 2_097_152u64
+    let cap_mul = need + (need >> 1u64)
+    let cap = if cap_add > cap_mul { cap_add } else { cap_mul }
+
+    let found = false
+    let best_idx: u64 = 0u64
+    let best_size: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0u64..a.free.len() {
+        let s = a.free[i].size
+        if s >= need && s <= cap && s < best_size {
+            found = true
+            best_idx = i
+            best_size = s
+            if s == need { break }
+        }
+    }
+    if found {
+        let entry = a.free[best_idx]
+        let last = a.free.len() - 1u64
+        if best_idx != last {
+            a.free[best_idx] = a.free[last]
+        }
+        let _ = try a.free.pop()
+        return entry
+    }
+    let buf = DawnCompute.buf_create(a.dev, need, DAWN_BUF_STORAGE | DAWN_BUF_COPY_DST | DAWN_BUF_COPY_SRC)
+    if buf == 0u64 { return MlArenaEntry {} }
+    let entry = MlArenaEntry { buf, size: need }
+    a.all.push(entry)
+    a.total_bytes += need
+    if a.total_bytes > a.peak_bytes { a.peak_bytes = a.total_bytes }
+    entry
+}
+
+priv fn ml_arena_release(mut a: MlBufArena, entry: MlArenaEntry) {
+    if entry.buf == 0u64 { return }
+    for i in 0u64..a.free.len() {
+        if a.free[i].buf == entry.buf { return }
+    }
+    a.free.push(entry)
+}
+
+priv fn ml_arena_destroy_all(mut a: MlBufArena, immediate: bool) needs { DawnCompute } {
+    for i in 0u64..a.all.len() {
+        let b = a.all[i].buf
+        if b != 0u64 {
+            if immediate { DawnCompute.buf_destroy(b) } else { DawnCompute.buf_release(b) }
+        }
+    }
+    a.all.clear()
+    a.free.clear()
+    a.total_bytes = 0u64
+}
+
+priv fn ml_exec_fail(mut ctx: MlExecCtx, msg: str) {
+    if ctx.err.is_empty() { ctx.err = msg.clone() }
+}
+
+priv fn ml_exec_release_bgs(mut ctx: MlExecCtx) needs { DawnCompute } {
+    for i in 0u64..ctx.batch_bgs.len() {
+        DawnCompute.bg_release(ctx.batch_bgs[i])
+    }
+    ctx.batch_bgs.clear()
+}
+
+priv fn ml_exec_discard(mut ctx: MlExecCtx) needs { DawnCompute } {
+    if ctx.pass != 0u64 { DawnCompute.pass_end(ctx.pass); ctx.pass = 0u64 }
+    if ctx.enc != 0u64 { DawnCompute.enc_discard(ctx.enc); ctx.enc = 0u64 }
+    ml_exec_release_bgs(mut ctx)
+    ctx.count = 0u64
+}
+
+priv fn ml_exec_flush(mut ctx: MlExecCtx) needs { DawnCompute } {
+    if ctx.enc == 0u64 { return }
+    if !ctx.err.is_empty() {
+        ml_exec_discard(mut ctx)
+        return
+    }
+    if ctx.pass != 0u64 {
+        DawnCompute.pass_end(ctx.pass)
+        ctx.pass = 0u64
+    }
+    if ctx.count > 0u64 {
+        let nbytes = ctx.count * ctx.u_stride
+        let v = ctx.u_cpu.view_of()
+        DawnCompute.buf_write(ctx.queue, ctx.ubuf, 0u64, v[0u64..nbytes])
+    }
+    DawnCompute.enc_submit(ctx.queue, ctx.enc)
+    ctx.enc = 0u64
+    ctx.count = 0u64
+    ctx.submitted = true
+    ml_exec_release_bgs(mut ctx)
+}
+
+priv fn ml_exec_t(mut ctx: MlExecCtx, model: MlBirefModel, name: str) -> MlTensorMeta {
+    if (try model.tensors.get(name)) is .Ok(e) { return e }
+    ml_exec_fail(mut ctx, "missing BDML tensor '${name}'")
+    MlTensorMeta {}
+}
+
+priv fn ml_exec_alloc_t(mut ctx: MlExecCtx, h: u32, w: u32, c: u32) -> MlTensor needs { DawnCompute } {
+    let c4 = (c + 3u32) >> 2u32
+    if !ctx.err.is_empty() { return MlTensor { buf: 0u64, size: 0u64, h, w, c, c4 } }
+    let bytes = h.to_u64() * w.to_u64() * c4.to_u64() * 16u64
+    let e = ml_arena_alloc(mut ctx.arena, bytes)
+    if e.buf == 0u64 {
+        ml_exec_fail(mut ctx, "failed to allocate ${bytes}-byte activation buffer")
+    }
+    MlTensor { buf: e.buf, size: e.size, h, w, c, c4 }
+}
+
+priv fn ml_exec_free_t(mut ctx: MlExecCtx, t: MlTensor) {
+    if t.buf != 0u64 {
+        ml_arena_release(mut ctx.arena, MlArenaEntry { buf: t.buf, size: t.size })
+    }
+}
+
+priv fn ml_exec_dispatch(
+    mut ctx: MlExecCtx,
+    p: MlPipe,
+    sc: u32,
+    b1: u64, b2: u64, b3: u64, b4: u64,
+    u32_vals: [u32],
+    gx: u32, gy: u32,
+) needs { DawnCompute } {
+    if !ctx.err.is_empty() { return }
+    if ctx.count >= ML_BATCH_DISPATCH_LIMIT {
+        ml_exec_flush(mut ctx)
+        if !ctx.err.is_empty() { return }
+    }
+    if ctx.enc == 0u64 {
+        ctx.enc = DawnCompute.enc_create(ctx.dev)
+        if ctx.enc == 0u64 { ml_exec_fail(mut ctx, "failed to create command encoder"); return }
+        ctx.pass = DawnCompute.pass_begin(ctx.enc)
+        if ctx.pass == 0u64 { ml_exec_fail(mut ctx, "failed to begin compute pass"); return }
+    }
+    let slot_off = ctx.count * ctx.u_stride
+    for i in 0u64..u32_vals.len() {
+        ml_put_u32_le(mut ctx.u_cpu, slot_off + i * 4u64, u32_vals[i])
+    }
+    let raw_u = u32_vals.len() * 4u64
+    let u_size = if raw_u < 16u64 { 16u64 } else { raw_u }
+    let bg = DawnCompute.bg_create(ctx.dev, p.bgl, ctx.ubuf, slot_off, u_size, sc, b1, b2, b3, b4, 0u64, 0u64, 0u64)
+    if bg == 0u64 {
+        ml_exec_fail(mut ctx, "failed to create compute bind group")
+        return
+    }
+    DawnCompute.pass_set_pipeline(ctx.pass, p.pipe)
+    DawnCompute.pass_set_bg(ctx.pass, 0u32, bg)
+    DawnCompute.pass_dispatch(ctx.pass, gx, gy, 1u32)
+    ctx.batch_bgs.push(bg)
+    ctx.count += 1u64
+}
+
+priv fn ml_exec_gemm(
+    mut ctx: MlExecCtx,
+    model: MlBirefModel,
+    x: MlTensor,
+    w_name: str,
+    b_name: str,
+    out_c: u32,
+    act: u32,
+    out_opt: Option<MlTensor>,
+    acc_inplace: bool,
+) -> MlTensor needs { DawnCompute } {
+    let wt = ml_exec_t(mut ctx, model, w_name)
+    let has_b = !b_name.is_empty()
+    let bt = if has_b { ml_exec_t(mut ctx, model, b_name) } else { MlTensorMeta {} }
+    let m = x.h * x.w
+    let k4 = x.c4
+    let n4 = (out_c + 3u32) >> 2u32
+    let y = match out_opt {
+        .Some(o) => o,
+        .None => ml_exec_alloc_t(mut ctx, x.h, x.w, out_c),
+    }
+    let flags = act
+    if has_b { flags = flags | ML_F_HAS_BIAS }
+    if wt.dtype == ML_DTYPE_F32 { flags = flags | ML_F_W_F32 }
+    if acc_inplace { flags = flags | ML_F_ACC_INPLACE }
+    let small_n = n4 <= 4u32
+    let small_m = !small_n && m <= 1024u32
+    let pipe = if small_n { model.pipes.gemm64x16 }
+        else if small_m { model.pipes.gemm16x64 }
+        else { model.pipes.gemm64x64 }
+    let tx = if small_n { 4u32 } else { 16u32 }
+    let tm = if small_m { 16u32 } else { 64u32 }
+    let params: [u32; 8] = [m, k4, n4, wt.w_off, wt.s_off, if has_b { bt.w_off } else { 0u32 }, flags, 0u32]
+    ml_exec_dispatch(mut ctx, pipe, 3u32, x.buf, ctx.weights_buf, y.buf, 0u64, params, ml_ceil_div(n4, tx), ml_ceil_div(m, tm))
+    y
+}
+
+priv fn ml_exec_conv2d(
+    mut ctx: MlExecCtx,
+    model: MlBirefModel,
+    x: MlTensor,
+    w_name: str,
+    b_name: str,
+    out_c: u32,
+    k_size: u32,
+    stride: u32,
+    pad: u32,
+    dil: u32,
+    act: u32,
+) -> MlTensor needs { DawnCompute } {
+    if k_size == 1u32 && stride == 1u32 && pad == 0u32 {
+        return ml_exec_gemm(mut ctx, model, x, w_name, b_name, out_c, act, .None, false)
+    }
+    let wt = ml_exec_t(mut ctx, model, w_name)
+    let has_b = !b_name.is_empty()
+    let bt = if has_b { ml_exec_t(mut ctx, model, b_name) } else { MlTensorMeta {} }
+    let oh = ((x.h + 2u32 * pad - dil * (k_size - 1u32) - 1u32) / stride) + 1u32
+    let ow = ((x.w + 2u32 * pad - dil * (k_size - 1u32) - 1u32) / stride) + 1u32
+    let m = oh * ow
+    let n4 = (out_c + 3u32) >> 2u32
+    let y = ml_exec_alloc_t(mut ctx, oh, ow, out_c)
+    let flags = act
+    if has_b { flags = flags | ML_F_HAS_BIAS }
+    if wt.dtype == ML_DTYPE_F32 { flags = flags | ML_F_W_F32 }
+    let small_n = n4 <= 4u32
+    let small_m = !small_n && m <= 1024u32
+    let pipe = if small_n { model.pipes.conv64x16 }
+        else if small_m { model.pipes.conv16x64 }
+        else { model.pipes.conv64x64 }
+    let tx = if small_n { 4u32 } else { 16u32 }
+    let tm = if small_m { 16u32 } else { 64u32 }
+    let params: [u32; 16] = [
+        x.h, x.w, oh, ow,
+        x.c4, n4, k_size, stride,
+        pad, dil, wt.w_off, wt.s_off,
+        if has_b { bt.w_off } else { 0u32 }, flags, m, 0u32,
+    ]
+    ml_exec_dispatch(mut ctx, pipe, 3u32, x.buf, ctx.weights_buf, y.buf, 0u64, params, ml_ceil_div(n4, tx), ml_ceil_div(m, tm))
+    y
+}
+
+priv fn ml_exec_deform_conv(
+    mut ctx: MlExecCtx,
+    model: MlBirefModel,
+    x: MlTensor,
+    om: MlTensor,
+    w_name: str,
+    b_name: str,
+    out_c: u32,
+    k_size: u32,
+    pad: u32,
+    act: u32,
+) -> MlTensor needs { DawnCompute } {
+    let wt = ml_exec_t(mut ctx, model, w_name)
+    let bt = ml_exec_t(mut ctx, model, b_name)
+    let m = x.h * x.w
+    let n4 = (out_c + 3u32) >> 2u32
+    let y = ml_exec_alloc_t(mut ctx, x.h, x.w, out_c)
+    let flags = act | ML_F_HAS_BIAS
+    if wt.dtype == ML_DTYPE_F32 { flags = flags | ML_F_W_F32 }
+    let params: [u32; 12] = [
+        x.h, x.w, x.c4, n4,
+        k_size, pad, om.c4 * 4u32, wt.w_off,
+        wt.s_off, bt.w_off, flags, m,
+    ]
+    ml_exec_dispatch(mut ctx, model.pipes.deform_conv, 4u32, x.buf, om.buf, ctx.weights_buf, y.buf, params, ml_ceil_div(n4, 32u32), ml_ceil_div(m, 32u32))
+    y
+}
+
+priv fn ml_exec_layer_norm(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor, prefix: str) -> MlTensor needs { DawnCompute } {
+    let gt = ml_exec_t(mut ctx, model, "${prefix}.w")
+    let bt = ml_exec_t(mut ctx, model, "${prefix}.b")
+    let m = x.h * x.w
+    let y = ml_exec_alloc_t(mut ctx, x.h, x.w, x.c)
+    let (gx, gy) = ml_split_grid_1d(m)
+    let params: [u32; 8] = [m, x.c4, gt.w_off, bt.w_off, gx, 0u32, 0u32, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.layer_norm, 3u32, x.buf, ctx.weights_buf, y.buf, 0u64, params, gx, gy)
+    y
+}
+
+priv fn ml_exec_swin_attn(
+    mut ctx: MlExecCtx,
+    model: MlBirefModel,
+    qkv: MlTensor,
+    h: u32,
+    w: u32,
+    num_heads: u32,
+    shift: u32,
+    rpb_name: str,
+    qkv_bias_name: str,
+) -> MlTensor needs { DawnCompute } {
+    let hp = ml_ceil_div(h, 7u32) * 7u32
+    let wp = ml_ceil_div(w, 7u32) * 7u32
+    let nwx = wp / 7u32
+    let nwy = hp / 7u32
+    let rpb = ml_exec_t(mut ctx, model, rpb_name)
+    let qb = ml_exec_t(mut ctx, model, qkv_bias_name)
+    let out = ml_exec_alloc_t(mut ctx, h, w, num_heads * 32u32)
+    let params: [u32; 12] = [h, w, hp, wp, nwx, num_heads, shift, rpb.w_off, qb.w_off, 0u32, 0u32, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.swin_attn, 3u32, qkv.buf, ctx.weights_buf, out.buf, 0u64, params, nwx * nwy, num_heads)
+    out
+}
+
+priv fn ml_exec_patch_merge(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor) -> MlTensor needs { DawnCompute } {
+    let oh = (x.h + 1u32) >> 1u32
+    let ow = (x.w + 1u32) >> 1u32
+    let y = ml_exec_alloc_t(mut ctx, oh, ow, x.c * 4u32)
+    let (gx, gy) = ml_split_grid_1d(ml_ceil_div(oh * ow * x.c4, 128u32))
+    let params: [u32; 8] = [x.h, x.w, oh, ow, x.c4, gx, 0u32, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.patch_merge, 2u32, x.buf, y.buf, 0u64, 0u64, params, gx, gy)
+    y
+}
+
+priv fn ml_exec_resize_into(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor, dst: MlTensor, dst_off4: u32, align_corners: bool) needs { DawnCompute } {
+    let (gx, gy) = ml_split_grid_1d(ml_ceil_div(dst.h * dst.w * x.c4, 128u32))
+    let ac = if align_corners { 1u32 } else { 0u32 }
+    let params: [u32; 12] = [x.h, x.w, dst.h, dst.w, x.c4, dst.c4, dst_off4, ac, gx, 0u32, 0u32, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.resize, 2u32, x.buf, dst.buf, 0u64, 0u64, params, gx, gy)
+}
+
+priv fn ml_exec_resize(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor, oh: u32, ow: u32, align_corners: bool) -> MlTensor needs { DawnCompute } {
+    let y = ml_exec_alloc_t(mut ctx, oh, ow, x.c)
+    ml_exec_resize_into(mut ctx, model, x, y, 0u32, align_corners)
+    y
+}
+
+priv fn ml_exec_cat2(mut ctx: MlExecCtx, model: MlBirefModel, a: MlTensor, b: MlTensor) -> MlTensor needs { DawnCompute } {
+    let y = ml_exec_alloc_t(mut ctx, a.h, a.w, a.c + b.c)
+    let m = a.h * a.w
+    let (gx, gy) = ml_split_grid_1d(ml_ceil_div(m * (a.c4 + b.c4), 128u32))
+    let params: [u32; 4] = [m, a.c4, b.c4, gx]
+    ml_exec_dispatch(mut ctx, model.pipes.cat2, 3u32, a.buf, b.buf, y.buf, 0u64, params, gx, gy)
+    y
+}
+
+priv fn ml_exec_bin_inplace(mut ctx: MlExecCtx, model: MlBirefModel, y: MlTensor, b: MlTensor, mode: u32) needs { DawnCompute } {
+    let m = y.h * y.w
+    let (gx, gy) = ml_split_grid_1d(ml_ceil_div(m * y.c4, 128u32))
+    let params: [u32; 4] = [m, y.c4, mode, gx]
+    ml_exec_dispatch(mut ctx, model.pipes.bin_inplace, 2u32, b.buf, y.buf, 0u64, 0u64, params, gx, gy)
+}
+
+priv fn ml_exec_gap(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor) -> MlTensor needs { DawnCompute } {
+    let y = ml_exec_alloc_t(mut ctx, 1u32, 1u32, x.c)
+    let params: [u32; 4] = [x.h * x.w, x.c4, 0u32, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.gap, 2u32, x.buf, y.buf, 0u64, 0u64, params, x.c4, 1u32)
+    y
+}
+
+priv fn ml_exec_img2patches(mut ctx: MlExecCtx, model: MlBirefModel, img: MlTensor, h: u32, w: u32) -> MlTensor needs { DawnCompute } {
+    let hg = img.h / h
+    let wg = img.w / w
+    let c = 3u32 * hg * wg
+    let y = ml_exec_alloc_t(mut ctx, h, w, c)
+    let (gx, gy) = ml_split_grid_1d(ml_ceil_div(h * w * y.c4, 128u32))
+    let params: [u32; 8] = [img.w, h, w, hg, wg, y.c4, gx, 0u32]
+    ml_exec_dispatch(mut ctx, model.pipes.img2patches, 2u32, img.buf, y.buf, 0u64, 0u64, params, gx, gy)
+    y
+}
+
+// ---------------------------------------------------------------------------
+// BiRefNet_lite forward graph (Swin-T dual-scale encoder + ASPPDeformable decoder)
+// ---------------------------------------------------------------------------
+
+priv fn ml_run_swin_t(mut ctx: MlExecCtx, model: MlBirefModel, img_t: MlTensor) -> Vec<MlTensor> needs { DawnCompute } {
+    let depths: [u32; 4] = [2u32, 2u32, 6u32, 2u32]
+    let heads_arr: [u32; 4] = [3u32, 6u32, 12u32, 24u32]
+    let dims: [u32; 4] = [96u32, 192u32, 384u32, 768u32]
+
+    // PatchEmbed: Conv2d(3->96, k=4, s=4) + LayerNorm(96)
+    let pe = ml_exec_conv2d(mut ctx, model, img_t, "pe.proj.w", "pe.proj.b", 96u32, 4u32, 4u32, 0u32, 1u32, 0u32)
+    let x = ml_exec_layer_norm(mut ctx, model, pe, "pe.norm")
+    ml_exec_free_t(mut ctx, pe)
+
+    let outs: Vec<MlTensor> = []
+    for li in 0u64..4u64 {
+        let dim = dims[li]
+        let heads = heads_arr[li]
+        let depth = depths[li]
+        for bi in 0u32..depth {
+            let p = "s${li}.b${bi}"
+            let shift = if (bi & 1u32) == 0u32 { 0u32 } else { 3u32 }
+            let n1 = ml_exec_layer_norm(mut ctx, model, x, "${p}.n1")
+            let qkv = ml_exec_gemm(mut ctx, model, n1, "${p}.qkv.w", "${p}.qkv.b", dim * 3u32, 0u32, .None, false)
+            ml_exec_free_t(mut ctx, n1)
+            let attn = ml_exec_swin_attn(mut ctx, model, qkv, x.h, x.w, heads, shift, "${p}.rpb", "${p}.qkv.b")
+            ml_exec_free_t(mut ctx, qkv)
+            let _ = ml_exec_gemm(mut ctx, model, attn, "${p}.proj.w", "${p}.proj.b", dim, 0u32, .Some(x), true)
+            ml_exec_free_t(mut ctx, attn)
+
+            let n2 = ml_exec_layer_norm(mut ctx, model, x, "${p}.n2")
+            let h = ml_exec_gemm(mut ctx, model, n2, "${p}.fc1.w", "${p}.fc1.b", dim * 4u32, ML_F_GELU, .None, false)
+            ml_exec_free_t(mut ctx, n2)
+            let _ = ml_exec_gemm(mut ctx, model, h, "${p}.fc2.w", "${p}.fc2.b", dim, 0u32, .Some(x), true)
+            ml_exec_free_t(mut ctx, h)
+        }
+        outs.push(ml_exec_layer_norm(mut ctx, model, x, "s${li}.on"))
+        if li < 3u64 {
+            let pm = ml_exec_patch_merge(mut ctx, model, x)
+            ml_exec_free_t(mut ctx, x)
+            let pmn = ml_exec_layer_norm(mut ctx, model, pm, "s${li}.dn")
+            ml_exec_free_t(mut ctx, pm)
+            x = ml_exec_gemm(mut ctx, model, pmn, "s${li}.dr.w", "", dim * 2u32, 0u32, .None, false)
+            ml_exec_free_t(mut ctx, pmn)
+        } else {
+            ml_exec_free_t(mut ctx, x)
+        }
+    }
+    outs
+}
+
+priv fn ml_run_basic_dec_blk(mut ctx: MlExecCtx, model: MlBirefModel, x: MlTensor, prefix: str, out_c: u32) -> MlTensor needs { DawnCompute } {
+    let kernels: [u32; 4] = [1u32, 1u32, 3u32, 7u32]
+    let h = ml_exec_conv2d(mut ctx, model, x, "${prefix}.ci.w", "${prefix}.ci.b", 64u32, 3u32, 1u32, 1u32, 1u32, ML_F_RELU)
+    ml_exec_free_t(mut ctx, x)
+
+    // ASPPDeformable with streaming 1x1 accumulation (avoids 1280-ch concat).
+    let ap = "${prefix}.a"
+    let gm = ml_exec_gap(mut ctx, model, h)
+    let g256 = ml_exec_gemm(mut ctx, model, gm, "${ap}.gap.w", "${ap}.gap.b", 256u32, ML_F_RELU, .None, false)
+    ml_exec_free_t(mut ctx, gm)
+    let g64 = ml_exec_gemm(mut ctx, model, g256, "${ap}.p4.w", "${ap}.p.b", 64u32, 0u32, .None, false)
+    ml_exec_free_t(mut ctx, g256)
+
+    let acc = MlTensor {}
+    for i in 0u64..4u64 {
+        let k = kernels[i]
+        let pad = k >> 1u32
+        let bp = "${ap}.b${i}"
+        let om = ml_exec_conv2d(mut ctx, model, h, "${bp}.om.w", "${bp}.om.b", 3u32 * k * k, k, 1u32, pad, 1u32, 0u32)
+        let br = ml_exec_deform_conv(mut ctx, model, h, om, "${bp}.reg.w", "${bp}.reg.b", 256u32, k, pad, ML_F_RELU)
+        ml_exec_free_t(mut ctx, om)
+        if i == 0u64 {
+            acc = ml_exec_gemm(mut ctx, model, br, "${ap}.p0.w", "", 64u32, 0u32, .None, false)
+        } else {
+            let _ = ml_exec_gemm(mut ctx, model, br, "${ap}.p${i}.w", "", 64u32, 0u32, .Some(acc), true)
+        }
+        ml_exec_free_t(mut ctx, br)
+    }
+    ml_exec_free_t(mut ctx, h)
+    ml_exec_bin_inplace(mut ctx, model, acc, g64, 1u32)
+    ml_exec_free_t(mut ctx, g64)
+
+    // conv_out (+ folded BN), no ReLU.
+    let y = ml_exec_conv2d(mut ctx, model, acc, "${prefix}.co.w", "${prefix}.co.b", out_c, 3u32, 1u32, 1u32, 1u32, 0u32)
+    ml_exec_free_t(mut ctx, acc)
+    y
+}
+
+priv fn ml_run_ipt_cat(mut ctx: MlExecCtx, model: MlBirefModel, feat: MlTensor, img_t: MlTensor, idx: u32, out_c: u32) -> MlTensor needs { DawnCompute } {
+    let patches = ml_exec_img2patches(mut ctx, model, img_t, feat.h, feat.w)
+    let c1 = ml_exec_conv2d(mut ctx, model, patches, "ipt${idx}.c1.w", "ipt${idx}.c1.b", 64u32, 3u32, 1u32, 1u32, 1u32, 0u32)
+    ml_exec_free_t(mut ctx, patches)
+    let c2 = ml_exec_conv2d(mut ctx, model, c1, "ipt${idx}.c2.w", "ipt${idx}.c2.b", out_c, 3u32, 1u32, 1u32, 1u32, 0u32)
+    ml_exec_free_t(mut ctx, c1)
+    let cat = ml_exec_cat2(mut ctx, model, feat, c2)
+    ml_exec_free_t(mut ctx, feat)
+    ml_exec_free_t(mut ctx, c2)
+    cat
+}
+
+priv fn ml_run_gdt_gate(mut ctx: MlExecCtx, model: MlBirefModel, p: MlTensor, idx: u32) -> MlTensor needs { DawnCompute } {
+    let g = ml_exec_conv2d(mut ctx, model, p, "gdt${idx}.w", "gdt${idx}.b", 16u32, 3u32, 1u32, 1u32, 1u32, ML_F_RELU)
+    let a = ml_exec_gemm(mut ctx, model, g, "gdta${idx}.w", "gdta${idx}.b", 1u32, ML_F_SIGMOID, .None, false)
+    ml_exec_free_t(mut ctx, g)
+    ml_exec_bin_inplace(mut ctx, model, p, a, 2u32)
+    ml_exec_free_t(mut ctx, a)
+    p
+}
+
+priv fn ml_run_birefnet_lite(mut ctx: MlExecCtx, model: MlBirefModel, img_t: MlTensor, size: u32) -> MlArenaEntry needs { DawnCompute } {
+    // 1. Dual-scale Swin-T encoder (mul_scl_ipt = 'cat', align_corners = true).
+    let full = ml_run_swin_t(mut ctx, model, img_t)
+    let half_img = ml_exec_resize(mut ctx, model, img_t, size >> 1u32, size >> 1u32, true)
+    let half = ml_run_swin_t(mut ctx, model, half_img)
+    ml_exec_free_t(mut ctx, half_img)
+
+    let enc: Vec<MlTensor> = []
+    for i in 0u64..4u64 {
+        let f = full[i]
+        let h = half[i]
+        let cat = ml_exec_alloc_t(mut ctx, f.h, f.w, f.c * 2u32)
+        ml_exec_resize_into(mut ctx, model, f, cat, 0u32, true)
+        ml_exec_free_t(mut ctx, f)
+        ml_exec_resize_into(mut ctx, model, h, cat, f.c4, true)
+        ml_exec_free_t(mut ctx, h)
+        enc.push(cat)
+    }
+    let x1 = enc[0u64]
+    let x2 = enc[1u64]
+    let x3 = enc[2u64]
+    let x4_raw = enc[3u64]
+
+    // cxt_num = 3: cat([x1, x2, x3, x4]) -> 2880 ch at H/32 x W/32.
+    let x4_cxt = ml_exec_alloc_t(mut ctx, x4_raw.h, x4_raw.w, 2880u32)
+    ml_exec_resize_into(mut ctx, model, x1, x4_cxt, 0u32, true)
+    ml_exec_resize_into(mut ctx, model, x2, x4_cxt, 48u32, true)
+    ml_exec_resize_into(mut ctx, model, x3, x4_cxt, 144u32, true)
+    ml_exec_resize_into(mut ctx, model, x4_raw, x4_cxt, 336u32, true)
+    ml_exec_free_t(mut ctx, x4_raw)
+
+    // 2. Squeeze block: 2880 -> 1536.
+    let x4 = ml_run_basic_dec_blk(mut ctx, model, x4_cxt, "sq", 1536u32)
+
+    // 3. Decoder (channels = [1536, 768, 384, 192]).
+    x4 = ml_run_ipt_cat(mut ctx, model, x4, img_t, 5u32, 192u32)
+    let p4 = ml_run_basic_dec_blk(mut ctx, model, x4, "d4", 768u32)
+    p4 = ml_run_gdt_gate(mut ctx, model, p4, 4u32)
+    let p3 = ml_exec_resize(mut ctx, model, p4, x3.h, x3.w, true)
+    ml_exec_free_t(mut ctx, p4)
+    let _ = ml_exec_gemm(mut ctx, model, x3, "lat4.w", "lat4.b", 768u32, 0u32, .Some(p3), true)
+    ml_exec_free_t(mut ctx, x3)
+
+    p3 = ml_run_ipt_cat(mut ctx, model, p3, img_t, 4u32, 192u32)
+    p3 = ml_run_basic_dec_blk(mut ctx, model, p3, "d3", 384u32)
+    p3 = ml_run_gdt_gate(mut ctx, model, p3, 3u32)
+    let p2 = ml_exec_resize(mut ctx, model, p3, x2.h, x2.w, true)
+    ml_exec_free_t(mut ctx, p3)
+    let _ = ml_exec_gemm(mut ctx, model, x2, "lat3.w", "lat3.b", 384u32, 0u32, .Some(p2), true)
+    ml_exec_free_t(mut ctx, x2)
+
+    p2 = ml_run_ipt_cat(mut ctx, model, p2, img_t, 3u32, 96u32)
+    p2 = ml_run_basic_dec_blk(mut ctx, model, p2, "d2", 192u32)
+    p2 = ml_run_gdt_gate(mut ctx, model, p2, 2u32)
+    let p1 = ml_exec_resize(mut ctx, model, p2, x1.h, x1.w, true)
+    ml_exec_free_t(mut ctx, p2)
+    let _ = ml_exec_gemm(mut ctx, model, x1, "lat2.w", "lat2.b", 192u32, 0u32, .Some(p1), true)
+    ml_exec_free_t(mut ctx, x1)
+
+    p1 = ml_run_ipt_cat(mut ctx, model, p1, img_t, 2u32, 48u32)
+    p1 = ml_run_basic_dec_blk(mut ctx, model, p1, "d1", 96u32)
+
+    // 4. Exact fused output head: dot(p1, out.p1.w) at H/4 x W/4 -> bilinear_up + contracted ipt_blk1 + sigmoid.
+    let ph = p1.h
+    let pw_dim = p1.w
+    let pm = ph * pw_dim
+    let p1_logit = if ctx.err.is_empty() { ml_arena_alloc(mut ctx.arena, pm.to_u64() * 4u64) } else { MlArenaEntry {} }
+    if ctx.err.is_empty() && p1_logit.buf == 0u64 { ml_exec_fail(mut ctx, "failed to allocate p1_logit buffer") }
+    let pw = ml_exec_t(mut ctx, model, "out.p1.w")
+    let (dgx, dgy) = ml_split_grid_1d(ml_ceil_div(pm, 128u32))
+    let dparams: [u32; 4] = [pm, p1.c4, pw.w_off, dgx]
+    ml_exec_dispatch(mut ctx, model.pipes.dot_to_1, 3u32, p1.buf, ctx.weights_buf, p1_logit.buf, 0u64, dparams, dgx, dgy)
+    ml_exec_free_t(mut ctx, p1)
+
+    let out_bytes = size.to_u64() * size.to_u64()
+    let out_entry = if ctx.err.is_empty() { ml_arena_alloc(mut ctx.arena, out_bytes) } else { MlArenaEntry {} }
+    if ctx.err.is_empty() && out_entry.buf == 0u64 { ml_exec_fail(mut ctx, "failed to allocate output mask buffer") }
+    let mt = ml_exec_t(mut ctx, model, "out.ipt.m")
+    let k5t = ml_exec_t(mut ctx, model, "out.ipt.k5")
+    let bt = ml_exec_t(mut ctx, model, "out.ipt.b")
+    let fparams: [u32; 8] = [size, size, ph, pw_dim, mt.w_off, k5t.w_off, bt.w_off, 0u32]
+    ml_exec_dispatch(
+        mut ctx, model.pipes.biref_final, 4u32,
+        p1_logit.buf, img_t.buf, ctx.weights_buf, out_entry.buf,
+        fparams,
+        ml_ceil_div(size >> 2u32, 16u32),
+        ml_ceil_div(size, 16u32),
+    )
+    ml_arena_release(mut ctx.arena, p1_logit)
+    ml_exec_free_t(mut ctx, img_t)
+    out_entry
+}
+
+priv fn ml_biref_run(
+    inst: u64,
+    dev: u64,
+    queue: u64,
+    model: MlBirefModel,
+    rgba: [u8],
+    w: u32,
+    h: u32,
+    size: u32,
+) -> Result<Vec<u8>, str> needs { DawnCompute } {
+    let input_bytes = ml_preprocess_biref(rgba, w, h, size)
+    let mask_bytes = size.to_u64() * size.to_u64()
+
+    DawnCompute.push_val_scope(dev)
+    let ctx = MlExecCtx {
+        dev,
+        queue,
+        weights_buf: model.weights_buf,
+        ubuf: model.ubuf,
+        u_stride: model.u_stride,
+        u_cpu: Vec.zeroed_u8(model.u_stride * ML_BATCH_DISPATCH_LIMIT),
+        arena: MlBufArena { dev },
+    }
+    let img_t = ml_exec_alloc_t(mut ctx, size, size, 3u32)
+    if img_t.buf != 0u64 {
+        DawnCompute.buf_write(queue, img_t.buf, 0u64, input_bytes.view_of())
+    }
+    let out_entry = ml_run_birefnet_lite(mut ctx, model, img_t, size)
+    ml_exec_flush(mut ctx)
+
+    let read_buf: u64 = 0u64
+    if ctx.err.is_empty() {
+        read_buf = DawnCompute.buf_create(dev, mask_bytes, DAWN_BUF_COPY_DST | DAWN_BUF_MAP_READ)
+        if read_buf == 0u64 {
+            ml_exec_fail(mut ctx, "failed to allocate readback buffer")
+        } else {
+            let cenc = DawnCompute.enc_create(dev)
+            if cenc == 0u64 {
+                ml_exec_fail(mut ctx, "failed to create copy encoder")
+            } else {
+                DawnCompute.enc_copy_buf(cenc, out_entry.buf, 0u64, read_buf, 0u64, mask_bytes)
+                DawnCompute.enc_submit(queue, cenc)
+                ctx.submitted = true
+            }
+        }
+    }
+    let verr = ml_pop_val_scope(inst, dev)
+    if !ctx.err.is_empty() || !verr.is_empty() {
+        ml_exec_discard(mut ctx)
+        if ctx.submitted { let _ = DawnCompute.wait_idle(inst, dev, queue) }
+        if read_buf != 0u64 { DawnCompute.buf_release(read_buf) }
+        ml_arena_destroy_all(mut ctx.arena, false)
+        return .Err(if !ctx.err.is_empty() { ctx.err } else { "BiRefNet Dawn validation error: ${verr}" })
+    }
+
+    let raw_buf: buf<u8> = std.buf.filled<u8>(mask_bytes, 0u8)
+    let read_ok = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut raw_buf, 0u64, mask_bytes)
+        DawnCompute.buf_read_sync(inst, dev, read_buf, mut dst) != 0u32
+    }
+    if read_ok { DawnCompute.buf_destroy(read_buf) } else { DawnCompute.buf_release(read_buf) }
+    ml_arena_destroy_all(mut ctx.arena, read_ok)
+    if !read_ok {
+        return .Err("BiRefNet readback map failed")
+    }
+    let out = std.bytes.Bytes.with_capacity(mask_bytes)
+    {
+        let view: [u8] = std.buf.slice_u8_mut(mut raw_buf, 0u64, mask_bytes)
+        out.push_bytes(view)
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
