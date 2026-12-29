@@ -173,6 +173,29 @@ priv struct HstFolder {
     signature: str = ""
 }
 
+priv struct HstStaged {
+    req_id: u32
+    id: str
+    root: str
+}
+
+priv fn hst_list_replaceable(root: str, limit: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let out: Vec<str> = []
+    for prefix in ["", "pages", "tiles"] {
+        let .Some(dir) = hst_dir(root, prefix, false) else { continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let .Ok(entries) = (try dir.list_dir()) else { continue }
+        for e in entries {
+            let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+            if e.kind is .File && hst_valid_path(rel) && codec.is_bleed_owned_rel_path(rel) && !rel.starts_with("assets/") {
+                out.push(rel)
+                if out.len() >= limit { return out }
+            }
+        }
+    }
+    out
+}
+
 priv fn hst_folder_index(dirs: Vec<HstFolder>, id: str) -> Option<u64> {
     for i in 0u64..dirs.len() { if dirs[i].id == id { return .Some(i) } }
     .None
@@ -277,7 +300,7 @@ priv fn hst_store(w: HsWorker, mut dirs: Vec<HstFolder>, b: [u8]) -> Result<(), 
     .Ok(())
 }
 
-priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, p: HsPacket) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, mut staged: Vec<HstStaged>, p: HsPacket) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
     let id = p.id
     match p.op {
         "fonts.ensure" => {
@@ -318,7 +341,7 @@ priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, p: HsPacket) needs { 
                 hs_post(w, HsPacket { op: "sto.fallback", id, name: hash })
             } else { hst_read_reply(w, id, []) }
         }
-        "dir.detach_all" => dirs.clear(),
+        "dir.detach_all" => { dirs.clear(); staged.clear() },
         "dir.unlink" => {
             if hst_folder_index(dirs, p.name) is .Some(i) { let _ = try dirs.swap_remove(i) }
             hs_ext(w, "{\"op\":\"dir.unlinked\",\"id\":${doc.json_escape(p.name)}}")
@@ -328,14 +351,73 @@ priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, p: HsPacket) needs { 
                 hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
                 return
             }
-            if hst_folder_index(dirs, p.name) is .Some(i) { let _ = try dirs.swap_remove(i) }
             let .Some(chosen) = hst_dir(p.text, "", false) else {
                 hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
                 return
             }
+            let has_proj = false
+            let unread = false
+            let pjson = ""
+            for mf in ["project.bd.json", "project.bleed.json"] {
+                if (try chosen.fstatat(mf, std.os.AT_SYMLINK_NOFOLLOW)) is .Ok(st) {
+                    has_proj = true
+                    let meta = std.sys.stat_meta(st)
+                    if !(meta.kind is .File) || meta.len > 262_144u64 {
+                        unread = true
+                    } else if hst_read(p.text, mf, 262_144u64) is .Some(bytes) {
+                        match try std.text.from_utf8_slice(bytes.view_of()) {
+                            .Ok(s) => { pjson = s },
+                            .Err(_) => { unread = true },
+                        }
+                    } else {
+                        unread = true
+                    }
+                    break
+                }
+            }
             std.os.DirFd.close_quiet(move chosen)
-            dirs.push(HstFolder { id: p.name.clone(), root: p.text.clone() })
-            hs_ext(w, "{\"op\":\"dir.picked\",\"reqId\":$id,\"id\":${doc.json_escape(p.name)},\"name\":${doc.json_escape(basename_of(p.text))}}")
+            let has_owned = has_proj || !hst_list_replaceable(p.text, 1u64).is_empty()
+            // Stage without replacing the active folder until Blood sends dir.commit.
+            staged.retain({ s => s.req_id != id })
+            staged.push(HstStaged { req_id: id, id: p.name.clone(), root: p.text.clone() })
+            hs_ext(w, "{\"op\":\"dir.picked\",\"reqId\":$id,\"id\":${doc.json_escape(p.name)},\"name\":${doc.json_escape(basename_of(p.text))},\"hasProject\":$has_proj,\"unreadable\":$unread,\"hasOwnedFiles\":$has_owned,\"projectJson\":${doc.json_escape(pjson)}}")
+        }
+        "dir.commit" => {
+            let replace = match try std.json.Doc.parse(p.text) {
+                .Ok(jd) => hs_bool(jd.root(), "replace"),
+                .Err(_) => false,
+            }
+            let found: Option<u64> = .None
+            for i in 0u64..staged.len() {
+                if staged[i].req_id == id { found = .Some(i); break }
+            }
+            let .Some(si) = found else {
+                hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
+                return
+            }
+            let .Ok(st) = (try staged.swap_remove(si)) else {
+                hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
+                return
+            }
+            if st.id != p.name {
+                hs_ext(w, "{\"op\":\"dir.pick_cancel\",\"reqId\":$id}")
+                return
+            }
+            let stale: Vec<str> = if replace { hst_list_replaceable(st.root, 4096u64) } else { [] }
+            if hst_folder_index(dirs, st.id) is .Some(i) { let _ = try dirs.swap_remove(i) }
+            let name = basename_of(st.root)
+            dirs.push(HstFolder { id: st.id.clone(), root: st.root.clone() })
+            let sb = std.bytes.Bytes.with_capacity(128u64 + stale.len() * 32u64)
+            sb.push_str("{\"op\":\"dir.committed\",\"reqId\":$id,\"id\":${doc.json_escape(st.id)},\"name\":${doc.json_escape(name)},\"replace\":$replace,\"stale\":[")
+            for i in 0u64..stale.len() {
+                if i > 0u64 { sb.push_byte(',') }
+                doc.push_json_str(mut sb, stale[i])
+            }
+            sb.push_str("]}")
+            hs_ext(w, std.bytes.Bytes.into_str_lossy(move sb))
+        }
+        "dir.discard" => {
+            staged.retain({ s => s.req_id != id })
         }
         "dir.read" => {
             if hst_folder_index(dirs, p.name) is .Some(i) && hst_scan(mut dirs[i], true, id, w) { return }
@@ -347,11 +429,12 @@ priv fn hst_file_op(w: HsWorker, mut dirs: Vec<HstFolder>, p: HsPacket) needs { 
 
 priv fn hst_storage(w: HsWorker) needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock } {
     let dirs: Vec<HstFolder> = []
+    let staged: Vec<HstStaged> = []
     let last = std.sys.Clock.now()
     loop {
         match w.jobs.recv_timeout(3_000_000_000u64) {
             .Ok(p) => {
-                hst_file_op(w, mut dirs, p)
+                hst_file_op(w, mut dirs, mut staged, p)
                 if p.op == "open" || p.op == "fonts.ensure" || p.op.starts_with("sto.") || (p.op.starts_with("dir.") && p.op != "dir.pick") {
                     hs_post(w, HsPacket { op: "done" })
                 }

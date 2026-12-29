@@ -149,6 +149,27 @@ export function createStorageShim({ onDirChanged } = {}) {
   let backend = null, backendP = null, handlesP = null, persisted = false;
   let watchTimer = null, releasePeer = null, peerP = null;
   const dirs = new Map();
+  const stagedDirs = new Map(); // reqId -> { projectId, handle, name }
+  const MAX_MANIFEST_BYTES = 262144;
+  const MAX_STALE_PATHS = 4096;
+  const isReplaceableOwnedPath = (p) => isBleedOwnedRelPath(p) && !p.startsWith("assets/");
+  async function inspectPickedDir(handle) {
+    for (const mf of ["project.bd.json", "project.bleed.json"]) {
+      try {
+        const fh = await handle.getFileHandle(mf, { create: false });
+        const f = await fh.getFile();
+        if (f.size > MAX_MANIFEST_BYTES) return { hasProject: true, unreadable: true, hasOwnedFiles: true, projectJson: "" };
+        return { hasProject: true, unreadable: false, hasOwnedFiles: true, projectJson: await f.text() };
+      } catch (e) {
+        if (e?.name === "NotFoundError") continue;
+        return { hasProject: true, unreadable: true, hasOwnedFiles: true, projectJson: "" };
+      }
+    }
+    const pairs = [];
+    try { await walkDir(handle, "", pairs); } catch { return { hasProject: true, unreadable: true, hasOwnedFiles: true, projectJson: "" }; }
+    const hasOwnedFiles = pairs.some(([p]) => isReplaceableOwnedPath(p));
+    return { hasProject: false, unreadable: false, hasOwnedFiles, projectJson: "" };
+  }
 
   const getBackend = () => backendP || (backendP = (async () => {
     try { backend = await makeOpfs(); } catch {}
@@ -218,18 +239,39 @@ export function createStorageShim({ onDirChanged } = {}) {
     exists: async (relPath) => (await getBackend()).exists(relPath),
     list: async (relDir) => (await getBackend()).list(relDir),
     supportsFsaa,
-    async pickDir(projectId) {
+    async pickDir(projectId, reqId = 0) {
       if (!supportsFsaa()) return null;
       let handle;
       try { handle = await window.showDirectoryPicker({ mode: "readwrite", id: "blood-design-project" }); }
       catch (e) { if (e?.name === "AbortError") return null; throw e; }
+      // Stage without persisting or replacing the active handle until Blood inspects
+      // any existing project metadata and explicitly sends dir.commit.
+      const name = handle.name || "";
+      const info = await inspectPickedDir(handle);
+      stagedDirs.set(reqId >>> 0, { projectId, handle, name });
+      return { name, ...info };
+    },
+    async commitDir(reqId, projectId, replace = false) {
+      const key = reqId >>> 0;
+      const st = stagedDirs.get(key);
+      if (!st) return null;
+      stagedDirs.delete(key);
+      if (st.projectId !== projectId) return null;
+      const { handle, name } = st;
+      let stale = [];
+      if (replace) {
+        const pairs = [];
+        await walkDir(handle, "", pairs);
+        stale = pairs.map(([p]) => p).filter(isReplaceableOwnedPath).slice(0, MAX_STALE_PATHS);
+      }
       // Persist first and install right before resolving so an in-flight read/write of the
       // previous folder cannot cross into the new handle while IndexedDB settles.
-      await withHandles("readwrite", (s, tx) => { s.put({ projectId, handle, name: handle.name || "", linkedMs: Date.now() }); return txP(tx); });
+      await withHandles("readwrite", (s, tx) => { s.put({ projectId, handle, name, linkedMs: Date.now() }); return txP(tx); });
       dirs.set(projectId, { handle, sig: null, writing: 0, busy: false });
       syncWatcher();
-      return { name: handle.name || "" };
+      return { name, stale };
     },
+    discardDir(reqId) { stagedDirs.delete(reqId >>> 0); },
     async reconnectDir(projectId, request = true) {
       const handle = dirs.get(projectId)?.handle || (await withHandles("readonly", (s) => reqP(s.get(projectId))))?.handle;
       if (!handle) return null;
@@ -241,7 +283,7 @@ export function createStorageShim({ onDirChanged } = {}) {
       return { name: handle.name || "" };
     },
     async unlinkDir(projectId) { dirs.delete(projectId); await withHandles("readwrite", (s, tx) => { s.delete(projectId); return txP(tx); }); syncWatcher(); },
-    detachAllDirs() { dirs.clear(); syncWatcher(); },
+    detachAllDirs() { dirs.clear(); stagedDirs.clear(); syncWatcher(); },
     async dirWrite(projectId, writes = [], deletes = []) {
       const ent = dirs.get(projectId);
       if (!ent) throw new Error(`No linked directory for ${projectId}`);

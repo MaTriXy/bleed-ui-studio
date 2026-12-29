@@ -474,7 +474,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       sendBin(packTag(14, 8, (dv) => { dv.setUint32(1, w, true); dv.setUint32(5, h, true); }, new Uint8Array(cx.getImageData(0, 0, w, h).data.buffer)));
     }).catch(noop),
     "sto.remove": (m) => storage.remove(m.path).catch(noop),
-    "dir.pick": (m) => { const reqId = (m.reqId || 0) >>> 0; storage.pickDir(m.id).then((r) => sendExt(r ? { op: "dir.picked", id: m.id, name: r.name, reqId } : { op: "dir.pick_cancel", reqId })).catch(() => sendExt({ op: "dir.pick_cancel", reqId })); },
+    "dir.pick": (m) => { const reqId = (m.reqId || 0) >>> 0; storage.pickDir(m.id, reqId).then((r) => sendExt(r ? { op: "dir.picked", id: m.id, reqId, ...r } : { op: "dir.pick_cancel", reqId })).catch(() => sendExt({ op: "dir.pick_cancel", reqId })); },
+    "dir.commit": (m) => { const reqId = (m.reqId || 0) >>> 0, replace = Boolean(m.replace); storage.commitDir(reqId, m.id, replace).then((r) => sendExt(r ? { op: "dir.committed", id: m.id, name: r.name, reqId, replace, stale: r.stale || [] } : { op: "dir.pick_cancel", reqId })).catch(() => sendExt({ op: "dir.pick_cancel", reqId })); },
+    "dir.discard": (m) => storage.discardDir((m.reqId || 0) >>> 0),
     "dir.unlink": (m) => storage.unlinkDir(m.id).then(() => sendExt({ op: "dir.unlinked", id: m.id })).catch(noop),
     "dir.detach_all": () => storage.detachAllDirs(),
     "dir.read": (m) => {

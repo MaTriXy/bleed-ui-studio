@@ -1298,7 +1298,80 @@ priv fn hi_save_now(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) {
     }
 }
 
+/// Inspects destination folder metadata reported by `dir.picked` before persisting the handle
+/// or writing any file. Returns `(conflict, existing_id, existing_name, unreadable)`.
+priv fn hi_check_dir_conflict(
+    cur_doc_id: str,
+    has_project: bool,
+    unreadable: bool,
+    has_owned_files: bool,
+    project_json: str,
+) -> (bool, str, str, bool) {
+    if !has_project {
+        return (has_owned_files, "", "", false)
+    }
+    if unreadable || project_json.trim().is_empty() {
+        return (true, "", "", true)
+    }
+    let .Ok(jd) = (try std.json.Doc.parse(project_json)) else {
+        return (true, "", "", true)
+    }
+    let root = jd.root()
+    if !root.is_object() {
+        return (true, "", "", true)
+    }
+    let raw_id = hi_j_str(root, "id").trim()
+    let raw_name = hi_j_str(root, "name").trim()
+    let clean_name = if raw_name.is_empty() { "" } else { hi_clean_doc_name(raw_name) }
+    if raw_id.is_empty() {
+        return (true, "", clean_name, true)
+    }
+    if raw_id == cur_doc_id {
+        return (false, raw_id, clean_name, false)
+    }
+    // Strip control characters and cap length before displaying an untrusted project ID.
+    let clean_id = hi_clean_doc_name(raw_id)
+    (true, clean_id, clean_name, false)
+}
+
+priv fn hi_emit_dir_discard(rid: u32, mut cmds: web.Cmds<Msg>) {
+    if rid == 0u32 { return }
+    let b = std.bytes.Bytes.with_capacity(48u64)
+    b.push_str("{\"op\":\"dir.discard\"")
+    hi_push_kv_u64(mut b, true, "reqId", rid.to_u64())
+    b.push_byte('}')
+    cmds.ext(rid, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn hi_emit_dir_commit(rid: u32, id: str, replace: bool, mut cmds: web.Cmds<Msg>) {
+    let b = std.bytes.Bytes.with_capacity(80u64 + id.len())
+    b.push_str("{\"op\":\"dir.commit\"")
+    hi_push_kv_str(mut b, true, "id", id)
+    hi_push_kv_u64(mut b, true, "reqId", rid.to_u64())
+    hi_push_kv_bool(mut b, true, "replace", replace)
+    b.push_byte('}')
+    cmds.ext(rid, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn hi_clear_staged_dir(mut rt: EditorRuntime, emit_discard: bool, mut cmds: web.Cmds<Msg>) {
+    if emit_discard && rt.staged_dir_req != 0u32 {
+        hi_emit_dir_discard(rt.staged_dir_req, mut cmds)
+    }
+    rt.staged_dir_req = 0u32
+    rt.staged_dir_gen = 0u64
+    rt.staged_dir_id = ""
+    rt.staged_dir_name = ""
+    rt.app.dir_conflict_folder = ""
+    rt.app.dir_conflict_name = ""
+    rt.app.dir_conflict_id = ""
+    rt.app.dir_conflict_unreadable = false
+}
+
 priv fn hi_sync_dir(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) {
+    hi_sync_dir_ex(mut rt, [], mut cmds)
+}
+
+priv fn hi_sync_dir_ex(mut rt: EditorRuntime, extra_deletes: [str], mut cmds: web.Cmds<Msg>) {
     if rt.app.linked_dir_name.is_empty() || rt.room_from_link { return }
     let pid = rt.app.d.id.clone()
     if pid.is_empty() || pid.len() > 65535u64 { return }
@@ -1317,6 +1390,18 @@ priv fn hi_sync_dir(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) {
         files.push(codec.VirtualFile { path: "rules.json", text: rt.app.rules_cfg.encode_json(), is_bin: false })
     }
     let plan = rt.dir_sync.plan_write(files.view_of())
+    if !extra_deletes.is_empty() {
+        let kept: Set<str> = Set.new()
+        for i in 0u64..files.len() { let _ = kept.insert(files[i].path.clone()) }
+        for i in 0u64..plan.deletes.len() { let _ = kept.insert(plan.deletes[i].clone()) }
+        for i in 0u64..extra_deletes.len() {
+            let ep = extra_deletes[i]
+            if !kept.contains(ep) && codec.is_bleed_owned_rel_path(ep) && !ep.starts_with("assets/") {
+                let _ = kept.insert(ep.clone())
+                plan.deletes.push(ep.clone())
+            }
+        }
+    }
     if plan.writes.is_empty() && plan.deletes.is_empty() { return }
 
     let b = std.bytes.Bytes.with_capacity(4096u64)
@@ -3619,6 +3704,11 @@ priv fn hi_on_doc_switched(mut rt: EditorRuntime, clear_hash: bool, inherit_asse
     rt.pending_dir_pick_req = 0u32
     rt.pending_dir_pick_gen = 0u64
     rt.pending_dir_pick_id = ""
+    rt.pending_dir_commit_req = 0u32
+    rt.pending_dir_commit_gen = 0u64
+    rt.pending_dir_commit_id = ""
+    hi_clear_staged_dir(mut rt, false, mut cmds)
+    if rt.app.modal is .DirConflict { rt.app.modal = .None }
     rt.pending_load_req_id = 0u32
     cmds.ext(0u32, "{\"op\":\"dir.detach_all\"}")
 
@@ -8053,9 +8143,11 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                 if rt.room_from_link {
                     rt.app.push_toast("Save a copy before linking a folder", .Warning)
                 } else {
+                    hi_clear_staged_dir(mut rt, true, mut cmds)
+                    if rt.app.modal is .DirConflict { rt.app.modal = .None }
                     hi_materialize_doc_id(mut rt, mut cmds)
                     // Invalidate any in-flight read of the previous folder immediately so it cannot
-                    // apply after the new handle is chosen and before `dir.picked` arrives.
+                    // apply after the new handle is chosen and before `dir.committed` arrives.
                     hi_bump_linked_dir_seq(mut rt)
                     let rid = hi_next_req(mut rt)
                     rt.pending_dir_pick_req = rid
@@ -8069,7 +8161,25 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                     cmds.ext(rid, std.bytes.Bytes.into_str_lossy(move b))
                 }
             }
+            .ConfirmReplaceDir => {
+                let rid = rt.staged_dir_req
+                let ok_rep = rid != 0u32 && rt.staged_dir_gen == rt.app.doc_gen
+                    && !rt.staged_dir_id.is_empty() && rt.staged_dir_id == rt.app.d.id
+                    && !rt.room_from_link
+                let id = rt.staged_dir_id.clone()
+                hi_clear_staged_dir(mut rt, !ok_rep, mut cmds)
+                if ok_rep {
+                    rt.pending_dir_commit_req = rid
+                    rt.pending_dir_commit_gen = rt.app.doc_gen
+                    rt.pending_dir_commit_id = id.clone()
+                    hi_emit_dir_commit(rid, id, true, mut cmds)
+                }
+            }
+            .CancelReplaceDir => {
+                hi_clear_staged_dir(mut rt, true, mut cmds)
+            }
             .UnlinkDir => {
+                hi_clear_staged_dir(mut rt, true, mut cmds)
                 rt.app.linked_dir_name = ""
                 rt.linked_dir_doc_id = ""
                 rt.linked_dir_doc_gen = 0u64
@@ -8077,6 +8187,9 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                 rt.pending_dir_pick_req = 0u32
                 rt.pending_dir_pick_gen = 0u64
                 rt.pending_dir_pick_id = ""
+                rt.pending_dir_commit_req = 0u32
+                rt.pending_dir_commit_gen = 0u64
+                rt.pending_dir_commit_id = ""
                 rt.dir_sync.clear()
                 let b = std.bytes.Bytes.with_capacity(48u64 + rt.app.d.id.len())
                 b.push_str("{\"op\":\"dir.unlink\"")
@@ -9252,16 +9365,72 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                 rt.pending_dir_pick_gen = 0u64
                 rt.pending_dir_pick_id = ""
             }
-            if ok_pick && !name.is_empty() {
+            if !ok_pick || name.is_empty() {
+                hi_emit_dir_discard(rid, mut cmds)
+            } else {
+                let has_proj = hi_j_bool(root, "hasProject", false)
+                let unread = hi_j_bool(root, "unreadable", false)
+                let has_owned = hi_j_bool(root, "hasOwnedFiles", false)
+                let pjson = hi_j_str(root, "projectJson")
+                let (conflict, ex_id, ex_name, ex_unread) = hi_check_dir_conflict(rt.app.d.id, has_proj, unread, has_owned, pjson)
+                if conflict {
+                    // Leave the previous handle and every destination file untouched until confirmed.
+                    hi_clear_staged_dir(mut rt, true, mut cmds)
+                    rt.staged_dir_req = rid
+                    rt.staged_dir_gen = rt.app.doc_gen
+                    rt.staged_dir_id = id
+                    rt.staged_dir_name = name.clone()
+                    rt.app.dir_conflict_folder = hi_clean_doc_name(name)
+                    rt.app.dir_conflict_name = ex_name
+                    rt.app.dir_conflict_id = ex_id
+                    rt.app.dir_conflict_unreadable = ex_unread
+                    rt.app.menu = .None
+                    rt.app.popover = .None
+                    rt.app.modal = .DirConflict
+                    dirty = true
+                } else {
+                    rt.pending_dir_commit_req = rid
+                    rt.pending_dir_commit_gen = rt.app.doc_gen
+                    rt.pending_dir_commit_id = id.clone()
+                    hi_emit_dir_commit(rid, id, false, mut cmds)
+                }
+            }
+        }
+        "dir.committed" => {
+            let rid = hi_j_u64(root, "reqId", 0u64).to_u32()
+            let id = hi_j_str(root, "id")
+            let name = hi_j_str(root, "name")
+            let replace = hi_j_bool(root, "replace", false)
+            let ok_commit = rid != 0u32 && rid == rt.pending_dir_commit_req
+                && rt.pending_dir_commit_gen == rt.app.doc_gen
+                && !id.is_empty() && id == rt.pending_dir_commit_id && id == rt.app.d.id
+                && !rt.room_from_link
+            if rid != 0u32 && rid == rt.pending_dir_commit_req {
+                rt.pending_dir_commit_req = 0u32
+                rt.pending_dir_commit_gen = 0u64
+                rt.pending_dir_commit_id = ""
+            }
+            if ok_commit && !name.is_empty() {
+                let stale: Vec<str> = []
+                if replace && root.get("stale") is .Some(sa) && sa.is_array() {
+                    let lim = if sa.len() < 4096u64 { sa.len() } else { 4096u64 }
+                    for i in 0u64..lim {
+                        if sa.at(i) is .Some(sv) && sv.as_str() is .Some(sp) {
+                            if codec.is_bleed_owned_rel_path(sp) && !sp.starts_with("assets/") {
+                                stale.push(sp.clone())
+                            }
+                        }
+                    }
+                }
                 hi_bump_linked_dir_seq(mut rt)
                 rt.linked_dir_doc_id = id
                 rt.linked_dir_doc_gen = rt.app.doc_gen
                 rt.app.linked_dir_name = name.clone()
                 rt.dir_sync.clear()
-                hi_sync_dir(mut rt, mut cmds)
+                hi_sync_dir_ex(mut rt, stale.view_of(), mut cmds)
                 rt.app.push_toast("Linked folder $name", .Success)
                 dirty = true
-            } else if !ok_pick && (rt.linked_dir_doc_id.is_empty() || rt.linked_dir_doc_gen != rt.app.doc_gen) {
+            } else if !ok_commit && (rt.linked_dir_doc_id.is_empty() || rt.linked_dir_doc_gen != rt.app.doc_gen) {
                 cmds.ext(0u32, "{\"op\":\"dir.detach_all\"}")
             }
         }
@@ -9272,11 +9441,19 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                 rt.pending_dir_pick_gen = 0u64
                 rt.pending_dir_pick_id = ""
             }
+            if rid != 0u32 && rid == rt.pending_dir_commit_req {
+                rt.pending_dir_commit_req = 0u32
+                rt.pending_dir_commit_gen = 0u64
+                rt.pending_dir_commit_id = ""
+                rt.app.push_toast("Could not link folder", .Warning)
+                dirty = true
+            }
         }
         "dir.changed" => {
             let id = hi_j_str(root, "id")
             if !id.is_empty() && id == rt.app.d.id
                 && rt.pending_dir_pick_req == 0u32
+                && rt.pending_dir_commit_req == 0u32
                 && rt.linked_dir_doc_id == id && rt.linked_dir_doc_gen == rt.app.doc_gen
                 && !rt.app.linked_dir_name.is_empty() && !rt.room_from_link
             {
@@ -10303,4 +10480,21 @@ test "hi_splice_render_reply preserves MCP render metadata and strips __bd_rende
     let mcp_no = hi_fmt_agent_refusal(true, "7", "e2ee_required", "-32003", "x")
     assert mcp_no == r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32003,"message":"e2ee_required: x"}}"#
     assert hi_fmt_agent_refusal(false, "7", "bad_e2ee", "-32600", "x").contains(r#""code":"bad_e2ee""#)
+
+    // Folder-link conflict inspection (#2): empty and matching ID pass; mismatched, missing-ID,
+    // malformed, unreadable, or manifest-less owned project files require explicit confirmation.
+    let (c0, _, _, _) = hi_check_dir_conflict("doc-b", false, false, false, "")
+    assert !c0
+    let (c1, _, _, _) = hi_check_dir_conflict("doc-b", true, false, true, r#"{"id":"doc-b","name":"B"}"#)
+    assert !c1
+    let (c2, id2, nm2, u2) = hi_check_dir_conflict("doc-b", true, false, true, r#"{"id":"doc-a","name":"Alpha"}"#)
+    assert c2 && id2 == "doc-a" && nm2 == "Alpha" && !u2
+    let (c3, _, _, u3) = hi_check_dir_conflict("doc-b", true, false, true, "{not json")
+    assert c3 && u3
+    let (c4, _, _, u4) = hi_check_dir_conflict("doc-b", true, true, true, "")
+    assert c4 && u4
+    let (c5, _, _, u5) = hi_check_dir_conflict("doc-b", true, false, true, r#"{"name":"NoId"}"#)
+    assert c5 && u5
+    let (c6, _, _, u6) = hi_check_dir_conflict("doc-b", false, false, true, "")
+    assert c6 && !u6
 }
