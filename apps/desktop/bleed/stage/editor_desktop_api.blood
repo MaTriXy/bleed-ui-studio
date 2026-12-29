@@ -1,0 +1,359 @@
+/// Desktop-only native Blood bridge staged into `apps/editor/` by
+/// `scripts/build-desktop.{sh,ps1}`. Never compiled into `editor.wasm`.
+/// Gives `bleed_desktop` direct, zero-serialization access to `EditorRuntime`,
+/// `App`, `Msg`, `handle_msg`, `handle_key`, and outbound `web.HostCmd`s
+/// without constructing `web.View` or running `BWOP` DOM diffing.
+namespace editor
+
+@derive(Eq, Show)
+pub struct DesktopPageInfo {
+    pub id: geom.NodeId
+    pub name: str
+}
+
+pub struct DesktopSnapshot {
+    pub doc_name: str = "Untitled"
+    pub page_name: str = "Page 1"
+    pub page_id: geom.NodeId = geom.NodeId.none()
+    pub pages: Vec<DesktopPageInfo> = []
+    pub zoom_label: str = "100%"
+    pub zoom: f64 = 1.0
+    pub dark: bool = true
+    pub tool: Tool = .Move
+    pub mode: EditorMode = .Design
+    pub rail: RailTab = .File
+    pub screen: ScreenView = .Editor
+    pub show_rulers: bool = false
+    pub cursor_id: u32 = 0u32
+    pub selection_count: u64 = 0u64
+    pub node_count: u64 = 0u64
+    pub ready: bool = false
+    pub backend_tag: str = ""
+    pub shader_error: str = ""
+    pub chrome_dirty: bool = false
+}
+
+/// Opens an `EditorRuntime` for the native desktop shell, marks `is_desktop = true`
+/// and `win_focused = true`, and runs startup `boot_reqs` without mounting `web.View`.
+pub fn desktop_open(init_json: str) -> u64 needs { BdHost } {
+    let handle = bw_open(init_json)
+    if handle == 0u64 { return 0u64 }
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u64 }
+    {
+        bx.host.state.is_desktop = true
+        bx.host.state.win_focused = true
+        let ph = std.mem.replace(mut bx.host.state.pending_hash, "")
+        let has_remote_frag = mn_has_room_or_share_hash(ph)
+        let reqs = std.mem.replace(mut bx.host.state.boot_reqs, [])
+        if has_remote_frag {
+            reqs.retain({ r => !(r is .LoadProject(_)) })
+        }
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, codec.library_index_path(), HI_STO_LIBRARY, "", "")
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, HI_FONT_FAVS_PATH, HI_STO_FONT_FAVS, "", "")
+        let _ = hi_emit_sto_read(mut bx.host.state, mut bx.host.cmds, HI_BROWSER_PAIR_PATH, HI_STO_BROWSER_PAIR, "", "")
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        if !ph.is_empty() {
+            if crdt.has_share_fragment(ph) {
+                let _ = hi_open_share_hash(mut bx.host.state, ph, mut bx.host.cmds)
+            }
+            if crdt.parse_room_hash(ph) is .Some(link) {
+                hi_join_room_from_link(mut bx.host.state, link, mut bx.host.cmds)
+            } else if bx.host.state.room_ws_id == 0u32 {
+                bx.host.state.room_from_link = false
+            }
+            let _ = hi_open_link_hash(mut bx.host.state, ph, mut bx.host.cmds)
+        }
+        let dirty = false
+        mn_drain_queued(mut bx.host, mut dirty)
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        mn_prepare_chrome(mut bx.host.state.app)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    handle
+}
+
+pub fn desktop_close(handle: u64) {
+    let _ = bw_close(handle)
+}
+
+/// Borrows `EditorRuntime` mutably in place for zero-serialization native UI views.
+pub fn desktop_with_rt<R>(handle: u64, f: |mut EditorRuntime| -> R from { f }) -> Option<R> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return .None }
+    let out = f(mut bx.host.state)
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    .Some(move out)
+}
+
+/// Dispatches a `Msg` directly into `handle_msg`, flushing side requests and queued messages.
+pub fn desktop_dispatch(handle: u64, msg: Msg) -> bool needs { BdHost } {
+    desktop_dispatch_text(handle, msg, 0u8, "")
+}
+
+/// Dispatches a `Msg` carrying an event payload string (e.g. text input / change).
+pub fn desktop_dispatch_text(handle: u64, msg: Msg, kind: u8, text: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let ev = web.Event.text(kind, text)
+        let reqs: Vec<SideReq> = []
+        let d = handle_msg(mut bx.host.state.app, mut bx.host.state.ts, msg, ev, mut bx.host.cmds, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        let grant_sample = bx.host.state.app.is_pristine_sample
+        hi_register_doc_assets(mut bx.host.state, grant_sample)
+        mn_drain_queued(mut bx.host, mut d)
+        if d || bx.host.state.app.chrome_dirty {
+            mn_prepare_chrome(mut bx.host.state.app)
+            true
+        } else {
+            false
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Forwards a tab-delimited key event (`key\tcode\tmods\trepeat\teditable\tcomposing`).
+pub fn desktop_key(handle: u64, is_up: bool, payload: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let reqs: Vec<SideReq> = []
+        let d = handle_key(mut bx.host.state.app, mut bx.host.state.ts, is_up, payload, mut bx.host.cmds, mut reqs)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d || bx.host.state.app.chrome_dirty
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+pub fn desktop_blur(handle: u64) -> bool {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    bx.host.state.win_focused = false
+    let ch = bx.host.state.app.space_pan || bx.host.state.app.alt_held || bx.host.state.app.drop_hover || bx.host.state.app.tooltip.open
+    bx.host.state.app.space_pan = false
+    bx.host.state.app.alt_held = false
+    bx.host.state.app.drop_hover = false
+    bx.host.state.app.tooltip.open = false
+    bx.host.state.app.measures.clear()
+    bx.host.state.app.cursor_id = tl_cursor_for_tool(bx.host.state.app.tool, false)
+    if ch {
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ch
+}
+
+pub fn desktop_focus(handle: u64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.win_focused = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_fonts_ready(handle: u64) needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    {
+        mn_on_fonts_ready(mut bx.host.state, mut bx.host.cmds)
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_tick(handle: u64) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let now = hi_now_u64()
+        if now > 0u64 { bx.host.state.app.now_ms = now }
+        let d = hi_housekeep(mut bx.host.state, now, mut bx.host.cmds)
+        hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+pub fn desktop_host_ext(handle: u64, json: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let d = handle_host_ext(mut bx.host.state, json, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+pub fn desktop_host_bin(handle: u64, data: [u8]) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let dirty = {
+        let d = handle_host_bin(mut bx.host.state, data, mut bx.host.cmds)
+        mn_drain_queued(mut bx.host, mut d)
+        d
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    dirty
+}
+
+/// Drains outbound host commands (`CMD_EXT`, `CMD_EXT_BIN`, clipboard, title, etc.)
+/// directly without `BWOP` serialization.
+pub fn desktop_drain_cmds(handle: u64) -> Vec<web.HostCmd> {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return [] }
+    let out = std.mem.replace(mut bx.host.cmds.host, [])
+    bx.host.cmds.prevent_def = false
+    bx.host.cmds.stop_prop = false
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    out
+}
+
+/// Loads a built-in sample (`showcase`, `shaders`, `photo`, `teslanav`, `empty`,
+/// or `showcase:<page>`).
+pub fn desktop_load_sample(handle: u64, name: str) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let lo = ascii_lower(name.trim())
+    let spec = if lo == "shaders" || lo == "shader" || lo == "shaders-and-vectors" {
+        "showcase:Shaders"
+    } else if lo == "components" {
+        "showcase:Components"
+    } else {
+        name.clone()
+    }
+    {
+        let reqs: Vec<SideReq> = []
+        bx.host.state.app.screen = .Editor
+        load_sample_by_name(mut bx.host.state.app, spec, mut reqs)
+        hi_sync_doc_gen(mut bx.host.state, true, mut bx.host.cmds)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        hi_register_doc_assets(mut bx.host.state, true)
+        up_fit_page(mut bx.host.state.app, false)
+        if bx.host.state.app.cam.maybe_reanchor() {
+            bx.host.state.app.scene_dirty = true
+        }
+        bx.host.state.app.scene_dirty = true
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    true
+}
+
+/// Opens a `.bleed` (or other supported) file directly from its raw bytes.
+pub fn desktop_open_file_bytes(handle: u64, name: str, mime: str, data: [u8]) -> bool needs { BdHost } {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return false }
+    let ok = {
+        let reqs: Vec<SideReq> = []
+        let r = ingest_file_bytes(mut bx.host.state.app, mut bx.host.state.ts, name, mime, data, 0.0, 0.0, mut reqs)
+        hi_sync_doc_gen(mut bx.host.state, true, mut bx.host.cmds)
+        flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        hi_register_doc_assets(mut bx.host.state, false)
+        up_fit_page(mut bx.host.state.app, false)
+        bx.host.state.app.scene_dirty = true
+        bx.host.state.app.overlay_dirty = true
+        bx.host.state.app.chrome_dirty = true
+        r
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    ok
+}
+
+pub fn desktop_set_theme(handle: u64, dark: bool) needs { BdHost } {
+    let _ = desktop_dispatch(handle, .SetTheme(dark))
+}
+
+pub fn desktop_set_time_sec(handle: u64, t: f32) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.app.time_sec = t
+    bx.host.state.app.scene_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_fit_page(handle: u64) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let pb = bx.host.state.app.d.page_bounds(bx.host.state.app.page_id)
+    if pb.is_valid() && !pb.is_empty() {
+        bx.host.state.app.cam.fit_rect(pb, 64.0, false)
+    }
+    if bx.host.state.app.cam.maybe_reanchor() {
+        bx.host.state.app.scene_dirty = true
+    }
+    bx.host.state.app.overlay_dirty = true
+    bx.host.state.app.chrome_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_shader_error(handle: u64, pipe_id: u32, msg: str) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.gpu.on_shader_error(pipe_id, msg)
+    if pipe_id >= render.PIPE_CUSTOM_BASE {
+        let src_code = bx.host.state.gpu.custom_shader_code(pipe_id)
+        let adj_src = if !src_code.is_empty() { src_code } else { bx.host.state.app.shader_code_draft.clone() }
+        bx.host.state.app.shader_error = hi_adjust_shader_err(msg, adj_src)
+        bx.host.state.app.chrome_dirty = true
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_pipeline_ready(handle: u64, pipe_id: u32) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    bx.host.state.gpu.on_pipeline_ready(pipe_id)
+    if pipe_id >= render.PIPE_CUSTOM_BASE {
+        hi_clear_shader_prev(mut bx.host.state.app)
+        if !bx.host.state.app.shader_error.is_empty() {
+            bx.host.state.app.shader_error = ""
+            bx.host.state.app.chrome_dirty = true
+        }
+    }
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_on_read_pixel(handle: u64, _req_id: u32, r: u8, g: u8, b: u8, a: u8) {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return }
+    let c = geom.Color.from_u8(r, g, b, a)
+    bx.host.state.app.eyedrop_color = c
+    up_apply_eyedrop_color(mut bx.host.state.app, c)
+    bx.host.state.app.scene_dirty = true
+    bx.host.state.app.chrome_dirty = true
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+}
+
+pub fn desktop_snapshot(handle: u64) -> DesktopSnapshot {
+    let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return DesktopSnapshot {} }
+    let pages: Vec<DesktopPageInfo> = []
+    let page_name = "Page 1"
+    let cur_pid = bx.host.state.app.page_id
+    for i in 0u64..bx.host.state.app.d.pages.len() {
+        let pid = bx.host.state.app.d.pages[i]
+        let nm = if bx.host.state.app.d.idx_of(pid) is .Some(pi) {
+            bx.host.state.app.d.nodes[pi].name.clone()
+        } else {
+            "Page ${i + 1u64}"
+        }
+        if pid == cur_pid { page_name = nm.clone() }
+        pages.push(DesktopPageInfo { id: pid, name: move nm })
+    }
+    let snap = DesktopSnapshot {
+        doc_name: bx.host.state.app.d.name.clone(),
+        page_name,
+        page_id: cur_pid,
+        pages: move pages,
+        zoom_label: bx.host.state.app.zoom_pct_label(),
+        zoom: bx.host.state.app.cam.zoom,
+        dark: bx.host.state.app.dark,
+        tool: bx.host.state.app.tool,
+        mode: bx.host.state.app.mode,
+        rail: bx.host.state.app.rail,
+        screen: bx.host.state.app.screen,
+        show_rulers: bx.host.state.app.show_rulers,
+        cursor_id: bx.host.state.app.cursor_id,
+        selection_count: bx.host.state.app.selection.len(),
+        node_count: bx.host.state.app.d.nodes.len(),
+        ready: bx.host.state.app.ready,
+        backend_tag: bx.host.state.app.backend_tag.clone(),
+        shader_error: bx.host.state.app.shader_error.clone(),
+        chrome_dirty: bx.host.state.app.chrome_dirty,
+    }
+    bx.host.state.app.chrome_dirty = false
+    let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+    snap
+}

@@ -1,0 +1,214 @@
+#requires -Version 5.1
+# Builds the native pure-Blood Bleed desktop binary (Windows x86_64 -> Bleed.exe)
+# inside a staged workspace so apps/editor, workspace.blood, and package.lock
+# remain untouched for the WASM web build.
+[CmdletBinding()]
+param(
+    [switch]$Dev,
+    [switch]$Release,
+    [int]$Opt = 2,
+    [string]$StageDir = '',
+    [string]$BloodSrc = $env:BLOOD_SRC,
+    [string]$BloodBin = $env:BLOOD_BIN,
+    [string]$OutPath = '',
+    [switch]$SkipDeps,
+    [switch]$Check
+)
+
+$ErrorActionPreference = 'Stop'
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+$Root = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+$BloodTag = 'v0.0.25'
+$BloodCommit = '427981f4d5a53da52eaa1f70b75170bd23c2de46'
+$BloodRepoUrl = 'https://github.com/anomalyco/blood.git'
+
+if ([string]::IsNullOrWhiteSpace($StageDir)) { $StageDir = Join-Path $Root '.blood\desktop-ws' }
+if ([string]::IsNullOrWhiteSpace($OutPath)) { $OutPath = Join-Path $Root 'target\desktop\Bleed.exe' }
+$OutPath = [System.IO.Path]::GetFullPath($OutPath)
+
+if ([string]::IsNullOrWhiteSpace($BloodBin)) {
+    $cand = Join-Path $Root '.toolchain\blood-0.0.25\blood.exe'
+    $BloodBin = if (Test-Path -LiteralPath $cand -PathType Leaf) { $cand } else { (Get-Command blood.exe).Source }
+}
+$ver = (& $BloodBin --version)
+if ($ver -notlike 'blood 0.0.25 *') {
+    throw "build-desktop: expected Blood 0.0.25, got: $ver"
+}
+
+$DawnDir = Join-Path $Root 'apps\desktop\bleed\third_party\dawn'
+if (-not $SkipDeps) {
+    & (Join-Path $Root 'scripts\fetch-desktop-deps.ps1')
+} elseif (-not (Test-Path -LiteralPath (Join-Path $DawnDir 'lib\webgpu_dawn.lib') -PathType Leaf)) {
+    throw "build-desktop: missing webgpu_dawn.lib; run scripts\fetch-desktop-deps.ps1"
+}
+
+# Resolve LLVM (clang, clang++, llvm-ar) for Blood and the two small C++20 Windows shims.
+$clang = if ($env:BLOOD_CC) { $env:BLOOD_CC } else { (Get-Command clang.exe).Source }
+$llvmDir = Split-Path -Parent $clang
+$clangPp = Join-Path $llvmDir 'clang++.exe'
+$llvmAr = Join-Path $llvmDir 'llvm-ar.exe'
+if (-not (Test-Path -LiteralPath $clangPp -PathType Leaf) -or -not (Test-Path -LiteralPath $llvmAr -PathType Leaf)) {
+    throw "build-desktop: clang++.exe and llvm-ar.exe required next to $clang"
+}
+$env:BLOOD_TOOLCHAIN = 'local'
+$env:BLOOD_CC = $clang
+
+# Build bd_dawn_win.lib (dawn_win.cpp) and bd_c2d_win.lib (c2d_win.c as C++20 for D2D1/DWrite headers).
+$cDir = Join-Path $Root 'apps\desktop\bleed\c'
+$dawnInc = Join-Path $DawnDir 'include'
+$dawnLib = Join-Path $DawnDir 'lib'
+$objTmp = Join-Path $env:TEMP ('bleed-win-obj-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force -Path $objTmp | Out-Null
+try {
+    $dwObj = Join-Path $objTmp 'dawn_win.obj'
+    & $clangPp -std=c++20 -O2 -fms-runtime-lib=dll -Wall -Wextra "-I$dawnInc" -c (Join-Path $cDir 'dawn_win.cpp') -o $dwObj
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: dawn_win.cpp failed ($LASTEXITCODE)" }
+    $dwLib = Join-Path $dawnLib 'bd_dawn_win.lib'
+    if (Test-Path -LiteralPath $dwLib) { Remove-Item -LiteralPath $dwLib -Force }
+    & $llvmAr rcs $dwLib $dwObj
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: llvm-ar bd_dawn_win.lib failed" }
+
+    $c2Obj = Join-Path $objTmp 'c2d_win.obj'
+    & $clangPp -x c++ -std=c++20 -O2 -fms-runtime-lib=dll -Wall -Wextra "-I$cDir" -c (Join-Path $cDir 'c2d_win.c') -o $c2Obj
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: c2d_win.c failed ($LASTEXITCODE)" }
+    $c2Lib = Join-Path $dawnLib 'bd_c2d_win.lib'
+    if (Test-Path -LiteralPath $c2Lib) { Remove-Item -LiteralPath $c2Lib -Force }
+    & $llvmAr rcs $c2Lib $c2Obj
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: llvm-ar bd_c2d_win.lib failed" }
+} finally {
+    Remove-Item -LiteralPath $objTmp -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Locate or shallow-clone Blood v0.0.25.
+if ([string]::IsNullOrWhiteSpace($BloodSrc)) {
+    $BloodSrc = Join-Path $Root ".blood\deps-cache\blood-$BloodTag"
+    if (-not (Test-Path -LiteralPath (Join-Path $BloodSrc '.git') -PathType Container)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $BloodSrc) | Out-Null
+        & git clone --depth 1 --branch $BloodTag $BloodRepoUrl $BloodSrc
+        if ($LASTEXITCODE -ne 0) { throw "build-desktop: git clone blood failed" }
+    }
+}
+$env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
+$env:BLOOD_PKG_ALLOW_LOCAL = '1'
+
+# Stage workspace.
+New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+foreach ($sub in @('pkg', 'apps', 'workspace.blood', 'package.lock')) {
+    $p = Join-Path $StageDir $sub
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
+}
+Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\workspace.blood') -Destination (Join-Path $StageDir 'workspace.blood')
+Copy-Item -LiteralPath (Join-Path $Root 'package.lock') -Destination (Join-Path $StageDir 'package.lock')
+Copy-Item -LiteralPath (Join-Path $Root 'pkg') -Destination (Join-Path $StageDir 'pkg') -Recurse
+
+foreach ($app in @('editor', 'server', 'site_build')) {
+    $dst = Join-Path $StageDir "apps\$app"
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Copy-Item -Path (Join-Path $Root "apps\$app\*.blood") -Destination $dst
+}
+Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor.package.blood') -Destination (Join-Path $StageDir 'apps\editor\package.blood') -Force
+Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor_desktop_api.blood') -Destination (Join-Path $StageDir 'apps\editor\editor_desktop_api.blood') -Force
+
+$bleedDst = Join-Path $StageDir 'apps\desktop\bleed'
+New-Item -ItemType Directory -Force -Path (Join-Path $bleedDst 'third_party') | Out-Null
+Copy-Item -Path (Join-Path $Root 'apps\desktop\bleed\*.blood') -Destination $bleedDst
+Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
+Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse
+
+$archTar = Join-Path $StageDir '.blood-pkgs.tar'
+& git -C $BloodSrc archive --output $archTar $BloodCommit pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui
+if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
+& (Join-Path $env:WINDIR 'System32\tar.exe') -xf $archTar -C $StageDir
+Remove-Item -LiteralPath $archTar -Force
+
+$patch = Join-Path $Root 'apps\desktop\patches\pkg-ui-external-tex.patch'
+$stageAbs = [System.IO.Path]::GetFullPath($StageDir)
+$prevCeil = $env:GIT_CEILING_DIRECTORIES
+$env:GIT_CEILING_DIRECTORIES = (Split-Path -Parent $stageAbs)
+try {
+    & git -C $stageAbs apply --unsafe-paths $patch
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: failed to apply $patch" }
+} finally {
+    $env:GIT_CEILING_DIRECTORIES = $prevCeil
+}
+
+$uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
+$uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)
+$uiTxt = $uiTxt.Replace('Dep { name: "color" },', 'Dep { name: "color", source: .Blood },')
+$uiTxt = $uiTxt.Replace('Dep { name: "motion" },', 'Dep { name: "motion", source: .Blood },')
+[System.IO.File]::WriteAllText($uiPkg, $uiTxt, $Utf8NoBom)
+
+$svgPkg = Join-Path $StageDir 'pkg\svg\package.blood'
+$svgTxt = [System.IO.File]::ReadAllText($svgPkg, $Utf8NoBom)
+$svgTxt = $svgTxt.Replace('Dep { name: "color" }', 'Dep { name: "color", source: .Blood }')
+$svgTxt = $svgTxt.Replace('Dep { name: "xml" }', 'Dep { name: "xml", source: .Blood }')
+[System.IO.File]::WriteAllText($svgPkg, $svgTxt, $Utf8NoBom)
+
+# Expose editor.BdHost and convert staged apps/editor/main.blood @export functions
+# into plain Blood functions (matching scripts/build-desktop.sh).
+$edMain = Join-Path $StageDir 'apps\editor\main.blood'
+$edLines = [System.IO.File]::ReadAllLines($edMain, $Utf8NoBom)
+$edOut = New-Object System.Collections.Generic.List[string]
+for ($i = 0; $i -lt $edLines.Length; $i++) {
+    $ln = $edLines[$i]
+    if ($ln.StartsWith('extern service BdHost {')) {
+        $edOut.Add('pub ' + $ln)
+        continue
+    }
+    if ($ln.StartsWith('@export(')) {
+        $isRoot = $ln.StartsWith('@export("bw_root")')
+        $i++
+        $sigStart = $i
+        while ($i -lt $edLines.Length -and -not $edLines[$i].TrimEnd().EndsWith('{')) { $i++ }
+        $sigEnd = $i
+        $depth = 0
+        $bodyEnd = $i
+        for ($j = $sigEnd; $j -lt $edLines.Length; $j++) {
+            $depth += ($edLines[$j].Split('{').Length - 1) - ($edLines[$j].Split('}').Length - 1)
+            if ($depth -eq 0) { $bodyEnd = $j; break }
+        }
+        if ($isRoot) {
+            while ($edOut.Count -gt 0 -and $edOut[$edOut.Count - 1].TrimStart().StartsWith('///')) {
+                $edOut.RemoveAt($edOut.Count - 1)
+            }
+        } else {
+            $fnSig = ($edLines[$sigStart..$sigEnd] -join "`n")
+            $fnBody = if ($bodyEnd -gt $sigEnd) { ($edLines[($sigEnd + 1)..$bodyEnd] -join "`n") } else { '' }
+            if ($fnBody.Contains('provide { BdHost }')) {
+                $fnBody = $fnBody.Replace('provide { BdHost } {', '{')
+                if (-not $fnSig.Contains('needs {')) {
+                    $idx = $fnSig.LastIndexOf('{')
+                    $fnSig = $fnSig.Substring(0, $idx) + 'needs { BdHost } ' + $fnSig.Substring($idx)
+                }
+            }
+            $edOut.Add($fnSig)
+            if ($fnBody.Length -gt 0) { $edOut.Add($fnBody) }
+        }
+        $i = $bodyEnd
+        continue
+    }
+    $edOut.Add($ln)
+}
+[System.IO.File]::WriteAllText($edMain, ($edOut -join "`n") + "`n", $Utf8NoBom)
+
+$storeDir = Join-Path $StageDir '.blood\store'
+New-Item -ItemType Directory -Force -Path $storeDir | Out-Null
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $OutPath) | Out-Null
+
+$profile = if ($Dev -and -not $Release) { @('--dev', '--opt', '1', '--lto', 'off') } else { @('--release', '--opt', "$Opt") }
+Push-Location -LiteralPath $StageDir
+try {
+    & $BloodBin pkg fetch
+    if ($LASTEXITCODE -ne 0) { throw "build-desktop: blood pkg fetch failed ($LASTEXITCODE)" }
+    if ($Check) {
+        & $BloodBin --db $storeDir check bleed_desktop
+        if ($LASTEXITCODE -ne 0) { throw "build-desktop: check failed ($LASTEXITCODE)" }
+    } else {
+        & $BloodBin --db $storeDir build bleed_desktop.main @profile -o $OutPath
+        if ($LASTEXITCODE -ne 0) { throw "build-desktop: build failed ($LASTEXITCODE)" }
+        Write-Host "built $OutPath ($((Get-Item -LiteralPath $OutPath).Length) bytes)"
+    }
+} finally {
+    Pop-Location
+}

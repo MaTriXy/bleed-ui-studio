@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# Builds the native pure-Blood Bleed desktop binary (macOS ARM64 / Linux x86_64)
+# inside a staged workspace so apps/editor, workspace.blood, and package.lock
+# remain completely untouched for the WASM web build, and pkg/ui is fetched from
+# Blood v0.0.25 with apps/desktop/patches/pkg-ui-external-tex.patch applied.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BLOOD_TAG="v0.0.25"
+BLOOD_COMMIT="427981f4d5a53da52eaa1f70b75170bd23c2de46"
+BLOOD_REPO_URL="https://github.com/anomalyco/blood.git"
+
+STAGE_DIR="${ROOT}/.blood/desktop-ws"
+OUT_PATH="${ROOT}/target/desktop/bleed-desktop"
+BLOOD_SRC="${BLOOD_SRC:-}"
+PROFILE=(--release --opt 2)
+SKIP_DEPS=0
+CHECK_ONLY=0
+
+while (($#)); do
+    case "$1" in
+        --dev) PROFILE=(--dev --opt 1 --lto off) ;;
+        --release) PROFILE=(--release --opt 2) ;;
+        --opt) PROFILE=(--release --opt "${2:?expected optimization level}"); shift ;;
+        --stage-dir) STAGE_DIR="${2:?expected directory}"; shift ;;
+        --blood-src) BLOOD_SRC="${2:?expected path to blood v0.0.25 git checkout}"; shift ;;
+        --out|-o) OUT_PATH="${2:?expected output binary path}"; shift ;;
+        --skip-deps) SKIP_DEPS=1 ;;
+        --check) CHECK_ONLY=1 ;;
+        -h|--help)
+            echo "usage: scripts/build-desktop.sh [--release|--dev|--opt N] [--stage-dir DIR] [--blood-src DIR] [--out PATH] [--skip-deps] [--check]"
+            exit 0
+            ;;
+        *) echo "error: unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+OS="$(uname -s)"
+case "$OS" in
+    Darwin)
+        if [[ -x /opt/homebrew/opt/llvm@22/bin/clang ]]; then
+            export PATH="/opt/homebrew/opt/llvm@22/bin:$PATH"
+        fi
+        ;;
+    Linux) ;;
+    *) echo "error: expected macOS or Linux (got $OS)" >&2; exit 1 ;;
+esac
+
+BLOOD="${BLOOD_BIN:-${ROOT}/.toolchain/blood-0.0.25/blood}"
+if [[ ! -x "$BLOOD" && -z "${BLOOD_BIN:-}" ]]; then BLOOD="blood"; fi
+BLOOD="$(command -v "$BLOOD")" || { echo "error: set BLOOD_BIN to Blood 0.0.25" >&2; exit 1; }
+[[ "$BLOOD" == /* ]] || BLOOD="${PWD}/${BLOOD}"
+[[ "$("$BLOOD" --version)" == 'blood 0.0.25 '* ]] || {
+    echo "error: expected Blood 0.0.25, got: $("$BLOOD" --version)" >&2
+    exit 1
+}
+
+export BLOOD_TOOLCHAIN=local
+if [[ -z "${BLOOD_CC:-}" ]]; then
+    if [[ "$OS" == "Darwin" && -x /usr/bin/clang ]]; then
+        # Apple clang or Homebrew LLVM both work; prefer Homebrew LLVM 22 when present
+        # if it can resolve the macOS SDK, otherwise /usr/bin/clang.
+        if [[ -x /opt/homebrew/opt/llvm@22/bin/clang ]]; then
+            export BLOOD_CC="/opt/homebrew/opt/llvm@22/bin/clang"
+        else
+            export BLOOD_CC="/usr/bin/clang"
+        fi
+    else
+        export BLOOD_CC="$(command -v clang)"
+    fi
+fi
+
+# 1. Ensure Dawn is staged (real files, no symlinks).
+DAWN_DIR="${ROOT}/apps/desktop/bleed/third_party/dawn"
+if (( ! SKIP_DEPS )); then
+    "${ROOT}/scripts/fetch-desktop-deps.sh"
+elif [[ ! -f "${DAWN_DIR}/lib/libwebgpu_dawn.a" ]]; then
+    echo "error: missing ${DAWN_DIR}/lib/libwebgpu_dawn.a; run scripts/fetch-desktop-deps.sh" >&2
+    exit 1
+fi
+
+# 2. Locate or shallow-clone Blood v0.0.25 for pkg/ui, pkg/svg, pkg/abi, pkg/gpu.
+if [[ -z "$BLOOD_SRC" ]]; then
+    if [[ -n "${BLOOD_PKG_OFFICIAL_REPO:-}" && -d "${BLOOD_PKG_OFFICIAL_REPO}/.git" ]] && \
+       git -C "$BLOOD_PKG_OFFICIAL_REPO" cat-file -e "${BLOOD_COMMIT}^{commit}" 2>/dev/null; then
+        BLOOD_SRC="$BLOOD_PKG_OFFICIAL_REPO"
+    else
+        BLOOD_SRC="${ROOT}/.blood/deps-cache/blood-${BLOOD_TAG}"
+        if [[ ! -d "${BLOOD_SRC}/.git" ]] || ! git -C "$BLOOD_SRC" cat-file -e "${BLOOD_COMMIT}^{commit}" 2>/dev/null; then
+            rm -rf "$BLOOD_SRC"
+            mkdir -p "$(dirname "$BLOOD_SRC")"
+            echo "fetching ${BLOOD_REPO_URL} @ ${BLOOD_TAG} (${BLOOD_COMMIT})"
+            git clone --depth 1 --branch "$BLOOD_TAG" "$BLOOD_REPO_URL" "$BLOOD_SRC"
+        fi
+    fi
+fi
+if ! git -C "$BLOOD_SRC" cat-file -e "${BLOOD_COMMIT}^{commit}" 2>/dev/null; then
+    echo "error: BLOOD_SRC (${BLOOD_SRC}) does not contain commit ${BLOOD_COMMIT}" >&2
+    exit 1
+fi
+export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC"
+export BLOOD_PKG_ALLOW_LOCAL=1
+
+# 3. Stage workspace (keep .blood/store across incremental rebuilds).
+mkdir -p "$STAGE_DIR"
+rm -rf "${STAGE_DIR}/pkg" "${STAGE_DIR}/apps" "${STAGE_DIR}/workspace.blood" "${STAGE_DIR}/package.lock"
+mkdir -p "${STAGE_DIR}/apps/desktop/bleed"
+
+cp "${ROOT}/apps/desktop/bleed/stage/workspace.blood" "${STAGE_DIR}/workspace.blood"
+cp "${ROOT}/package.lock" "${STAGE_DIR}/package.lock"
+cp -R "${ROOT}/pkg" "${STAGE_DIR}/pkg"
+
+for app in editor server site_build; do
+    mkdir -p "${STAGE_DIR}/apps/${app}"
+    cp "${ROOT}/apps/${app}"/*.blood "${STAGE_DIR}/apps/${app}/"
+done
+# Swap editor's manifest for the native desktop variant and add the desktop bridge API.
+cp "${ROOT}/apps/desktop/bleed/stage/editor.package.blood" "${STAGE_DIR}/apps/editor/package.blood"
+cp "${ROOT}/apps/desktop/bleed/stage/editor_desktop_api.blood" "${STAGE_DIR}/apps/editor/editor_desktop_api.blood"
+
+# Copy apps/desktop/bleed (excluding stage/ so Blood does not compile stage/*.blood into bleed_desktop).
+cp "${ROOT}/apps/desktop/bleed"/*.blood "${STAGE_DIR}/apps/desktop/bleed/"
+cp -R "${ROOT}/apps/desktop/bleed/c" "${STAGE_DIR}/apps/desktop/bleed/c"
+mkdir -p "${STAGE_DIR}/apps/desktop/bleed/third_party"
+cp -RL "$DAWN_DIR" "${STAGE_DIR}/apps/desktop/bleed/third_party/dawn"
+
+# Extract upstream Blood v0.0.25 packages and apply the zero-copy external texture patch.
+git -C "$BLOOD_SRC" archive "$BLOOD_COMMIT" pkg/abi pkg/verify pkg/gpu pkg/svg pkg/ui | tar -x -C "$STAGE_DIR"
+PATCH="${ROOT}/apps/desktop/patches/pkg-ui-external-tex.patch"
+STAGE_ABS="$(cd "$STAGE_DIR" && pwd)"
+# Prevent git from walking up into the enclosing repo (which causes git apply to
+# skip paths that do not start with the stage subdirectory prefix).
+GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "$PATCH"
+grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
+    echo "error: pkg-ui-external-tex.patch did not apply cleanly" >&2
+    exit 1
+}
+
+# Point staged pkg/ui and pkg/svg at the already-locked .Blood deps (color, motion, xml)
+# and drop pkg/ui's test-only verify dep so package.lock stays exact.
+python3 - "$STAGE_DIR" "$OS" <<'PY'
+import os, sys
+stage, host_os = sys.argv[1], sys.argv[2]
+
+ui_pkg = os.path.join(stage, "pkg/ui/package.blood")
+s = open(ui_pkg, "r", encoding="utf-8").read()
+s = s.replace('Dep { name: "color" },', 'Dep { name: "color", source: .Blood },')
+s = s.replace('Dep { name: "motion" },', 'Dep { name: "motion", source: .Blood },')
+if host_os == "Linux":
+    s = s.replace(
+        'include_dirs: ["linux", "linux/third_party", "mac"]',
+        'include_dirs: ["linux", "linux/third_party", "mac", "third_party/dawn/include"]',
+    )
+    s = s.replace(
+        'c_flags: ["-std=c23", "-I/usr/include/freetype2"',
+        'c_flags: ["-std=c23", "-DUI_LINUX_USE_DAWN=1", "-I/usr/include/freetype2"',
+    )
+    s = s.replace('                "optional=wgpu_native",\n', '')
+open(ui_pkg, "w", encoding="utf-8").write(s)
+
+svg_pkg = os.path.join(stage, "pkg/svg/package.blood")
+s = open(svg_pkg, "r", encoding="utf-8").read()
+s = s.replace('Dep { name: "color" }', 'Dep { name: "color", source: .Blood }')
+s = s.replace('Dep { name: "xml" }', 'Dep { name: "xml", source: .Blood }')
+open(svg_pkg, "w", encoding="utf-8").write(s)
+
+# Expose editor.BdHost and turn staged apps/editor/main.blood @export entry points
+# into plain Blood functions (needs { BdHost } where they previously called
+# provide { BdHost }) so bleed_desktop calls them directly with zero duplication.
+ed_main = os.path.join(stage, "apps/editor/main.blood")
+lines = open(ed_main, "r", encoding="utf-8").read().splitlines(True)
+out = []
+i = 0
+while i < len(lines):
+    ln = lines[i]
+    if ln.startswith("extern service BdHost {"):
+        out.append("pub " + ln)
+        i += 1
+        continue
+    if ln.startswith("@export("):
+        is_root = ln.startswith('@export("bw_root")')
+        i += 1
+        # Collect the full fn signature through its opening '{' and brace-balanced body.
+        sig_start = i
+        while i < len(lines) and not lines[i].rstrip().endswith("{"):
+            i += 1
+        sig_end = i
+        depth = 0
+        body_end = i
+        for j in range(sig_end, len(lines)):
+            depth += lines[j].count("{") - lines[j].count("}")
+            if depth == 0:
+                body_end = j
+                break
+        fn_sig = "".join(lines[sig_start:sig_end + 1])
+        fn_body = "".join(lines[sig_end + 1:body_end + 1])
+        if is_root:
+            # Drop the WASM-only linker-root export (and its doc comment) in the native desktop build.
+            while out and out[-1].lstrip().startswith("///"):
+                out.pop()
+            i = body_end + 1
+            continue
+        if "provide { BdHost }" in fn_body:
+            fn_body = fn_body.replace("provide { BdHost } {", "{")
+            if "needs {" not in fn_sig:
+                idx = fn_sig.rfind("{")
+                fn_sig = fn_sig[:idx] + "needs { BdHost } " + fn_sig[idx:]
+        out.append(fn_sig)
+        out.append(fn_body)
+        i = body_end + 1
+        continue
+    out.append(ln)
+    i += 1
+open(ed_main, "w", encoding="utf-8").write("".join(out))
+PY
+
+if [[ "$OS" == "Linux" ]]; then
+    mkdir -p "${STAGE_DIR}/pkg/ui/third_party/dawn"
+    cp -RL "${DAWN_DIR}/include" "${STAGE_DIR}/pkg/ui/third_party/dawn/include"
+fi
+
+# 4. Build (or type-check) bleed_desktop.
+STORE_DIR="${STAGE_DIR}/.blood/store"
+mkdir -p "$STORE_DIR" "$(dirname "$OUT_PATH")"
+[[ "$OUT_PATH" == /* ]] || OUT_PATH="${PWD}/${OUT_PATH}"
+
+cd "$STAGE_DIR"
+if [[ ! -f "${STAGE_DIR}/.blood/pkg-fetched" ]] || ! cmp -s "${STAGE_DIR}/package.lock" "${STAGE_DIR}/.blood/pkg-fetched"; then
+    "$BLOOD" pkg fetch
+    cp "${STAGE_DIR}/package.lock" "${STAGE_DIR}/.blood/pkg-fetched"
+fi
+if (( CHECK_ONLY )); then
+    nice -n 19 "$BLOOD" --db "$STORE_DIR" check bleed_desktop
+    echo "checked bleed_desktop (stage: $STAGE_DIR)"
+    exit 0
+fi
+
+nice -n 19 "$BLOOD" --db "$STORE_DIR" build bleed_desktop.main "${PROFILE[@]}" -o "$OUT_PATH"
+echo "built $OUT_PATH ($(wc -c < "$OUT_PATH" | tr -d ' ') bytes)"

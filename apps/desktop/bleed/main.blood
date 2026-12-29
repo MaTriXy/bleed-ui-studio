@@ -1,0 +1,574 @@
+/// Entry point for the native pure-Blood Bleed desktop app (`bleed-desktop`).
+/// Boots `editor.EditorRuntime` directly in 64-bit Blood, wires its 7 `BdHost`
+/// hooks to `bdgp.blood` (Dawn) and `bwc2.blood` (native 2D/text), and mounts a
+/// `pkg/ui` window with zero-copy external-texture compositing.
+namespace bleed_desktop
+
+priv fn parse_size(s: str) -> Option<(u32, u32)> {
+    let lo = std.text.ascii_lower_str(s.trim())
+    let .Ok(xi) = (try lo.find("x")) else { return .None }
+    let ws = lo[0u64..xi]
+    let hs = lo[(xi + 1u64)..lo.len()]
+    let w = std.num.parse_u64(ws) catch { _ => return .None }
+    let h = std.num.parse_u64(hs) catch { _ => return .None }
+    if w < 160u64 || h < 120u64 || w > 8192u64 || h > 8192u64 { return .None }
+    .Some((w.to_u32(), h.to_u32()))
+}
+
+priv fn parse_cli() -> CliOpts needs { std.sys.Env } {
+    let opts = CliOpts {}
+    let i: u64 = 0u64
+    while std.sys.Env.arg(i) is .Some(a) {
+        if a == "-h" || a == "--help" {
+            opts.show_help = true
+        } else if a == "--sample" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) { opts.sample = v; i += 1u64 }
+        } else if a == "--open" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) { opts.open_path = v; i += 1u64 }
+        } else if a == "--capture" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) { opts.capture_path = v; i += 1u64 }
+        } else if a == "--assets" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) { opts.assets_dir = v; i += 1u64 }
+        } else if a == "--size" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                if parse_size(v) is .Some((w, h)) { opts.width = w; opts.height = h }
+                i += 1u64
+            }
+        } else if a == "--dpr" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                let d = std.num.parse_u64(v.trim()) catch { _ => 2u64 }
+                opts.dpr = if d <= 1u64 { 1.0 } else { 2.0 }
+                i += 1u64
+            }
+        } else if a == "--theme" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                opts.dark = std.text.ascii_lower_str(v.trim()) != "light"
+                i += 1u64
+            }
+        } else if a == "--warm-pipelines" {
+            opts.warm_pipelines = true
+        } else if a == "--frames" {
+            if std.sys.Env.arg(i + 1u64) is .Some(v) {
+                let n = std.num.parse_u64(v.trim()) catch { _ => 2u64 }
+                opts.warmup_frames = if n == 0u64 { 1u32 } else if n > 60u64 { 60u32 } else { n.to_u32() }
+                i += 1u64
+            }
+        } else if !a.starts_with("-") && opts.open_path.is_empty() {
+            opts.open_path = a
+        }
+        i += 1u64
+    }
+    opts
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { _ => false }
+}
+
+priv fn dirname_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            return if i == 0u64 { "/" } else { path[0u64..i].clone() }
+        }
+    }
+    "."
+}
+
+priv fn basename_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            return path[(i + 1u64)..path.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn find_assets_dir(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !explicit.is_empty() && fs_exists("${explicit}/icons/sprite.svg") {
+        return explicit.clone()
+    }
+    let env_dir = std.sys.Env.var_non_empty("BLEED_ASSETS_DIR") ?? ""
+    if !env_dir.is_empty() && fs_exists("${env_dir}/icons/sprite.svg") {
+        return env_dir
+    }
+    if fs_exists("web/public/icons/sprite.svg") { return "web/public" }
+    if fs_exists("public/icons/sprite.svg") { return "public" }
+    if std.os.argv0_bytes() is .Some(argv0_b) {
+        let argv0 = std.bytes.Bytes.into_str_lossy(move argv0_b)
+        let dir = dirname_of(argv0)
+        let c1 = "${dir}/../Resources/public"
+        if fs_exists("${c1}/icons/sprite.svg") { return c1 }
+        let c2 = "${dir}/public"
+        if fs_exists("${c2}/icons/sprite.svg") { return c2 }
+        let c3 = "${dir}/../../web/public"
+        if fs_exists("${c3}/icons/sprite.svg") { return c3 }
+    }
+    "web/public"
+}
+
+priv fn register_font_file(alias: str, path: str) -> bool needs { std.sys.Fs, C2dHost } {
+    if !fs_exists(path) { return false }
+    if C2dHost.register_font_file(alias, path) != 0u32 { return true }
+    let .Ok(bytes) = (try std.sys.Fs.read(path)) else { return false }
+    if bytes.len() < 4u64 { return false }
+    C2dHost.register_font_bytes(alias, bytes.view_of()) != 0u32
+}
+
+priv fn fmt_ms(ns: u64) -> str {
+    let us = (ns + 500u64) / 1000u64
+    let whole = us / 1000u64
+    let frac = (us % 1000u64) / 10u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${whole}.${pad}${frac}"
+}
+
+priv fn build_init_json(opts: CliOpts, win_w: f32, win_h: f32, dpr: f32) -> str {
+    let theme = if opts.dark { "dark" } else { "light" }
+    // Boot with an empty document; run_app loads --open or --sample once after bd_resize.
+    let search = "?new=1"
+    let ww = win_w.to_u32()
+    let wh = win_h.to_u32()
+    let di = dpr.to_u32()
+    "{\"search\":${doc.json_escape(search)},\"hash\":\"\",\"origin\":\"https://bleed.build\",\"wsOrigin\":\"wss://bleed.build\",\"desktop\":true,\"winW\":${ww},\"winH\":${wh},\"dpr\":${di},\"theme\":\"${theme}\",\"reducedMotion\":false,\"supportsFsaa\":true,\"supportsEyeDropper\":false,\"supportsLocalFonts\":true}"
+}
+
+priv fn pump_rhi_events(host_h: u64, ed_h: u64) -> bool needs { std.sys.Stdio } {
+    let evs = host_engine_drain_events(host_h)
+    let need_frame = false
+    for i in 0u64..evs.len() {
+        match evs[i] {
+            .ShaderError { pipe_id, msg } => {
+                std.sys.Stdio.eprintln("bleed: shader error (pipe ${pipe_id}): ${msg}")
+                editor.desktop_on_shader_error(ed_h, pipe_id, msg)
+                need_frame = true
+            }
+            .PipelineReady { pipe_id } => {
+                editor.desktop_on_pipeline_ready(ed_h, pipe_id)
+                need_frame = true
+            }
+            .ReadPixel { req_id, r, g, b, a } => {
+                editor.desktop_on_read_pixel(ed_h, req_id, r, g, b, a)
+                need_frame = true
+            }
+            .ExportTex { req_id, w, h, .. } => {
+                // Wave 2a host service handles encoding/saving/clipboard routing.
+                std.sys.Stdio.eprintln("bleed: export ready req=${req_id} ${w}x${h}")
+            }
+        }
+    }
+    need_frame
+}
+
+priv fn pump_editor_cmds(host_h: u64, ed_h: u64, mut sh: ui.Window) -> bool needs { DawnHost, ui.WindowHost, editor.BdHost } {
+    let cmds = editor.desktop_drain_cmds(ed_h)
+    let need_frame = false
+    for i in 0u64..cmds.len() {
+        let c = cmds[i]
+        if c.kind == web.CMD_CLIPBOARD_WRITE {
+            let _ = ui.WindowHost.clipboard_write(sh.host_handle(), c.payload.view_of())
+        } else if c.kind == web.CMD_SET_TITLE {
+            let _ = sh.set_title(std.text.from_utf8_lossy(c.payload.view_of()))
+        } else if c.kind == web.CMD_EXT {
+            let s = std.text.from_utf8_lossy(c.payload.view_of())
+            if s.contains("\"op\":\"frame\"") {
+                need_frame = true
+            } else if s.contains("\"op\":\"shader.validate\"") {
+                let it = std.json.Cursor.new(s)
+                let req_id: u64 = 0u64
+                let code = ""
+                loop {
+                    let nf = it.next_field() catch { _ => break }
+                    let .Some(f) = nf else { break }
+                    if f.key_eq("reqId") {
+                        req_id = f.value.as_u64() catch { _ => 0u64 }
+                    } else if f.key_eq("code") {
+                        code = f.value.as_str() catch { _ => "" }
+                    }
+                }
+                let (ok, msg) = host_engine_validate_shader(host_h, code)
+                let oks = if ok { "true" } else { "false" }
+                let _ = editor.desktop_host_ext(ed_h, "{\"op\":\"shader.validate\",\"reqId\":${req_id},\"ok\":${oks},\"msg\":${doc.json_escape(msg)}}")
+            }
+        }
+    }
+    need_frame
+}
+
+priv fn run_app() -> u8 needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env,
+    ui.WindowHost, DawnHost, C2dHost, HostBridge, editor.BdHost,
+} {
+    let t_boot = HostBridge.mono_ns()
+    let opts = parse_cli()
+    if opts.show_help {
+        let _ = try std.sys.Stdio.write_out(
+            "usage: bleed-desktop [--sample showcase|shaders|photo|teslanav|empty] [--open FILE.bleed]\n                     [--capture OUT.png] [--size WxH] [--dpr 1|2] [--theme dark|light]\n                     [--assets DIR] [--frames N] [--warm-pipelines]\n"
+        )
+        return 0u8
+    }
+
+    let headless = !opts.capture_path.is_empty()
+    let win_w = opts.width.to_f32()
+    let win_h = opts.height.to_f32()
+    let dpr = if opts.dpr <= 1.0 { 1.0 } else { 2.0 }
+    let theme = if opts.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let mode = if headless {
+        ui.SurfaceMode.Headless {
+            scale: if dpr <= 1.0 { .Scale1x } else { .Retina2x },
+        }
+    } else {
+        ui.SurfaceMode.Standard {
+            unified_toolbar: true,
+            tabbed: true,
+            min_w_pt: 640.0,
+            min_h_pt: 420.0,
+        }
+    }
+
+    let sh = ui.Window.open(win_w, win_h, BRAND_NAME, theme, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("bleed: failed to open native UI surface")
+        return 2u8
+    }
+
+    // Discover bundled assets and register Inter Variable for both BWC2 and pkg/ui.
+    let assets = find_assets_dir(opts.assets_dir)
+    let inter_path = "${assets}/fonts/InterVariable.ttf"
+    let inter_it_path = "${assets}/fonts/InterVariable-Italic.ttf"
+    let reg_inter = register_font_file("Inter Variable", inter_path)
+    let reg_inter_it = register_font_file("Inter Variable", inter_it_path)
+    // Register by family name after process-scoped font registration so pkg/ui
+    // selects the matching named weight instance (Regular/Medium/SemiBold/Bold)
+    // instead of index 0 (Thin) in the variable TTF.
+    let ui_inter = (sh.font(FACE_UI_REGULAR, "Inter Variable", 0u8) || sh.font(FACE_UI_REGULAR, inter_path, 0u8))
+        && (sh.font(FACE_UI_MEDIUM, "Inter Variable", 1u8) || sh.font(FACE_UI_MEDIUM, inter_path, 1u8))
+        && (sh.font(FACE_UI_SEMIBOLD, "Inter Variable", 2u8) || sh.font(FACE_UI_SEMIBOLD, inter_path, 2u8))
+        && (sh.font(FACE_UI_BOLD, "Inter Variable", 3u8) || sh.font(FACE_UI_BOLD, inter_path, 3u8))
+    let ui_mono = sh.font(FACE_UI_MONO, "SF Mono", 0u8)
+        || sh.font(FACE_UI_MONO, "Menlo", 0u8)
+        || sh.font(FACE_UI_MONO, "Consolas", 0u8)
+        || sh.font(FACE_UI_MONO, "DejaVu Sans Mono", 0u8)
+
+    let atlas = IconAtlas.new()
+    let sprite_txt = std.sys.Fs.read_text("${assets}/icons/sprite.svg") catch { _ => "" }
+    let sprite_count: u64 = if sprite_txt.is_empty() { 0u64 } else { atlas.load_sprite(sprite_txt) }
+
+    // Initialize Dawn + BWC2 host engine and install the 7 BdHost hooks.
+    let host_h = host_engine_open(sh.host_handle())
+    if host_h == 0u64 {
+        std.sys.Stdio.eprintln("bleed: failed to initialize Dawn WebGPU device")
+        sh.close()
+        return 3u8
+    }
+    let (max_tex_dim, adapter_name, pres_mode) = host_engine_info(host_h)
+
+    // Boot editor.EditorRuntime directly in native 64-bit Blood.
+    let init_json = build_init_json(opts, win_w, win_h, dpr)
+    let ed_h = editor.desktop_open(init_json)
+    if ed_h == 0u64 {
+        std.sys.Stdio.eprintln("bleed: failed to open EditorRuntime")
+        host_engine_close(host_h)
+        sh.close()
+        return 4u8
+    }
+    let _ = editor.bd_init_gpu(ed_h, 1u32, max_tex_dim)
+    if reg_inter { editor.desktop_fonts_ready(ed_h) }
+    editor.desktop_set_theme(ed_h, opts.dark)
+
+    let lay = compute_shell_layout(win_w, win_h, false)
+    let _ = editor.bd_resize(ed_h, win_w, win_h, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, dpr)
+
+    if !opts.open_path.is_empty() {
+        match (try std.sys.Fs.read(opts.open_path)) {
+            .Ok(bytes) => {
+                let nm = basename_of(opts.open_path)
+                let _ = editor.desktop_open_file_bytes(ed_h, nm, "application/vnd.bleed.document", bytes.view_of())
+            }
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bleed: could not read ${opts.open_path}")
+                editor.desktop_close(ed_h)
+                host_engine_close(host_h)
+                sh.close()
+                return 5u8
+            }
+        }
+    } else {
+        let _ = editor.desktop_load_sample(ed_h, opts.sample)
+    }
+    editor.desktop_fit_page(ed_h)
+    if headless {
+        // Deterministic lively timestamp for animated WGSL shaders in captures.
+        editor.desktop_set_time_sec(ed_h, 1.25f32)
+    }
+    let _ = pump_editor_cmds(host_h, ed_h, mut sh)
+
+    let slot = ui.ExternalSlot { raw: CANVAS_EXT_SLOT }
+    let snap0 = editor.desktop_snapshot(ed_h)
+    let pal0 = Palette.for_theme(snap0.dark)
+    let icons0 = load_shell_icons(mut atlas, mut sh, pal0, dpr)
+    let app = DesktopApp {
+        editor_h: ed_h,
+        win_w,
+        win_h,
+        dpr,
+        reserve_traffic_lights: !headless && std.os.target_os() == 1u8,
+        has_inter_face: ui_inter,
+        has_mono_face: ui_mono,
+        canvas_img: ui.ImageId.external(slot),
+        snap: move snap0,
+        icons: icons0,
+    }
+    let scene_ui = ui.Scene.open<DesktopMsg>(256u64, win_w, win_h)
+    scene_ui.set_pixel_scale(dpr)
+
+    if headless {
+        let first_frame_ns: u64 = 0u64
+        let first_bd_ns: u64 = 0u64
+        let last_bd_ns: u64 = 0u64
+        let first_submit_ns: u64 = 0u64
+        let first_present_ns: u64 = 0u64
+        let bound_ok = false
+        let total_frames = opts.warmup_frames
+        for fi in 0u32..total_frames {
+            let tf0 = HostBridge.mono_ns()
+            let force = if fi == 0u32 { 1u32 } else { 0u32 }
+            let bits = editor.bd_frame(ed_h, HostBridge.now_ms(), 0.0f32, force)
+            let tf1 = HostBridge.mono_ns()
+            last_bd_ns = tf1 - tf0
+            let _ = pump_rhi_events(host_h, ed_h)
+            let _ = pump_editor_cmds(host_h, ed_h, mut sh)
+            app.snap = editor.desktop_snapshot(ed_h)
+            let sx_px = std.f32.round(lay.stage_x * dpr).to_u32()
+            let sy_px = std.f32.round(lay.stage_y * dpr).to_u32()
+            let r_px = std.f32.round(RULER_SIZE * dpr).to_u32()
+            if host_engine_present(host_h, mut sh, slot, app.snap.show_rulers, sx_px, sy_px, r_px) {
+                bound_ok = true
+            }
+            if fi == 0u32 {
+                first_bd_ns = last_bd_ns
+                let m0 = host_engine_metrics(host_h)
+                first_submit_ns = m0.submit_ns
+                first_present_ns = m0.present_ns
+            }
+            let _ = bits
+            scene_ui.invalidate()
+            scene_ui.input_with(mut app, .Tick { now_ns: HostBridge.mono_ns() }, draw_shell, on_shell_msg)
+            let kind = scene_ui.step_host_with(app, mut sh, draw_shell)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present_offscreen(mut scene_ui, kind, false)
+            }
+            if fi == 0u32 {
+                first_frame_ns = HostBridge.mono_ns() - t_boot
+            }
+        }
+        let warmed: u32 = if opts.warm_pipelines {
+            let wn = host_engine_warm_pipelines(host_h)
+            let _ = pump_rhi_events(host_h, ed_h)
+            wn
+        } else { 0u32 }
+        let saved = sh.screenshot(opts.capture_path)
+        let m = host_engine_metrics(host_h)
+        let (_, _, final_mode) = host_engine_info(host_h)
+        let psz = sh.pixel_size()
+        let report = "bleed-capture: path=${opts.capture_path} ok=${saved} bound=${bound_ok} px=${psz.w}x${psz.h} adapter=\"${adapter_name}\" present=${final_mode} inter=${reg_inter}/${reg_inter_it}/ui=${ui_inter} icons=${sprite_count} doc=\"${app.snap.doc_name}\" page=\"${app.snap.page_name}\" zoom=${app.snap.zoom_label} cold_first_frame_ms=${fmt_ms(first_frame_ns)} f0_bd_frame_ms=${fmt_ms(first_bd_ns)} f0_dawn_submit_ms=${fmt_ms(first_submit_ns)} f0_present_ms=${fmt_ms(first_present_ns)} warm_bd_frame_ms=${fmt_ms(last_bd_ns)} warm_dawn_submit_ms=${fmt_ms(m.submit_ns)} ops=${m.op_count} draws=${m.draw_count} c2d_tex=${m.total_c2d_count} pipes=${m.compiled_pipes} warmed=${warmed} custom_pipes=${m.compiled_custom_pipes} measures=${m.measure_calls} dawn_errors=${m.dawn_errors}\n"
+        let _ = try std.sys.Stdio.write_out(report)
+        atlas.clear_gpu(mut sh)
+        sh.clear_external(slot)
+        editor.desktop_close(ed_h)
+        host_engine_close(host_h)
+        sh.close()
+        return if saved && bound_ok && m.dawn_errors == 0u32 { 0u8 } else { 6u8 }
+    }
+
+    // ---- Live interactive event loop ----------------------------------------
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(
+        64u64,
+        ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 },
+    )
+    let need_ed_frame = true
+    let force_ed_frame = true
+    let wants_raf = false
+    let ptr_x: f32 = 0.0
+    let ptr_y: f32 = 0.0
+    let buttons_mask: u32 = 0u32
+    let canvas_captured = false
+    let last_frame_ns = HostBridge.mono_ns()
+    let last_tick_ns = last_frame_ns
+    let icons_dark = app.snap.dark
+    let open = true
+
+    while open && !app.quit_requested {
+        let now_ns = HostBridge.mono_ns()
+        if now_ns >= last_tick_ns + 1_000_000_000u64 {
+            last_tick_ns = now_ns
+            if editor.desktop_tick(ed_h) { scene_ui.invalidate() }
+            if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
+        }
+
+        if need_ed_frame || wants_raf {
+            let dt_ns = if now_ns > last_frame_ns { now_ns - last_frame_ns } else { 16_666_667u64 }
+            let dt_ms_raw = (dt_ns.to_f64() / 1_000_000.0).to_f32()
+            let dt_ms = if dt_ms_raw > 100.0 { 16.67 } else { dt_ms_raw }
+            last_frame_ns = now_ns
+            let bits = editor.bd_frame(ed_h, HostBridge.now_ms(), dt_ms, if force_ed_frame { 1u32 } else { 0u32 })
+            force_ed_frame = false
+            need_ed_frame = (bits & ED_RET_FRAME) != 0u32
+            wants_raf = (bits & ED_RET_RAF) != 0u32
+            if pump_rhi_events(host_h, ed_h) { need_ed_frame = true }
+            if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
+            if (bits & ED_RET_CHROME) != 0u32 {
+                app.snap = editor.desktop_snapshot(ed_h)
+                scene_ui.invalidate()
+            }
+            if app.snap.dark != icons_dark {
+                icons_dark = app.snap.dark
+                let _ = sh.set_theme(if icons_dark { .Dark } else { .Light })
+                app.icons = load_shell_icons(mut atlas, mut sh, Palette.for_theme(icons_dark), app.dpr)
+                scene_ui.invalidate()
+            }
+            let cur_lay = compute_shell_layout(app.win_w, app.win_h, app.snap.screen is .Present)
+            let sx_px = std.f32.round(cur_lay.stage_x * app.dpr).to_u32()
+            let sy_px = std.f32.round(cur_lay.stage_y * app.dpr).to_u32()
+            let r_px = std.f32.round(RULER_SIZE * app.dpr).to_u32()
+            if host_engine_present(host_h, mut sh, slot, app.snap.show_rulers, sx_px, sy_px, r_px) {
+                scene_ui.invalidate()
+            }
+            let _ = sh.set_cursor(editor_cursor_to_ui((bits >> 16u32) & 255u32))
+        }
+
+        let kind = scene_ui.step_host_with(app, mut sh, draw_shell)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene_ui, kind, wants_raf || need_ed_frame || scene_ui.wants_frame())
+        }
+
+        let wait_ms = if need_ed_frame || wants_raf || scene_ui.wants_frame() { 4u64 } else { 16u64 }
+        let n_ev = {
+            let dst: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
+            sh.poll(wait_ms, mut dst)
+        }
+        let cur_lay = compute_shell_layout(app.win_w, app.win_h, app.snap.screen is .Present)
+        for ei in 0u64..n_ev {
+            let ev = ev_buf.get(ei)
+            if ev.kind == ui.engine.EV_QUIT {
+                open = false
+                break
+            } else if ev.kind == ui.engine.EV_RESIZE {
+                let nw = ev.a.to_f32() / 16.0
+                let nh = ev.b.to_f32() / 16.0
+                if nw > 1.0 && nh > 1.0 {
+                    app.win_w = nw; app.win_h = nh
+                    cur_lay = compute_shell_layout(nw, nh, app.snap.screen is .Present)
+                    let r = editor.bd_resize(ed_h, nw, nh, cur_lay.stage_x, cur_lay.stage_y, cur_lay.stage_w, cur_lay.stage_h, app.dpr)
+                    if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
+                    scene_ui.input_with(mut app, .Resize { width: nw, height: nh }, draw_shell, on_shell_msg)
+                }
+            } else if ev.kind == ui.engine.EV_MOVE {
+                ptr_x = ev.a.to_f32() / 16.0
+                ptr_y = ev.b.to_f32() / 16.0
+                if canvas_captured || cur_lay.in_stage(ptr_x, ptr_y) {
+                    let pr = if buttons_mask != 0u32 { 0.5f32 } else { 0.0f32 }
+                    let r = editor.bd_pointer(ed_h, 2u32, ptr_x.to_f64(), ptr_y.to_f64(), pr, 0u32, buttons_mask, ui_mods_to_editor(ev.mods), 1u32, 0u32)
+                    if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
+                    if (r & ED_RET_CHROME) != 0u32 { app.snap = editor.desktop_snapshot(ed_h); scene_ui.invalidate() }
+                    let _ = sh.set_cursor(editor_cursor_to_ui((r >> 16u32) & 255u32))
+                } else {
+                    scene_ui.input_with(mut app, .Move { x: ptr_x, y: ptr_y }, draw_shell, on_shell_msg)
+                }
+            } else if ev.kind == ui.engine.EV_DOWN {
+                ptr_x = ev.a.to_f32() / 16.0
+                ptr_y = ev.b.to_f32() / 16.0
+                let (btn, bit) = ui_button_to_editor(ev.mods)
+                buttons_mask = buttons_mask | bit
+                if cur_lay.in_stage(ptr_x, ptr_y) {
+                    canvas_captured = true
+                    let pk = if btn == 2u32 { 7u32 } else { 1u32 }
+                    let r = editor.bd_pointer(ed_h, pk, ptr_x.to_f64(), ptr_y.to_f64(), 0.5f32, btn, buttons_mask, ui_mods_to_editor(ev.mods), 1u32, 0u32)
+                    if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
+                    if (r & ED_RET_CHROME) != 0u32 { app.snap = editor.desktop_snapshot(ed_h); scene_ui.invalidate() }
+                } else {
+                    scene_ui.input_with(mut app, .Down { x: ptr_x, y: ptr_y }, draw_shell, on_shell_msg)
+                }
+            } else if ev.kind == ui.engine.EV_UP {
+                ptr_x = ev.a.to_f32() / 16.0
+                ptr_y = ev.b.to_f32() / 16.0
+                let (btn, bit) = ui_button_to_editor(ev.mods)
+                buttons_mask = buttons_mask & (0xffff_ffffu32 ^ bit)
+                if canvas_captured || cur_lay.in_stage(ptr_x, ptr_y) {
+                    let r = editor.bd_pointer(ed_h, 3u32, ptr_x.to_f64(), ptr_y.to_f64(), 0.0f32, btn, buttons_mask, ui_mods_to_editor(ev.mods), 1u32, 0u32)
+                    if buttons_mask == 0u32 { canvas_captured = false }
+                    if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
+                    if (r & ED_RET_CHROME) != 0u32 { app.snap = editor.desktop_snapshot(ed_h); scene_ui.invalidate() }
+                } else {
+                    scene_ui.input_with(mut app, .Up { x: ptr_x, y: ptr_y }, draw_shell, on_shell_msg)
+                }
+            } else if ev.kind == ui.engine.EV_SCROLL {
+                if cur_lay.in_stage(ptr_x, ptr_y) {
+                    // EV_SCROLL is content-motion; negate to match DOM WheelEvent deltaX/deltaY.
+                    let dx = 0.0 - (ev.a.to_f64() / 16.0)
+                    let dy = 0.0 - (ev.b.to_f64() / 16.0)
+                    let r = editor.bd_wheel(ed_h, ptr_x.to_f64(), ptr_y.to_f64(), dx, dy, 0u32, ui_mods_to_editor(ev.mods))
+                    if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
+                    if (r & ED_RET_CHROME) != 0u32 { app.snap = editor.desktop_snapshot(ed_h); scene_ui.invalidate() }
+                } else if ev.input(ptr_x, ptr_y) is .Some(inp) {
+                    scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
+                }
+            } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
+                if format_editor_key(ev, false) is .Some(payload) {
+                    let is_up = ev.kind == ui.engine.EV_KEY_UP
+                    if editor.desktop_key(ed_h, is_up, payload) {
+                        app.snap = editor.desktop_snapshot(ed_h)
+                        scene_ui.invalidate()
+                        need_ed_frame = true
+                    }
+                    if pump_editor_cmds(host_h, ed_h, mut sh) { need_ed_frame = true }
+                }
+            } else if ev.kind == ui.engine.EV_BLUR {
+                canvas_captured = false
+                buttons_mask = 0u32
+                if editor.desktop_blur(ed_h) { need_ed_frame = true; scene_ui.invalidate() }
+                scene_ui.input_with(mut app, .Cancel, draw_shell, on_shell_msg)
+            } else if ev.kind == ui.engine.EV_FOCUS {
+                editor.desktop_focus(ed_h)
+            } else if ev.input(ptr_x, ptr_y) is .Some(inp) {
+                scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
+            }
+        }
+
+        // Apply queued UI shell actions to editor.
+        if !app.pending_msgs.is_empty() {
+            let msgs = std.mem.replace(mut app.pending_msgs, [])
+            for mi in 0u64..msgs.len() {
+                match msgs[mi] {
+                    .SelectPage(pid) => { let _ = editor.desktop_dispatch(ed_h, .SelectPage(pid)); need_ed_frame = true; force_ed_frame = true }
+                    .SetTool(t) => { let _ = editor.desktop_dispatch(ed_h, .SetTool(t)); need_ed_frame = true }
+                    .ZoomFit => { let _ = editor.desktop_dispatch(ed_h, .ZoomFit); need_ed_frame = true }
+                    .ToggleTheme => { let _ = editor.desktop_dispatch(ed_h, .ToggleTheme); need_ed_frame = true; force_ed_frame = true }
+                    .Quit => { open = false }
+                }
+            }
+            let _ = pump_editor_cmds(host_h, ed_h, mut sh)
+            app.snap = editor.desktop_snapshot(ed_h)
+            scene_ui.invalidate()
+        }
+    }
+
+    let _ = pres_mode
+    atlas.clear_gpu(mut sh)
+    sh.clear_external(slot)
+    editor.desktop_close(ed_h)
+    host_engine_close(host_h)
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, DawnHost, C2dHost, HostBridge, editor.BdHost } {
+        run_app()
+    }
+}
