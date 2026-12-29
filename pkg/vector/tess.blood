@@ -6,6 +6,9 @@ namespace vector
 priv const EC_NONE: u64 = 0xffff_ffff_ffff_ffffu64
 priv const MAX_DASH_POLYS: u64 = 16384u64
 priv const MAX_EC_SPLIT_DEPTH: u32 = 24u32
+priv const TS_AA_MITER_LIMIT: f64 = 2.0
+priv const TS_AA_CLEARANCE: f64 = 0.9
+priv const TS_AA_MAX_PAIR_CHECKS: u64 = 262144u64
 
 /// Indexed 2D triangle mesh with normalized UVs and per-vertex anti-aliasing coverage (`0..=1`).
 @derive(Eq, Show)
@@ -68,36 +71,555 @@ priv fn ts_push_aa_edge(mut m: Mesh, bb: geom.Rect, a: geom.Pt, b: geom.Pt, n: g
     ts_push_quad(mut m, ia, ib, ob, oa)
 }
 
-/// Emits a mitered AA fringe strip around an oriented closed boundary ring.
-/// Convention: outer rings have `area > 0`, holes have `area < 0`, so `(dy, -dx)` always points outward (into empty space).
-priv fn ts_emit_ring_aa(mut m: Mesh, ring: [geom.Pt], inner_vis: [u32], bb: geom.Rect, aa: f64) {
-    let n = ring.len()
-    if n < 3u64 || aa <= 0.0 { return }
-    let outer_vis: Vec<u32> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        let prev = ring[if i == 0u64 { n - 1u64 } else { i - 1u64 }]
-        let p = ring[i]
-        let next = ring[if i + 1u64 < n { i + 1u64 } else { 0u64 }]
-        let t0 = p.sub(prev).norm()
-        let t1 = next.sub(p).norm()
-        let n0 = geom.Pt.new(t0.y, -t0.x)
-        let n1 = geom.Pt.new(t1.y, -t1.x)
-        let bis = n0.add(n1)
-        let bl = bis.len()
-        let off = if bl > 1.0e-6 {
-            let u = bis.scale(1.0 / bl)
-            let cos_h = u.dot(n0)
-            let scale = if cos_h > 0.5 { 1.0 / cos_h } else { 2.0 }
-            u.scale(aa * scale)
-        } else {
-            n0.scale(aa)
-        }
-        outer_vis.push(ts_push_vert(mut m, p.add(off), bb, 0.0f32))
+/// Emits a positively oriented quad `(a, b, c, d)` (preferred diagonal `a -> c`),
+/// falling back to diagonal `b -> d` if needed and dropping degenerate/inverted triangles.
+priv fn ts_push_pos_quad(mut m: Mesh, a: u32, b: u32, c: u32, d: u32) {
+    let pa = m.pts[a.to_u64()]
+    let pb = m.pts[b.to_u64()]
+    let pc = m.pts[c.to_u64()]
+    let pd = m.pts[d.to_u64()]
+    let c1 = vec_cross3(pa, pb, pc)
+    let c2 = vec_cross3(pa, pc, pd)
+    if c1 >= -1.0e-12 && c2 >= -1.0e-12 {
+        if c1 > 1.0e-14 { ts_push_tri(mut m, a, b, c) }
+        if c2 > 1.0e-14 { ts_push_tri(mut m, a, c, d) }
+        return
     }
+    let d1 = vec_cross3(pa, pb, pd)
+    let d2 = vec_cross3(pb, pc, pd)
+    if d1 >= -1.0e-12 && d2 >= -1.0e-12 {
+        if d1 > 1.0e-14 { ts_push_tri(mut m, a, b, d) }
+        if d2 > 1.0e-14 { ts_push_tri(mut m, b, c, d) }
+        return
+    }
+    if c1 > 1.0e-14 { ts_push_tri(mut m, a, b, c) }
+    if c2 > 1.0e-14 { ts_push_tri(mut m, a, c, d) }
+}
+
+/// Segment AABB record for sweep-and-prune AA inset clearance and simplicity checks.
+@derive(Copy, Eq, Show)
+priv struct AaSeg {
+    ring: u32
+    i0: u32
+    i1: u32
+    min_a: f64
+    max_a: f64
+    min_b: f64
+    max_b: f64
+}
+
+priv fn ts_aa_build_segs(pts: [geom.Pt], r_off: [u64], r_len: [u64], sweep_y: bool) -> Vec<AaSeg> {
+    let segs: Vec<AaSeg> = Vec.with_capacity(pts.len())
+    for ri in 0u64..r_len.len() {
+        let off = r_off[ri]
+        let n = r_len[ri]
+        let r32 = ri.to_u32()
+        for k in 0u64..n {
+            let i0 = off + k
+            let i1 = off + (if k + 1u64 < n { k + 1u64 } else { 0u64 })
+            let p0 = pts[i0]
+            let p1 = pts[i1]
+            let (a0, a1, b0, b1) = if sweep_y {
+                (p0.y, p1.y, p0.x, p1.x)
+            } else {
+                (p0.x, p1.x, p0.y, p1.y)
+            }
+            segs.push(AaSeg {
+                ring: r32,
+                i0: i0.to_u32(),
+                i1: i1.to_u32(),
+                min_a: geom.min_f64(a0, a1),
+                max_a: geom.max_f64(a0, a1),
+                min_b: geom.min_f64(b0, b1),
+                max_b: geom.max_f64(b0, b1),
+            })
+        }
+    }
+    segs.sort_by { s1, s2 =>
+        if s1.min_a < s2.min_a { .Less }
+        else if s1.min_a > s2.min_a { .Greater }
+        else if s1.i0 < s2.i0 { .Less }
+        else if s1.i0 > s2.i0 { .Greater }
+        else { .Equal }
+    }
+    segs
+}
+
+/// Computes unit-distance outward miter vectors for oriented closed rings packed in `pts`.
+/// Convention: outer rings have `area > 0`, holes have `area < 0`, so `(dy, -dx)` always points
+/// outward (into empty space) and `-miter` always points inward (into the fill).
+priv fn ts_aa_compute_miters(pts: [geom.Pt], r_off: [u64], r_len: [u64]) -> Vec<geom.Pt> {
+    let miters: Vec<geom.Pt> = Vec.with_capacity(pts.len())
+    let min_cos = 1.0 / TS_AA_MITER_LIMIT
+    for ri in 0u64..r_len.len() {
+        let off = r_off[ri]
+        let n = r_len[ri]
+        for k in 0u64..n {
+            let prev = pts[off + (if k == 0u64 { n - 1u64 } else { k - 1u64 })]
+            let p = pts[off + k]
+            let next = pts[off + (if k + 1u64 < n { k + 1u64 } else { 0u64 })]
+            let e0 = p.sub(prev)
+            let e1 = next.sub(p)
+            let l0 = e0.len()
+            let l1 = e1.len()
+            if l0 <= 1.0e-12 || l1 <= 1.0e-12 {
+                miters.push(geom.Pt.zero())
+                continue
+            }
+            let t0 = e0.scale(1.0 / l0)
+            let t1 = e1.scale(1.0 / l1)
+            let n0 = geom.Pt.new(t0.y, -t0.x)
+            let n1 = geom.Pt.new(t1.y, -t1.x)
+            let bis = n0.add(n1)
+            let bl = bis.len()
+            if bl > 1.0e-6 {
+                let u = bis.scale(1.0 / bl)
+                let cos_h = u.dot(n0)
+                let sc = if cos_h > min_cos { 1.0 / cos_h } else { TS_AA_MITER_LIMIT }
+                miters.push(u.scale(sc))
+            } else {
+                // 180-degree hairpin: keep vertex pinned instead of shifting sideways.
+                miters.push(geom.Pt.zero())
+            }
+        }
+    }
+    miters
+}
+
+/// Clamps per-vertex offset distances `d` so no edge collapses or reverses when vertices move
+/// by `sign * d[v] * miters[v]` (`sign = -1` inward into fill, `+1` outward into empty space).
+/// Uses synchronous (Jacobi) min-updates so symmetric shapes stay centered regardless of vertex order.
+priv fn ts_aa_relax_edges(pts: [geom.Pt], miters: [geom.Pt], r_off: [u64], r_len: [u64], sign: f64, mut d: Vec<f64>) {
+    let nv = d.len()
+    let next_d = d.clone()
+    for _ in 0u32..4u32 {
+        let changed = false
+        for ri in 0u64..r_len.len() {
+            let off = r_off[ri]
+            let n = r_len[ri]
+            for k in 0u64..n {
+                let i = off + k
+                let j = off + (if k + 1u64 < n { k + 1u64 } else { 0u64 })
+                let e = pts[j].sub(pts[i])
+                let l = e.len()
+                if l <= 1.0e-12 {
+                    if next_d[i] > 0.0 || next_d[j] > 0.0 { next_d[i] = 0.0; next_d[j] = 0.0; changed = true }
+                    continue
+                }
+                let t = e.scale(1.0 / l)
+                let ti = d[i] * (sign * miters[i].dot(t))
+                let tj = d[j] * (-sign * miters[j].dot(t))
+                let shrink = ti + tj
+                let limit = l * TS_AA_CLEARANCE
+                if shrink > limit {
+                    let pos = (if ti > 0.0 { ti } else { 0.0 }) + (if tj > 0.0 { tj } else { 0.0 })
+                    if pos > 1.0e-15 {
+                        let neg = shrink - pos
+                        let f = geom.clamp_f64((limit - neg) / pos, 0.0, 1.0)
+                        if ti > 0.0 {
+                            let nd = d[i] * f
+                            if nd < next_d[i] {
+                                if next_d[i] - nd > 1.0e-12 { changed = true }
+                                next_d[i] = nd
+                            }
+                        }
+                        if tj > 0.0 {
+                            let nd = d[j] * f
+                            if nd < next_d[j] {
+                                if next_d[j] - nd > 1.0e-12 { changed = true }
+                                next_d[j] = nd
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed { break }
+        for k in 0u64..nv { d[k] = next_d[k] }
+    }
+}
+
+@inline
+priv fn ts_aa_apply_approach(
+    d: [f64],
+    mut cap: Vec<f64>,
+    pi: u64,
+    q0i: u64,
+    q1i: u64,
+    rp: f64,
+    r0: f64,
+    r1: f64,
+    w0: f64,
+    w1: f64,
+    limit: f64,
+) {
+    let tp = d[pi] * rp
+    let t0 = d[q0i] * r0
+    let t1 = d[q1i] * r1
+    let approach = tp + t0 + t1
+    if approach <= limit { return }
+    // Avoid shrinking a distant segment endpoint whose barycentric weight at the closest point is tiny.
+    let sp = tp > 0.0
+    let s0 = t0 > 0.0 && w0 > 0.01
+    let s1 = t1 > 0.0 && w1 > 0.01
+    let pos = (if sp { tp } else { 0.0 }) + (if s0 { t0 } else { 0.0 }) + (if s1 { t1 } else { 0.0 })
+    let fixed = approach - pos
+    if pos > 1.0e-15 && limit > fixed {
+        let f = geom.clamp_f64((limit - fixed) / pos, 0.0, 1.0)
+        if sp { cap[pi] = geom.min_f64(cap[pi], d[pi] * f) }
+        if s0 { cap[q0i] = geom.min_f64(cap[q0i], d[q0i] * f) }
+        if s1 { cap[q1i] = geom.min_f64(cap[q1i], d[q1i] * f) }
+        return
+    }
+    let all_pos = (if tp > 0.0 { tp } else { 0.0 }) + (if t0 > 0.0 { t0 } else { 0.0 }) + (if t1 > 0.0 { t1 } else { 0.0 })
+    if all_pos > 1.0e-15 {
+        let neg = approach - all_pos
+        let f = geom.clamp_f64((limit - neg) / all_pos, 0.0, 1.0)
+        if tp > 0.0 { cap[pi] = geom.min_f64(cap[pi], d[pi] * f) }
+        if t0 > 0.0 { cap[q0i] = geom.min_f64(cap[q0i], d[q0i] * f) }
+        if t1 > 0.0 { cap[q1i] = geom.min_f64(cap[q1i], d[q1i] * f) }
+    }
+}
+
+priv fn ts_aa_clamp_pt_seg(
+    pts: [geom.Pt],
+    miters: [geom.Pt],
+    pi: u64,
+    q0i: u64,
+    q1i: u64,
+    pad_sq: f64,
+    d_in: [f64],
+    d_out: [f64],
+    mut cap_in: Vec<f64>,
+    mut cap_out: Vec<f64>,
+) {
+    if pi == q0i || pi == q1i { return }
+    let p = pts[pi]
+    let q0 = pts[q0i]
+    let q1 = pts[q1i]
+    let e = q1.sub(q0)
+    let l2 = e.len_sq()
+    let u = if l2 > 1.0e-24 { geom.clamp_f64(p.sub(q0).dot(e) / l2, 0.0, 1.0) } else { 0.0 }
+    let c = q0.add(e.scale(u))
+    let delta = c.sub(p)
+    let dist_sq = delta.len_sq()
+    if dist_sq > pad_sq { return }
+    let w0 = 1.0 - u
+    let w1 = u
+    if dist_sq <= 1.0e-18 {
+        // Already touching (e.g. pinch vertex or hole touching outer): keep the contact pinned.
+        cap_in[pi] = 0.0
+        cap_out[pi] = 0.0
+        if w0 > 1.0e-6 { cap_in[q0i] = 0.0; cap_out[q0i] = 0.0 }
+        if w1 > 1.0e-6 { cap_in[q1i] = 0.0; cap_out[q1i] = 0.0 }
+        return
+    }
+    let dist = std.f64.sqrt(dist_sq)
+    let dir = delta.scale(1.0 / dist)
+    let limit = dist * TS_AA_CLEARANCE
+    let mp_d = miters[pi].dot(dir)
+    let m0_d = miters[q0i].dot(dir)
+    let m1_d = miters[q1i].dot(dir)
+    // Inward: p' = p - d*m, c' = c - d*m; only restricts features closing across the fill.
+    ts_aa_apply_approach(d_in, mut cap_in, pi, q0i, q1i, -mp_d, w0 * m0_d, w1 * m1_d, w0, w1, limit)
+    // Outward: p' = p + d*m, c' = c + d*m; prevents fringes from crossing inside narrow gaps/holes.
+    ts_aa_apply_approach(d_out, mut cap_out, pi, q0i, q1i, mp_d, -w0 * m0_d, -w1 * m1_d, w0, w1, limit)
+}
+
+/// Bounded, order-independent sweep-and-prune clearance clamp across all non-incident
+/// vertex/segment pairs. Returns `false` if the pair-check budget was exhausted.
+priv fn ts_aa_clamp_clearance(
+    pts: [geom.Pt],
+    miters: [geom.Pt],
+    r_off: [u64],
+    r_len: [u64],
+    sweep_y: bool,
+    pad: f64,
+    mut d_in: Vec<f64>,
+    mut d_out: Vec<f64>,
+) -> bool {
+    let segs = ts_aa_build_segs(pts, r_off, r_len, sweep_y)
+    let ns = segs.len()
+    let pad_sq = pad * pad
+    let cap_in = d_in.clone()
+    let cap_out = d_out.clone()
+    let checks: u64 = 0u64
+    let complete = true
+    for i in 0u64..ns {
+        let s1 = segs[i]
+        let limit_a = s1.max_a + pad
+        for j in (i + 1u64)..ns {
+            let s2 = segs[j]
+            if s2.min_a > limit_a { break }
+            checks += 1u64
+            if checks > TS_AA_MAX_PAIR_CHECKS { complete = false; break }
+            if s2.max_b < s1.min_b - pad || s2.min_b > s1.max_b + pad { continue }
+            // Every vertex is `i0` of its unique outgoing edge, so each (vertex, seg) pair runs once.
+            ts_aa_clamp_pt_seg(pts, miters, s1.i0.to_u64(), s2.i0.to_u64(), s2.i1.to_u64(), pad_sq, d_in.view_of(), d_out.view_of(), mut cap_in, mut cap_out)
+            ts_aa_clamp_pt_seg(pts, miters, s2.i0.to_u64(), s1.i0.to_u64(), s1.i1.to_u64(), pad_sq, d_in.view_of(), d_out.view_of(), mut cap_in, mut cap_out)
+        }
+        if !complete { break }
+    }
+    for k in 0u64..d_in.len() {
+        d_in[k] = cap_in[k]
+        d_out[k] = cap_out[k]
+    }
+    complete
+}
+
+@inline
+priv fn ts_pt_on_seg_box(a: geom.Pt, p: geom.Pt, b: geom.Pt) -> bool {
+    p.x <= geom.max_f64(a.x, b.x) && p.x >= geom.min_f64(a.x, b.x)
+        && p.y <= geom.max_f64(a.y, b.y) && p.y >= geom.min_f64(a.y, b.y)
+}
+
+@inline
+priv fn ts_aa_shared_overlap(s: geom.Pt, u: geom.Pt, v: geom.Pt) -> bool {
+    let du = u.sub(s)
+    let dv = v.sub(s)
+    let lu = du.len()
+    let lv = dv.len()
+    if lu <= 1.0e-12 || lv <= 1.0e-12 { return true }
+    std.f64.abs(du.cross(dv)) <= 1.0e-10 * lu * lv && du.dot(dv) > 0.0
+}
+
+priv fn ts_aa_segs_conflict(
+    a1: geom.Pt, b1: geom.Pt,
+    a2: geom.Pt, b2: geom.Pt,
+    oa1: geom.Pt, ob1: geom.Pt,
+    oa2: geom.Pt, ob2: geom.Pt,
+    eps: f64,
+) -> bool {
+    let eps_sq = eps * eps
+    // Allow an endpoint contact only when the original polygon already shared that vertex.
+    if a1.dist_sq(a2) <= eps_sq && oa1.dist_sq(oa2) <= eps_sq { return ts_aa_shared_overlap(a1, b1, b2) }
+    if a1.dist_sq(b2) <= eps_sq && oa1.dist_sq(ob2) <= eps_sq { return ts_aa_shared_overlap(a1, b1, a2) }
+    if b1.dist_sq(a2) <= eps_sq && ob1.dist_sq(oa2) <= eps_sq { return ts_aa_shared_overlap(b1, a1, b2) }
+    if b1.dist_sq(b2) <= eps_sq && ob1.dist_sq(ob2) <= eps_sq { return ts_aa_shared_overlap(b1, a1, a2) }
+
+    let o1 = ec_sign(vec_cross3(a1, b1, a2))
+    let o2 = ec_sign(vec_cross3(a1, b1, b2))
+    let o3 = ec_sign(vec_cross3(a2, b2, a1))
+    let o4 = ec_sign(vec_cross3(a2, b2, b1))
+    if o1 != o2 && o3 != o4 { return true }
+    if o1 == 0i32 && ts_pt_on_seg_box(a1, a2, b1) { return true }
+    if o2 == 0i32 && ts_pt_on_seg_box(a1, b2, b1) { return true }
+    if o3 == 0i32 && ts_pt_on_seg_box(a2, a1, b2) { return true }
+    if o4 == 0i32 && ts_pt_on_seg_box(a2, b1, b2) { return true }
+    if a2.dist_to_segment(a1, b1) <= eps || b2.dist_to_segment(a1, b1) <= eps
+        || a1.dist_to_segment(a2, b2) <= eps || b1.dist_to_segment(a2, b2) <= eps {
+        return true
+    }
+    false
+}
+
+/// Validates candidate inset rings in `in_pts`: finite coordinates, no reversed edges,
+/// preserved orientation/area monotonicity, no non-adjacent crossings, and holes kept
+/// strictly inside the outer ring and disjoint from each other.
+/// Returns `(status, core_net_area)` where `status` is `0` = valid, `1` = invalid, `2` = budget exceeded.
+priv fn ts_aa_validate_inset(
+    orig_pts: [geom.Pt],
+    in_pts: [geom.Pt],
+    r_off: [u64],
+    r_len: [u64],
+    orig_areas: [f64],
+    orig_net_area: f64,
+    sweep_y: bool,
+    scale: f64,
+) -> (u8, f64) {
+    let nr = r_len.len()
+    for i in 0u64..in_pts.len() {
+        if !vec_finite_pt(in_pts[i]) { return (1u8, 0.0) }
+    }
+    let area_eps = geom.max_f64(1.0e-9, orig_areas[0u64] * 1.0e-12)
+    let net_area = 0.0
+    for ri in 0u64..nr {
+        let off = r_off[ri]
+        let n = r_len[ri]
+        for k in 0u64..n {
+            let i0 = off + k
+            let i1 = off + (if k + 1u64 < n { k + 1u64 } else { 0u64 })
+            let oe = orig_pts[i1].sub(orig_pts[i0])
+            let ie = in_pts[i1].sub(in_pts[i0])
+            if ie.dot(oe) <= 0.0 { return (1u8, 0.0) }
+        }
+        let ar = ring_signed_area(in_pts[off..(off + n)])
+        if !std.f64.is_finite(ar) { return (1u8, 0.0) }
+        if ri == 0u64 {
+            if ar <= 1.0e-12 || ar > orig_areas[0u64] + area_eps { return (1u8, 0.0) }
+        } else {
+            // Hole area is negative; expanding a hole into the fill makes it more negative.
+            if ar >= -1.0e-12 || ar > orig_areas[ri] + area_eps { return (1u8, 0.0) }
+        }
+        net_area += ar
+    }
+    if net_area <= 1.0e-12 || net_area > orig_net_area + area_eps { return (1u8, 0.0) }
+
+    let eps = geom.clamp_f64(scale * 1.0e-10, 1.0e-12, 1.0e-7)
+    let segs = ts_aa_build_segs(in_pts, r_off, r_len, sweep_y)
+    let ns = segs.len()
+    let checks: u64 = 0u64
+    for i in 0u64..ns {
+        let s1 = segs[i]
+        let limit_a = s1.max_a + eps
+        for j in (i + 1u64)..ns {
+            let s2 = segs[j]
+            if s2.min_a > limit_a { break }
+            checks += 1u64
+            if checks > TS_AA_MAX_PAIR_CHECKS { return (2u8, 0.0) }
+            if s1.ring == s2.ring && (s1.i0 == s2.i0 || s1.i0 == s2.i1 || s1.i1 == s2.i0 || s1.i1 == s2.i1) {
+                continue
+            }
+            if s2.max_b < s1.min_b - eps || s2.min_b > s1.max_b + eps { continue }
+            let a1 = s1.i0.to_u64()
+            let b1 = s1.i1.to_u64()
+            let a2 = s2.i0.to_u64()
+            let b2 = s2.i1.to_u64()
+            if ts_aa_segs_conflict(
+                in_pts[a1], in_pts[b1], in_pts[a2], in_pts[b2],
+                orig_pts[a1], orig_pts[b1], orig_pts[a2], orig_pts[b2],
+                eps,
+            ) {
+                return (1u8, 0.0)
+            }
+        }
+    }
+
+    if nr > 1u64 {
+        let out_sl = in_pts[r_off[0u64]..(r_off[0u64] + r_len[0u64])]
+        let out_bb = ring_bbox(out_sl)
+        let hbbs: Vec<geom.Rect> = Vec.with_capacity(nr - 1u64)
+        for ri in 1u64..nr {
+            let hsl = in_pts[r_off[ri]..(r_off[ri] + r_len[ri])]
+            let hbb = ring_bbox(hsl)
+            if !ring_contains_ring(out_sl, out_bb, hsl, hbb) { return (1u8, 0.0) }
+            hbbs.push(hbb)
+        }
+        let nh = nr - 1u64
+        for a in 0u64..nh {
+            let bba = hbbs[a]
+            let sla = in_pts[r_off[a + 1u64]..(r_off[a + 1u64] + r_len[a + 1u64])]
+            for b in (a + 1u64)..nh {
+                checks += 1u64
+                if checks > TS_AA_MAX_PAIR_CHECKS { return (2u8, 0.0) }
+                let bbb = hbbs[b]
+                let slb = in_pts[r_off[b + 1u64]..(r_off[b + 1u64] + r_len[b + 1u64])]
+                if bbb.x >= bba.x - 1.0e-5 && bbb.y >= bba.y - 1.0e-5
+                    && bbb.x + bbb.w <= bba.x + bba.w + 1.0e-5
+                    && bbb.y + bbb.h <= bba.y + bba.h + 1.0e-5 {
+                    if ring_contains_ring(sla, bba, slb, bbb) { return (1u8, 0.0) }
+                } else if bba.x >= bbb.x - 1.0e-5 && bba.y >= bbb.y - 1.0e-5
+                    && bba.x + bba.w <= bbb.x + bbb.w + 1.0e-5
+                    && bba.y + bba.h <= bbb.y + bbb.h + 1.0e-5 {
+                    if ring_contains_ring(slb, bbb, sla, bba) { return (1u8, 0.0) }
+                }
+            }
+        }
+    }
+    (0u8, net_area)
+}
+
+/// Emits a centered AA fringe strip from the inset core ring `inner_vis` (`cov = 1`) to the
+/// extruded outer ring `pts + d_out * miters` (`cov = 0`). When `symmetric` and perpendicular
+/// fringe width varies along any edge (clamped miter or locally clamped `d`), splits the ring
+/// cleanly through the exact contour `pts` (`cov = 0.5`) with mirrored diagonals so coverage
+/// stays centered on the contour with zero T-junctions.
+priv fn ts_aa_emit_ring_fringe(
+    mut m: Mesh,
+    pts: [geom.Pt],
+    miters: [geom.Pt],
+    d_in: [f64],
+    d_out: [f64],
+    off: u64,
+    n: u64,
+    inner_vis: [u32],
+    bb: geom.Rect,
+    aa: f64,
+    symmetric: bool,
+) {
+    if n < 3u64 || aa <= 0.0 { return }
+    let any_nz = false
+    for k in 0u64..n {
+        if d_in[off + k] + d_out[off + k] > 1.0e-12 { any_nz = true; break }
+    }
+    if !any_nz { return }
+
+    let needs_mid = false
+    if symmetric {
+        for k in 0u64..n {
+            let gi = off + k
+            let gj = off + (if k + 1u64 < n { k + 1u64 } else { 0u64 })
+            let e = pts[gj].sub(pts[gi])
+            let l = e.len()
+            if l <= 1.0e-12 { continue }
+            let n_out = geom.Pt.new(e.y / l, -e.x / l)
+            let hi = d_in[gi] * miters[gi].dot(n_out)
+            let hj = d_in[gj] * miters[gj].dot(n_out)
+            if std.f64.abs(hi - hj) > 1.0e-3 * aa {
+                needs_mid = true
+                break
+            }
+        }
+    }
+
+    let outer_vis: Vec<u32> = Vec.with_capacity(n)
+    for k in 0u64..n {
+        let gi = off + k
+        let op = pts[gi].add(miters[gi].scale(d_out[gi]))
+        outer_vis.push(ts_push_vert(mut m, op, bb, 0.0f32))
+    }
+
+    if needs_mid {
+        let mid_vis: Vec<u32> = Vec.with_capacity(n)
+        for k in 0u64..n {
+            mid_vis.push(ts_push_vert(mut m, pts[off + k], bb, 0.5f32))
+        }
+        for k in 0u64..n {
+            let j = if k + 1u64 < n { k + 1u64 } else { 0u64 }
+            if d_in[off + k] + d_out[off + k] <= 1.0e-12 && d_in[off + j] + d_out[off + j] <= 1.0e-12 {
+                continue
+            }
+            // Mirrored diagonals (in_k -> mid_j and out_k -> mid_j) preserve exact 0.5*(hi+hj)*L area.
+            ts_push_pos_quad(mut m, inner_vis[k], mid_vis[k], mid_vis[j], inner_vis[j])
+            ts_push_pos_quad(mut m, outer_vis[k], outer_vis[j], mid_vis[j], mid_vis[k])
+        }
+    } else {
+        for k in 0u64..n {
+            let j = if k + 1u64 < n { k + 1u64 } else { 0u64 }
+            if d_in[off + k] + d_out[off + k] <= 1.0e-12 && d_in[off + j] + d_out[off + j] <= 1.0e-12 {
+                continue
+            }
+            ts_push_pos_quad(mut m, inner_vis[k], outer_vis[k], outer_vis[j], inner_vis[j])
+        }
+    }
+}
+
+priv fn ts_aa_fill_in_pts(pts: [geom.Pt], miters: [geom.Pt], d_in: [f64], sc: f64, mut in_pts: Vec<geom.Pt>) {
+    for i in 0u64..pts.len() {
+        in_pts[i] = pts[i].sub(miters[i].scale(d_in[i] * sc))
+    }
+}
+
+priv fn ts_aa_ring_perim(ring: [geom.Pt]) -> f64 {
+    let n = ring.len()
+    let sum = 0.0
     for i in 0u64..n {
         let j = if i + 1u64 < n { i + 1u64 } else { 0u64 }
-        ts_push_quad(mut m, inner_vis[i], outer_vis[i], outer_vis[j], inner_vis[j])
+        sum += ring[i].dist(ring[j])
     }
+    sum
+}
+
+priv fn ts_aa_prepare_ring(raw: [geom.Pt], want_pos: bool, simp_eps: f64) -> Vec<geom.Pt> {
+    let r = orient_ring(raw, want_pos)
+    let s = simplify_collinear_ring(r.view_of(), simp_eps)
+    if s.len() >= 3u64 {
+        let sa = ring_signed_area(s.view_of())
+        if (want_pos && sa > 1.0e-12) || (!want_pos && sa < -1.0e-12) {
+            return s
+        }
+    }
+    r
 }
 
 // ---------------------------------------------------------------------------
@@ -790,8 +1312,12 @@ priv fn ts_resolve_intersections(rings: [Vec<geom.Pt>], rule: doc.FillRule) -> O
 }
 
 /// Triangulates the filled interior of `v` with normalized UVs inside `bounds` and an optional
-/// outward `aa_px` anti-aliasing fringe (`cov: 1.0 -> 0.0`). Respects `NonZero` and `EvenOdd`,
-/// including on self-intersecting single contours and overlapping multi-contour paths.
+/// contour-centered `aa_px` anti-aliasing fringe (`cov: 1.0` at `-0.5 * aa_px` inside the fill
+/// to `0.0` at `+0.5 * aa_px` outside, so `cov = 0.5` sits on the true contour without inflating
+/// stroke weight). Narrow features clamp the inset safely to avoid inversion; uniformly sub-`aa_px`
+/// components keep outward support and attenuate core coverage to conserve exact area.
+/// Respects `NonZero` and `EvenOdd`, including on self-intersecting single contours and
+/// overlapping multi-contour paths.
 pub fn triangulate_fill(v: doc.VectorData, tol: f64, bounds: geom.Rect, aa_px: f64) -> Mesh {
     let mesh = Mesh.new()
     if v.verbs.len() == 0u64 { return mesh }
@@ -827,36 +1353,187 @@ pub fn triangulate_fill(v: doc.VectorData, tol: f64, bounds: geom.Rect, aa_px: f
     let nc = cls.len()
     for oi in 0u64..nc {
         if cls[oi].role != 1u8 { continue }
-        let outer = orient_ring(rings[cls[oi].orig_idx].view_of(), true)
-        let outer_vis: Vec<u32> = Vec.with_capacity(outer.len())
-        for k in 0u64..outer.len() {
-            outer_vis.push(ts_push_vert(mut mesh, outer[k], bb, 1.0f32))
+        let raw_outer = rings[cls[oi].orig_idx].view_of()
+        let obb = ring_bbox(raw_outer)
+        let comp_scale = geom.max_f64(1.0, geom.max_f64(obb.w, obb.h))
+        let simp_eps = geom.clamp_f64(comp_scale * 1.0e-9, 1.0e-11, 1.0e-6)
+
+        // Pack outer ring (index 0) and its owned holes (indices 1..nr) into flat arrays.
+        let pts: Vec<geom.Pt> = Vec.with_capacity(raw_outer.len() * 2u64)
+        let r_off: Vec<u64> = []
+        let r_len: Vec<u64> = []
+        let orig_areas: Vec<f64> = []
+        let orig_net_area = 0.0
+        let total_perim = 0.0
+
+        let outer = if aa > 0.0 { ts_aa_prepare_ring(raw_outer, true, simp_eps) } else { orient_ring(raw_outer, true) }
+        let oa = ring_signed_area(outer.view_of())
+        r_off.push(0u64)
+        r_len.push(outer.len())
+        orig_areas.push(oa)
+        orig_net_area += oa
+        if aa > 0.0 { total_perim += ts_aa_ring_perim(outer.view_of()) }
+        for k in 0u64..outer.len() { pts.push(outer[k]) }
+
+        for hi in (oi + 1u64)..nc {
+            if cls[hi].role == 2u8 && cls[hi].owner == oi {
+                let raw_h = rings[cls[hi].orig_idx].view_of()
+                let hole = if aa > 0.0 { ts_aa_prepare_ring(raw_h, false, simp_eps) } else { orient_ring(raw_h, false) }
+                let ha = ring_signed_area(hole.view_of())
+                r_off.push(pts.len())
+                r_len.push(hole.len())
+                orig_areas.push(ha)
+                orig_net_area += ha
+                if aa > 0.0 { total_perim += ts_aa_ring_perim(hole.view_of()) }
+                for k in 0u64..hole.len() { pts.push(hole[k]) }
+            }
         }
-        if aa > 0.0 {
-            ts_emit_ring_aa(mut mesh, outer.view_of(), outer_vis.view_of(), bb, aa)
+
+        let nr = r_len.len()
+        let nv = pts.len()
+        let use_fringe = false
+        let is_thin = false
+        let symmetric = true
+        let miters: Vec<geom.Pt> = []
+        let d_in: Vec<f64> = []
+        let d_out: Vec<f64> = []
+        let in_pts: Vec<geom.Pt> = []
+
+        if aa > 0.0 && orig_net_area > 1.0e-12 && nv <= MAX_BOOL_SEGS {
+            let half = 0.5 * aa
+            let sweep_y = obb.h > obb.w
+            miters = ts_aa_compute_miters(pts.view_of(), r_off.view_of(), r_len.view_of())
+            d_in = Vec.filled(nv, half)
+            d_out = Vec.filled(nv, half)
+
+            ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), -1.0, mut d_in)
+            ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), 1.0, mut d_out)
+            let pad = 2.0 * TS_AA_MITER_LIMIT * half
+            let _ = ts_aa_clamp_clearance(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), sweep_y, pad, mut d_in, mut d_out)
+            ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), -1.0, mut d_in)
+            ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), 1.0, mut d_out)
+
+            // Detect uniformly thin components (every active vertex clamped below `half` and mean
+            // thickness `< aa`) so they retain full `d_out` support and attenuate core coverage
+            // uniformly instead of vanishing between pixel centers.
+            let any_active = false
+            let all_clamped = true
+            for k in 0u64..nv {
+                if miters[k].len_sq() > 1.0e-12 {
+                    any_active = true
+                    if d_in[k] >= half * 0.98 { all_clamped = false; break }
+                }
+            }
+            let thin_cand = any_active && all_clamped && total_perim > 1.0e-12
+                && (2.0 * orig_net_area / total_perim) < aa
+
+            in_pts = pts.clone()
+            if thin_cand {
+                ts_aa_fill_in_pts(pts.view_of(), miters.view_of(), d_in.view_of(), 1.0, mut in_pts)
+                let cand_area = 0.0
+                let ipv = in_pts.view_of()
+                for ri in 0u64..nr {
+                    cand_area += ring_signed_area(ipv[r_off[ri]..(r_off[ri] + r_len[ri])])
+                }
+                if !(cand_area > 1.0e-12 && cand_area < 0.35 * orig_net_area) {
+                    thin_cand = false
+                }
+            }
+
+            if !thin_cand {
+                for k in 0u64..nv {
+                    let md = geom.min_f64(d_in[k], d_out[k])
+                    d_in[k] = md
+                    d_out[k] = md
+                }
+                ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), -1.0, mut d_in)
+                ts_aa_relax_edges(pts.view_of(), miters.view_of(), r_off.view_of(), r_len.view_of(), 1.0, mut d_in)
+                for k in 0u64..nv { d_out[k] = d_in[k] }
+            }
+
+            let max_di = 0.0
+            for k in 0u64..nv {
+                if d_in[k] > max_di { max_di = d_in[k] }
+            }
+            if max_di > 1.0e-9 {
+                let scales: [f64; 4] = [1.0, 0.5, 0.25, 0.125]
+                let accepted_sc = 0.0
+                let accepted_area = 0.0
+                for si in 0u64..4u64 {
+                    let sc = scales[si]
+                    ts_aa_fill_in_pts(pts.view_of(), miters.view_of(), d_in.view_of(), sc, mut in_pts)
+                    let (status, c_area) = ts_aa_validate_inset(
+                        pts.view_of(), in_pts.view_of(), r_off.view_of(), r_len.view_of(),
+                        orig_areas.view_of(), orig_net_area, sweep_y, comp_scale,
+                    )
+                    if status == 0u8 {
+                        accepted_sc = sc
+                        accepted_area = c_area
+                        break
+                    }
+                    if status == 2u8 { break }
+                }
+                if accepted_sc > 0.0 {
+                    use_fringe = true
+                    for k in 0u64..nv { d_in[k] = d_in[k] * accepted_sc }
+                    if thin_cand && accepted_area < 0.35 * orig_net_area {
+                        is_thin = true
+                        symmetric = false
+                    } else if thin_cand {
+                        symmetric = true
+                        for k in 0u64..nv {
+                            if d_out[k] < d_in[k] { symmetric = false }
+                            d_out[k] = geom.min_f64(d_in[k], d_out[k])
+                        }
+                    } else {
+                        symmetric = true
+                        for k in 0u64..nv { d_out[k] = d_in[k] }
+                    }
+                }
+            }
+        }
+
+        let v_start = mesh.pts.len()
+        let i_start = mesh.indices.len()
+        let core_pts = if use_fringe { in_pts.view_of() } else { pts.view_of() }
+
+        let o_len = r_len[0u64]
+        let o_sl = core_pts[0u64..o_len]
+        let outer_vis: Vec<u32> = Vec.with_capacity(o_len)
+        for k in 0u64..o_len {
+            outer_vis.push(ts_push_vert(mut mesh, o_sl[k], bb, 1.0f32))
+        }
+        if use_fringe {
+            ts_aa_emit_ring_fringe(
+                mut mesh, pts.view_of(), miters.view_of(), d_in.view_of(), d_out.view_of(),
+                0u64, o_len, outer_vis.view_of(), bb, aa, symmetric,
+            )
         }
 
         // Gather holes belonging to this outer ring.
         let hole_starts: Vec<u64> = []
-        let nodes: Vec<EarNode> = Vec.with_capacity(outer.len() * 2u64)
-        let outer_node = ec_build_linked_ring(mut nodes, outer.view_of(), outer_vis.view_of())
+        let nodes: Vec<EarNode> = Vec.with_capacity(nv + nr * 2u64)
+        let outer_node = ec_build_linked_ring(mut nodes, o_sl, outer_vis.view_of())
         if outer_node == EC_NONE { continue }
 
-        for hi in (oi + 1u64)..nc {
-            if cls[hi].role == 2u8 && cls[hi].owner == oi {
-                let hole = orient_ring(rings[cls[hi].orig_idx].view_of(), false)
-                let hole_vis: Vec<u32> = Vec.with_capacity(hole.len())
-                for k in 0u64..hole.len() {
-                    hole_vis.push(ts_push_vert(mut mesh, hole[k], bb, 1.0f32))
-                }
-                if aa > 0.0 {
-                    ts_emit_ring_aa(mut mesh, hole.view_of(), hole_vis.view_of(), bb, aa)
-                }
-                let hn = ec_build_linked_ring(mut nodes, hole.view_of(), hole_vis.view_of())
-                if hn != EC_NONE {
-                    if hn == nodes[hn].next { nodes[hn].steiner = true }
-                    hole_starts.push(ec_get_leftmost(nodes.view_of(), hn))
-                }
+        for ri in 1u64..nr {
+            let h_off = r_off[ri]
+            let h_len = r_len[ri]
+            let h_sl = core_pts[h_off..(h_off + h_len)]
+            let hole_vis: Vec<u32> = Vec.with_capacity(h_len)
+            for k in 0u64..h_len {
+                hole_vis.push(ts_push_vert(mut mesh, h_sl[k], bb, 1.0f32))
+            }
+            if use_fringe {
+                ts_aa_emit_ring_fringe(
+                    mut mesh, pts.view_of(), miters.view_of(), d_in.view_of(), d_out.view_of(),
+                    h_off, h_len, hole_vis.view_of(), bb, aa, symmetric,
+                )
+            }
+            let hn = ec_build_linked_ring(mut nodes, h_sl, hole_vis.view_of())
+            if hn != EC_NONE {
+                if hn == nodes[hn].next { nodes[hn].steiner = true }
+                hole_starts.push(ec_get_leftmost(nodes.view_of(), hn))
             }
         }
 
@@ -880,6 +1557,27 @@ pub fn triangulate_fill(v: doc.VectorData, tol: f64, bounds: geom.Rect, aa_px: f
         let budget = if n_total > 4096u64 { n_total * 2048u64 } else { n_total * n_total * 4u64 + 256u64 }
         let start = ec_filter_points(mut nodes, outer_node, EC_NONE)
         ec_earcut_linked(mut nodes, start, mut mesh.indices, 0u32, 0u32, mut budget)
+
+        if is_thin {
+            let raw_cov_area = 0.0
+            let i_end = mesh.indices.len()
+            let ti = i_start
+            while ti + 2u64 < i_end {
+                let ia = mesh.indices[ti].to_u64()
+                let ib = mesh.indices[ti + 1u64].to_u64()
+                let ic = mesh.indices[ti + 2u64].to_u64()
+                let ta = 0.5 * std.f64.abs(vec_cross3(mesh.pts[ia], mesh.pts[ib], mesh.pts[ic]))
+                let avg_c = (mesh.cov[ia].to_f64() + mesh.cov[ib].to_f64() + mesh.cov[ic].to_f64()) / 3.0
+                raw_cov_area += ta * avg_c
+                ti += 3u64
+            }
+            if raw_cov_area > orig_net_area && raw_cov_area > 1.0e-12 {
+                let sc_cov = geom.clamp_f64(orig_net_area / raw_cov_area, 0.0, 1.0).to_f32()
+                for vi in v_start..mesh.cov.len() {
+                    mesh.cov[vi] = mesh.cov[vi] * sc_cov
+                }
+            }
+        }
     }
     mesh
 }
@@ -2223,4 +2921,292 @@ test "triangulate_fill: self-intersecting 5-point pentagram and figure-8 respect
     fig8.fill_rule = .EvenOdd
     let mf8 = triangulate_fill(fig8, 0.25, geom.Rect.new(0.0, 0.0, 100.0, 100.0), 0.0)
     assert geom.approx_eq(ts_mesh_area(mf8), 5000.0, 1.0e-2)
+}
+
+priv fn ts_mesh_cov_area(m: Mesh) -> f64 {
+    let sum = 0.0
+    let nt = m.tri_count()
+    for i in 0u64..nt {
+        let ia = m.indices[i * 3u64].to_u64()
+        let ib = m.indices[i * 3u64 + 1u64].to_u64()
+        let ic = m.indices[i * 3u64 + 2u64].to_u64()
+        let ta = 0.5 * std.f64.abs(vec_cross3(m.pts[ia], m.pts[ib], m.pts[ic]))
+        let avg_c = (m.cov[ia].to_f64() + m.cov[ib].to_f64() + m.cov[ic].to_f64()) / 3.0
+        sum += ta * avg_c
+    }
+    sum
+}
+
+priv fn ts_assert_fill_mesh_valid(m: Mesh) {
+    let nv = m.pts.len()
+    assert m.uvs.len() == nv && m.cov.len() == nv
+    assert m.indices.len() % 3u64 == 0u64
+    for i in 0u64..nv {
+        assert std.f64.is_finite(m.pts[i].x) && std.f64.is_finite(m.pts[i].y)
+        assert std.f64.is_finite(m.uvs[i].x) && std.f64.is_finite(m.uvs[i].y)
+        assert std.f32.is_finite(m.cov[i]) && m.cov[i] >= 0.0f32 && m.cov[i] <= 1.0f32
+    }
+    let nt = m.tri_count()
+    for i in 0u64..nt {
+        let ia = m.indices[i * 3u64].to_u64()
+        let ib = m.indices[i * 3u64 + 1u64].to_u64()
+        let ic = m.indices[i * 3u64 + 2u64].to_u64()
+        assert ia < nv && ib < nv && ic < nv
+        // Both earcut core triangles and AA fringe quads must be positively oriented (no inversions).
+        let cr = vec_cross3(m.pts[ia], m.pts[ib], m.pts[ic])
+        assert std.f64.is_finite(cr) && cr >= -1.0e-10
+    }
+}
+
+/// Samples interpolated coverage at `p` and counts strictly-interior triangle hits (to catch overlap).
+priv fn ts_mesh_sample_cov(m: Mesh, p: geom.Pt) -> (f64, u32) {
+    let nt = m.tri_count()
+    let strict_hits: u32 = 0u32
+    let acc = 0.0
+    let edge_cov = 0.0
+    let saw_edge = false
+    for i in 0u64..nt {
+        let ia = m.indices[i * 3u64].to_u64()
+        let ib = m.indices[i * 3u64 + 1u64].to_u64()
+        let ic = m.indices[i * 3u64 + 2u64].to_u64()
+        let a = m.pts[ia]
+        let b = m.pts[ib]
+        let c = m.pts[ic]
+        let denom = vec_cross3(a, b, c)
+        if std.f64.abs(denom) <= 1.0e-15 { continue }
+        let w0 = vec_cross3(b, c, p) / denom
+        let w1 = vec_cross3(c, a, p) / denom
+        let w2 = vec_cross3(a, b, p) / denom
+        if w0 >= -1.0e-9 && w1 >= -1.0e-9 && w2 >= -1.0e-9 {
+            let cv = geom.clamp_f64(
+                w0 * m.cov[ia].to_f64() + w1 * m.cov[ib].to_f64() + w2 * m.cov[ic].to_f64(),
+                0.0, 1.0,
+            )
+            if w0 > 1.0e-9 && w1 > 1.0e-9 && w2 > 1.0e-9 {
+                strict_hits += 1u32
+                acc = cv + acc * (1.0 - cv)
+            } else if !saw_edge || cv > edge_cov {
+                saw_edge = true
+                edge_cov = cv
+            }
+        }
+    }
+    if strict_hits > 0u32 { (acc, strict_hits) } else if saw_edge { (edge_cov, 0u32) } else { (0.0, 0u32) }
+}
+
+test "triangulate_fill: contour-centered AA preserves icon weight and handles edge cases" {
+    let aas: [f64; 4] = [0.25, 0.5, 0.75, 1.5]
+
+    // 1. 24x24 plus icon with 2 px bars (gh:#3): exact area = 2*14 + 2*14 - 2*2 = 52.0.
+    //    Centered mitered fringe adds only (4/3)*(aa/2)^2 from the 4 net convex 90-deg corners
+    //    (52.1875 at aa=0.75 instead of 73.75 with an outward-only fringe).
+    let plus = parse_svg_d("M11 5H13V11H19V13H13V19H11V13H5V11H11Z")
+    let bb24 = geom.Rect.new(0.0, 0.0, 24.0, 24.0)
+    let mp0 = triangulate_fill(plus, 0.25, bb24, 0.0)
+    ts_assert_fill_mesh_valid(mp0)
+    assert geom.approx_eq(ts_mesh_cov_area(mp0), 52.0, 1.0e-6)
+    for i in 0u64..4u64 {
+        let aa = aas[i]
+        let h = 0.5 * aa
+        let mp = triangulate_fill(plus, 0.25, bb24, aa)
+        ts_assert_fill_mesh_valid(mp)
+        let expected = 52.0 + (4.0 / 3.0) * h * h
+        assert geom.approx_eq(ts_mesh_cov_area(mp), expected, 1.0e-4)
+    }
+
+    // Cross-section through top arm (y = 8.0, x in [11, 13]) at aa = 0.75.
+    let mp75 = triangulate_fill(plus, 0.25, bb24, 0.75)
+    let (c_105, h_105) = ts_mesh_sample_cov(mp75, geom.Pt.new(10.5, 8.0))
+    let (c_115, h_115) = ts_mesh_sample_cov(mp75, geom.Pt.new(11.5, 8.0))
+    let (c_125, h_125) = ts_mesh_sample_cov(mp75, geom.Pt.new(12.5, 8.0))
+    let (c_135, h_135) = ts_mesh_sample_cov(mp75, geom.Pt.new(13.5, 8.0))
+    assert h_105 <= 1u32 && h_115 <= 1u32 && h_125 <= 1u32 && h_135 <= 1u32
+    assert geom.approx_eq(c_105, 0.0, 1.0e-6)
+    assert geom.approx_eq(c_115, 1.0, 1.0e-6)
+    assert geom.approx_eq(c_125, 1.0, 1.0e-6)
+    assert geom.approx_eq(c_135, 0.0, 1.0e-6)
+    // Half-pixel-shifted sampling (exact contour at 11.0 and 13.0 -> 0.5, sum = 2.0).
+    let (c_110, h_110) = ts_mesh_sample_cov(mp75, geom.Pt.new(11.0, 8.0))
+    let (c_120, h_120) = ts_mesh_sample_cov(mp75, geom.Pt.new(12.0, 8.0))
+    let (c_130, h_130) = ts_mesh_sample_cov(mp75, geom.Pt.new(13.0, 8.0))
+    assert h_110 <= 1u32 && h_120 <= 1u32 && h_130 <= 1u32
+    assert geom.approx_eq(c_110, 0.5, 1.0e-5)
+    assert geom.approx_eq(c_120, 1.0, 1.0e-5)
+    assert geom.approx_eq(c_130, 0.5, 1.0e-5)
+    // Quarter-pixel-shifted sampling still sums to 2.0.
+    let (q0, _) = ts_mesh_sample_cov(mp75, geom.Pt.new(10.25, 8.0))
+    let (q1, _) = ts_mesh_sample_cov(mp75, geom.Pt.new(11.25, 8.0))
+    let (q2, _) = ts_mesh_sample_cov(mp75, geom.Pt.new(12.25, 8.0))
+    let (q3, _) = ts_mesh_sample_cov(mp75, geom.Pt.new(13.25, 8.0))
+    assert geom.approx_eq(q0 + q1 + q2 + q3, 2.0, 1.0e-5)
+    // Concave inner 90-deg corners: no overlapping fringe triangles and cov = 0.5 on corner.
+    let (cc_in, hc_in) = ts_mesh_sample_cov(mp75, geom.Pt.new(11.15, 11.25))
+    let (cc_out, hc_out) = ts_mesh_sample_cov(mp75, geom.Pt.new(10.85, 10.75))
+    let (cc_on, _) = ts_mesh_sample_cov(mp75, geom.Pt.new(13.0, 11.0))
+    assert hc_in <= 1u32 && hc_out <= 1u32
+    assert cc_in > 0.5 && cc_in < 1.0 && cc_out > 0.0 && cc_out < 0.5
+    assert geom.approx_eq(cc_on, 0.5, 1.0e-5)
+    // DPR=2 (aa = 0.375): physical pixel centers 0.25 px from edge stay crisp 0 / 1.
+    let mp_dpr2 = triangulate_fill(plus, 0.25, bb24, 0.375)
+    ts_assert_fill_mesh_valid(mp_dpr2)
+    let (d0, _) = ts_mesh_sample_cov(mp_dpr2, geom.Pt.new(10.75, 8.0))
+    let (d1, _) = ts_mesh_sample_cov(mp_dpr2, geom.Pt.new(11.25, 8.0))
+    let (d2, _) = ts_mesh_sample_cov(mp_dpr2, geom.Pt.new(12.75, 8.0))
+    let (d3, _) = ts_mesh_sample_cov(mp_dpr2, geom.Pt.new(13.25, 8.0))
+    assert geom.approx_eq(d0, 0.0, 1.0e-6) && geom.approx_eq(d1, 1.0, 1.0e-6)
+    assert geom.approx_eq(d2, 1.0, 1.0e-6) && geom.approx_eq(d3, 0.0, 1.0e-6)
+    // Plus with aa wider than its 2 px bars (aa = 2.5): stays valid and conserves area.
+    let mp_wide = triangulate_fill(plus, 0.25, bb24, 2.5)
+    ts_assert_fill_mesh_valid(mp_wide)
+    assert geom.approx_eq(ts_mesh_cov_area(mp_wide), 52.0, 1.0e-2)
+
+    // 2. Square donut with hole: 20x20 - 12x12 = 256.0 (outer & hole corner terms cancel exactly).
+    let sq_donut = parse_svg_d("M2 2H22V22H2Z M6 6V18H18V6Z")
+    for i in 0u64..4u64 {
+        let md = triangulate_fill(sq_donut, 0.25, bb24, aas[i])
+        ts_assert_fill_mesh_valid(md)
+        assert geom.approx_eq(ts_mesh_cov_area(md), 256.0, 1.0e-4)
+    }
+    let md75 = triangulate_fill(sq_donut, 0.25, bb24, 0.75)
+    let (ho_fill, _) = ts_mesh_sample_cov(md75, geom.Pt.new(5.5, 12.0))
+    let (ho_edge, _) = ts_mesh_sample_cov(md75, geom.Pt.new(6.0, 12.0))
+    let (ho_empty, _) = ts_mesh_sample_cov(md75, geom.Pt.new(6.5, 12.0))
+    let (ou_empty, _) = ts_mesh_sample_cov(md75, geom.Pt.new(1.5, 12.0))
+    let (ou_edge, _) = ts_mesh_sample_cov(md75, geom.Pt.new(2.0, 12.0))
+    let (ou_fill, _) = ts_mesh_sample_cov(md75, geom.Pt.new(2.5, 12.0))
+    assert geom.approx_eq(ho_fill, 1.0, 1.0e-5) && geom.approx_eq(ho_edge, 0.5, 1.0e-5) && geom.approx_eq(ho_empty, 0.0, 1.0e-5)
+    assert geom.approx_eq(ou_empty, 0.0, 1.0e-5) && geom.approx_eq(ou_edge, 0.5, 1.0e-5) && geom.approx_eq(ou_fill, 1.0, 1.0e-5)
+
+    // Circular 24x24 donut preserves flattened area across AA widths.
+    let c_donut = shape_to_path(.Ellipse, 24.0, 24.0, geom.Radii.zero(), doc.ShapeGeom { arc_inner: 0.6 })
+    let cd0 = ts_mesh_cov_area(triangulate_fill(c_donut, 0.2, bb24, 0.0))
+    for i in 0u64..4u64 {
+        let mcd = triangulate_fill(c_donut, 0.2, bb24, aas[i])
+        ts_assert_fill_mesh_valid(mcd)
+        assert geom.approx_eq(ts_mesh_cov_area(mcd), cd0, 0.5)
+    }
+
+    // Tiny 0.5x0.5 hole inside 20x20 square: hole fringe does not invert or fill the center.
+    let tiny_hole = parse_svg_d("M0 0H20V20H0Z M9.75 9.75V10.25H10.25V9.75Z")
+    for i in 0u64..4u64 {
+        let mth = triangulate_fill(tiny_hole, 0.25, geom.Rect.new(0.0, 0.0, 20.0, 20.0), aas[i])
+        ts_assert_fill_mesh_valid(mth)
+        assert geom.approx_eq(ts_mesh_cov_area(mth), 399.75, 1.0)
+        let (tc, th) = ts_mesh_sample_cov(mth, geom.Pt.new(10.0, 10.0))
+        assert th == 0u32 && geom.approx_eq(tc, 0.0, 1.0e-6)
+    }
+
+    // 3. Thin 0.5 px bar centered on pixel boundary x = 10.0 (exact area = 10.0).
+    let thin = parse_svg_d("M9.75 2H10.25V22H9.75Z")
+    let thin_aas: [f64; 5] = [0.25, 0.5, 0.75, 1.0, 1.5]
+    for i in 0u64..5u64 {
+        let mt = triangulate_fill(thin, 0.25, bb24, thin_aas[i])
+        ts_assert_fill_mesh_valid(mt)
+        assert geom.approx_eq(ts_mesh_cov_area(mt), 10.0, 0.15)
+    }
+    // At aa = 1.0, the 0.5 px bar must not vanish between pixel centers 9.5 and 10.5.
+    let mt1 = triangulate_fill(thin, 0.25, bb24, 1.0)
+    let (tl, hl) = ts_mesh_sample_cov(mt1, geom.Pt.new(9.5, 12.0))
+    let (tm, hm) = ts_mesh_sample_cov(mt1, geom.Pt.new(10.0, 12.0))
+    let (tr, hr) = ts_mesh_sample_cov(mt1, geom.Pt.new(10.5, 12.0))
+    assert hl <= 1u32 && hm <= 1u32 && hr <= 1u32
+    assert tl > 0.15 && tr > 0.15 && tm > 0.5 && tm < 1.0
+
+    // 1.0 px bar at 100% zoom (aa = 0.75, crisp 1.0) and 50% zoom (aa = 1.5, attenuated, area = 20.0).
+    let bar1 = parse_svg_d("M10 2H11V22H10Z")
+    let mb75 = triangulate_fill(bar1, 0.25, bb24, 0.75)
+    ts_assert_fill_mesh_valid(mb75)
+    assert geom.approx_eq(ts_mesh_cov_area(mb75), 20.1875, 1.0e-4)
+    let (b_l, _) = ts_mesh_sample_cov(mb75, geom.Pt.new(9.5, 12.0))
+    let (b_m, _) = ts_mesh_sample_cov(mb75, geom.Pt.new(10.5, 12.0))
+    let (b_r, _) = ts_mesh_sample_cov(mb75, geom.Pt.new(11.5, 12.0))
+    assert geom.approx_eq(b_l, 0.0, 1.0e-6) && geom.approx_eq(b_m, 1.0, 1.0e-6) && geom.approx_eq(b_r, 0.0, 1.0e-6)
+    let mb15 = triangulate_fill(bar1, 0.25, bb24, 1.5)
+    ts_assert_fill_mesh_valid(mb15)
+    assert geom.approx_eq(ts_mesh_cov_area(mb15), 20.0, 1.0e-2)
+
+    // Thin-walled 0.5 px frame (hole close to outer): 20x20 - 19x19 = 39.0.
+    let frame = parse_svg_d("M2 2H22V22H2Z M2.5 2.5V21.5H21.5V2.5Z")
+    for i in 0u64..4u64 {
+        let mf = triangulate_fill(frame, 0.25, bb24, aas[i])
+        ts_assert_fill_mesh_valid(mf)
+        assert geom.approx_eq(ts_mesh_cov_area(mf), 39.0, 0.1)
+        let (fc, _) = ts_mesh_sample_cov(mf, geom.Pt.new(12.0, 12.0))
+        assert geom.approx_eq(fc, 0.0, 1.0e-6)
+    }
+
+    // Mixed thick + thin (10x10 block + 0.5x10 stem = 105.0): thick interior stays fully opaque.
+    let lolli = parse_svg_d("M0 0H10V10H5.25V20H4.75V10H0Z")
+    let ml = triangulate_fill(lolli, 0.25, geom.Rect.new(0.0, 0.0, 20.0, 20.0), 1.0)
+    ts_assert_fill_mesh_valid(ml)
+    assert geom.approx_eq(ts_mesh_cov_area(ml), 105.0, 1.0)
+    let (lc, _) = ts_mesh_sample_cov(ml, geom.Pt.new(5.0, 5.0))
+    assert geom.approx_eq(lc, 1.0, 1.0e-6)
+
+    // 4. Sharp 5-point stars (standard 0.4 and very acute 0.1 ratio) across AA widths.
+    let star_a = shape_to_path(.Star, 24.0, 24.0, geom.Radii.zero(), doc.ShapeGeom { point_count: 5u32, star_ratio: 0.4 })
+    let sa0 = ts_mesh_cov_area(triangulate_fill(star_a, 0.25, bb24, 0.0))
+    let star_b = shape_to_path(.Star, 24.0, 24.0, geom.Radii.zero(), doc.ShapeGeom { point_count: 5u32, star_ratio: 0.1 })
+    let sb0 = ts_mesh_cov_area(triangulate_fill(star_b, 0.25, bb24, 0.0))
+    for i in 0u64..4u64 {
+        let aa = aas[i]
+        // Residual error is strictly O(aa^2) from the 5 acute mitered tips (no O(aa) perimeter bloat).
+        let star_tol = 0.9 * aa * aa
+        let msa = triangulate_fill(star_a, 0.25, bb24, aa)
+        ts_assert_fill_mesh_valid(msa)
+        assert geom.approx_eq(ts_mesh_cov_area(msa), sa0, star_tol)
+        let msb = triangulate_fill(star_b, 0.25, bb24, aa)
+        ts_assert_fill_mesh_valid(msb)
+        assert geom.approx_eq(ts_mesh_cov_area(msb), sb0, star_tol)
+    }
+
+    // 5. Holes touching outer boundary (shared edge, shared corner, mid-edge pinch).
+    let bb100 = geom.Rect.new(0.0, 0.0, 100.0, 100.0)
+    let t_edge = parse_svg_d("M0 0H100V100H0Z M0 0V40H40V0Z")
+    let t_corner = parse_svg_d("M0 0H100V100H0Z M0 0L20 40L40 20Z")
+    let t_mid = parse_svg_d("M0 0H100V100H0Z M50 0L30 20L50 40L70 20Z")
+    let mt_e = triangulate_fill(t_edge, 0.25, bb100, 0.75)
+    let mt_c = triangulate_fill(t_corner, 0.25, bb100, 0.75)
+    let mt_m = triangulate_fill(t_mid, 0.25, bb100, 1.5)
+    ts_assert_fill_mesh_valid(mt_e)
+    ts_assert_fill_mesh_valid(mt_c)
+    ts_assert_fill_mesh_valid(mt_m)
+    assert geom.approx_eq(ts_mesh_cov_area(mt_e), 8400.0, 1.0)
+    assert geom.approx_eq(ts_mesh_cov_area(mt_c), 9400.0, 1.0)
+    assert geom.approx_eq(ts_mesh_cov_area(mt_m), 9200.0, 1.5)
+
+    // 6. Collinear vertex 0.02 px from a corner does not collapse the AA ramp.
+    let col = parse_svg_d("M0 0H0.02H20V20H0Z")
+    let mcol = triangulate_fill(col, 0.25, geom.Rect.new(0.0, 0.0, 20.0, 20.0), 0.75)
+    ts_assert_fill_mesh_valid(mcol)
+    let (co_out, _) = ts_mesh_sample_cov(mcol, geom.Pt.new(10.0, -0.2))
+    let (co_on, _) = ts_mesh_sample_cov(mcol, geom.Pt.new(10.0, 0.0))
+    let (co_in, _) = ts_mesh_sample_cov(mcol, geom.Pt.new(10.0, 0.2))
+    assert co_out > 0.1 && geom.approx_eq(co_on, 0.5, 1.0e-5) && co_in < 0.9
+
+    // 7. Narrow 0.2 px empty U-shaped slot: outer fringes do not overlap/double-darken.
+    let u_slot = parse_svg_d("M0 0H2V10H2.2V0H4.2V12H0Z")
+    let mu = triangulate_fill(u_slot, 0.25, geom.Rect.new(0.0, 0.0, 5.0, 12.0), 0.75)
+    ts_assert_fill_mesh_valid(mu)
+    let (uc, uh) = ts_mesh_sample_cov(mu, geom.Pt.new(2.1, 5.0))
+    assert uh == 0u32 && geom.approx_eq(uc, 0.0, 1.0e-6)
+    assert geom.approx_eq(ts_mesh_cov_area(mu), 4.2 * 12.0 - 0.2 * 10.0, 0.5)
+
+    // 8. High-vertex-count ring (2000-gon) stays fast, valid, and area-preserving.
+    let pb = PathBuilder.new()
+    let nv_big: u64 = 2000u64
+    for i in 0u64..nv_big {
+        let ang = (i.to_f64() / nv_big.to_f64()) * geom.TAU
+        let (s, c) = std.f64.sin_cos(ang)
+        let x = 100.0 + c * 50.0
+        let y = 100.0 + s * 50.0
+        if i == 0u64 { pb.move_to(x, y) } else { pb.line_to(x, y) }
+    }
+    pb.close()
+    let big = pb.build()
+    let bb200 = geom.Rect.new(0.0, 0.0, 200.0, 200.0)
+    let big0 = ts_mesh_cov_area(triangulate_fill(big, 0.25, bb200, 0.0))
+    let mbig = triangulate_fill(big, 0.25, bb200, 0.75)
+    ts_assert_fill_mesh_valid(mbig)
+    assert geom.approx_eq(ts_mesh_cov_area(mbig), big0, 1.0)
 }
