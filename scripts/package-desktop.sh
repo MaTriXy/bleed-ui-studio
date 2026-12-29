@@ -9,10 +9,13 @@ out="$bin"
 build=1
 adhoc=0
 platform=""
+dist_src=""
+dist_explicit=0
 
 usage() {
-    echo "usage: scripts/package-desktop.sh linux|macos [--skip-build] [--out-dir DIR] [--adhoc]"
+    echo "usage: scripts/package-desktop.sh linux|macos [--skip-build] [--out-dir DIR] [--dist-dir DIR] [--adhoc]"
     echo "  macOS: set CODESIGN_IDENTITY to sign for distribution, or use --adhoc for local testing."
+    echo "  --dist-dir: reuse a prebuilt web dist/ (app.html + editor.wasm) for the CLI browser renderer."
 }
 die() { echo "package-desktop: $*" >&2; exit 1; }
 while (($#)); do
@@ -20,6 +23,7 @@ while (($#)); do
         linux|macos) platform="$1" ;;
         --skip-build) build=0 ;;
         --out-dir) out="${2:?expected output directory}"; shift ;;
+        --dist-dir) dist_src="${2:?expected dist directory}"; dist_explicit=1; shift ;;
         --adhoc) adhoc=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
@@ -41,6 +45,23 @@ if (( build )); then "$root/scripts/build-desktop.sh" --release --with-cli; fi
 for exe in bleed-desktop bleed; do
     [[ -x "$bin/$exe" ]] || die "missing $bin/$exe; run scripts/build-desktop.sh --release --with-cli"
 done
+if [[ -z "$dist_src" ]]; then dist_src="$root/dist"; fi
+if (( build && ! dist_explicit )); then
+    (
+        umask 022
+        cd "$root"
+        if [[ -z "${BLOOD_PKG_OFFICIAL_REPO:-}" && -d "$root/.blood/deps-cache/blood-v0.0.25/.git" ]]; then
+            export BLOOD_PKG_OFFICIAL_REPO="$root/.blood/deps-cache/blood-v0.0.25"
+            export BLOOD_PKG_ALLOW_LOCAL=1
+        fi
+        "$root/scripts/b" pkg fetch
+        "$root/scripts/build.sh" --release --wasm-only --site-only --dist "$dist_src"
+    )
+fi
+for req in app.html editor.wasm css/tokens.css css/app.css host/bd-boot.js; do
+    [[ -f "$dist_src/$req" ]] || die "missing $dist_src/$req; run scripts/build.sh --wasm-only --site-only or pass --dist-dir"
+done
+dist_src="$(cd "$dist_src" && pwd)"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 work="$(mktemp -d "$out/.bleed-package.XXXXXX")"
@@ -52,6 +73,26 @@ install_assets() {
         mkdir -p "$dest/${rel%/*}"
         install -m 644 "$root/web/public/$rel" "$dest/$rel"
     done < "$meta/public-assets.txt"
+}
+
+# Slim web sidecar bundle for `bleed render --renderer browser` and `bleed mcp`.
+# Shared fonts/icons/data/samples are served from the sibling `public/` directory
+# with O_NOFOLLOW (no symlinks and no duplicated assets or landing-page files).
+install_dist() {
+    local dest="$1" f
+    mkdir -p "$dest/css" "$dest/host" "$dest/fonts"
+    install -m 644 "$dist_src/app.html" "$dist_src/editor.wasm" "$dest/"
+    install -m 644 "$dist_src/css/tokens.css" "$dist_src/css/app.css" "$dest/css/"
+    for f in "$dist_src"/host/*.js; do
+        [[ -f "$f" ]] && install -m 644 "$f" "$dest/host/"
+    done
+    if [[ -f "$dist_src/js/bd-ml.js" ]]; then
+        mkdir -p "$dest/js"
+        install -m 644 "$dist_src/js/bd-ml.js" "$dest/js/"
+    fi
+    for f in InterVariable.woff2 InterVariable-Italic.woff2; do
+        [[ -f "$dist_src/fonts/$f" ]] && install -m 644 "$dist_src/fonts/$f" "$dest/fonts/"
+    done
 }
 
 if [[ "$platform" == linux ]]; then
@@ -66,6 +107,7 @@ if [[ "$platform" == linux ]]; then
     install -m 644 "$root/web/public/brand/icon-512.png" "$share/icons/hicolor/512x512/apps/bleed.png"
     install -m 644 "$root/web/public/brand/app-icon.svg" "$share/icons/hicolor/scalable/apps/bleed.svg"
     install_assets "$share/bleed/public"
+    install_dist "$share/bleed/dist"
     install -m 644 "$root/LICENSE" "$share/bleed/"
     ln -s ../share/bleed/public "$app/usr/bin/public"
     ln -s usr/share/applications/bleed.desktop "$app/bleed.desktop"
@@ -93,6 +135,7 @@ else
     install -m 644 "$meta/macos/Info.plist" "$contents/"
     plutil -lint "$contents/Info.plist"
     install_assets "$res/public"
+    install_dist "$res/dist"
     install -m 644 "$root/LICENSE" "$res/"
     for size in 16 32 128 256 512; do
         for scale in 1 2; do

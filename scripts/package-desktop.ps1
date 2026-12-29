@@ -5,7 +5,8 @@ param(
     [Alias('-skip-build')][switch]$SkipBuild,
     [string]$OutDir = '',
     [string]$CrtDir = '',
-    [string]$DxcDir = ''
+    [string]$DxcDir = '',
+    [string]$DistDir = ''
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) { throw 'Expected 64-bit Windows' }
@@ -49,6 +50,24 @@ try {
         $dest = Join-Path $stage "public\$rel"
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
         Copy-Item -LiteralPath (Join-Path $root "web\public\$rel") -Destination $dest
+    }
+    # Stage slim web dist/ into cli\dist when supplied (or already built in dist\).
+    # Note: Windows browser-mode rendering remains unavailable until spawn_io inherits CRT fds 3/4.
+    $distSrc = if ($DistDir) { $DistDir } else { Join-Path $root 'dist' }
+    $hasDist = (Test-Path -LiteralPath (Join-Path $distSrc 'app.html')) -and (Test-Path -LiteralPath (Join-Path $distSrc 'editor.wasm'))
+    if ($DistDir -and !$hasDist) { throw "Missing app.html or editor.wasm in -DistDir '$DistDir'" }
+    if ($hasDist) {
+        $cliDist = Join-Path $cli 'dist'
+        foreach ($sub in 'css','host','fonts') { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist $sub) | Out-Null }
+        Copy-Item -LiteralPath (Join-Path $distSrc 'app.html'), (Join-Path $distSrc 'editor.wasm') -Destination $cliDist
+        Copy-Item -LiteralPath (Join-Path $distSrc 'css\tokens.css'), (Join-Path $distSrc 'css\app.css') -Destination (Join-Path $cliDist 'css')
+        Get-ChildItem -LiteralPath (Join-Path $distSrc 'host') -Filter '*.js' -File | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $cliDist 'host') }
+        $mlJs = Join-Path $distSrc 'js\bd-ml.js'
+        if (Test-Path -LiteralPath $mlJs) { New-Item -ItemType Directory -Force -Path (Join-Path $cliDist 'js') | Out-Null; Copy-Item -LiteralPath $mlJs -Destination (Join-Path $cliDist 'js') }
+        foreach ($wf in 'InterVariable.woff2','InterVariable-Italic.woff2') {
+            $wp = Join-Path $distSrc "fonts\$wf"
+            if (Test-Path -LiteralPath $wp) { Copy-Item -LiteralPath $wp -Destination (Join-Path $cliDist 'fonts') }
+        }
     }
     foreach ($dll in 'vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll','msvcp140_atomic_wait.dll') {
         Copy-Item -LiteralPath (Join-Path $CrtDir $dll) -Destination $stage

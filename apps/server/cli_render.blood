@@ -67,6 +67,7 @@ priv struct CrRenderResult {
 
 priv struct CrDocSlot {
     pub dist_dir: str = ""
+    pub public_dir: str = ""
     pub port: u16 = 0u16
     pub token: str = ""
     pub bleed_bytes: Vec<u8> = []
@@ -111,6 +112,9 @@ priv struct CrSidecar {
     pub doc_token: str = ""
     pub synced_key: str = ""
     pub sync_seq: u64 = 0u64
+    pub has_face_state: bool = false
+    pub loaded_faces: Vec<str> = []
+    pub failed_faces: Vec<str> = []
 }
 
 priv fn cr_sidecar_new(mode: CrRendererMode, explicit_chrome: str, dist_dir: str, tmp_dir: str) -> CrSidecar {
@@ -251,6 +255,45 @@ priv fn cr_file_exists(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.exists(path)) == .Ok(true)
 }
 
+priv fn cr_linux_chrome_paths() -> [str; 6] {
+    [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
+        "/opt/google/chrome/chrome",
+    ]
+}
+
+/// Builds headless Chromium arguments for the private CDP-pipe sidecar.
+/// On Linux, `/dev/dri/renderD128` does not guarantee working headless GPU init or
+/// readback (e.g. Wayland desktops), so pass ANGLE/SwiftShader and `backend=webgl2`.
+priv fn cr_chrome_launch_args(prof_path: str, port: u16, is_linux: bool) -> Vec<str> {
+    let args: Vec<str> = [
+        "--headless=new",
+        "--remote-debugging-pipe",
+        "--user-data-dir=$prof_path",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-extensions",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-dev-shm-usage",
+        "--window-size=1280,800",
+    ]
+    if is_linux {
+        args.push("--use-gl=angle")
+        args.push("--use-angle=swiftshader")
+        args.push("--enable-unsafe-swiftshader")
+        args.push("http://127.0.0.1:${port}/app?qa=1&new=1&backend=webgl2")
+    } else {
+        args.push("http://127.0.0.1:${port}/app?qa=1&new=1")
+    }
+    args
+}
+
 priv fn cr_find_chrome(explicit_chrome: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let exp = explicit_chrome.trim()
     if !exp.is_empty() {
@@ -278,12 +321,7 @@ priv fn cr_find_chrome(explicit_chrome: str) -> str needs { std.sys.Fs, std.sys.
         }
     }
     if std.os.linux() {
-        let linux_paths = [
-            "/usr/bin/google-chrome",
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
-            "/snap/bin/chromium",
-        ]
+        let linux_paths = cr_linux_chrome_paths()
         for i in 0u64..linux_paths.len() {
             if cr_file_exists(linux_paths[i]) { return linux_paths[i].clone() }
         }
@@ -348,7 +386,32 @@ priv fn cr_serve_doc(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>, name: str
     }
 }
 
-priv fn cr_serve_static(dist_dir: str, raw_param: str) -> http.Response
+/// Returns the sibling `public/` asset directory for a packaged slim `dist/`
+/// (`Contents/Resources/dist` -> `Contents/Resources/public`,
+/// `usr/share/bleed/dist` -> `usr/share/bleed/public`, `cli/dist` -> `public`),
+/// or `""` when absent.
+priv fn cr_sibling_public_dir(dist_dir: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    if dist_dir.trim().is_empty() { return "" }
+    let fl = std.path.host_flavor()
+    let .Ok(parent) = (try std.path.parent_in(fl, dist_dir)) else { return "" }
+    if parent.is_empty() { return "" }
+    let sib = std.path.normalize_in(fl, std.path.join_in(fl, parent, "public"))
+    if cr_has_font_catalog(sib) { return sib }
+    if parent.ends_with("/cli") || parent.ends_with("\\cli") {
+        let up = std.path.normalize_in(fl, std.path.join_in(fl, parent, "../public"))
+        if cr_has_font_catalog(up) { return up }
+    }
+    ""
+}
+
+priv fn cr_is_shared_public_rel(safe_rel: str) -> bool {
+    safe_rel.starts_with("fonts/")
+        || safe_rel.starts_with("icons/")
+        || safe_rel.starts_with("data/")
+        || safe_rel.starts_with("samples/")
+}
+
+priv fn cr_serve_static(dist_dir: str, public_dir: str, raw_param: str) -> http.Response
     needs { std.sys.Fs, std.os.Libc }
 {
     if dist_dir.is_empty() { return http.Response.status(404u16) }
@@ -368,7 +431,17 @@ priv fn cr_serve_static(dist_dir: str, raw_param: str) -> http.Response
     let .Some(safe) = codec.sanitize_rel_path(mapped) else {
         return http.Response.status(403u16)
     }
-    match cr_read_rel_nofollow(dist_dir, safe, MAX_STATIC_FILE_BYTES) {
+    let loaded: Result<Vec<u8>, str> = match cr_read_rel_nofollow(dist_dir, safe, MAX_STATIC_FILE_BYTES) {
+        .Ok(bs) => .Ok(move bs),
+        .Err(e) => {
+            if !public_dir.is_empty() && cr_is_shared_public_rel(safe) {
+                cr_read_rel_nofollow(public_dir, safe, MAX_STATIC_FILE_BYTES)
+            } else {
+                .Err(e)
+            }
+        }
+    }
+    match loaded {
         .Ok(bs) => {
             let ct = static_mime_override(safe) ?? "application/octet-stream"
             let r = http.Response.bytes(200u16, move bs)
@@ -413,12 +486,12 @@ priv layer CrSidecarExchange(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>): 
             let name = req.param(0u64) ?? ""
             .Reply(cr_serve_doc(slot, name))
         } else if meta.route_id == CR_ROUTE_ROOT {
-            let dist_dir = std.sync.Shared.with_mutex(slot) { st => st.dist_dir.clone() }
-            .Reply(cr_serve_static(dist_dir, "app"))
+            let (dist_dir, pub_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone()) }
+            .Reply(cr_serve_static(dist_dir, pub_dir, "app"))
         } else if meta.route_id == CR_ROUTE_STATIC {
-            let dist_dir = std.sync.Shared.with_mutex(slot) { st => st.dist_dir.clone() }
+            let (dist_dir, pub_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone()) }
             let raw = req.param(0u64) ?? ""
-            .Reply(cr_serve_static(dist_dir, raw))
+            .Reply(cr_serve_static(dist_dir, pub_dir, raw))
         } else {
             .Reply(http.Response.status(404u16))
         }
@@ -439,8 +512,10 @@ priv fn cr_server_worker(
         match move cmd {
             .Stop => return,
             .Start { dist_dir } => {
+                let pub_dir = cr_sibling_public_dir(dist_dir)
                 std.sync.Shared.with_mutex(slot) { mut st =>
                     st.dist_dir = dist_dir.clone()
+                    st.public_dir = pub_dir
                 }
                 let srv_cfg = http.ServerConfig {
                     addr: parse_ipv4_u32("127.0.0.1") ?? 0x7f00_0001u32,
@@ -647,6 +722,9 @@ priv fn cr_sidecar_stop_chrome(mut sc: CrSidecar)
     }
     sc.cdp_buf = std.bytes.Bytes.new()
     sc.cdp_session_id = ""
+    sc.has_face_state = false
+    sc.loaded_faces.clear()
+    sc.failed_faces.clear()
     if !sc.profile_leaf.is_empty() {
         let parent = sc.profile_parent.clone()
         let leaf = sc.profile_leaf.clone()
@@ -872,22 +950,10 @@ priv fn cr_start_inner(
     std.sys.arg(mut cmd, CR_PIPE_SH)
     std.sys.arg(mut cmd, "bleed-cdp")
     std.sys.arg(mut cmd, chrome)
-    std.sys.arg(mut cmd, "--headless=new")
-    std.sys.arg(mut cmd, "--remote-debugging-pipe")
-    std.sys.arg(mut cmd, "--user-data-dir=$prof_path")
-    std.sys.arg(mut cmd, "--no-first-run")
-    std.sys.arg(mut cmd, "--no-default-browser-check")
-    std.sys.arg(mut cmd, "--disable-background-timer-throttling")
-    std.sys.arg(mut cmd, "--disable-backgrounding-occluded-windows")
-    std.sys.arg(mut cmd, "--disable-renderer-backgrounding")
-    std.sys.arg(mut cmd, "--disable-dev-shm-usage")
-    std.sys.arg(mut cmd, "--window-size=1280,800")
-    if std.os.linux() && !cr_file_exists("/dev/dri/renderD128") {
-        std.sys.arg(mut cmd, "--use-gl=angle")
-        std.sys.arg(mut cmd, "--use-angle=swiftshader")
-        std.sys.arg(mut cmd, "--enable-unsafe-swiftshader")
+    let launch_args = cr_chrome_launch_args(prof_path, sc.srv_port, std.os.linux())
+    for ai in 0u64..launch_args.len() {
+        std.sys.arg(mut cmd, launch_args[ai])
     }
-    std.sys.arg(mut cmd, "http://127.0.0.1:${sc.srv_port}/app?qa=1&new=1")
     cmd.env = .Some(cr_build_clean_env())
 
     let spawn_opts = std.sys.SpawnOptions {
@@ -949,7 +1015,7 @@ priv fn cr_start_inner(
 
     // Wait for window.__bdDebug && window.__bdDebug.isReady (up to 15 s).
     let ready_deadline = http.read_deadline(std.sys.Clock.now(), CR_READY_WAIT_MS)
-    let ready_expr = r#"(function(){var d=window.__bdDebug;if(d&&d.isReady){return {ready:true,backend:String(d.backend()||"")};}return {ready:false,backend:""};})()"#
+    let ready_expr = r#"(function(){var d=window.__bdDebug;if(d&&d.isReady){return {ready:true,backend:String(d.backend()||"")};}var al=document.querySelector('[role="alert"]');if(al&&!document.querySelector('.bd-app')){return {ready:false,backend:"",fatal:String(al.textContent||"editor startup failed").trim()};}return {ready:false,backend:""};})()"#
     let opts = std.json.ParseOptions { max_depth: 16u64 }
     let last_err = "timed out waiting for Bleed editor readiness"
     loop {
@@ -964,6 +1030,10 @@ priv fn cr_start_inner(
                         sc.started = true
                         sc.synced_key = ""
                         return .Ok(())
+                    }
+                    let fatal_msg = (jdoc_str(r, "fatal") ?? "").trim()
+                    if !fatal_msg.is_empty() {
+                        return .Err("headless editor failed to start: $fatal_msg")
                     }
                 }
             }
@@ -1153,15 +1223,36 @@ priv fn cr_push_faces_json(mut out: std.bytes.Bytes, faces: [(str, u16, bool)]) 
 priv fn cr_push_load_and_measure_js(mut out: std.bytes.Bytes, faces: [(str, u16, bool)]) {
     out.push_str("const faces=")
     cr_push_faces_json(mut out, faces)
-    out.push_str(r#";try{for(let i=0;i<faces.length;i++){const fc=faces[i];if(fc&&typeof fc[0]==="string"&&fc[0].trim()){try{await dbg.rpc("fonts.load",{family:fc[0],weight:fc[1]||400,italic:!!fc[2]});}catch(_){}}}}catch(_){}if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(6000);}else if(document.fonts&&document.fonts.ready){await Promise.race([(async function(){await new Promise(function(res){setTimeout(res,60);});await document.fonts.ready;const ft0=Date.now();while(document.fonts.status==="loading"&&Date.now()-ft0<3000){await new Promise(function(res){setTimeout(res,50);});}})(),new Promise(function(res){setTimeout(res,3000);})]);}dbg.renderNow(true);if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(4000);}await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});let metrics=[];if(typeof dbg.measureText==="function"){try{const mr=await dbg.measureText();if(mr&&mr.ok&&Array.isArray(mr.nodes))metrics=mr.nodes;}catch(_){}}dbg.renderNow(true);await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});"#)
+    out.push_str(r#";try{for(let i=0;i<faces.length;i++){const fc=faces[i];if(fc&&typeof fc[0]==="string"&&fc[0].trim()){try{await dbg.rpc("fonts.load",{family:fc[0],weight:fc[1]||400,italic:!!fc[2]});}catch(_){}}}}catch(_){}if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(6000);}else if(document.fonts&&document.fonts.ready){await Promise.race([(async function(){await new Promise(function(res){setTimeout(res,60);});await document.fonts.ready;const ft0=Date.now();while(document.fonts.status==="loading"&&Date.now()-ft0<3000){await new Promise(function(res){setTimeout(res,50);});}})(),new Promise(function(res){setTimeout(res,3000);})]);}dbg.renderNow(true);if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(4000);}await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});let metrics=[],loadedFaces=null,failedFaces=[];if(typeof dbg.measureText==="function"){try{const mr=await dbg.measureText();if(mr&&mr.ok){if(Array.isArray(mr.nodes))metrics=mr.nodes;if(Array.isArray(mr.loaded_faces))loadedFaces=mr.loaded_faces;if(Array.isArray(mr.failed_faces))failedFaces=mr.failed_faces;}}catch(_){}}dbg.renderNow(true);await new Promise(function(res){requestAnimationFrame(function(){requestAnimationFrame(res);});});"#)
 }
 
 priv fn cr_build_measure_js(faces: [(str, u16, bool)]) -> str {
     let out = std.bytes.Bytes.with_capacity(1536u64 + faces.len() * 48u64)
     out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};"#)
     cr_push_load_and_measure_js(mut out, faces)
-    out.push_str(r#"return {ok:true,metrics:metrics};})()"#)
+    out.push_str(r#"return {ok:true,metrics:metrics,loaded_faces:loadedFaces,failed_faces:failedFaces};})()"#)
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cr_parse_str_array(root: std.json.DocNode, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(arr) = root.get(key) else { return out }
+    if !arr.is_array() { return out }
+    let lim = if arr.len() > 4096u64 { 4096u64 } else { arr.len() }
+    for i in 0u64..lim {
+        if arr.at(i) is .Some(el) && el.as_str() is .Some(s) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn cr_update_face_state(mut sc: CrSidecar, root: std.json.DocNode) {
+    if root.get("loaded_faces") is .Some(lf) && lf.is_array() {
+        sc.loaded_faces = cr_parse_str_array(root, "loaded_faces")
+        sc.failed_faces = cr_parse_str_array(root, "failed_faces")
+        sc.has_face_state = true
+    }
 }
 
 priv fn cr_parse_text_metrics(root: std.json.DocNode) -> Vec<CrTextMetric> {
@@ -1261,7 +1352,7 @@ priv fn cr_build_sync_js(token: str, seq: u64, faces: [(str, u16, bool)]) -> str
     out.push_u64(seq)
     out.push_str(r#";const r=await fetch(url,{cache:"no-store"});if(!r.ok)return {ok:false,err:"sidecar fetch HTTP "+r.status};const buf=await r.arrayBuffer();const f=new File([buf],"doc.bleed",{type:"application/vnd.bleed.document+zip"});const dt=new DataTransfer();dt.items.add(f);window.dispatchEvent(new DragEvent("drop",{dataTransfer:dt,bubbles:true,cancelable:true}));const t0=Date.now();let newId="";while(Date.now()-t0<15000){await new Promise(function(res){setTimeout(res,25);});const cur=await dbg.rpc("doc.info",{});const cid=(cur&&cur.ok&&cur.result&&cur.result.id)?String(cur.result.id):"";if(cid&&cid!==prevId){newId=cid;break;}}if(!newId)return {ok:false,err:"timed out waiting for .bleed import"};"#)
     cr_push_load_and_measure_js(mut out, faces)
-    out.push_str(r#"return {ok:true,id:newId,metrics:metrics};})()"#)
+    out.push_str(r#"return {ok:true,id:newId,metrics:metrics,loaded_faces:loadedFaces,failed_faces:failedFaces};})()"#)
     std.bytes.Bytes.into_str_lossy(move out)
 }
 priv fn cr_sync_doc(
@@ -1304,6 +1395,7 @@ priv fn cr_sync_doc(
             let em = jdoc_str(mr, "err") ?? "unknown measure error"
             return .Err("sidecar font measure failed: $em")
         }
+        cr_update_face_state(mut sc, mr)
         return .Ok((cr_parse_text_metrics(mr), sig))
     }
     let exp_opts = codec.BleedExportOpts {
@@ -1352,6 +1444,7 @@ priv fn cr_sync_doc(
         let em = jdoc_str(root, "err") ?? "unknown sync error"
         return .Err("sidecar sync failed: $em")
     }
+    cr_update_face_state(mut sc, root)
     let metrics = cr_parse_text_metrics(root)
     sc.synced_key = move key
     .Ok((move metrics, sig))
@@ -1473,11 +1566,11 @@ priv fn cr_build_render_rpc(rreq: agent.RenderReq, orig_args_json: str, max_edge
 
 priv fn cr_build_render_js(cmd: str, params_json: str) -> str {
     let out = std.bytes.Bytes.with_capacity(params_json.len() + 1024u64)
-    out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};if(document.fonts&&document.fonts.status==="loading"){await Promise.race([document.fonts.ready,new Promise(function(res){setTimeout(res,3000);})]);}const res=await dbg.rpc("#)
+    out.push_str(r#"(async function(){const dbg=window.__bdDebug;if(!dbg||!dbg.isReady)return {ok:false,err:"editor not ready"};if(typeof dbg.waitFonts==="function"){await dbg.waitFonts(6000);}else if(document.fonts&&document.fonts.status==="loading"){await Promise.race([document.fonts.ready,new Promise(function(res){setTimeout(res,3000);})]);}const res=await dbg.rpc("#)
     doc.push_json_str(mut out, cmd)
     out.push_byte(',')
     out.push_str(params_json)
-    out.push_str(r#");if(!res||!res.ok){const em=(res&&res.error&&res.error.message)?String(res.error.message):"render rpc failed";return {ok:false,err:em};}const rr=res.result||{};const b64=String(rr.png_base64||rr.data_base64||"");if(!b64)return {ok:false,err:"browser render returned no image bytes"};const be=String(dbg.backend()||"browser").toLowerCase();const meta={};const ks=Object.keys(rr);for(let i=0;i<ks.length;i++){const k=ks[i];if(k!=="png_base64"&&k!=="data_base64"&&k!=="__bd_render")meta[k]=rr[k];}meta.renderer=be;return {ok:true,b64:b64,w:Number(rr.width||0),h:Number(rr.height||0),mime:String(rr.mime||rr.format||"image/png"),backend:be,meta:JSON.stringify(meta)};})()"#)
+    out.push_str(r#");if(!res||!res.ok){const em=(res&&res.error&&res.error.message)?String(res.error.message):"render rpc failed";return {ok:false,err:em};}const rr=res.result||{};const b64=String(rr.png_base64||rr.data_base64||"");if(!b64)return {ok:false,err:rr.__bd_render?"browser GPU backend was not ready or lost context":"browser render returned no image bytes"};const be=String(dbg.backend()||"browser").toLowerCase();const meta={};const ks=Object.keys(rr);for(let i=0;i<ks.length;i++){const k=ks[i];if(k!=="png_base64"&&k!=="data_base64"&&k!=="__bd_render")meta[k]=rr[k];}meta.renderer=be;return {ok:true,b64:b64,w:Number(rr.width||0),h:Number(rr.height||0),mime:String(rr.mime||rr.format||"image/png"),backend:be,meta:JSON.stringify(meta)};})()"#)
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -1710,7 +1803,42 @@ test "cli_render cr_find_dist locates explicit and app-bundle Resources/dist" {
 
         assert cr_find_dist(dist, "", "") == std.path.normalize_in(std.path.host_flavor(), dist)
         assert cr_find_dist("", "$helpers/bleed", "") == std.path.normalize_in(std.path.host_flavor(), dist)
+
+        // Slim packaged dist/ serves shared public/ assets (O_NOFOLLOW) without exposing other files.
+        let pub_dir = "$root_path/Contents/Resources/public"
+        let pub_data = "$pub_dir/data"
+        let .Ok(pfd) = cli_open_dir_nofollow(pub_dir, true) else { assert false; return }
+        let _ = cli_write_atomic_at(pfd, "secret.txt", "nope")
+        std.os.DirFd.close_quiet(move pfd)
+        let .Ok(pdfd) = cli_open_dir_nofollow(pub_data, true) else { assert false; return }
+        let _ = cli_write_atomic_at(pdfd, "fonts-catalog.json", "[]")
+        std.os.DirFd.close_quiet(move pdfd)
+        let sib = cr_sibling_public_dir(dist)
+        assert sib == std.path.normalize_in(std.path.host_flavor(), pub_dir)
+        assert cr_serve_static(dist, sib, "app").status == 200u16
+        assert cr_serve_static(dist, sib, "data/fonts-catalog.json").status == 200u16
+        assert cr_serve_static(dist, sib, "secret.txt").status == 404u16
+        assert cr_serve_static(dist, sib, "../public/secret.txt").status == 403u16
+        assert cr_find_fonts_dir(dist, "$helpers/bleed") == std.path.normalize_in(std.path.host_flavor(), pub_dir)
     }
+
+    // Linux Chrome discovery and headless launch flags (#11).
+    let lpaths = cr_linux_chrome_paths()
+    let has_stable = false
+    for i in 0u64..lpaths.len() {
+        if lpaths[i] == "/usr/bin/google-chrome-stable" { has_stable = true }
+    }
+    assert has_stable
+    let la = cr_chrome_launch_args("/tmp/p", 12345u16, true)
+    assert la.contains("--disable-extensions")
+    assert la.contains("--use-gl=angle")
+    assert la.contains("--use-angle=swiftshader")
+    assert la.contains("--enable-unsafe-swiftshader")
+    assert la.contains("http://127.0.0.1:12345/app?qa=1&new=1&backend=webgl2")
+    let ma = cr_chrome_launch_args("/tmp/p", 12345u16, false)
+    assert ma.contains("--disable-extensions")
+    assert !ma.contains("--use-angle=swiftshader")
+    assert ma.contains("http://127.0.0.1:12345/app?qa=1&new=1")
 }
 
 test "cli_render collects font faces with weights and applies measured text metrics to hug layout" {
