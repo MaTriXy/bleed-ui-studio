@@ -131,7 +131,7 @@ export async function createWebGpuRhi(
   });
   const sceneOnlyPl = device.createPipelineLayout({ bindGroupLayouts: [sceneBgl] });
   const pkLayouts = PK_SPEC.map(([hasScene, uboSize, vertVis, texBinds, sampBind]) => {
-    if (!uboSize) return { hasScene, uboSize, texBinds, sampBind, bgl: null, pl: sceneOnlyPl };
+    if (!uboSize) return { hasScene, uboSize, texBinds, sampBind, bgl: null, pl: sceneOnlyPl, noTexBg: null };
     const entries = [{
       binding: 0, visibility: vertVis ? VFS : FS,
       buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: uboSize },
@@ -140,7 +140,7 @@ export async function createWebGpuRhi(
     if (sampBind >= 0) entries.push({ binding: sampBind, visibility: FS, sampler: { type: "filtering" } });
     const bgl = device.createBindGroupLayout({ entries });
     const pl = device.createPipelineLayout({ bindGroupLayouts: hasScene ? [sceneBgl, bgl] : [bgl] });
-    return { hasScene, uboSize, texBinds, sampBind, bgl, pl };
+    return { hasScene, uboSize, texBinds, sampBind, bgl, pl, noTexBg: null };
   });
 
   const bufs = [BU.STORAGE, BU.STORAGE, BU.STORAGE, BU.VERTEX, BU.INDEX].map((u) => ({
@@ -310,8 +310,16 @@ export async function createWebGpuRhi(
     queue.writeBuffer(buf, aligned, tailPad);
   }
 
-  function clearBgCache() {
+  function clearBgCache(keepFast = false) {
     bgCache.clear();
+    if (keepFast) {
+      for (const e of texs.values()) {
+        e.bgKeys = null;
+        if (e.fastE1?.dead) { e.fastBg = null; e.fastE1 = null; }
+      }
+      return;
+    }
+    for (const lay of pkLayouts) lay.noTexBg = null;
     for (const e of texs.values()) { e.bgKeys = null; e.fastBg = null; e.fastE1 = null; }
   }
 
@@ -319,6 +327,7 @@ export async function createWebGpuRhi(
     const e = texs.get(id);
     if (!e) return;
     texs.delete(id); texBytes -= e.bytes;
+    e.dead = true;
     e.fastBg = null; e.fastE1 = null;
     if (e.bgKeys) { for (const k of e.bgKeys) bgCache.delete(k); e.bgKeys = null; }
     const inUse = hasRec && usedTex.has(id);
@@ -373,7 +382,7 @@ export async function createWebGpuRhi(
       if (e0) {
         const e1 = t1 ? (texs.get(t1) || null) : null;
         if (e0.fastBg && e0.fastE1 === e1) return e0.fastBg;
-        if (!e0.fastBg) {
+        if (!e0.fastBg || e0.fastE1?.dead) {
           const bg = device.createBindGroup({
             layout: lay.bgl,
             entries: [
@@ -389,6 +398,12 @@ export async function createWebGpuRhi(
       }
     }
     const tb = lay.texBinds, n = tb.length;
+    if (n === 0 && lay.sampBind < 0) {
+      return (lay.noTexBg ||= device.createBindGroup({
+        layout: lay.bgl,
+        entries: [{ binding: 0, resource: { buffer: uboBuf, offset: 0, size: lay.uboSize } }],
+      }));
+    }
     const e0 = n > 0 && t0 ? texs.get(t0) : null;
     const e1 = n > 1 && t1 ? texs.get(t1) : null;
     const e2 = n > 2 && t2 ? texs.get(t2) : null;
@@ -401,7 +416,7 @@ export async function createWebGpuRhi(
     for (let i = 0; i < n; i++) entries.push({ binding: tb[i], resource: es[i] ? es[i].view : dummyView });
     if (lay.sampBind >= 0) entries.push({ binding: lay.sampBind, resource: samplers[ks] });
     bg = device.createBindGroup({ layout: lay.bgl, entries });
-    if (bgCache.size >= 4096) clearBgCache();
+    if (bgCache.size >= 4096) clearBgCache(true);
     bgCache.set(key, bg);
     for (let i = 0; i < n; i++) {
       const e = es[i];
@@ -708,8 +723,9 @@ export async function createWebGpuRhi(
         if (item.k === "buf") { uploadBufNow(item.slot, item.data); continue; }
         if (item.k === "tex") { uploadTexNow(item.texId, item.fmt, item.x, item.y, item.w, item.h, item.data); continue; }
         const dv = new DataView(item.cmds.buffer, item.cmds.byteOffset, item.cmds.byteLength);
+        const flags = dv.getUint16(6, true);
         const opCnt = dv.getUint32(8, true), end = 16 + dv.getUint32(12, true);
-        const prep = item.prep || scanCustomWaits(item.cmds, dv, opCnt, end);
+        const prep = item.prep || ((flags & 1) !== 0 ? scanCustomWaits(item.cmds, dv, opCnt, end) : null);
         if (prep?.waits.length) {
           await Promise.allSettled(prep.waits);
           if (destroyed || lost) break;
@@ -729,13 +745,14 @@ export async function createWebGpuRhi(
     if (destroyed || lost || !cmdsU8 || cmdsU8.byteLength < 16) return;
     const dv = new DataView(cmdsU8.buffer, cmdsU8.byteOffset, cmdsU8.byteLength);
     if (dv.getUint32(0, true) !== BDGP_MAGIC || dv.getUint16(4, true) !== 1) throw new Error("bd-rhi-webgpu: bad BDGP");
+    const flags = dv.getUint16(6, true);
     const opCnt = dv.getUint32(8, true), end = 16 + dv.getUint32(12, true);
     if (end > cmdsU8.byteLength) throw new Error("bd-rhi-webgpu: truncated BDGP frame");
     if (draining || opQueue.length) {
       opQueue.push({ k: "sub", cmds: cmdsU8.slice(0, end), ubo: uboU8?.byteLength ? uboU8.slice() : null, prep: null });
       return;
     }
-    const prep = scanCustomWaits(cmdsU8, dv, opCnt, end);
+    const prep = (flags & 1) !== 0 ? scanCustomWaits(cmdsU8, dv, opCnt, end) : null;
     if (prep?.waits.length) {
       opQueue.push({ k: "sub", cmds: cmdsU8.slice(0, end), ubo: uboU8?.byteLength ? uboU8.slice() : null, prep });
       void drainQueue();
@@ -784,7 +801,14 @@ export async function createWebGpuRhi(
           break;
         }
         case 3: { const id = u32(); if (!skipOps?.has(i)) { pipeGen.delete(id); pendingPipes.delete(id); validatingPipes.delete(id); pipes.delete(id); } break; }
-        case 4: allocTex(u32(), u8(), u32(), u32(), true, true); break;
+        case 4: { // RHI_TEX_ALLOC
+          const id = u32(), fmt = u8(), w = u32(), h = u32();
+          // Staged RHI_TEX_FROM_C2D uploads use copyTextureToTexture (COPY_DST only, no RENDER_ATTACHMENT).
+          const stagedC2d = fmt === 0 && i + 1 < opCnt && p + 5 <= end && cmdsU8[p] === 7
+            && dv.getUint32(p + 1, true) === id && w <= C2D_STAGE_MAX && h <= Math.min(C2D_STAGE_MAX, 1024);
+          allocTex(id, fmt, w, h, !stagedC2d, true);
+          break;
+        }
         case 5: { // RHI_TEX_WRITE
           const id = u32(), fmt = u8(), x = u32(), y = u32(), w = u32(), h = u32(), len = u32();
           uploadTexNow(id, fmt, x, y, w, h, cmdsU8.subarray(p, p + len)); p += len;
@@ -801,9 +825,10 @@ export async function createWebGpuRhi(
           if (w <= 0 || h <= 0) break;
           if (hasRec && usedTex.has(id)) flushEnc();
           else if (c2dBatchIds.has(id)) flushC2dBatch();
-          const e = allocTex(id, 0, w, h, true);
+          const staged = w <= C2D_STAGE_MAX && h <= Math.min(C2D_STAGE_MAX, 1024);
+          const e = allocTex(id, 0, w, h, !staged);
           if (!e) break;
-          if (w <= C2D_STAGE_MAX && h <= Math.min(C2D_STAGE_MAX, 1024)) {
+          if (staged) {
             c2dBatch.push({ id, tex: e.tex, x: 0, y: 0, w, h, bwc2, canRender: e.canRender });
             c2dBatchIds.add(id);
             e.inited = true;
@@ -971,6 +996,7 @@ export async function createWebGpuRhi(
     texs.clear(); deferred.length = 0; retiring.clear(); opQueue.length = 0;
     c2dBatch.length = 0; c2dBatchIds.clear(); c2dStageTex = null; c2dStageW = c2dStageH = 0;
     pipes.clear(); pipeGen.clear(); pendingPipes.clear(); validatingPipes.clear(); modCache.clear(); bgCache.clear();
+    for (const lay of pkLayouts) lay.noTexBg = null;
     sceneBg = null; c2dCanvas = null; c2dCtx = null; c2dBigCanvas = null; c2dBigCtx = null; texBytes = 0;
   }
 

@@ -52,6 +52,19 @@ priv struct EncCtx {
     max_nodes: u64
 }
 
+priv struct EncState {
+    visited: u64 = 0u64
+    text_dedup: Map<u64, (u32, u32)> = Map.new()
+    chunk_root_armed: bool = false
+    chunk_op_start: u32 = 0u32
+    chunk_first_fill_end: u32 = 0u32
+}
+
+@inline
+priv fn enc_shape_op_aux(flags: u32) -> u32 {
+    if (flags & 0x1fu32) >= 2u32 { OP_SHAPES_AUX_HAS_BLEND } else { 0u32 }
+}
+
 @inline
 priv fn enc_fin_f32(v: f32, fallback: f32) -> f32 {
     if std.f32.is_finite(v) { v } else { fallback }
@@ -550,7 +563,9 @@ priv fn enc_emit_shader_paint(
         clip_ix
     }
     let radii = if is_ellipse { geom.Radii.zero() } else { n.radii.clamped(n.w, n.h) }
-    let flags = if is_ellipse { ENC_PAPER_IS_ELLIPSE } else { 0u32 }
+    let is_live = enc_shader_is_live(shader_id, shader_code, params)
+    let flags = (if is_ellipse { ENC_PAPER_IS_ELLIPSE } else { 0u32 })
+        | (if is_live { SHADER_FLAG_LIVE } else { 0u32 })
     let prev_live = fb.has_live_shader
     let ix = fb.push_shader(
         n.world_xf, ctx.anchor_x, ctx.anchor_y,
@@ -559,7 +574,7 @@ priv fn enc_emit_shader_paint(
         poff, plen, use_clip, blend.to_u32(),
         eff_op, enc_node_seed(n.id), flags,
     )
-    fb.has_live_shader = prev_live || enc_shader_is_live(shader_id, shader_code, params)
+    fb.has_live_shader = prev_live || is_live
     fb.push_op(OP_SHADER, ix, 1u32, 0u32)
 }
 
@@ -650,7 +665,7 @@ priv fn enc_emit_analytic_shadows(
             0.0f32, 0.0f32, 0.0f32,
             0.0f32, 0.0f32, 0.0f32, 0.0f32,
         )
-        fb.push_op(OP_SHAPES, ix, 1u32, 0u32)
+        fb.push_op(OP_SHAPES, ix, 1u32, enc_shape_op_aux(flags))
     }
 }
 
@@ -736,7 +751,7 @@ priv fn enc_emit_box_fills(
             },
             _ => {
                 let ix = enc_push_paint_shape(d, n, p, sk, arc_flags, clip_ix, op, 0.0f32, ae0, ae1, ae2, 0.0f32, ctx, mut fb)
-                fb.push_op(OP_SHAPES, ix, 1u32, 0u32)
+                fb.push_op(OP_SHAPES, ix, 1u32, enc_shape_op_aux(p.blend.to_u32() | arc_flags))
                 emitted = true
             },
         }
@@ -916,7 +931,7 @@ priv fn enc_emit_box_strokes(
             (0.0f32, 0.0f32, 0.0f32, 0.0f32, flags)
         }
         let ix = enc_push_paint_shape(d, n, st.paint, sk, f2, clip_ix, op, sw.to_f32(), e0, e1, e2, e3, ctx, mut fb)
-        fb.push_op(OP_SHAPES, ix, 1u32, 0u32)
+        fb.push_op(OP_SHAPES, ix, 1u32, enc_shape_op_aux(st.paint.blend.to_u32() | f2))
         emitted = true
     }
     emitted
@@ -1026,7 +1041,7 @@ priv fn enc_emit_line_or_arrow(
                 (0.0f32, 0.0f32, 0.0f32, flags)
             }
             let ix = enc_push_paint_shape(d, n, st.paint, SK_LINE, f2, clip_ix, op, st.weight.to_f32(), e0, e1, e2, 0.0f32, ctx, mut fb)
-            fb.push_op(OP_SHAPES, ix, 1u32, 0u32)
+            fb.push_op(OP_SHAPES, ix, 1u32, enc_shape_op_aux(st.paint.blend.to_u32() | f2))
         }
     }
 }
@@ -1149,6 +1164,50 @@ priv fn enc_append_text_paints(
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+@inline
+priv fn enc_text_max_font_size(td: doc.TextData) -> f32 {
+    let m = if std.f64.is_finite(td.style.font_size) && td.style.font_size > 0.0 {
+        td.style.font_size
+    } else {
+        0.0
+    }
+    for i in 0u64..td.spans.len() {
+        let fs = td.spans[i].style.font_size
+        if std.f64.is_finite(fs) && fs > m { m = fs }
+    }
+    let mf = m.to_f32()
+    if std.f32.is_finite(mf) && mf > 0.0f32 { mf } else { 0.0f32 }
+}
+
+/// Interns `s` into `fb.strings` within a single encode call, verifying exact byte equality on
+/// `wyhash` hits so duplicated artboards share identical text descriptor JSON blobs.
+priv fn enc_push_str_dedup(
+    mut fb: FrameBuf,
+    mut dedup: Map<u64, (u32, u32)>,
+    s: str,
+    h: u64,
+) -> (u32, u32) {
+    let slen = s.len()
+    if dedup.lookup(h) is .Some((off, len)) {
+        let o = off.to_u64()
+        let l = len.to_u64()
+        let total = fb.strings.len()
+        if l == slen && o <= total && l <= total - o {
+            let eq = true
+            for i in 0u64..l {
+                if fb.strings[o + i] != s.byte(i) {
+                    eq = false
+                    break
+                }
+            }
+            if eq { return (off, len) }
+        }
+    }
+    let pair = fb.push_str(s)
+    dedup.insert(h, pair)
+    pair
+}
+
 priv fn enc_emit_text(
     d: doc.Doc,
     n: doc.Node,
@@ -1156,6 +1215,7 @@ priv fn enc_emit_text(
     node_op: f32,
     clip_ix: u32,
     ctx: EncCtx,
+    mut text_dedup: Map<u64, (u32, u32)>,
     mut fb: FrameBuf,
 ) {
     let .Some(td) = n.text else { return }
@@ -1220,18 +1280,22 @@ priv fn enc_emit_text(
     } else {
         base_json
     }
-    let jhash = std.hash.fnv1a32(json)
-    let (joff, jlen) = fb.push_str(json)
+    // Exact wyhash matches `render`'s text bounds cache; `0` cleanly signals fallback recompute.
+    let desc_hash = std.hash.wyhash(json, TEXT_DESC_HASH_SEED)
+    let jhash = ((desc_hash ^ (desc_hash >> 32u64)) & 0xffffffffu64).to_u32()
+    let (joff, jlen) = enc_push_str_dedup(mut fb, mut text_dedup, json, desc_hash)
+    let max_fs = enc_text_max_font_size(td)
     let flags = if ctx.editing_text.is_some() && n.id == ctx.editing_text { 1u32 } else { 0u32 }
     let node_rev = (n.rev & 0xffffffffu64).to_u32() ^ jhash
     let w = geom.max_f64(0.0, if n.w > 0.0 { n.w } else { td.measured_w }).to_f32()
     let h = geom.max_f64(0.0, if n.h > 0.0 { n.h } else { td.measured_h }).to_f32()
-    let ix = fb.push_text(
+    let ix = fb.push_text_meta(
         n.world_xf, ctx.anchor_x, ctx.anchor_y,
         w, h,
         n.id.hash64(), node_rev, clip_ix,
         fill_col.to_abgr_u32(), eff_op,
         joff, jlen, flags,
+        max_fs, desc_hash,
     )
     fb.push_op(OP_TEXT, ix, 1u32, 0u32)
 }
@@ -1257,7 +1321,7 @@ priv fn enc_emit_solid_rect(
         0.0f32, 0.0f32, sw,
         e0, e1, 0.0f32, 0.0f32,
     )
-    fb.push_op(OP_SHAPES, ix, 1u32, 0u32)
+    fb.push_op(OP_SHAPES, ix, 1u32, enc_shape_op_aux(flags))
 }
 
 priv fn enc_emit_code_placeholder(n: doc.Node, node_op: f32, clip_ix: u32, ctx: EncCtx, mut fb: FrameBuf) {
@@ -1534,6 +1598,337 @@ priv fn enc_mask_kind_u32(m: doc.MaskKind) -> u32 {
     }
 }
 
+@inline
+priv fn enc_is_chunk_container(n: doc.Node) -> bool {
+    (n.kind.is_container() || n.kind is .Code)
+        && !(n.kind is .Boolean)
+        && !(n.kind is .Page)
+        && n.children.len() > 0u64
+}
+
+priv fn enc_has_self_backdrop_blur(n: doc.Node) -> bool {
+    let can_bd = match n.kind {
+        .Frame | .Component | .ComponentSet | .Instance => true,
+        _ => false,
+    }
+    if !can_bd || n.w <= 0.0 || n.h <= 0.0 { return false }
+    for i in 0u64..n.effects.len() {
+        let e = n.effects[i]
+        if e.visible && e.kind is .BackgroundBlur && e.radius > 0.01 { return true }
+    }
+    false
+}
+
+priv fn enc_has_opaque_fill(d: doc.Doc, n: doc.Node) -> bool {
+    if n.kind is .Group || n.w <= 0.0 || n.h <= 0.0 { return false }
+    let nop = geom.clamp_f32(enc_fin_f32(n.opacity, 1.0f32), 0.0f32, 1.0f32)
+    let fop = geom.clamp_f32(enc_fin_f32(n.fill_opacity, 1.0f32), 0.0f32, 1.0f32)
+    if nop < 0.99f32 || fop < 0.99f32 { return false }
+    let base_op = nop * fop
+    for i in 0u64..n.fills.len() {
+        let p = n.fills[i]
+        if !p.visible || p.blend.to_u32() >= 2u32 { continue }
+        let pop = geom.clamp_f32(enc_fin_f32(p.opacity, 1.0f32), 0.0f32, 1.0f32)
+        let eff = base_op * pop
+        if eff < 0.99f32 { continue }
+        match p.kind {
+            .Solid => {
+                let col = d.resolve_paint_color(p, n.id)
+                if enc_fin_f32(col.a, 0.0f32) * eff >= 0.99f32 { return true }
+            },
+            .Linear | .Radial | .Angular | .Diamond => {
+                if p.stops.len() > 0u64 {
+                    let all_op = true
+                    for si in 0u64..p.stops.len() {
+                        let sc = enc_resolve_stop_color(d, p.stops[si], n.id)
+                        if enc_fin_f32(sc.a, 0.0f32) * eff < 0.99f32 {
+                            all_op = false
+                            break
+                        }
+                    }
+                    if all_op { return true }
+                }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn enc_root_has_non_normal_blend(n: doc.Node) -> bool {
+    if n.blend.to_u32() >= 2u32 || n.blend_if.is_active() { return true }
+    for i in 0u64..n.fills.len() {
+        if n.fills[i].visible && n.fills[i].blend.to_u32() >= 2u32 { return true }
+    }
+    for i in 0u64..n.strokes.len() {
+        if n.strokes[i].paint.visible && n.strokes[i].paint.blend.to_u32() >= 2u32 { return true }
+    }
+    for i in 0u64..n.effects.len() {
+        if n.effects[i].visible && n.effects[i].blend.to_u32() >= 2u32 { return true }
+    }
+    false
+}
+
+/// Conservative world-space expansion around `n` for strokes, caps, shadows, glows, blurs, and
+/// adjustments. Unlike `enc_effect_pad`, sums stacked stages, uses 3x blur radius, scales by
+/// `world_xf`, and does not cap at 4096 so `SceneChunk` culling never under-bounds.
+priv fn enc_chunk_node_pad(n: doc.Node) -> f64 {
+    let st_ext = 0.0
+    let max_sw = 0.0
+    let is_vec = match n.kind { .Vector | .Polygon | .Star | .Boolean => true, _ => false }
+    for i in 0u64..n.strokes.len() {
+        let st = n.strokes[i]
+        if !st.paint.visible { continue }
+        let w = if st.per_side {
+            geom.max_f64(geom.max_f64(st.sides.top, st.sides.right), geom.max_f64(st.sides.bottom, st.sides.left))
+        } else { st.weight }
+        if !std.f64.is_finite(w) || w <= 0.0 { continue }
+        if w > max_sw { max_sw = w }
+        let ext = match st.align { .Inside => 0.0, .Center => w * 0.5, .Outside => w }
+        let m_ext = if is_vec && st.join is .Miter {
+            ext * geom.clamp_f64(geom.finite_or(st.miter_limit, 4.0), 1.0, 8.0)
+        } else { ext }
+        if m_ext > st_ext { st_ext = m_ext }
+        if enc_is_fancy_cap(st.cap_start) || enc_is_fancy_cap(st.cap_end) {
+            st_ext = geom.max_f64(st_ext, geom.max_f64(16.0, w * 4.0))
+        }
+    }
+    if n.kind is .Arrow {
+        st_ext = geom.max_f64(st_ext, geom.max_f64(16.0, max_sw * 4.0))
+    }
+    let sh_pad = 0.0
+    let blur_pad = 0.0
+    for i in 0u64..n.effects.len() {
+        let e = n.effects[i]
+        if !e.visible { continue }
+        match e.kind {
+            .DropShadow => {
+                let ep = std.f64.abs(geom.finite_or(e.x, 0.0))
+                    + std.f64.abs(geom.finite_or(e.y, 0.0))
+                    + geom.max_f64(0.0, geom.finite_or(e.radius, 0.0)) * 3.0
+                    + geom.max_f64(0.0, geom.finite_or(e.spread, 0.0))
+                if ep > sh_pad { sh_pad = ep }
+            },
+            .OuterGlow => {
+                let ep = geom.max_f64(0.0, geom.finite_or(e.radius, 0.0)) * 3.0
+                    + geom.max_f64(0.0, geom.finite_or(e.spread, 0.0))
+                if ep > sh_pad { sh_pad = ep }
+            },
+            .LayerBlur => {
+                blur_pad += geom.max_f64(0.0, geom.finite_or(e.radius, 0.0)) * 3.0
+            },
+            _ => {},
+        }
+    }
+    let adj_pad = 0.0
+    for i in 0u64..n.adjustments.len() {
+        let a = n.adjustments[i]
+        if !a.visible || a.opacity <= 0.001f32 { continue }
+        let ep = match a.kind {
+            .GaussianBlur | .BoxBlur | .MotionBlur | .TiltShift | .BilateralBlur => {
+                geom.max_f64(0.0, geom.finite_or(a.params.p0.to_f64(), 0.0)) * 3.0
+            },
+            .LensBlur => geom.max_f64(0.0, geom.finite_or(a.params.p0.to_f64(), 0.0)) * 2.0 + 2.0,
+            .Wave => geom.max_f64(
+                std.f64.abs(geom.finite_or(a.params.p0.to_f64(), 0.0)),
+                std.f64.abs(geom.finite_or(a.params.p1.to_f64(), 0.0)),
+            ),
+            .Bloom => geom.max_f64(0.0, geom.finite_or(a.params.p2.to_f64(), 0.0)) * 3.0,
+            .ChromaticAberration | .Ripple => geom.max_f64(0.0, geom.finite_or(a.params.p0.to_f64(), 0.0)),
+            _ => 0.0,
+        }
+        if ep > adj_pad { adj_pad = ep }
+    }
+    let sx = std.f64.hypot(n.world_xf.a, n.world_xf.b)
+    let sy = std.f64.hypot(n.world_xf.c, n.world_xf.d)
+    let sc = geom.max_f64(1.0, geom.finite_or(geom.max_f64(sx, sy), 1.0))
+    geom.clamp_f64(geom.finite_or((st_ext + sh_pad + blur_pad + adj_pad) * sc, 0.0), 0.0, 1.0e7)
+}
+
+priv fn enc_chunk_node_self_bounds(n: doc.Node) -> geom.Rect {
+    let bb = n.world_bounds
+    if n.kind is .Text && n.text is .Some(td) {
+        let max_fs = geom.max_f64(enc_text_max_font_size(td).to_f64(), 14.0)
+        let tw = geom.max_f64(geom.max_f64(0.0, n.w), geom.max_f64(0.0, td.measured_w))
+        let th = geom.max_f64(geom.max_f64(0.0, n.h), geom.max_f64(0.0, td.measured_h))
+        if td.measured_w <= 0.0 && td.auto_resize is .WidthAndHeight {
+            let est_w = geom.min_f64(td.content.len().to_f64() * max_fs, 16384.0)
+            if est_w > tw { tw = est_w }
+        } else if td.measured_h <= 0.0 && td.auto_resize is .Height && tw > 0.0 {
+            let est_lines = std.f64.ceil((td.content.len().to_f64() * max_fs) / geom.max_f64(tw, max_fs))
+            let est_h = geom.min_f64(est_lines * max_fs * 2.0, 16384.0)
+            if est_h > th { th = est_h }
+        }
+        if th <= 0.0 { th = max_fs * 1.5 }
+        let tb = n.world_xf.transform_rect(geom.Rect.new(0.0, 0.0, tw, th))
+        let sx = std.f64.hypot(n.world_xf.a, n.world_xf.b)
+        let sy = std.f64.hypot(n.world_xf.c, n.world_xf.d)
+        let sc = geom.max_f64(1.0, geom.finite_or(geom.max_f64(sx, sy), 1.0))
+        let tpad = max_fs * sc
+        return bb.union(tb).expand(tpad)
+    }
+    bb
+}
+
+/// Conservative world-space bounds for a top-level `SceneChunk`. O(1) for clipped frames;
+/// unions all visible descendants (matching `ENC_MAX_DEPTH`) for groups, sections, and unclipped nodes.
+priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, depth: u32) -> geom.Rect {
+    if depth > ENC_MAX_DEPTH { return geom.Rect.empty() }
+    let n = d.nodes[ni]
+    let self_bb = enc_chunk_node_self_bounds(n)
+    let pad = enc_chunk_node_pad(n)
+    let stop_at_clip = n.clip_content && !(n.kind is .Group) && !(n.kind is .Section)
+    if stop_at_clip || n.children.len() == 0u64 {
+        return if self_bb.is_valid() { self_bb.expand(pad) } else { geom.Rect.empty() }
+    }
+    let bb = if n.kind is .Group { geom.Rect.empty() } else { self_bb }
+    for k in 0u64..n.children.len() {
+        if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+            let cb = enc_chunk_bounds(d, ci, depth + 1u32)
+            if cb.is_valid() { bb = bb.union(cb) }
+        }
+    }
+    if !bb.is_valid() {
+        return if self_bb.is_valid() { self_bb.expand(pad) } else { geom.Rect.empty() }
+    }
+    bb.expand(pad)
+}
+
+@inline
+priv fn enc_mark_chunk_fill_end(is_chunk_root: bool, needs_layer: bool, self_visible: bool, self_has_bd: bool, mut st: EncState, mut fb: FrameBuf) {
+    if is_chunk_root && !needs_layer && self_visible && !self_has_bd {
+        let ffe = fb.op_count()
+        if ffe > st.chunk_op_start {
+            st.chunk_first_fill_end = ffe
+            fb.last_op_kind = 0u32
+        }
+    }
+}
+
+priv fn enc_finish_chunk(
+    d: doc.Doc,
+    ci: u64,
+    op_start: u32,
+    op_end: u32,
+    raw_ffe: u32,
+    ctx: EncCtx,
+    mut fb: FrameBuf,
+) {
+    if op_end <= op_start { return }
+    let n = d.nodes[ci]
+    let bb = enc_chunk_bounds(d, ci, 0u32)
+    if !bb.is_valid() { return }
+
+    let x0 = bb.x - ctx.anchor_x
+    let y0 = bb.y - ctx.anchor_y
+    let x1 = (bb.x + bb.w) - ctx.anchor_x
+    let y1 = (bb.y + bb.h) - ctx.anchor_y
+    // Outward pad guards against `f32` rounding and 1 px AA fringes.
+    let min_x = (x0 - geom.max_f64(1.0, std.f64.abs(x0) * 1.0e-6)).to_f32()
+    let min_y = (y0 - geom.max_f64(1.0, std.f64.abs(y0) * 1.0e-6)).to_f32()
+    let max_x = (x1 + geom.max_f64(1.0, std.f64.abs(x1) * 1.0e-6)).to_f32()
+    let max_y = (y1 + geom.max_f64(1.0, std.f64.abs(y1) * 1.0e-6)).to_f32()
+    if !std.f32.is_finite(min_x) || !std.f32.is_finite(min_y)
+        || !std.f32.is_finite(max_x) || !std.f32.is_finite(max_y)
+        || max_x < min_x || max_y < min_y
+    {
+        return
+    }
+
+    let ffe = if raw_ffe >= op_start && raw_ffe <= op_end { raw_ffe } else { op_start }
+    let has_bd = false
+    let has_live = false
+    let sub_blend = false
+    let layer_depth: i32 = 0i32
+    let mask_depth: i32 = 0i32
+    let ffe_safe = true
+    let sh_avail = fb.shader_count()
+    let img_avail = fb.img_count()
+    let shape_avail = fb.shape_count()
+    let fx_avail = fb.fx_count()
+
+    for oi in op_start..op_end {
+        let base = oi.to_u64() * STRIDE_OP
+        let kind = read_u32_le(fb.ops, base)
+        let first = read_u32_le(fb.ops, base + 4u64)
+        let count = read_u32_le(fb.ops, base + 8u64)
+        let aux = read_u32_le(fb.ops, base + 12u64)
+        if kind == OP_BACKDROP_BLUR {
+            has_bd = true
+            if oi < ffe { ffe_safe = false }
+        } else if kind == OP_SHADER {
+            let end = if first < sh_avail { std.num.min(first + count, sh_avail) } else { first }
+            for si in first..end {
+                let so = si.to_u64() * STRIDE_SHADER
+                if (read_u32_le(fb.shaders, so + 92u64) & SHADER_FLAG_LIVE) != 0u32 { has_live = true }
+                if read_u32_le(fb.shaders, so + 76u64) >= 2u32 { sub_blend = true }
+            }
+        } else if kind == OP_SHAPES {
+            if (aux & OP_SHAPES_AUX_HAS_BLEND) != 0u32 { sub_blend = true }
+        } else if kind == OP_IMAGES {
+            let end = if first < img_avail { std.num.min(first + count, img_avail) } else { first }
+            for ii in first..end {
+                if read_u32_le(fb.images, ii.to_u64() * STRIDE_IMAGE + 144u64) >= 2u32 { sub_blend = true }
+            }
+        } else if kind == OP_TRIS_PAINT {
+            if aux < shape_avail && (read_u32_le(fb.shapes, aux.to_u64() * STRIDE_SHAPE + 60u64) & 0x1fu32) >= 2u32 {
+                sub_blend = true
+            }
+        } else if kind == OP_PUSH_LAYER {
+            layer_depth += 1i32
+            if oi < ffe { ffe_safe = false }
+            if count > 0u32 && first < fx_avail {
+                let fo = first.to_u64() * STRIDE_FX
+                if read_u32_le(fb.fx, fo + 4u64) >= 2u32
+                    || (read_u32_le(fb.fx, fo + 8u64) & FX_HDR_BLEND_IF) != 0u32
+                {
+                    sub_blend = true
+                }
+            }
+        } else if kind == OP_POP_LAYER {
+            layer_depth -= 1i32
+            if layer_depth < 0i32 { return }
+        } else if kind == OP_PUSH_MASK {
+            mask_depth += 1i32
+            if oi < ffe { ffe_safe = false }
+        } else if kind == OP_POP_MASK {
+            mask_depth -= 1i32
+            if mask_depth < 0i32 { return }
+            if aux >= 2u32 { sub_blend = true }
+        }
+    }
+    if layer_depth != 0i32 || mask_depth != 0i32 { return }
+
+    let self_has_bd = !ctx.outline && enc_has_self_backdrop_blur(n)
+    let has_raster_mask = if !(n.kind is .Pixel) && !n.has_image_fill() {
+        match n.pixel { .Some(px) => px.mask_enabled && px.mask_surface_id != 0u64, .None => false }
+    } else { false }
+    let is_clipped = n.clip_content && !(n.kind is .Group)
+    let has_opaque = !ctx.outline && !self_has_bd && !has_raster_mask
+        && !n.blend_if.is_active() && enc_has_opaque_fill(d, n)
+    let non_normal = enc_root_has_non_normal_blend(n) || (sub_blend && !(is_clipped && has_opaque))
+
+    let flags = (if is_clipped { CHUNK_FLAG_CLIPPED } else { 0u32 })
+        | (if has_opaque { CHUNK_FLAG_HAS_OPAQUE_FILL } else { 0u32 })
+        | (if has_bd { CHUNK_FLAG_HAS_BACKDROP_BLUR } else { 0u32 })
+        | (if has_live { CHUNK_FLAG_HAS_LIVE_SHADER } else { 0u32 })
+        | (if non_normal { CHUNK_FLAG_NON_NORMAL_BLEND } else { 0u32 })
+
+    fb.chunks.push(SceneChunk {
+        node_id: n.id,
+        // Left 0 until a collision-free, translation-invariant visual hash is warranted.
+        content_hash: 0u64,
+        op_start,
+        op_end,
+        first_fill_op_end: if ffe_safe && !self_has_bd { ffe } else { op_start },
+        min_x,
+        min_y,
+        max_x,
+        max_y,
+        flags,
+    })
+}
+
 /// Encodes a parent's children in back-to-front order, handling `first_on_top`,
 /// bottom-up sibling `MaskKind` scopes, and `clipped_to_below` clipping-mask runs.
 priv fn enc_children(
@@ -1542,17 +1937,18 @@ priv fn enc_children(
     clip_ix: u32,
     ctx: EncCtx,
     depth: u32,
-    mut visited: u64,
+    emit_chunks: bool,
+    mut st: EncState,
     mut fb: FrameBuf,
 ) {
-    if depth > ENC_MAX_DEPTH || visited >= ctx.max_nodes { return }
+    if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
     let clen = d.nodes[parent_ix].children.len()
     if clen == 0u64 { return }
     let fot = d.nodes[parent_ix].layout.first_on_top
     let mask_open = false
 
     let step: u64 = 0u64
-    while step < clen && visited < ctx.max_nodes {
+    while step < clen && st.visited < ctx.max_nodes {
         let cid = d.nodes[parent_ix].children[enc_back_idx(clen, step, fot)]
         let .Some(ci) = d.idx_of(cid) else { step += 1u64; continue }
         if d.nodes[ci].deleted { step += 1u64; continue }
@@ -1576,7 +1972,7 @@ priv fn enc_children(
                 fb.push_op(OP_POP_MASK, 0u32, 0u32, 0u32)
             }
             fb.push_op(OP_PUSH_MASK, 0u32, 0u32, mk)
-            enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut visited, mut fb)
+            enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
             fb.push_op(OP_APPLY_MASK, 0u32, 0u32, mk)
             mask_open = true
             step += 1u64
@@ -1604,32 +2000,48 @@ priv fn enc_children(
                 },
                 .None => true,
             }
-            if base_in_view && visited < ctx.max_nodes {
+            if base_in_view && st.visited < ctx.max_nodes {
                 // Render base once into mask_rt, seed content_rt with its unpremultiplied RGB (a=1)
                 // so clipped layers blend against the real base (C300/C225) without AA edge fringes,
                 // then mask by base alpha and composite with base's blend mode at OP_POP_MASK.
                 let base_bl = d.nodes[ci].blend.to_u32()
                 fb.push_op(OP_PUSH_MASK, 0u32, 0u32, 2u32)
-                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut visited, mut fb)
+                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                 fb.push_op(OP_APPLY_MASK, 0u32, 0u32, 2u32 | ENC_MASK_SEED_BASE)
                 for j in (step + 1u64)..run_end {
-                    if visited >= ctx.max_nodes { break }
+                    if st.visited >= ctx.max_nodes { break }
                     let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
                     if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && d.nodes[ji].visible {
-                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut visited, mut fb)
+                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                     }
                 }
                 fb.push_op(OP_POP_MASK, 0u32, 0u32, if base_bl >= 2u32 { base_bl } else { 0u32 })
             }
         } else {
-            // Encode base sibling normally.
-            enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut visited, mut fb)
+            // Encode base sibling normally; wrap standalone top-level non-empty containers in a `SceneChunk`.
+            let want_chunk = emit_chunks && !mask_open && mk == 0u32 && !has_vis_clipped
+                && !d.nodes[ci].clipped_to_below && enc_is_chunk_container(d.nodes[ci])
+            if want_chunk {
+                fb.last_op_kind = 0u32
+                let op_start = fb.op_count()
+                st.chunk_root_armed = true
+                st.chunk_op_start = op_start
+                st.chunk_first_fill_end = op_start
+                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
+                st.chunk_root_armed = false
+                let ffe = st.chunk_first_fill_end
+                let op_end = fb.op_count()
+                fb.last_op_kind = 0u32
+                enc_finish_chunk(d, ci, op_start, op_end, ffe, ctx, mut fb)
+            } else {
+                enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
+            }
             if has_vis_clipped && ctx.outline {
                 for j in (step + 1u64)..run_end {
-                    if visited >= ctx.max_nodes { break }
+                    if st.visited >= ctx.max_nodes { break }
                     let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
                     if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && d.nodes[ji].visible {
-                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut visited, mut fb)
+                        enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                     }
                 }
             }
@@ -1649,10 +2061,12 @@ priv fn enc_node(
     clip_ix: u32,
     ctx: EncCtx,
     depth: u32,
-    mut visited: u64,
+    mut st: EncState,
     mut fb: FrameBuf,
 ) {
-    if depth > ENC_MAX_DEPTH || visited >= ctx.max_nodes { return }
+    let is_chunk_root = st.chunk_root_armed
+    st.chunk_root_armed = false
+    if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
     let n = d.nodes[ni]
     if n.deleted || !n.visible { return }
     if n.kind is .Slice || n.kind is .Page { return }
@@ -1671,7 +2085,7 @@ priv fn enc_node(
         }
     }
 
-    visited += 1u64
+    st.visited += 1u64
 
     // Determine whether this node needs an isolated offscreen `OP_PUSH_LAYER` / `OP_POP_LAYER`.
     let analytic_sh = enc_has_analytic_shadow(n)
@@ -1755,6 +2169,8 @@ priv fn enc_node(
     let hf = geom.max_f64(0.0, n.h).to_f32()
     let rc = n.radii.clamped(n.w, n.h)
 
+    let self_has_bd = is_chunk_root && !needs_layer && !ctx.outline && enc_has_self_backdrop_blur(n)
+
     match n.kind {
         .Section => {
             if self_visible {
@@ -1764,11 +2180,12 @@ priv fn enc_node(
                     enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_FILL, 1u32, 0x08ffffffu32, fill_op, 0.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
                 }
             }
+            enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
             if n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, mut visited, mut fb)
+                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
             }
             if self_visible {
                 enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
@@ -1785,11 +2202,12 @@ priv fn enc_node(
                 if !needs_layer { enc_emit_backdrop_blurs(n, false, false, node_op, inner_clip, ctx, mut fb) }
                 had_fill = enc_emit_box_fills(d, n, false, false, fill_op, inner_clip, ctx, mut fb)
             }
+            enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
             if n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, mut visited, mut fb)
+                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
             }
             if self_visible {
                 enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
@@ -1810,7 +2228,7 @@ priv fn enc_node(
                     let gp = enc_layer_blur_pad(n, has_fx_shadow)
                     if gp > 0.0 { EncCtx { cull_rect: .Some(cr.expand(gp)), ..ctx } } else { ctx }
                 } else { ctx }
-                enc_children(d, ni, cc, gctx, depth, mut visited, mut fb)
+                enc_children(d, ni, cc, gctx, depth, false, mut st, mut fb)
             }
         },
         .Rect => {
@@ -1866,7 +2284,7 @@ priv fn enc_node(
             }
         },
         .Text => {
-            enc_emit_text(d, n, fill_op, node_op, inner_clip, ctx, mut fb)
+            enc_emit_text(d, n, fill_op, node_op, inner_clip, ctx, mut st.text_dedup, mut fb)
         },
         .Pixel => {
             let drew_px = false
@@ -1917,11 +2335,12 @@ priv fn enc_node(
                     enc_emit_solid_rect(n.world_xf, wf, hf, rc, SK_RECT_FILL, 1u32, 0xff1d1716u32, fill_op, 0.0f32, 0.0f32, 0.0f32, inner_clip, ctx, mut fb)
                 }
             }
+            enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
             if n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, mut visited, mut fb)
+                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
             } else if self_visible && !ctx.outline {
                 enc_emit_code_placeholder(n, node_op, inner_clip, ctx, mut fb)
             }
@@ -1966,17 +2385,17 @@ pub fn encode_page(d: doc.Doc, page_id: geom.NodeId, opts: EncodeOpts, mut fb: F
         aa_px,
         max_nodes: opts.max_nodes,
     }
-    let visited: u64 = 0u64
+    let st = EncState {}
     if opts.only_node.is_some() {
         if d.idx_of(opts.only_node) is .Some(ni) && !d.nodes[ni].deleted {
             if d.nodes[ni].kind is .Page {
-                enc_children(d, ni, NO_CLIP, ctx, 0u32, mut visited, mut fb)
+                enc_children(d, ni, NO_CLIP, ctx, 0u32, true, mut st, mut fb)
             } else {
-                enc_node(d, ni, NO_CLIP, ctx, 0u32, mut visited, mut fb)
+                enc_node(d, ni, NO_CLIP, ctx, 0u32, mut st, mut fb)
             }
         }
     } else if d.idx_of(page_id) is .Some(pi) && !d.nodes[pi].deleted {
-        enc_children(d, pi, NO_CLIP, ctx, 0u32, mut visited, mut fb)
+        enc_children(d, pi, NO_CLIP, ctx, 0u32, true, mut st, mut fb)
     }
     fb.seal_scene_strings()
 }
@@ -1990,7 +2409,7 @@ priv fn enc_transition_frame(
     clip_ix: u32,
     stage: geom.Rect,
     ctx: EncCtx,
-    mut visited: u64,
+    mut st: EncState,
     mut fb: FrameBuf,
 ) {
     let op = geom.clamp_f32(enc_fin_f32(opacity, 1.0f32), 0.0f32, 1.0f32)
@@ -2002,7 +2421,7 @@ priv fn enc_transition_frame(
         ..ctx
     }
     if op >= 0.999f32 {
-        enc_node(d, ni, clip_ix, sctx, 0u32, mut visited, mut fb)
+        enc_node(d, ni, clip_ix, sctx, 0u32, mut st, mut fb)
         return
     }
     let fx0 = fb.fx_count()
@@ -2014,7 +2433,7 @@ priv fn enc_transition_frame(
     }
     let _ = fb.push_fx(FX_LAYER_HEADER, doc.BlendMode.Normal.to_u32(), 0u32, op, hdr_p, 0u32, 0u32, 0u32)
     fb.push_op(OP_PUSH_LAYER, fx0, 1u32, clip_ix)
-    enc_node(d, ni, NO_CLIP, sctx, 0u32, mut visited, mut fb)
+    enc_node(d, ni, NO_CLIP, sctx, 0u32, mut st, mut fb)
     fb.push_op(OP_POP_LAYER, fx0, 1u32, clip_ix)
 }
 
@@ -2073,34 +2492,34 @@ pub fn encode_transition(
     }
     let stage = geom.Rect.new(tr.x, tr.y, w, h)
     let clip_ix = fb.push_clip(geom.Affine.translate(tr.x, tr.y), ctx.anchor_x, ctx.anchor_y, w.to_f32(), h.to_f32(), geom.Radii.zero(), NO_CLIP, 0u32)
-    let visited: u64 = 0u64
+    let st = EncState {}
     match kind {
         .Dissolve | .SmartAnimate => {
-            enc_transition_frame(d, fi, bx, by, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, ti, 0.0, 0.0, op, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, fi, bx, by, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, ti, 0.0, 0.0, op, clip_ix, stage, ctx, mut st, mut fb)
         },
         .MoveIn => {
-            enc_transition_frame(d, fi, bx, by, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, fi, bx, by, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
         .MoveOut => {
-            enc_transition_frame(d, ti, 0.0, 0.0, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, ti, 0.0, 0.0, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
         .Push => {
-            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
         .SlideIn => {
-            enc_transition_frame(d, fi, bx + ux * w * t * 0.3, by + uy * h * t * 0.3, 1.0f32 - 0.3f32 * op, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, fi, bx + ux * w * t * 0.3, by + uy * h * t * 0.3, 1.0f32 - 0.3f32 * op, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, ti, -ux * w * inv, -uy * h * inv, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
         .SlideOut => {
-            enc_transition_frame(d, ti, -ux * w * inv * 0.3, -uy * h * inv * 0.3, 0.7f32 + 0.3f32 * op, clip_ix, stage, ctx, mut visited, mut fb)
-            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, ti, -ux * w * inv * 0.3, -uy * h * inv * 0.3, 0.7f32 + 0.3f32 * op, clip_ix, stage, ctx, mut st, mut fb)
+            enc_transition_frame(d, fi, bx + ux * w * t, by + uy * h * t, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
         .Instant => {
-            enc_transition_frame(d, ti, 0.0, 0.0, 1.0f32, clip_ix, stage, ctx, mut visited, mut fb)
+            enc_transition_frame(d, ti, 0.0, 0.0, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
     }
     fb.seal_scene_strings()
@@ -2704,4 +3123,150 @@ test "enc_children: bottom-up Use as mask and clipped_to_below op order" {
     // Text header (fx[4]): p4 = 84, fx[5] = FX_DROP_SHADOW.
     assert std.f32.from_bits(read_u32_le(fb.fx, 4u64 * STRIDE_FX + 32u64)) == 84.0f32
     assert read_u32_le(fb.fx, 5u64 * STRIDE_FX) == FX_DROP_SHADOW
+}
+
+test "encode_page text meta/dedup, shape blend aux, shader live flag, and SceneChunks" {
+    let none = geom.NodeId.none()
+    let fb = FrameBuf.new()
+
+    // 1. TextDraw max_font_size, desc_hash, and fb.strings dedup across duplicates.
+    let dt = doc.Doc.new("et", "TextDedup", 1u64)
+    let pt = dt.pages[0u64]
+    for i in 0u64..10u64 {
+        let t = doc.Node.new(none, .Text, "Dup")
+        t.x = (i * 100u64).to_f64(); t.w = 80.0; t.h = 30.0
+        let td = doc.TextData { content: "Hello World" }
+        td.style.font_size = 14.0
+        let ss = doc.TextStyle {}
+        ss.font_size = 28.0
+        td.spans.push(doc.TextSpan { start: 0u32, end: 5u32, style: ss })
+        t.text = .Some(move td)
+        let _ = dt.add_node(pt, move t)
+    }
+    encode_page(dt, pt, EncodeOpts {}, mut fb)
+    assert fb.text_count() == 10u32
+    let off0 = read_u32_le(fb.texts, 56u64)
+    let len0 = read_u32_le(fb.texts, 60u64)
+    assert fb.strings.len() == len0.to_u64()
+    let jstr = std.text.from_utf8_lossy(fb.strings.view_of()[off0.to_u64()..(off0 + len0).to_u64()])
+    let want_h = std.hash.wyhash(jstr, TEXT_DESC_HASH_SEED)
+    for i in 0u64..10u64 {
+        let base = i * STRIDE_TEXT
+        assert read_u32_le(fb.texts, base + 56u64) == off0
+        assert read_u32_le(fb.texts, base + 60u64) == len0
+        assert std.f32.from_bits(read_u32_le(fb.texts, base + 68u64)) == 28.0f32
+        let hlo = read_u32_le(fb.texts, base + 72u64).to_u64()
+        let hhi = read_u32_le(fb.texts, base + 76u64).to_u64()
+        assert (hlo | (hhi << 32u64)) == want_h
+    }
+
+    // 2. OP_SHAPES_AUX_HAS_BLEND separates non-normal blend shapes from normal runs.
+    let db = doc.Doc.new("eb", "BlendAux", 1u64)
+    let pb = db.pages[0u64]
+    let r0 = doc.Node.new(none, .Rect, "N0"); r0.w = 10.0; r0.h = 10.0
+    r0.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = db.add_node(pb, move r0)
+    let r1 = doc.Node.new(none, .Rect, "M1"); r1.w = 10.0; r1.h = 10.0
+    let mp = doc.Paint.solid(geom.Color.white()); mp.blend = .Multiply
+    r1.fills.push(move mp)
+    let _ = db.add_node(pb, move r1)
+    let r2 = doc.Node.new(none, .Rect, "N2"); r2.w = 10.0; r2.h = 10.0
+    r2.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = db.add_node(pb, move r2)
+    encode_page(db, pb, EncodeOpts {}, mut fb)
+    assert fb.op_count() == 3u32 && fb.chunks.len() == 0u64
+    assert read_u32_le(fb.ops, 12u64) == 0u32
+    assert read_u32_le(fb.ops, 16u64 + 12u64) == OP_SHAPES_AUX_HAS_BLEND
+    assert read_u32_le(fb.ops, 32u64 + 12u64) == 0u32
+
+    // 3. SHADER_FLAG_LIVE set only on live shaders (no collision with ENC_PAPER_IS_ELLIPSE).
+    let ds = doc.Doc.new("esh", "ShaderLive", 1u64)
+    let ps = ds.pages[0u64]
+    let sl = doc.Node.new(none, .Ellipse, "LiveEll"); sl.w = 40.0; sl.h = 40.0
+    sl.fills.push(doc.Paint.shader("aurora", [doc.ShaderParam { name: "speed", label: "Speed", kind: .Float, x: 1.0 }]))
+    let _ = ds.add_node(ps, move sl)
+    let sst = doc.Node.new(none, .Shader, "Static"); sst.w = 40.0; sst.h = 40.0
+    sst.fills.push(doc.Paint.shader("halftone", []))
+    let _ = ds.add_node(ps, move sst)
+    encode_page(ds, ps, EncodeOpts {}, mut fb)
+    assert fb.shader_count() == 2u32
+    assert read_u32_le(fb.shaders, 92u64) == (ENC_PAPER_IS_ELLIPSE | SHADER_FLAG_LIVE)
+    assert read_u32_le(fb.shaders, STRIDE_SHADER + 92u64) == 0u32
+
+    // 4. SceneChunks: disjoint, sorted, anchor-relative, first_fill_op_end, flags, mask-run skip.
+    let dc = doc.Doc.new("ec", "Chunks", 1u64)
+    let pc = dc.pages[0u64]
+
+    // Chunk 0: clipped opaque frame with child rect + live shader + child backdrop blur.
+    let f0 = doc.Node.new(none, .Frame, "Board0")
+    f0.x = 100.0; f0.y = 200.0; f0.w = 400.0; f0.h = 300.0; f0.clip_content = true
+    f0.fills.push(doc.Paint.solid(geom.Color.white()))
+    let f0_id = dc.add_node(pc, move f0)
+    let c0 = doc.Node.new(none, .Rect, "C0"); c0.x = 10.0; c0.y = 10.0; c0.w = 50.0; c0.h = 50.0
+    c0.fills.push(doc.Paint.solid(geom.Color.black()))
+    c0.effects.push(doc.Effect { kind: .BackgroundBlur, radius: 10.0 })
+    let _ = dc.add_node(f0_id, move c0)
+    let c0s = doc.Node.new(none, .Shader, "C0S"); c0s.x = 20.0; c0s.y = 20.0; c0s.w = 40.0; c0s.h = 40.0
+    c0s.fills.push(doc.Paint.shader("aurora", []))
+    let _ = dc.add_node(f0_id, move c0s)
+    // Out-of-bounds child of clipped frame must NOT expand chunk 0 bounds.
+    let c0o = doc.Node.new(none, .Rect, "ClippedOut"); c0o.x = 5000.0; c0o.y = 0.0; c0o.w = 50.0; c0o.h = 50.0
+    c0o.fills.push(doc.Paint.solid(geom.Color.black()))
+    let _ = dc.add_node(f0_id, move c0o)
+
+    // Chunk 1: isolated (opacity < 1) frame with self backdrop blur -> first_fill_op_end == op_start.
+    let f1 = doc.Node.new(none, .Frame, "Board1")
+    f1.x = 1000.0; f1.y = 200.0; f1.w = 200.0; f1.h = 200.0; f1.clip_content = true; f1.opacity = 0.5f32
+    f1.fills.push(doc.Paint.solid(geom.Color.white()))
+    f1.effects.push(doc.Effect { kind: .BackgroundBlur, radius: 8.0 })
+    let f1_id = dc.add_node(pc, move f1)
+    let c1 = doc.Node.new(none, .Rect, "C1"); c1.w = 20.0; c1.h = 20.0
+    c1.fills.push(doc.Paint.solid(geom.Color.black()))
+    let _ = dc.add_node(f1_id, move c1)
+
+    // Chunk 2: unclipped frame with overflowing child + non-normal blend child.
+    let f2 = doc.Node.new(none, .Frame, "Board2")
+    f2.x = 2000.0; f2.y = 200.0; f2.w = 100.0; f2.h = 100.0; f2.clip_content = false
+    let f2_id = dc.add_node(pc, move f2)
+    let c2 = doc.Node.new(none, .Rect, "C2"); c2.x = 300.0; c2.y = 0.0; c2.w = 50.0; c2.h = 50.0
+    let c2p = doc.Paint.solid(geom.Color.white()); c2p.blend = .Screen
+    c2.fills.push(move c2p)
+    let _ = dc.add_node(f2_id, move c2)
+
+    // Sibling mask + masked container after it: neither may emit a chunk.
+    let msk = doc.Node.new(none, .Frame, "Mask"); msk.x = 3000.0; msk.w = 100.0; msk.h = 100.0; msk.mask = .Vector
+    msk.fills.push(doc.Paint.solid(geom.Color.white()))
+    let msk_id = dc.add_node(pc, move msk)
+    let mc = doc.Node.new(none, .Rect, "MC"); mc.w = 10.0; mc.h = 10.0
+    mc.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = dc.add_node(msk_id, move mc)
+    let fm = doc.Node.new(none, .Frame, "Masked"); fm.x = 3000.0; fm.w = 100.0; fm.h = 100.0
+    let fm_id = dc.add_node(pc, move fm)
+    let fmc = doc.Node.new(none, .Rect, "FMC"); fmc.w = 10.0; fmc.h = 10.0
+    fmc.fills.push(doc.Paint.solid(geom.Color.white()))
+    let _ = dc.add_node(fm_id, move fmc)
+
+    encode_page(dc, pc, EncodeOpts { anchor_x: 50.0, anchor_y: 100.0 }, mut fb)
+    assert fb.chunks.len() == 3u64
+    let ch0 = fb.chunks[0u64]
+    let ch1 = fb.chunks[1u64]
+    let ch2 = fb.chunks[2u64]
+    assert ch0.node_id == f0_id && ch1.node_id == f1_id && ch2.node_id == f2_id
+    assert ch0.op_start < ch0.first_fill_op_end && ch0.first_fill_op_end < ch0.op_end
+    assert ch0.op_end <= ch1.op_start && ch1.op_end <= ch2.op_start
+    assert ch0.min_x <= 50.0f32 && ch0.max_x >= 450.0f32 && ch0.max_x < 500.0f32
+    assert ch0.min_y <= 100.0f32 && ch0.max_y >= 400.0f32
+    assert (ch0.flags & CHUNK_FLAG_CLIPPED) != 0u32
+    assert (ch0.flags & CHUNK_FLAG_HAS_OPAQUE_FILL) != 0u32
+    assert (ch0.flags & CHUNK_FLAG_HAS_BACKDROP_BLUR) != 0u32
+    assert (ch0.flags & CHUNK_FLAG_HAS_LIVE_SHADER) != 0u32
+    assert (ch0.flags & CHUNK_FLAG_NON_NORMAL_BLEND) == 0u32
+
+    assert ch1.first_fill_op_end == ch1.op_start
+    assert (ch1.flags & CHUNK_FLAG_HAS_OPAQUE_FILL) == 0u32
+    assert (ch1.flags & CHUNK_FLAG_HAS_BACKDROP_BLUR) != 0u32
+
+    assert (ch2.flags & CHUNK_FLAG_CLIPPED) == 0u32
+    assert (ch2.flags & CHUNK_FLAG_NON_NORMAL_BLEND) != 0u32
+    assert ch2.max_x >= 2300.0f32 // (2000 + 300 + 50) - 50 = 2300
 }

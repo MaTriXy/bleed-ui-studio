@@ -245,12 +245,17 @@ priv fn ht_node_local_path(d: doc.Doc, ni: u64, tol: f64, depth: u32) -> doc.Vec
 priv fn ht_node_self(d: doc.Doc, ni: u64, world_pt: geom.Pt, z: f64, is_top_frame: bool) -> bool {
     let n = d.nodes[ni]
     if n.kind is .Group || n.kind is .Page { return false }
+    let world_slop = HT_STROKE_SLOP_PX / z
+    if n.strokes.len() == 0u64 && !(n.kind is .Arrow) && !(n.kind is .Text)
+        && n.world_bounds.is_valid() && !n.world_bounds.expand(world_slop).contains(world_pt)
+    {
+        return false
+    }
     let (has_fill, has_stroke, out_ext, in_ext, max_sw) = ht_paint_info(n)
     let sx = geom.max_f64(n.world_xf.scale_x(), 1.0e-6)
     let sy = geom.max_f64(n.world_xf.scale_y(), 1.0e-6)
     let s_max = geom.max_f64(sx, sy)
     let s_avg = 0.5 * (sx + sy)
-    let world_slop = HT_STROKE_SLOP_PX / z
     let extra = (out_ext + max_sw * 0.5) * s_max + world_slop
     let arrow_pad = if n.kind is .Arrow { geom.max_f64(12.0, max_sw * 3.0) * s_max } else { 0.0 }
     if n.world_bounds.is_valid() && !n.world_bounds.expand(extra + arrow_pad).contains(world_pt) {
@@ -359,14 +364,14 @@ priv fn ht_inside_clip(n: doc.Node, world_pt: geom.Pt) -> bool {
 }
 
 /// Checks whether `world_pt` hits the `18/zoom` title bar above a top-level frame/section/component.
+/// Matches `OV_TITLE_MIN_W_PX` so hidden zoomed-out titles are not phantom-clickable.
 @inline
 priv fn ht_in_title_bar(n: doc.Node, world_pt: geom.Pt, z: f64) -> bool {
     if !n.kind.is_frame_like() { return false }
     let wb = n.world_bounds
-    if !wb.is_valid() { return false }
+    if !wb.is_valid() || wb.w * z < OV_TITLE_MIN_W_PX { return false }
     let th = HT_TITLE_H_PX / z
-    let tw = geom.max_f64(wb.w, 24.0 / z)
-    world_pt.x >= wb.x && world_pt.x <= wb.x + tw
+    world_pt.x >= wb.x && world_pt.x <= wb.x + wb.w
         && world_pt.y >= wb.y - th && world_pt.y < wb.y
 }
 
@@ -401,29 +406,36 @@ priv fn ht_pick_node(
     let is_bool = n.kind is .Boolean
 
     if is_group || is_frame || is_bool {
+        // Only clipped frame-like containers bound their children to `n.world_bounds`;
+        // groups, sections, and unclipped frames may have children outside their own rect.
         let can_enter_children = if n.clip_content && is_frame {
             ht_inside_clip(n, world_pt)
         } else {
             true
         }
-        let entered = deep || (scope.is_some() && d.is_ancestor(id, scope))
+        if !can_enter_children && n.strokes.len() == 0u64 {
+            return geom.NodeId.none()
+        }
         // Top-level Frame/Section/Component/ComponentSet (and frames directly in a Section)
         // pass single clicks directly through to their direct children (direct-child pass-through).
         let is_artboard = parent_is_canvas && match n.kind {
             .Frame | .Section | .Component | .ComponentSet => true,
             _ => false,
         }
-        let pass_through = entered || is_artboard
-        let child_canvas = n.kind is .Section
 
-        if can_enter_children && n.children.len() > 0u64 && (!is_bool || entered) {
-            let clen = n.children.len()
-            let fot = n.layout.first_on_top
-            for s in 0u64..clen {
-                let cid = n.children[ht_front_idx(clen, s, fot)]
-                let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, child_canvas, depth + 1u32)
-                if hit.is_some() {
-                    return if pass_through { hit } else { id }
+        if can_enter_children && n.children.len() > 0u64 {
+            let entered = deep || (scope.is_some() && d.is_ancestor(id, scope))
+            if !is_bool || entered {
+                let pass_through = entered || is_artboard
+                let child_canvas = n.kind is .Section
+                let clen = n.children.len()
+                let fot = n.layout.first_on_top
+                for s in 0u64..clen {
+                    let cid = n.children[ht_front_idx(clen, s, fot)]
+                    let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, child_canvas, depth + 1u32)
+                    if hit.is_some() {
+                        return if pass_through { hit } else { id }
+                    }
                 }
             }
         }
@@ -483,6 +495,53 @@ pub fn hit_test(
     let fot = d.nodes[pi].layout.first_on_top
     for s in 0u64..clen {
         let cid = d.nodes[pi].children[ht_front_idx(clen, s, fot)]
+        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32)
+        if hit.is_some() { return hit }
+    }
+    geom.NodeId.none()
+}
+
+/// BVH-accelerated companion to `hit_test`. Lazily builds a top-level BVH when `page_id` has
+/// more than 64 direct children and falls back to `hit_test` otherwise, preserving exact z-order.
+pub fn hit_test_with_bvh(
+    mut bvh: Bvh,
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    world_pt: geom.Pt,
+    zoom: f64,
+    deep: bool,
+    scope_parent: geom.NodeId,
+    current_sel: [geom.NodeId],
+) -> geom.NodeId {
+    if !std.f64.is_finite(world_pt.x) || !std.f64.is_finite(world_pt.y) {
+        return geom.NodeId.none()
+    }
+    let .Some(pi) = d.idx_of(page_id) else { return geom.NodeId.none() }
+    if d.nodes[pi].deleted { return geom.NodeId.none() }
+    if d.nodes[pi].children.len() <= 64u64 {
+        return hit_test(d, page_id, world_pt, zoom, deep, scope_parent, current_sel)
+    }
+    if bvh.needs_rebuild(page_id, d.rev) || !bvh.top_level_only {
+        bvh.build_top_level(d, page_id)
+    }
+    let z = ht_safe_zoom(zoom)
+    let slop = HT_STROKE_SLOP_PX / z + 1.0e-6
+    // Expand downward so a pointer inside a frame's `18/zoom` title bar above `wb.y` finds it.
+    let title_pad = 24.0 / z
+    let qr = geom.Rect.from_ltrb(
+        world_pt.x - slop,
+        world_pt.y - slop,
+        world_pt.x + slop,
+        world_pt.y + geom.max_f64(slop, title_pad),
+    )
+    let cands: Vec<u64> = []
+    bvh_query_rect_top_down(bvh, qr, mut cands)
+    if cands.len() == 0u64 { return geom.NodeId.none() }
+    let scope = ht_effective_scope(d, page_id, scope_parent, current_sel)
+    for i in 0u64..cands.len() {
+        let ci = cands[i]
+        if ci >= d.nodes.len() { continue }
+        let cid = d.nodes[ci].id
         let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32)
         if hit.is_some() { return hit }
     }
@@ -1058,4 +1117,65 @@ test "hit_test_selection_handles returns visual corners/edges on flipped shapes"
     d.recompute_subtree_transforms(lid)
     assert hit_test_selection_handles(d, [lid], geom.Pt.new(300.0, 300.0), 1.0, false, false) == .Corner(1u32)
     assert hit_test_selection_handles(d, [lid], geom.Pt.new(100.0, 300.0), 1.0, false, false) == .Corner(3u32)
+}
+
+test "hit_test title-bar 40px threshold and hit_test_with_bvh parity" {
+    let d = doc.Doc.new("h3", "HitBvh", 1u64)
+    let page = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let empty: Vec<geom.NodeId> = []
+    let bvh = Bvh.new()
+
+    // 80 spaced frames (> 64 threshold); each 200x100.
+    let first_id = none
+    for i in 0u64..80u64 {
+        let f = doc.Node.new(none, .Frame, "F")
+        f.x = (i * 300u64).to_f64(); f.y = 100.0; f.w = 200.0; f.h = 100.0
+        f.clip_content = true
+        f.fills.push(doc.Paint.solid(geom.Color.white()))
+        let id = d.add_node(page, move f)
+        if i == 0u64 { first_id = id }
+    }
+
+    // Overlapping top frame over frame 0
+    let top = doc.Node.new(none, .Frame, "Top")
+    top.x = 0.0; top.y = 100.0; top.w = 200.0; top.h = 100.0
+    top.clip_content = true
+    top.fills.push(doc.Paint.solid(geom.Color.black()))
+    let top_id = d.add_node(page, move top)
+
+    // Unclipped frame with a child overflowing far outside its own rect
+    let uf = doc.Node.new(none, .Frame, "Unclipped")
+    uf.x = 0.0; uf.y = 1000.0; uf.w = 100.0; uf.h = 100.0
+    uf.clip_content = false
+    let ufid = d.add_node(page, move uf)
+    let ov = doc.Node.new(none, .Rect, "Overflow")
+    ov.x = 500.0; ov.y = 0.0; ov.w = 40.0; ov.h = 40.0
+    ov.fills.push(doc.Paint.solid(geom.Color.white()))
+    let ovid = d.add_node(ufid, move ov)
+
+    // Pre-populate with a full-tree BVH; hit_test_with_bvh must rebuild as top-level-only.
+    bvh.build(d, page)
+    assert !bvh.top_level_only
+    assert hit_test_with_bvh(mut bvh, d, page, geom.Pt.new(50.0, 150.0), 1.0, false, none, empty.view_of()) == top_id
+    assert bvh.top_level_only
+    assert bvh.len() == 82u64
+
+    // Overflowing child of unclipped frame is still found via subtree bounds.
+    assert hit_test_with_bvh(mut bvh, d, page, geom.Pt.new(520.0, 1020.0), 1.0, false, none, empty.view_of()) == ovid
+
+    // Title bar: 200 * 0.25 = 50 px (>= 40) hits; 200 * 0.15 = 30 px (< 40) misses.
+    let tb_pt_ok = geom.Pt.new(50.0, 100.0 - 10.0 / 0.25)
+    assert hit_test(d, page, tb_pt_ok, 0.25, false, none, empty.view_of()) == top_id
+    assert hit_test_with_bvh(mut bvh, d, page, tb_pt_ok, 0.25, false, none, empty.view_of()) == top_id
+    let tb_pt_small = geom.Pt.new(50.0, 100.0 - 10.0 / 0.15)
+    assert hit_test(d, page, tb_pt_small, 0.15, false, none, empty.view_of()) == none
+    assert hit_test_with_bvh(mut bvh, d, page, tb_pt_small, 0.15, false, none, empty.view_of()) == none
+
+    // Empty space misses; rev bump triggers lazy rebuild (and respects first_on_top).
+    assert hit_test_with_bvh(mut bvh, d, page, geom.Pt.new(-500.0, -500.0), 1.0, false, none, empty.view_of()) == none
+    let .Some(pi) = d.idx_of(page) else { assert false; return }
+    d.nodes[pi].layout.first_on_top = true
+    d.bump()
+    assert hit_test_with_bvh(mut bvh, d, page, geom.Pt.new(50.0, 150.0), 1.0, false, none, empty.view_of()) == first_id
 }

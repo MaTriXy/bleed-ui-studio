@@ -47,6 +47,7 @@ priv struct BvhWalk {
 pub struct Bvh {
     pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
     pub doc_rev: u64 = 0u64
+    pub top_level_only: bool = false
     pub nodes: Vec<BvhNode> = []
     pub items: Vec<BvhItem> = []
 }
@@ -56,6 +57,7 @@ pub fn Bvh.new() -> Bvh { Bvh {} }
 pub fn Bvh.clear(mut b: Bvh) {
     b.page_id = geom.NodeId.none()
     b.doc_rev = 0u64
+    b.top_level_only = false
     b.nodes.clear()
     b.items.clear()
 }
@@ -136,6 +138,7 @@ priv fn bvh_select_nth(mut items: Vec<BvhItem>, start: u64, end: u64, k: u64, ax
 pub fn Bvh.build_items(mut b: Bvh, page_id: geom.NodeId, doc_rev: u64, move items: Vec<BvhItem>) {
     b.page_id = page_id
     b.doc_rev = doc_rev
+    b.top_level_only = false
     b.nodes.clear()
     b.items = move items
     if b.items.len() > BVH_MAX_ITEMS {
@@ -309,6 +312,133 @@ pub fn Bvh.build(mut b: Bvh, d: doc.Doc, page_id: geom.NodeId) {
     }
 
     b.build_items(page_id, d.rev, move items)
+}
+
+/// Computes conservative, zoom-independent world-space hit bounds for node `ni` and any
+/// unclipped visible descendants (including stroke extents, arrowheads, and unmeasured text).
+priv fn bvh_subtree_hit_bounds(d: doc.Doc, ni: u64, depth: u32) -> geom.Rect {
+    let n = d.nodes[ni]
+    let self_bb = if n.kind is .Group || n.kind is .Page {
+        geom.Rect.empty()
+    } else {
+        let bb = n.world_bounds
+        if n.kind is .Text && (n.w <= 0.0 || n.h <= 0.0) {
+            let tw = if n.w > 0.0 { n.w } else {
+                match n.text { .Some(td) => geom.max_f64(td.measured_w, 8.0), .None => 8.0 }
+            }
+            let th = if n.h > 0.0 { n.h } else {
+                match n.text { .Some(td) => geom.max_f64(td.measured_h, 12.0), .None => 12.0 }
+            }
+            bb = bb.union(n.world_xf.transform_rect(geom.Rect.new(0.0, 0.0, tw, th)))
+        }
+        if bb.is_valid() && (n.strokes.len() > 0u64 || n.kind is .Arrow) {
+            let (_, _, out_ext, _, max_sw) = ht_paint_info(n)
+            let sx = geom.max_f64(n.world_xf.scale_x(), 1.0e-6)
+            let sy = geom.max_f64(n.world_xf.scale_y(), 1.0e-6)
+            let s_max = geom.finite_or(geom.max_f64(sx, sy), 1.0)
+            let extra = (out_ext + max_sw * 0.5) * s_max
+            let arrow_pad = if n.kind is .Arrow { geom.max_f64(12.0, max_sw * 3.0) * s_max } else { 0.0 }
+            let pad = geom.finite_or(extra + arrow_pad, 0.0)
+            if pad > 0.0 { bb = bb.expand(pad) }
+        }
+        bb
+    }
+    let clen = n.children.len()
+    if clen == 0u64 || depth >= HT_MAX_DEPTH { return self_bb }
+    let is_frame = n.kind.is_frame_like()
+    if is_frame && n.clip_content { return self_bb }
+    if !is_frame && !(n.kind is .Group) && !(n.kind is .Boolean) { return self_bb }
+    let acc = self_bb
+    for k in 0u64..clen {
+        if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
+            let cb = bvh_subtree_hit_bounds(d, ci, depth + 1u32)
+            if cb.is_valid() { acc = acc.union(cb) }
+        }
+    }
+    acc
+}
+
+/// Rebuilds the BVH over only the live, visible top-level children of `page_id` in back-to-front
+/// paint order, storing conservative zoom-independent subtree hit bounds (clipped frames are O(1)).
+/// Callers querying for title bars or stroke slop expand their query rect by the zoom-scaled margin.
+pub fn Bvh.build_top_level(mut b: Bvh, d: doc.Doc, page_id: geom.NodeId) {
+    let items: Vec<BvhItem> = std.mem.take(mut b.items)
+    items.clear()
+    let .Some(pi) = d.idx_of(page_id) else {
+        b.build_items(page_id, d.rev, move items)
+        b.top_level_only = true
+        return
+    }
+    if d.nodes[pi].deleted {
+        b.build_items(page_id, d.rev, move items)
+        b.top_level_only = true
+        return
+    }
+    let p_len = d.nodes[pi].children.len()
+    let p_rev = d.nodes[pi].layout.first_on_top
+    let order: u32 = 0u32
+    for step in 0u64..p_len {
+        if items.len() >= BVH_MAX_ITEMS { break }
+        let k = if p_rev { p_len - 1u64 - step } else { step }
+        let cid = d.nodes[pi].children[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !d.nodes[ci].visible { continue }
+        let bb = bvh_subtree_hit_bounds(d, ci, 0u32)
+        if bb.is_valid() {
+            items.push(BvhItem { node_idx: ci, paint_order: order, bounds: bb })
+            if order < std.u32.MAX { order += 1u32 }
+        }
+    }
+    b.build_items(page_id, d.rev, move items)
+    b.top_level_only = true
+}
+
+/// Clears `out` and writes every `node_idx` whose indexed bounds intersect `r`,
+/// ordered top-to-bottom (descending `paint_order`).
+priv fn bvh_query_rect_top_down(b: Bvh, r: geom.Rect, mut out: Vec<u64>) {
+    out.clear()
+    if b.nodes.len() == 0u64 || !r.is_valid() { return }
+    let rx0 = r.x
+    let ry0 = r.y
+    let rx1 = r.x + r.w
+    let ry1 = r.y + r.h
+    let hits: Vec<(u32, u64)> = []
+    let stack: Vec<u32> = Vec.with_capacity(64u64)
+    stack.push(0u32)
+    while stack.len() > 0u64 {
+        let top_i = stack.len() - 1u64
+        let ni = stack[top_i].to_u64()
+        stack.truncate(top_i)
+        if ni >= b.nodes.len() { continue }
+        let nd = b.nodes[ni]
+        if nd.max_x < rx0 || nd.min_x > rx1 || nd.max_y < ry0 || nd.min_y > ry1 {
+            continue
+        }
+        if nd.count > 0u32 {
+            let s = nd.left_or_first.to_u64()
+            let e = s + nd.count.to_u64()
+            for i in s..e {
+                let it = b.items[i]
+                if it.bounds.x <= rx1 && it.bounds.x + it.bounds.w >= rx0
+                    && it.bounds.y <= ry1 && it.bounds.y + it.bounds.h >= ry0
+                {
+                    hits.push((it.paint_order, it.node_idx))
+                }
+            }
+        } else {
+            stack.push(nd.right)
+            stack.push(nd.left_or_first)
+        }
+    }
+    let hn = hits.len()
+    if hn > 1u64 {
+        hits.sort_unstable_by { a, c =>
+            if a.0 > c.0 { .Less } else if a.0 < c.0 { .Greater } else { .Equal }
+        }
+    }
+    for i in 0u64..hn {
+        out.push(hits[i].1)
+    }
 }
 
 /// Convenience constructor building a `Bvh` for `page_id`.

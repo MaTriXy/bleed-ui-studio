@@ -249,13 +249,16 @@ priv struct GxScope {
 priv struct GxSceneCtx {
     flags: u32
     is_export: bool
+    low_q: bool
     y_flip_neg: bool
     frame_ubo_off: u32
     win_w: f64
     win_h: f64
     dpr: f64
+    native_dpr: f64
     zoom: f64
     view_scale: f64
+    native_view_scale: f64
     cam_rel_x: f64
     cam_rel_y: f64
     stage_cx: f64
@@ -278,14 +281,76 @@ priv struct GxSceneCtx {
 
 priv struct GxPassState {
     cur_rt: GxRtRef
+    open_rt_id: u32
     cur_scissor: GxRect
     scissor_dirty: bool
     target_needs_clear: bool
     active_pipe: u32
     active_fallback: u32
+    frame_ubo_off: u32
+    y_flip_neg: bool
+    pend_shape_first: u32
+    pend_shape_count: u32
     pass_temp_rts: Vec<GxRtRef>
     shapes_drawn: u32
     need_followup: bool
+    has_visible_live_shader: bool
+    has_animated_ants: bool
+}
+
+/// Snapshot of every pixel-affecting input to `GpuRenderer.render_frame` (excluding `overlay_gen`,
+/// `frame_seq`, `cursor`, non-pixel `FF_*` flags, and `time_sec` which is checked separately when
+/// a visible live shader or animated marching-ants selection is active).
+@derive(Copy, Eq)
+priv struct GxFrameSig {
+    fb_scene_gen: u64 = 0u64
+    hdr_scene_gen: u64 = 0u64
+    ops_len: u64 = 0u64
+    shapes_len: u64 = 0u64
+    clips_len: u64 = 0u64
+    stops_len: u64 = 0u64
+    verts_len: u64 = 0u64
+    indices_len: u64 = 0u64
+    texts_len: u64 = 0u64
+    images_len: u64 = 0u64
+    px_layers_len: u64 = 0u64
+    shaders_len: u64 = 0u64
+    fx_len: u64 = 0u64
+    scene_str_end: u64 = 0u64
+    chunks_len: u64 = 0u64
+    pixel_flags: u32 = 0u32
+    anchor_x: u64 = 0u64
+    anchor_y: u64 = 0u64
+    cam_x: u64 = 0u64
+    cam_y: u64 = 0u64
+    zoom: u64 = 0u64
+    stage_x: u32 = 0u32
+    stage_y: u32 = 0u32
+    stage_w: u32 = 0u32
+    stage_h: u32 = 0u32
+    win_w: u32 = 0u32
+    win_h: u32 = 0u32
+    dpr: u32 = 0u32
+    bg_abgr: u32 = 0u32
+    bg_visible: bool = false
+    sel_view_mode: u32 = 0u32
+    channel_view: u32 = 0u32
+    sel_mask_id: u64 = 0u64
+    sel_mask_x: u32 = 0u32
+    sel_mask_y: u32 = 0u32
+    sel_mask_w: u32 = 0u32
+    sel_mask_h: u32 = 0u32
+    eff_scale_bits: u32 = 0u32
+    eff_low_q: bool = false
+    chan_mask_inv: bool = false
+    img_tiles: u32 = 0u32
+    img_bytes: u64 = 0u64
+    img_pending_regs: u32 = 0u32
+    img_in_flight: u64 = 0u64
+    img_failed: u64 = 0u64
+    img_next_asset: u32 = 0u32
+    text_font_gen: u64 = 0u64
+    text_entries: u32 = 0u32
 }
 
 @derive(Copy, Eq, Show)
@@ -366,6 +431,17 @@ pub struct GpuRenderer {
     priv last_draw_calls: u32 = 0u32
     priv last_render_passes: u32 = 0u32
     priv last_shapes: u32 = 0u32
+
+    priv render_scale_cfg: f32 = 1.0f32
+    priv low_q_cfg: bool = false
+    priv last_eff_scale: f32 = 1.0f32
+    priv has_prev_frame: bool = false
+    priv frame_invalidated: bool = true
+    priv last_submitted: bool = false
+    priv last_has_visible_live_shader: bool = false
+    priv last_has_animated_ants: bool = false
+    priv prev_sig: GxFrameSig = GxFrameSig {}
+    priv prev_time_bits: u32 = 0u32
 }
 
 // ---------------------------------------------------------------------------
@@ -407,6 +483,94 @@ priv fn gx_min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
 
 @inline
 priv fn gx_max_u32(a: u32, b: u32) -> u32 { if a > b { a } else { b } }
+
+@inline
+priv fn gx_next_pow2_u32(v: u32) -> u32 {
+    let p: u32 = 1u32
+    while p < v && p < 0x4000_0000u32 {
+        p = p << 1u32
+    }
+    if p < v { v } else { p }
+}
+
+@inline
+priv fn gx_affine_axis_len(x: f64, y: f64) -> f64 {
+    if y == 0.0 { std.f64.abs(x) } else if x == 0.0 { std.f64.abs(y) } else { std.f64.hypot(x, y) }
+}
+
+@inline
+priv fn gx_pixel_flags(flags: u32) -> u32 {
+    let non_pixel = scene.FF_SCENE_DIRTY
+        | scene.FF_OVERLAY_DIRTY
+        | scene.FF_WANTS_RAF
+        | scene.FF_SHOW_RULERS
+        | scene.FF_HAS_LIVE_SHADER
+        | scene.FF_SHOW_LAYOUT_GRIDS
+        | scene.FF_CHROME_DIRTY
+        | scene.FF_CAMERA_ONLY
+    flags & ~non_pixel
+}
+
+priv fn gx_make_frame_sig(
+    fb: scene.FrameBuf,
+    hdr: scene.FrameHeader,
+    eff_scale: f32,
+    eff_low_q: bool,
+    chan_mask_inv: bool,
+    images: ImageCache,
+    text: TextCache,
+) -> GxFrameSig {
+    GxFrameSig {
+        fb_scene_gen: fb.scene_gen,
+        hdr_scene_gen: hdr.scene_gen,
+        ops_len: fb.ops.len(),
+        shapes_len: fb.shapes.len(),
+        clips_len: fb.clips.len(),
+        stops_len: fb.stops.len(),
+        verts_len: fb.verts.len(),
+        indices_len: fb.indices.len(),
+        texts_len: fb.texts.len(),
+        images_len: fb.images.len(),
+        px_layers_len: fb.px_layers.len(),
+        shaders_len: fb.shaders.len(),
+        fx_len: fb.fx.len(),
+        scene_str_end: fb.scene_str_end,
+        chunks_len: fb.chunks.len(),
+        pixel_flags: gx_pixel_flags(hdr.flags),
+        anchor_x: std.f64.to_bits(hdr.anchor_x),
+        anchor_y: std.f64.to_bits(hdr.anchor_y),
+        cam_x: std.f64.to_bits(hdr.cam_x),
+        cam_y: std.f64.to_bits(hdr.cam_y),
+        zoom: std.f64.to_bits(hdr.zoom),
+        stage_x: std.f32.to_bits(hdr.stage_x),
+        stage_y: std.f32.to_bits(hdr.stage_y),
+        stage_w: std.f32.to_bits(hdr.stage_w),
+        stage_h: std.f32.to_bits(hdr.stage_h),
+        win_w: std.f32.to_bits(hdr.win_w),
+        win_h: std.f32.to_bits(hdr.win_h),
+        dpr: std.f32.to_bits(hdr.dpr),
+        bg_abgr: hdr.bg_abgr,
+        bg_visible: hdr.bg_visible,
+        sel_view_mode: hdr.sel_view_mode,
+        channel_view: hdr.channel_view,
+        sel_mask_id: hdr.sel_mask_id,
+        sel_mask_x: std.f32.to_bits(hdr.sel_mask_x),
+        sel_mask_y: std.f32.to_bits(hdr.sel_mask_y),
+        sel_mask_w: std.f32.to_bits(hdr.sel_mask_w),
+        sel_mask_h: std.f32.to_bits(hdr.sel_mask_h),
+        eff_scale_bits: std.f32.to_bits(eff_scale),
+        eff_low_q,
+        chan_mask_inv,
+        img_tiles: images.resident_tiles(),
+        img_bytes: images.vram_bytes(),
+        img_pending_regs: images.pending_regs,
+        img_in_flight: images.in_flight_reqs.len(),
+        img_failed: images.failed_keys.len(),
+        img_next_asset: images.next_asset_id,
+        text_font_gen: text.font_gen(),
+        text_entries: text.entry_count(),
+    }
+}
 
 @inline
 priv fn gx_clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
@@ -960,8 +1124,37 @@ priv fn gx_ensure_main_rt(mut r: GpuRenderer, w: u32, h: u32) -> GxRtRef {
     if r.main_rt_id != 0u32 && r.main_rt_w == w && r.main_rt_h == h {
         return GxRtRef { pool_ix: GX_RT_TARGET, tex_id: r.main_rt_id, w, h }
     }
+    // Return the previous main_rt to rt_pool so dynamic render-scale toggles (1.0 <-> 0.75 <-> 0.5)
+    // reuse existing textures and idle sizes auto-evict after GX_RT_IDLE_EVICT_FRAMES.
     if r.main_rt_id != 0u32 {
-        r.rhi.tex_free(r.main_rt_id)
+        let old_b = r.main_rt_bytes
+        r.rt_pool.items.push(GxRt {
+            tex_id: r.main_rt_id,
+            w: r.main_rt_w,
+            h: r.main_rt_h,
+            bytes: old_b,
+            in_use: false,
+            last_frame: r.frame_seq,
+            needs_clear: false,
+        })
+        r.rt_pool.bytes = gx_sat_add_u64(r.rt_pool.bytes, old_b)
+        r.main_rt_id = 0u32
+        r.main_rt_w = 0u32
+        r.main_rt_h = 0u32
+        r.main_rt_bytes = 0u64
+    }
+    for i in 0u64..r.rt_pool.items.len() {
+        if !r.rt_pool.items[i].in_use && r.rt_pool.items[i].w == w && r.rt_pool.items[i].h == h {
+            let tid = r.rt_pool.items[i].tex_id
+            let b = r.rt_pool.items[i].bytes
+            let .Ok(_) = try r.rt_pool.items.swap_remove(i) else { continue }
+            r.rt_pool.bytes = gx_sat_sub_u64(r.rt_pool.bytes, b)
+            r.main_rt_id = tid
+            r.main_rt_w = w
+            r.main_rt_h = h
+            r.main_rt_bytes = b
+            return GxRtRef { pool_ix: GX_RT_TARGET, tex_id: tid, w, h }
+        }
     }
     let ntid = r.next_tex_id
     let tid = gx_alloc_tex_id(mut ntid)
@@ -1053,7 +1246,14 @@ priv fn gx_reset_gpu_state(mut r: GpuRenderer, emit_free: bool) {
     r.last_win_w = 0.0
     r.last_win_h = 0.0
     r.last_draw_calls = 0u32
+    r.last_render_passes = 0u32
     r.last_shapes = 0u32
+    r.last_eff_scale = r.render_scale_cfg
+    r.has_prev_frame = false
+    r.frame_invalidated = true
+    r.last_submitted = false
+    r.last_has_visible_live_shader = false
+    r.last_has_animated_ants = false
     r.next_tex_id = 1u32
     r.next_pipe_id = PIPE_CUSTOM_BASE
 }
@@ -1062,11 +1262,12 @@ priv fn gx_reset_gpu_state(mut r: GpuRenderer, emit_free: bool) {
 // Photo tile sync helpers
 // ---------------------------------------------------------------------------
 
-priv fn gx_ensure_px_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32) -> u64 {
+priv fn gx_ensure_px_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32) -> (u64, bool) {
     if r.px_map.lookup(id) is .Some(idx) {
+        let changed = r.px_surfaces[idx].width != w || r.px_surfaces[idx].height != h
         r.px_surfaces[idx].width = w
         r.px_surfaces[idx].height = h
-        return idx
+        return (idx, changed)
     }
     let idx = r.px_surfaces.len()
     r.px_surfaces.push(GxTileSurf {
@@ -1078,15 +1279,18 @@ priv fn gx_ensure_px_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32) -> u64 {
         tiles: Map.new<u64, GxTileRec>(),
     })
     r.px_map.insert(id, idx)
-    idx
+    (idx, true)
 }
 
-priv fn gx_ensure_mask_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32, def: u8) -> u64 {
+priv fn gx_ensure_mask_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32, def: u8) -> (u64, bool) {
     if r.mask_map.lookup(id) is .Some(idx) {
+        let changed = r.mask_surfaces[idx].width != w
+            || r.mask_surfaces[idx].height != h
+            || r.mask_surfaces[idx].default_val != def
         r.mask_surfaces[idx].width = w
         r.mask_surfaces[idx].height = h
         r.mask_surfaces[idx].default_val = def
-        return idx
+        return (idx, changed)
     }
     let idx = r.mask_surfaces.len()
     r.mask_surfaces.push(GxTileSurf {
@@ -1098,7 +1302,7 @@ priv fn gx_ensure_mask_surf(mut r: GpuRenderer, id: u64, w: u32, h: u32, def: u8
         tiles: Map.new<u64, GxTileRec>(),
     })
     r.mask_map.insert(id, idx)
-    idx
+    (idx, true)
 }
 
 priv fn gx_queue_tile_upload(mut r: GpuRenderer, ref_item: TileUploadRef) {
@@ -1440,8 +1644,40 @@ priv fn gx_get_or_create_lut(mut r: GpuRenderer, strings: [u8], kind: u32, extra
 // Pass management & shared post-process passes (blur, blend, mask, clip, fx)
 // ---------------------------------------------------------------------------
 
+/// Emits any buffered contiguous normal-blend `OP_SHAPES` run onto `st.cur_rt`.
+priv fn gx_flush_pending_shapes(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool) {
+    let n = st.pend_shape_count
+    if n == 0u32 { return }
+    let first = st.pend_shape_first
+    st.pend_shape_count = 0u32
+    if gx_use_pipe(mut r, mut st, mut pool, PIPE_SHAPE, PIPE_SHAPE) {
+        r.rhi.bind(st.frame_ubo_off, 0u32, 0u32, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, st.y_flip_neg)
+    }
+    r.rhi.draw(6u32, n, 0u32, first, true)
+    st.shapes_drawn = gx_sat_add_u32(st.shapes_drawn, n)
+}
+
+/// Buffers a normal-blend `OP_SHAPES` run, merging across skipped non-shape ops when contiguous.
+@inline
+priv fn gx_queue_shapes(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool, first: u32, count: u32) {
+    if count == 0u32 { return }
+    if st.pend_shape_count > 0u32 {
+        if st.pend_shape_first + st.pend_shape_count == first {
+            st.pend_shape_count += count
+            return
+        }
+        gx_flush_pending_shapes(mut r, mut st, mut pool)
+    }
+    st.pend_shape_first = first
+    st.pend_shape_count = count
+}
+
 priv fn gx_end_pass(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool) {
+    if st.pend_shape_count > 0u32 {
+        gx_flush_pending_shapes(mut r, mut st, mut pool)
+    }
     r.rhi.end_pass()
+    st.open_rt_id = 0u32
     st.active_pipe = NO_INDEX
     st.active_fallback = NO_INDEX
     st.scissor_dirty = false
@@ -1452,6 +1688,9 @@ priv fn gx_end_pass(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool)
 }
 
 priv fn gx_ensure_cleared(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool, rt: GxRtRef) {
+    if st.pend_shape_count > 0u32 && rt.tex_id == st.cur_rt.tex_id {
+        gx_flush_pending_shapes(mut r, mut st, mut pool)
+    }
     if !gx_rt_needs_clear(st, pool, rt) { return }
     gx_end_pass(mut r, mut st, mut pool)
     r.rhi.begin_pass(rt.tex_id, true, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
@@ -1461,16 +1700,21 @@ priv fn gx_ensure_cleared(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxR
 
 priv fn gx_ensure_pass(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool) {
     if r.rhi.in_pass {
-        if st.scissor_dirty {
-            let sc = st.cur_scissor
-            r.rhi.set_scissor(sc.x, sc.y, sc.w, sc.h)
-            st.scissor_dirty = false
+        if st.open_rt_id == st.cur_rt.tex_id {
+            if st.scissor_dirty {
+                let sc = st.cur_scissor
+                r.rhi.set_scissor(sc.x, sc.y, sc.w, sc.h)
+                st.scissor_dirty = false
+            }
+            return
         }
-        return
+        // Deferred target switch (e.g. OP_PUSH_MASK): close the prior RT's pass only now that a draw lands.
+        gx_end_pass(mut r, mut st, mut pool)
     }
     let rt = st.cur_rt
     let clr = gx_rt_needs_clear(st, pool, rt)
     r.rhi.begin_pass(rt.tex_id, clr, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    st.open_rt_id = rt.tex_id
     if clr { gx_rt_set_clear(mut st, mut pool, rt, false) }
     let sc = st.cur_scissor
     r.rhi.set_scissor(sc.x, sc.y, sc.w, sc.h)
@@ -1481,6 +1725,9 @@ priv fn gx_ensure_pass(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPo
 
 /// Ensures a pass is open on `st.cur_rt` and binds `pipe_id` (returns `true` if pipeline changed).
 priv fn gx_use_pipe(mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool, pipe_id: u32, fallback_id: u32) -> bool {
+    if pipe_id != PIPE_SHAPE && st.pend_shape_count > 0u32 {
+        gx_flush_pending_shapes(mut r, mut st, mut pool)
+    }
     gx_ensure_pass(mut r, mut st, mut pool)
     if st.active_pipe != pipe_id || st.active_fallback != fallback_id {
         r.rhi.set_pipeline(pipe_id, fallback_id)
@@ -1866,9 +2113,10 @@ priv fn gx_run_blend_pass(
     keep_open: bool = false,
 ) {
     if scissor.w == 0u32 || scissor.h == 0u32 { return }
+    if st.pend_shape_count > 0u32 { gx_flush_pending_shapes(mut r, mut st, mut pool) }
     let is_src_over = params_in.mode <= 1u32 && (params_in.flags & BLEND_FLAG_BLEND_IF) == 0u32
     let can_keep = keep_open && is_src_over && dst_rt.tex_id == st.cur_rt.tex_id
-    let reuse_pass = can_keep && r.rhi.in_pass && !gx_rt_needs_clear(st, pool, src_rt)
+    let reuse_pass = can_keep && r.rhi.in_pass && st.open_rt_id == dst_rt.tex_id && !gx_rt_needs_clear(st, pool, src_rt)
     if !reuse_pass {
         gx_end_pass(mut r, mut st, mut pool)
         gx_ensure_cleared(mut r, mut st, mut pool, src_rt)
@@ -1910,11 +2158,13 @@ priv fn gx_run_blend_pass(
     r.rhi.bind(0u32, off, UBO_BLEND, src_rt.tex_id, t1, t2, SAMP_LINEAR_CLAMP, ctx.y_flip_neg)
     r.rhi.draw(3u32, 1u32, 0u32, 0u32, true)
     if can_keep {
+        st.open_rt_id = dst_rt.tex_id
         st.active_pipe = pipe
         st.active_fallback = pipe
         st.scissor_dirty = scissor != st.cur_scissor
     } else {
         r.rhi.end_pass()
+        st.open_rt_id = 0u32
     }
 
     if gx_rt_is_some(dst_copy) {
@@ -2096,7 +2346,8 @@ priv fn gx_draw_fullscreen_clipped(
     keep_open: bool = false,
 ) {
     if scissor.w == 0u32 || scissor.h == 0u32 { return }
-    if !(keep_open && r.rhi.in_pass && dst_rt.tex_id == st.cur_rt.tex_id && !gx_rt_needs_clear(st, pool, src_rt)) {
+    if st.pend_shape_count > 0u32 { gx_flush_pending_shapes(mut r, mut st, mut pool) }
+    if !(keep_open && r.rhi.in_pass && st.open_rt_id == dst_rt.tex_id && dst_rt.tex_id == st.cur_rt.tex_id && !gx_rt_needs_clear(st, pool, src_rt)) {
         gx_end_pass(mut r, mut st, mut pool)
         gx_ensure_cleared(mut r, mut st, mut pool, src_rt)
         let clr = gx_rt_needs_clear(st, pool, dst_rt)
@@ -2115,11 +2366,13 @@ priv fn gx_draw_fullscreen_clipped(
     r.rhi.bind(ctx.frame_ubo_off, off, UBO_TEX, src_rt.tex_id, r.white_tex_id, 0u32, SAMP_LINEAR_CLAMP, ctx.y_flip_neg)
     r.rhi.draw(6u32, 1u32, 0u32, 0u32, true)
     if keep_open && dst_rt.tex_id == st.cur_rt.tex_id {
+        st.open_rt_id = dst_rt.tex_id
         st.active_pipe = PIPE_TEX
         st.active_fallback = PIPE_TEX
         st.scissor_dirty = scissor != st.cur_scissor
     } else {
         r.rhi.end_pass()
+        st.open_rt_id = 0u32
     }
 }
 
@@ -2752,15 +3005,27 @@ priv fn gx_draw_text_range(
         let b = gx_f32(texts, o + 4u64)
         let c = gx_f32(texts, o + 8u64)
         let d = gx_f32(texts, o + 12u64)
-        let tx = gx_f32(texts, o + 16u64)
-        let ty = gx_f32(texts, o + 20u64)
-        let w = gx_f32(texts, o + 24u64)
-        let h = gx_f32(texts, o + 28u64)
         let af = a.to_f64(); let bf = b.to_f64(); let cf = c.to_f64(); let df = d.to_f64()
         let det = af * df - bf * cf
         if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 { continue }
 
+        let xf_scale_raw = std.f64.max(gx_affine_axis_len(af, bf), gx_affine_axis_len(cf, df))
+        let xf_scale = if std.f64.is_finite(xf_scale_raw) && xf_scale_raw > 0.0 { xf_scale_raw } else { 1.0 }
+        let eff_zoom = ctx.zoom * xf_scale
+        let screen_scale = eff_zoom * ctx.dpr
+        let max_font_size = gx_f32(texts, o + 68u64)
+        let has_font_sz = std.f32.is_finite(max_font_size) && max_font_size > 0.0f32
+        if !ctx.is_export && has_font_sz {
+            let min_font_px = if ctx.low_q { 3.0 } else { 2.0 }
+            if max_font_size.to_f64() * screen_scale < min_font_px { continue }
+        }
+
+        let w = gx_f32(texts, o + 24u64)
+        let h = gx_f32(texts, o + 28u64)
         let clip_ix = gx_u32(texts, o + 44u64)
+        if !ctx.is_export && !has_font_sz && clip_ix != NO_INDEX && w > 0.0f32 && h > 0.0f32 {
+            if std.f64.max(w.to_f64(), h.to_f64()) * screen_scale < 0.75 { continue }
+        }
         let vwx0 = base_wx0; let vwy0 = base_wy0; let vwx1 = base_wx1; let vwy1 = base_wy1
         if clip_ix != NO_INDEX && !gx_narrow_by_clip(clips, clip_ix, clip_pad, mut vwx0, mut vwy0, mut vwx1, mut vwy1) {
             continue
@@ -2768,21 +3033,20 @@ priv fn gx_draw_text_range(
 
         let json_off = gx_u32(texts, o + 56u64)
         let json_len = gx_u32(texts, o + 60u64)
-        if json_len == 0u32 { continue }
-        let desc_json = gx_read_str(strings, json_off, json_len)
-        if desc_json.is_empty() { continue }
+        if json_len == 0u32 || !gx_span_ok(strings.len(), json_off, json_len) { continue }
+        let jo = json_off.to_u64()
+        let desc_bytes = strings[jo..(jo + json_len.to_u64())]
 
-        let node_hash = gx_u64(texts, o + 32u64)
+        let tx = gx_f32(texts, o + 16u64)
+        let ty = gx_f32(texts, o + 20u64)
         let color_abgr = gx_u32(texts, o + 48u64)
+        let desc_hash = gx_u64(texts, o + 72u64)
 
-        let xf_scale = std.f64.max(std.f64.hypot(af, bf), std.f64.hypot(cf, df))
-        let eff_zoom = ctx.zoom * (if std.f64.is_finite(xf_scale) && xf_scale > 0.0 { xf_scale } else { 1.0 })
-        let col_css = gx_abgr_to_css(color_abgr)
-
+        // Use native_dpr for TextCache scale-bucket selection so DRS toggles never re-rasterize text.
         let ntid = r.next_tex_id
-        let entry_opt = text.get_or_raster_visible(
-            node_hash, desc_json, w.to_f64(), h.to_f64(),
-            eff_zoom, ctx.dpr, col_css,
+        let entry_opt = tx_get_or_raster_visible_bytes(
+            mut text, desc_bytes, desc_hash, w.to_f64(), h.to_f64(),
+            eff_zoom, ctx.native_dpr, color_abgr,
             af, bf, cf, df, tx.to_f64(), ty.to_f64(),
             vwx0, vwy0, vwx1, vwy1,
             !ctx.is_export,
@@ -2915,6 +3179,12 @@ priv fn gx_draw_image_range(
         let wf = w.to_f64(); let hf = h.to_f64()
         let det = af * df - bf * cf
         if !(wf > 0.0 && hf > 0.0) || !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 { continue }
+        let ax_x = gx_affine_axis_len(af, bf)
+        let ax_y = gx_affine_axis_len(cf, df)
+        if !ctx.is_export {
+            let min_img_px = if ctx.low_q { 2.0 } else { 1.0 }
+            if std.f64.max(wf * ax_x, hf * ax_y) * ctx.view_scale < min_img_px { continue }
+        }
         let clip_ix = gx_u32(imgs, o + 92u64)
         let vwx0 = base_wx0; let vwy0 = base_wy0; let vwx1 = base_wx1; let vwy1 = base_wy1
         if clip_ix != NO_INDEX && !gx_narrow_by_clip(clips, clip_ix, clip_pad, mut vwx0, mut vwy0, mut vwx1, mut vwy1) {
@@ -2986,8 +3256,9 @@ priv fn gx_draw_image_range(
         let src_v0 = if has_rot { 0.0 } else { uv_info.v0 + ((vly0 - uv_info.quad_y) / uv_info.quad_h) * dv0 }
         let src_v1 = if has_rot { 1.0 } else { uv_info.v0 + ((vly1 - uv_info.quad_y) / uv_info.quad_h) * dv0 }
 
-        let sx = std.f64.hypot(af, bf) * ctx.view_scale
-        let sy = std.f64.hypot(cf, df) * ctx.view_scale
+        // Use native_view_scale so DRS toggles do not thrash ImageCache mip/tile buckets.
+        let sx = ax_x * ctx.native_view_scale
+        let sy = ax_y * ctx.native_view_scale
         let spx = std.f64.max(
             (uv_info.quad_w * sx) / std.f64.max(1e-6, std.f64.abs(du0) * img_w),
             (uv_info.quad_h * sy) / std.f64.max(1e-6, std.f64.abs(dv0) * img_h),
@@ -3433,12 +3704,15 @@ priv fn gx_draw_shader_range(
     mut pool: GxRtPool,
     ctx: GxSceneCtx,
     sh_bytes: [u8],
+    clips: [u8],
     strings: [u8],
     first: u32,
     count: u32,
 ) {
     let avail = (sh_bytes.len() / scene.STRIDE_SHADER).to_u32()
     let end = gx_range_end(first, count, avail)
+    let (base_wx0, base_wy0, base_wx1, base_wy1) = gx_active_vis_world(ctx, st.cur_scissor)
+    let clip_pad = 2.0 / ctx.zoom
     let i = first
     while i < end {
         let o = i.to_u64() * scene.STRIDE_SHADER
@@ -3455,9 +3729,23 @@ priv fn gx_draw_shader_range(
         let w = gx_f32(sh_bytes, o + 24u64)
         let h = gx_f32(sh_bytes, o + 28u64)
         let af = a.to_f64(); let bf = b.to_f64(); let cf = c.to_f64(); let df = d.to_f64()
+        let wf = w.to_f64(); let hf = h.to_f64()
         let det = af * df - bf * cf
         if !(w > 0.0f32 && h > 0.0f32) || !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 { continue }
-        if !gx_box_intersects_world(af, bf, cf, df, tx.to_f64(), ty.to_f64(), 0.0, 0.0, w.to_f64(), h.to_f64(), ctx.vis_wx0, ctx.vis_wy0, ctx.vis_wx1, ctx.vis_wy1) {
+        let sw_px = wf * gx_affine_axis_len(af, bf) * ctx.view_scale
+        let sh_px = hf * gx_affine_axis_len(cf, df) * ctx.view_scale
+        let max_px = std.f64.max(sw_px, sh_px)
+        let min_px = std.f64.min(sw_px, sh_px)
+        if !ctx.is_export {
+            let min_max_px = if ctx.low_q { 2.0 } else { 1.5 }
+            if max_px < min_max_px || min_px < 0.75 { continue }
+        }
+        let clip_ix = gx_u32(sh_bytes, o + 72u64)
+        let vwx0 = base_wx0; let vwy0 = base_wy0; let vwx1 = base_wx1; let vwy1 = base_wy1
+        if clip_ix != NO_INDEX && !gx_narrow_by_clip(clips, clip_ix, clip_pad, mut vwx0, mut vwy0, mut vwx1, mut vwy1) {
+            continue
+        }
+        if !gx_box_intersects_world(af, bf, cf, df, tx.to_f64(), ty.to_f64(), 0.0, 0.0, wf, hf, vwx0, vwy0, vwx1, vwy1) {
             continue
         }
 
@@ -3470,7 +3758,6 @@ priv fn gx_draw_shader_range(
         let code_len = gx_u32(sh_bytes, o + 60u64)
         let params_off = gx_u32(sh_bytes, o + 64u64)
         let params_len = gx_u32(sh_bytes, o + 68u64)
-        let clip_ix = gx_u32(sh_bytes, o + 72u64)
         let blend = gx_u32(sh_bytes, o + 76u64)
         let smoothing = gx_f32(sh_bytes, o + 84u64)
         let seed = gx_f32(sh_bytes, o + 88u64)
@@ -3559,6 +3846,8 @@ priv fn gx_draw_shader_range(
             let need_defaults = using_builtin
                 && (!has_params || (code_len == 0u32 && gx_all_zero(strings[po..(po + copy_n)])))
 
+            // SHADER_FLAG_LIVE shares bit 1 with PAPER_FLAG_USE_TIME_OVERRIDE; strip it before packing.
+            let paper_flags = s_flags & ~scene.SHADER_FLAG_LIVE
             let ubo_off: u32 = 0u32
             if need_defaults {
                 let lookup_name = if has_builtin { id_str.clone() } else { "mesh_gradient" }
@@ -3573,7 +3862,7 @@ priv fn gx_draw_shader_range(
                     a, b, c, d, tx, ty, w, h,
                     r_tl, r_tr, r_br, r_bl,
                     opacity: draw_opacity, smoothing, seed, time_override: ctx.time_sec,
-                    shader_id, clip_ix, flags: s_flags, param_count: def_cnt,
+                    shader_id, clip_ix, flags: paper_flags, param_count: def_cnt,
                 }, def_bytes.view_of())
             } else if has_params {
                 let pcnt = (copy_n >> 4u64).to_u32()
@@ -3581,20 +3870,26 @@ priv fn gx_draw_shader_range(
                     a, b, c, d, tx, ty, w, h,
                     r_tl, r_tr, r_br, r_bl,
                     opacity: draw_opacity, smoothing, seed, time_override: ctx.time_sec,
-                    shader_id, clip_ix, flags: s_flags, param_count: pcnt,
+                    shader_id, clip_ix, flags: paper_flags, param_count: pcnt,
                 }, strings[po..(po + copy_n)])
             } else {
                 ubo_off = pack_paper_ubo(mut r.rhi, PaperUbo {
                     a, b, c, d, tx, ty, w, h,
                     r_tl, r_tr, r_br, r_bl,
                     opacity: draw_opacity, smoothing, seed, time_override: ctx.time_sec,
-                    shader_id, clip_ix, flags: s_flags, param_count: 0u32,
+                    shader_id, clip_ix, flags: paper_flags, param_count: 0u32,
                 }, [])
             }
 
             let _ = gx_use_pipe(mut r, mut st, mut pool, pipe_id, fallback_id)
             r.rhi.bind(ctx.frame_ubo_off, ubo_off, UBO_PAPER, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, ctx.y_flip_neg)
             r.rhi.draw(6u32, 1u32, 0u32, 0u32, true)
+            if (s_flags & scene.SHADER_FLAG_LIVE) != 0u32 {
+                let live_max_thr = if ctx.low_q { 64.0 } else { 48.0 }
+                if min_px >= 16.0 && max_px >= live_max_thr {
+                    st.has_visible_live_shader = true
+                }
+            }
         }
 
         if need_offscreen {
@@ -3717,6 +4012,178 @@ priv fn gx_skip_balanced_op(ops: [u8], op_count: u32, start_oi: u32, push_op: u3
     oi
 }
 
+/// Returns true when every active FX record on a layer is a purely spatial blur/shadow/glow/bevel
+/// whose combined extent is sub-pixel at `view_scale` (color adjustments/overlays/noise return false).
+priv fn gx_layer_fx_all_subpixel(fx_bytes: [u8], fx_first: u32, fx_count: u32, fx_pad: f64, view_scale: f64, low_q: bool) -> bool {
+    let thr = if low_q { 2.5 } else { 0.75 }
+    if fx_pad * view_scale >= thr { return false }
+    let fx_avail = (fx_bytes.len() / scene.STRIDE_FX).to_u32()
+    let end = gx_range_end(fx_first, fx_count, fx_avail)
+    let fi = fx_first
+    while fi < end {
+        let o = fi.to_u64() * scene.STRIDE_FX
+        fi += 1u32
+        let k = gx_u32(fx_bytes, o)
+        if k == scene.FX_LAYER_HEADER { continue }
+        let raw_flags = gx_u32(fx_bytes, o + 8u64)
+        if (raw_flags & FX_FLAG_SHADOW_ONLY) != 0u32 { return false }
+        let op = gx_fin32(gx_f32(fx_bytes, o + 12u64), 0.0f32)
+        if op <= 0.0f32 { continue }
+        let spatial_only = k == scene.FX_LAYER_BLUR
+            || k == scene.FX_DROP_SHADOW
+            || k == scene.FX_INNER_SHADOW
+            || k == scene.FX_OUTER_GLOW
+            || k == scene.FX_INNER_GLOW
+            || k == scene.FX_BEVEL_EMBOSS
+            || k == GX_FX_ADJ_GAUSSIAN_BLUR
+            || k == GX_FX_ADJ_BOX_BLUR
+            || k == GX_FX_ADJ_LENS_BLUR
+            || k == GX_FX_ADJ_TILT_SHIFT
+        if !spatial_only { return false }
+    }
+    true
+}
+
+/// Returns true when `clip_ix` does not clip the layer's `[bx, bx+bw] x [by, by+bh]` bounds
+/// (so flattening an `OP_PUSH_LAYER` whose children were encoded with `NO_CLIP` stays visually exact).
+priv fn gx_layer_clip_contains_bounds(clips: [u8], first_ix: u32, meta: GxLayerMeta, view_scale: f64) -> bool {
+    if first_ix == NO_INDEX || clips.is_empty() { return true }
+    if !(meta.bw > 0.0 && meta.bh > 0.0) { return false }
+    let avail = (clips.len() / scene.STRIDE_CLIP).to_u32()
+    let x0 = meta.bx; let y0 = meta.by
+    let x1 = meta.bx + meta.bw; let y1 = meta.by + meta.bh
+    let idx = first_ix
+    for _step in 0u32..16u32 {
+        if idx == NO_INDEX { return true }
+        if idx >= avail { return false }
+        let o = idx.to_u64() * scene.STRIDE_CLIP
+        let parent_ix = gx_u32(clips, o + 52u64)
+        let kind = gx_u32(clips, o + 56u64)
+        if kind != 0u32 { return false } // ellipse or inverted clip
+        let ia = gx_f32(clips, o).to_f64()
+        let ib = gx_f32(clips, o + 4u64).to_f64()
+        let ic = gx_f32(clips, o + 8u64).to_f64()
+        let id = gx_f32(clips, o + 12u64).to_f64()
+        let itx = gx_f32(clips, o + 16u64).to_f64()
+        let ity = gx_f32(clips, o + 20u64).to_f64()
+        let cw = gx_f32(clips, o + 24u64).to_f64()
+        let ch = gx_f32(clips, o + 28u64).to_f64()
+        if !(cw > 0.0 && ch > 0.0) { return false }
+        let r_tl = std.f64.max(0.0, gx_f32(clips, o + 32u64).to_f64())
+        let r_tr = std.f64.max(0.0, gx_f32(clips, o + 36u64).to_f64())
+        let r_br = std.f64.max(0.0, gx_f32(clips, o + 40u64).to_f64())
+        let r_bl = std.f64.max(0.0, gx_f32(clips, o + 44u64).to_f64())
+        let mr_raw = std.f64.max(std.f64.max(r_tl, r_tr), std.f64.max(r_br, r_bl))
+        let min_inv = std.f64.min(gx_affine_axis_len(ia, ib), gx_affine_axis_len(ic, id))
+        let mr = if mr_raw > 0.0 && min_inv > 1e-12 && (mr_raw / min_inv) * view_scale < 0.75 {
+            0.0
+        } else {
+            mr_raw
+        }
+        let pts: [(f64, f64); 4] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+        for pi in 0u64..4u64 {
+            let (wx, wy) = pts[pi]
+            let lx = ia * wx + ic * wy + itx
+            let ly = ib * wx + id * wy + ity
+            if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) { return false }
+            if lx < -1e-3 || lx > cw + 1e-3 || ly < -1e-3 || ly > ch + 1e-3 { return false }
+            if mr > 0.0 {
+                let in_l = lx < mr
+                let in_r = lx > cw - mr
+                let in_t = ly < mr
+                let in_b = ly > ch - mr
+                if (in_l || in_r) && (in_t || in_b) { return false }
+            }
+        }
+        idx = parent_ix
+    }
+    idx == NO_INDEX
+}
+
+/// Conservative bounded lookahead over `OP_PUSH_MASK .. OP_APPLY_MASK` so empty or off-screen
+/// non-inverted masks are skipped before ending the parent pass or acquiring a full-window RT.
+priv fn gx_mask_head_definitely_empty(
+    ctx: GxSceneCtx,
+    ops: [u8],
+    op_count: u32,
+    start_oi: u32,
+    shapes: [u8],
+    clips: [u8],
+    imgs: [u8],
+    texts: [u8],
+    cur_scissor: GxRect,
+) -> bool {
+    let shape_avail = (shapes.len() / scene.STRIDE_SHAPE).to_u32()
+    let img_avail = (imgs.len() / scene.STRIDE_IMAGE).to_u32()
+    let text_avail = (texts.len() / scene.STRIDE_TEXT).to_u32()
+    let (base_wx0, base_wy0, base_wx1, base_wy1) = gx_active_vis_world(ctx, cur_scissor)
+    let clip_pad = 2.0 / ctx.zoom
+    let oi = start_oi
+    let steps: u32 = 0u32
+    while oi < op_count && steps < 16u32 {
+        let oo = oi.to_u64() * scene.STRIDE_OP
+        let k = gx_u32(ops, oo)
+        let first = gx_u32(ops, oo + 4u64)
+        let count = gx_u32(ops, oo + 8u64)
+        let aux = gx_u32(ops, oo + 12u64)
+        oi += 1u32
+        steps += 1u32
+        if k == scene.OP_APPLY_MASK || k == scene.OP_POP_MASK { return true }
+        if k == scene.OP_SHAPES {
+            if count == 0u32 || first >= shape_avail { continue }
+            let n = gx_min_u32(count, shape_avail - first)
+            if n > 32u32 { return false }
+            if gx_shape_run_visible(ctx, shapes, first, n, cur_scissor, true) { return false }
+        } else if k == scene.OP_TRIS || k == scene.OP_TRIS_PAINT {
+            if count == 0u32 { continue }
+            let cix = if k == scene.OP_TRIS_PAINT {
+                if aux >= shape_avail { continue }
+                gx_u32(shapes, aux.to_u64() * scene.STRIDE_SHAPE + 56u64)
+            } else {
+                aux
+            }
+            if cix == NO_INDEX || (gx_narrow_scissor_by_clip(ctx, clips, cix, cur_scissor) is .Some(_)) {
+                return false
+            }
+        } else if k == scene.OP_IMAGES {
+            let end = gx_range_end(first, count, img_avail)
+            if end - first > 16u32 { return false }
+            let ii = first
+            while ii < end {
+                let io = ii.to_u64() * scene.STRIDE_IMAGE
+                ii += 1u32
+                if gx_fin32(gx_f32(imgs, io + 96u64), 0.0f32) <= 0.0f32 { continue }
+                let af = gx_f32(imgs, io).to_f64(); let bf = gx_f32(imgs, io + 4u64).to_f64()
+                let cf = gx_f32(imgs, io + 8u64).to_f64(); let df = gx_f32(imgs, io + 12u64).to_f64()
+                let txf = gx_f32(imgs, io + 16u64).to_f64(); let tyf = gx_f32(imgs, io + 20u64).to_f64()
+                let wf = gx_f32(imgs, io + 24u64).to_f64(); let hf = gx_f32(imgs, io + 28u64).to_f64()
+                if !(wf > 0.0 && hf > 0.0) { continue }
+                let cix = gx_u32(imgs, io + 92u64)
+                let vx0 = base_wx0; let vy0 = base_wy0; let vx1 = base_wx1; let vy1 = base_wy1
+                if cix != NO_INDEX && !gx_narrow_by_clip(clips, cix, clip_pad, mut vx0, mut vy0, mut vx1, mut vy1) { continue }
+                if gx_box_intersects_world(af, bf, cf, df, txf, tyf, 0.0, 0.0, wf, hf, vx0, vy0, vx1, vy1) { return false }
+            }
+        } else if k == scene.OP_TEXT {
+            let end = gx_range_end(first, count, text_avail)
+            if end - first > 16u32 { return false }
+            let ti = first
+            while ti < end {
+                let to = ti.to_u64() * scene.STRIDE_TEXT
+                ti += 1u32
+                if (gx_u32(texts, to + 64u64) & 1u32) != 0u32 { continue }
+                if gx_fin32(gx_f32(texts, to + 52u64), 0.0f32) <= 0.0f32 { continue }
+                let cix = gx_u32(texts, to + 44u64)
+                let vx0 = base_wx0; let vy0 = base_wy0; let vx1 = base_wx1; let vy1 = base_wy1
+                if cix != NO_INDEX && !gx_narrow_by_clip(clips, cix, clip_pad, mut vx0, mut vy0, mut vx1, mut vy1) { continue }
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    false
+}
+
 // ---------------------------------------------------------------------------
 // Core scene encoder (shared by render_frame and render_export)
 // ---------------------------------------------------------------------------
@@ -3728,14 +4195,17 @@ priv fn gx_encode_scene(
     hdr: scene.FrameHeader,
     target_rt: GxRtRef,
     is_export: bool,
+    native_dpr_in: f64,
+    low_q: bool,
     keep_sel_mask: bool,
     mut images: ImageCache,
     mut text: TextCache,
-) -> (u32, bool, GxRtRef, GxRect) needs { TextMeasureHost } {
+) -> (u32, bool, GxRtRef, GxRect, bool, bool) needs { TextMeasureHost } {
     let flags = hdr.flags
     let win_w = std.f64.max(1e-3, if std.f32.is_finite(hdr.win_w) && hdr.win_w > 0.0f32 { hdr.win_w.to_f64() } else { 1.0 })
     let win_h = std.f64.max(1e-3, if std.f32.is_finite(hdr.win_h) && hdr.win_h > 0.0f32 { hdr.win_h.to_f64() } else { 1.0 })
     let dpr = std.f64.max(1e-3, if std.f32.is_finite(hdr.dpr) && hdr.dpr > 0.0f32 { hdr.dpr.to_f64() } else { 1.0 })
+    let native_dpr = std.f64.max(1e-3, if std.f64.is_finite(native_dpr_in) && native_dpr_in > 0.0 { native_dpr_in } else { dpr })
     let zoom = std.f64.max(1e-6, if std.f64.is_finite(hdr.zoom) && hdr.zoom > 0.0 { hdr.zoom } else { 1.0 })
     let stage_x = gx_fin64(hdr.stage_x.to_f64(), 0.0)
     let stage_y = gx_fin64(hdr.stage_y.to_f64(), 0.0)
@@ -3744,6 +4214,7 @@ priv fn gx_encode_scene(
     let phys_w = target_rt.w
     let phys_h = target_rt.h
     let view_scale = std.f64.max(zoom * dpr, 1e-6)
+    let native_view_scale = std.f64.max(zoom * native_dpr, 1e-6)
     let ax = gx_fin64(hdr.anchor_x, 0.0)
     let ay = gx_fin64(hdr.anchor_y, 0.0)
     let cam_rel_x = (gx_fin64(hdr.cam_x, 0.0) - ax).to_f32().to_f64()
@@ -3784,8 +4255,8 @@ priv fn gx_encode_scene(
     }
 
     let ctx = GxSceneCtx {
-        flags, is_export, y_flip_neg, frame_ubo_off,
-        win_w, win_h, dpr, zoom, view_scale,
+        flags, is_export, low_q, y_flip_neg, frame_ubo_off,
+        win_w, win_h, dpr, native_dpr, zoom, view_scale, native_view_scale,
         cam_rel_x, cam_rel_y, stage_cx, stage_cy,
         time_sec, channel_view, phys_w, phys_h,
         stage_scissor, stage_uv,
@@ -3795,20 +4266,27 @@ priv fn gx_encode_scene(
 
     let st = GxPassState {
         cur_rt: target_rt,
+        open_rt_id: 0u32,
         cur_scissor: stage_scissor,
         scissor_dirty: false,
         target_needs_clear: true,
         active_pipe: NO_INDEX,
         active_fallback: NO_INDEX,
+        frame_ubo_off,
+        y_flip_neg,
+        pend_shape_first: 0u32,
+        pend_shape_count: 0u32,
         pass_temp_rts: [],
         shapes_drawn: 0u32,
         need_followup: false,
+        has_visible_live_shader: false,
+        has_animated_ants: false,
     }
 
     // 1. Background clear / checkerboard pass.
     if stage_scissor.w == 0u32 || stage_scissor.h == 0u32 {
         gx_ensure_cleared(mut r, mut st, mut pool, target_rt)
-        return (0u32, false, gx_rt_none(), stage_scissor)
+        return (0u32, false, gx_rt_none(), stage_scissor, false, false)
     }
 
     let inv255 = 1.0f32 / 255.0f32
@@ -3829,11 +4307,13 @@ priv fn gx_encode_scene(
         } else {
             r.rhi.begin_pass(target_rt.tex_id, true, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
         }
+        st.open_rt_id = target_rt.tex_id
         st.target_needs_clear = false
         r.rhi.set_scissor(0u32, 0u32, phys_w, phys_h)
     } else if !is_export && bg_vis && !force_checker && bg_a >= 0.999f32 && !show_grid {
         // Present blit scissors to stage_scissor, so clear main_rt directly to opaque bg instead of running PIPE_BG.
         r.rhi.begin_pass(target_rt.tex_id, true, bg_r, bg_g, bg_b, 1.0f32)
+        st.open_rt_id = target_rt.tex_id
         st.target_needs_clear = false
         r.rhi.set_scissor(stage_scissor.x, stage_scissor.y, stage_scissor.w, stage_scissor.h)
     } else {
@@ -3862,9 +4342,75 @@ priv fn gx_encode_scene(
 
     let scopes: Vec<GxScope> = []
     let real_depth: u32 = 0u32
+    let backdrop_count: u32 = 0u32
+    let chunks = fb.chunks.view_of()
+    let chunk_count = chunks.len()
+    let ci: u64 = 0u64
+    let chunk_jump_at: u32 = NO_INDEX
+    let chunk_jump_to: u32 = 0u32
+    let chunk_inside_end: u32 = 0u32
+    let sc_x = pwf / win_w
+    let sc_y = phf / win_h
 
     let oi: u32 = 0u32
     while oi < op_count {
+        if scopes.is_empty() {
+            if chunk_jump_at != NO_INDEX && oi >= chunk_jump_at {
+                let target_oi = chunk_jump_to
+                chunk_jump_at = NO_INDEX
+                if target_oi > oi {
+                    oi = target_oi
+                    continue
+                }
+            }
+            if ci < chunk_count {
+                while ci < chunk_count && chunks[ci].op_end <= oi {
+                    ci += 1u64
+                }
+                if ci < chunk_count && oi == chunks[ci].op_start {
+                    let ch = chunks[ci]
+                    ci += 1u64
+                    let cmin_x = ch.min_x.to_f64()
+                    let cmin_y = ch.min_y.to_f64()
+                    let cmax_x = ch.max_x.to_f64()
+                    let cmax_y = ch.max_y.to_f64()
+                    if ch.op_end > ch.op_start
+                        && std.f64.is_finite(cmin_x) && std.f64.is_finite(cmin_y)
+                        && std.f64.is_finite(cmax_x) && std.f64.is_finite(cmax_y)
+                        && cmax_x >= cmin_x && cmax_y >= cmin_y {
+                        let sx0 = (stage_cx + (cmin_x - cam_rel_x) * zoom) * sc_x
+                        let sy0 = (stage_cy + (cmin_y - cam_rel_y) * zoom) * sc_y
+                        let sx1 = (stage_cx + (cmax_x - cam_rel_x) * zoom) * sc_x
+                        let sy1 = (stage_cy + (cmax_y - cam_rel_y) * zoom) * sc_y
+                        let vx0 = st.cur_scissor.x.to_f64()
+                        let vy0 = st.cur_scissor.y.to_f64()
+                        let vx1 = vx0 + st.cur_scissor.w.to_f64()
+                        let vy1 = vy0 + st.cur_scissor.h.to_f64()
+                        if sx1 + 2.0 < vx0 || sx0 - 2.0 > vx1 || sy1 + 2.0 < vy0 || sy0 - 2.0 > vy1 {
+                            oi = gx_min_u32(ch.op_end, op_count)
+                            continue
+                        }
+                        if sx0 >= vx0 && sy0 >= vy0 && sx1 <= vx1 && sy1 <= vy1 {
+                            chunk_inside_end = ch.op_end
+                        }
+                        let sw_px = std.f64.max(0.0, sx1 - sx0)
+                        let sh_px = std.f64.max(0.0, sy1 - sy0)
+                        if !is_export && !is_outline
+                            && (ch.flags & scene.CHUNK_FLAG_CLIPPED) != 0u32
+                            && (ch.flags & scene.CHUNK_FLAG_HAS_OPAQUE_FILL) != 0u32
+                            && (ch.flags & scene.CHUNK_FLAG_NON_NORMAL_BLEND) == 0u32
+                            && ch.first_fill_op_end > ch.op_start
+                            && ch.first_fill_op_end < ch.op_end
+                            && std.f64.max(sw_px, sh_px) < 6.0 {
+                            chunk_jump_at = ch.first_fill_op_end
+                            chunk_jump_to = gx_min_u32(ch.op_end, op_count)
+                        }
+                    }
+                }
+            }
+        }
+
+        let cur_oi = oi
         let oo = oi.to_u64() * scene.STRIDE_OP
         let kind = gx_u32(ops, oo)
         let first = gx_u32(ops, oo + 4u64)
@@ -3876,13 +4422,10 @@ priv fn gx_encode_scene(
         if kind == scene.OP_SHAPES {
             if count == 0u32 || first >= shape_avail { continue }
             let n = gx_min_u32(count, shape_avail - first)
-            if is_outline {
-                if gx_shape_run_visible(ctx, shapes_bytes, first, n, st.cur_scissor, real_depth > 0u32) {
-                    if gx_use_pipe(mut r, mut st, mut pool, PIPE_SHAPE, PIPE_SHAPE) {
-                        r.rhi.bind(frame_ubo_off, 0u32, 0u32, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, y_flip_neg)
-                    }
-                    r.rhi.draw(6u32, n, 0u32, first, true)
-                    st.shapes_drawn = gx_sat_add_u32(st.shapes_drawn, n)
+            let in_full_chunk = real_depth == 0u32 && cur_oi < chunk_inside_end
+            if is_outline || (aux & scene.OP_SHAPES_AUX_HAS_BLEND) == 0u32 {
+                if in_full_chunk || gx_shape_run_visible(ctx, shapes_bytes, first, n, st.cur_scissor, real_depth > 0u32) {
+                    gx_queue_shapes(mut r, mut st, mut pool, first, n)
                 }
             } else {
                 let end = first + n
@@ -3893,12 +4436,8 @@ priv fn gx_encode_scene(
                     if blend >= 2u32 {
                         if si > run_start {
                             let rn = si - run_start
-                            if gx_shape_run_visible(ctx, shapes_bytes, run_start, rn, st.cur_scissor, real_depth > 0u32) {
-                                if gx_use_pipe(mut r, mut st, mut pool, PIPE_SHAPE, PIPE_SHAPE) {
-                                    r.rhi.bind(frame_ubo_off, 0u32, 0u32, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, y_flip_neg)
-                                }
-                                r.rhi.draw(6u32, rn, 0u32, run_start, true)
-                                st.shapes_drawn = gx_sat_add_u32(st.shapes_drawn, rn)
+                            if in_full_chunk || gx_shape_run_visible(ctx, shapes_bytes, run_start, rn, st.cur_scissor, real_depth > 0u32) {
+                                gx_queue_shapes(mut r, mut st, mut pool, run_start, rn)
                             }
                         }
                         if gx_shape_scissor(ctx, shapes_bytes, si, st.cur_scissor) is .Some(sc) {
@@ -3929,12 +4468,8 @@ priv fn gx_encode_scene(
                 }
                 if end > run_start {
                     let rn = end - run_start
-                    if gx_shape_run_visible(ctx, shapes_bytes, run_start, rn, st.cur_scissor, real_depth > 0u32) {
-                        if gx_use_pipe(mut r, mut st, mut pool, PIPE_SHAPE, PIPE_SHAPE) {
-                            r.rhi.bind(frame_ubo_off, 0u32, 0u32, 0u32, 0u32, 0u32, SAMP_LINEAR_CLAMP, y_flip_neg)
-                        }
-                        r.rhi.draw(6u32, rn, 0u32, run_start, true)
-                        st.shapes_drawn = gx_sat_add_u32(st.shapes_drawn, rn)
+                    if in_full_chunk || gx_shape_run_visible(ctx, shapes_bytes, run_start, rn, st.cur_scissor, real_depth > 0u32) {
+                        gx_queue_shapes(mut r, mut st, mut pool, run_start, rn)
                     }
                 }
             }
@@ -3942,6 +4477,14 @@ priv fn gx_encode_scene(
             if count == 0u32 || vert_avail == 0u32 || first >= idx_avail { continue }
             let is_paint = kind == scene.OP_TRIS_PAINT
             if is_paint && aux >= shape_avail { continue }
+            let tris_clip = if is_paint {
+                gx_u32(shapes_bytes, aux.to_u64() * scene.STRIDE_SHAPE + 56u64)
+            } else {
+                aux
+            }
+            let .Some(tris_sc) = gx_narrow_scissor_by_clip(ctx, clips_bytes, tris_clip, st.cur_scissor) else {
+                continue
+            }
             let n = gx_min_u32(count, idx_avail - first)
             let blend = if is_paint && !is_outline {
                 gx_u32(shapes_bytes, aux.to_u64() * scene.STRIDE_SHAPE + 60u64) & 0x1fu32
@@ -3950,11 +4493,20 @@ priv fn gx_encode_scene(
             }
             let need_offscreen = blend >= 2u32
             let saved_rt = st.cur_rt
+            let saved_sc = st.cur_scissor
+            let narrowed = tris_sc != saved_sc
+            if narrowed && st.pend_shape_count > 0u32 {
+                gx_flush_pending_shapes(mut r, mut st, mut pool)
+            }
             let tmp_rt = gx_rt_none()
             if need_offscreen {
                 gx_end_pass(mut r, mut st, mut pool)
                 tmp_rt = gx_pool_acquire(mut r, mut pool, phys_w, phys_h, true)
                 st.cur_rt = tmp_rt
+            }
+            if narrowed {
+                st.cur_scissor = tris_sc
+                st.scissor_dirty = true
             }
             let off = pack_tris_ubo(
                 mut r.rhi,
@@ -3969,13 +4521,16 @@ priv fn gx_encode_scene(
             if need_offscreen {
                 gx_end_pass(mut r, mut st, mut pool)
                 st.cur_rt = saved_rt
-                let sc = st.cur_scissor
-                gx_run_blend_pass(mut r, mut st, mut pool, ctx, tmp_rt, saved_rt, sc, 0u32, BlendUbo {
+                st.cur_scissor = saved_sc
+                gx_run_blend_pass(mut r, mut st, mut pool, ctx, tmp_rt, saved_rt, tris_sc, 0u32, BlendUbo {
                     mode: blend,
                     opacity: 1.0f32,
                     seed: seed_val,
                 })
                 gx_pool_release(mut pool, tmp_rt, r.frame_seq)
+            } else if narrowed {
+                st.cur_scissor = saved_sc
+                st.scissor_dirty = true
             }
         } else if kind == scene.OP_TEXT {
             if count > 0u32 {
@@ -3991,7 +4546,7 @@ priv fn gx_encode_scene(
             }
         } else if kind == scene.OP_SHADER {
             if count > 0u32 {
-                gx_draw_shader_range(mut r, mut st, mut pool, ctx, sh_bytes, strings, first, count)
+                gx_draw_shader_range(mut r, mut st, mut pool, ctx, sh_bytes, clips_bytes, strings, first, count)
             }
         } else if kind == scene.OP_PUSH_LAYER {
             if real_depth >= GX_MAX_STACK_DEPTH {
@@ -4005,27 +4560,49 @@ priv fn gx_encode_scene(
                 continue
             }
             let meta = gx_read_layer_meta(fx_bytes, first, count)
-            // Cull off-screen or zero-opacity layers BEFORE breaking the parent render pass or
-            // acquiring a full-window offscreen RT (matches OP_POP_LAYER's exact discard test).
+            // Cull off-screen, zero-opacity, or sub-pixel layers BEFORE breaking the parent render
+            // pass or acquiring a full-window offscreen RT (matches OP_POP_LAYER's discard test).
             if count > 0u32 {
                 let culled = meta.opacity <= 0.0f32
                 if !culled && meta.bw > 0.0 && meta.bh > 0.0 {
-                    let lr = gx_layer_rect(ctx, meta, 2.0)
-                    match gx_intersect_rect(st.cur_scissor, lr) {
-                        .None => { culled = true },
-                        .Some(tight) => {
-                            if aux != NO_INDEX && (gx_narrow_scissor_by_clip(ctx, clips_bytes, aux, tight) is .None) {
-                                culled = true
-                            }
-                        },
+                    if !is_export && std.f64.max(meta.bw, meta.bh) * view_scale < 1.0 {
+                        culled = true
+                    } else {
+                        let lr = gx_layer_rect(ctx, meta, 2.0)
+                        match gx_intersect_rect(st.cur_scissor, lr) {
+                            .None => { culled = true },
+                            .Some(tight) => {
+                                if aux != NO_INDEX && (gx_narrow_scissor_by_clip(ctx, clips_bytes, aux, tight) is .None) {
+                                    culled = true
+                                }
+                            },
+                        }
                     }
                 }
                 if culled {
                     oi = gx_skip_balanced_op(ops, op_count, oi, scene.OP_PUSH_LAYER, scene.OP_POP_LAYER)
                     continue
                 }
+                if !is_export {
+                    let has_lm = meta.mask_surf_id != 0u64 && (r.mask_map.lookup(meta.mask_surf_id) is .Some(_))
+                    let use_bi = (meta.hdr_flags & BLEND_FLAG_BLEND_IF) != 0u32
+                    let use_fill = (meta.hdr_flags & BLEND_FLAG_USE_FILL_OPACITY) != 0u32
+                    let fill_ok = (!use_fill || meta.fill_opacity >= 0.99f32)
+                        && (!meta.has_style_fill_op || meta.style_fill_op >= 0.99f32)
+                    if meta.blend <= 1u32 && !has_lm && !use_bi && meta.opacity >= 0.99f32 && fill_ok
+                        && gx_layer_fx_all_subpixel(fx_bytes, first, count, meta.fx_pad, view_scale, low_q)
+                        && gx_layer_clip_contains_bounds(clips_bytes, aux, meta, view_scale) {
+                        scopes.push(GxScope {
+                            kind: GX_SCOPE_LAYER_SKIP, in_content: false,
+                            parent_rt: gx_rt_none(), parent_scissor: stage_scissor,
+                            primary_rt: gx_rt_none(), content_rt: gx_rt_none(),
+                            fx_first: 0u32, fx_count: 0u32, clip_ix: NO_INDEX,
+                            mask_kind: 0u32, inverted: false,
+                        })
+                        continue
+                    }
+                }
             }
-            gx_end_pass(mut r, mut st, mut pool)
             let layer_scissor = stage_scissor
             if meta.fx_pad > 0.0 && !is_export {
                 let pad_px = std.f64.ceil(meta.fx_pad * view_scale)
@@ -4035,6 +4612,15 @@ priv fn gx_encode_scene(
                 let ly1 = gx_clamp_f64_to_u32(stage_scissor.y.to_f64() + stage_scissor.h.to_f64() + pad_px, ly0, phys_h)
                 layer_scissor = GxRect { x: lx0, y: ly0, w: lx1 - lx0, h: ly1 - ly0 }
             }
+            if !is_export && count > 0u32 && meta.bw > 0.0 && meta.bh > 0.0 {
+                let lr_sc = gx_layer_rect(ctx, meta, 8.0)
+                let .Some(tight_ls) = gx_intersect_rect(layer_scissor, lr_sc) else {
+                    oi = gx_skip_balanced_op(ops, op_count, oi, scene.OP_PUSH_LAYER, scene.OP_POP_LAYER)
+                    continue
+                }
+                layer_scissor = tight_ls
+            }
+            gx_end_pass(mut r, mut st, mut pool)
             let layer_rt = gx_pool_acquire(mut r, mut pool, phys_w, phys_h, true)
             scopes.push(GxScope {
                 kind: GX_SCOPE_LAYER, in_content: false,
@@ -4057,6 +4643,7 @@ priv fn gx_encode_scene(
             let .Ok(top) = try scopes.pop() else { continue }
             if real_depth > 0u32 { real_depth -= 1u32 }
 
+            gx_flush_pending_shapes(mut r, mut st, mut pool)
             let was_empty = gx_rt_needs_clear(st, pool, st.cur_rt)
             let layer_scissor = st.cur_scissor
             gx_end_pass(mut r, mut st, mut pool)
@@ -4249,15 +4836,69 @@ priv fn gx_encode_scene(
             if first >= shape_avail || (flags & scene.FF_OUTLINE) != 0u32 { continue }
             let sigma_px = (count.to_f64() / 100.0) * 0.5 * view_scale
             if sigma_px <= 0.25 { continue }
+            if !is_export {
+                if sigma_px < 1.0 { continue }
+                if low_q && (sigma_px < 4.0 || backdrop_count >= 16u32) { continue }
+                let so = first.to_u64() * scene.STRIDE_SHAPE
+                let sa = gx_f32(shapes_bytes, so).to_f64()
+                let sb = gx_f32(shapes_bytes, so + 4u64).to_f64()
+                let sc_m = gx_f32(shapes_bytes, so + 8u64).to_f64()
+                let sd = gx_f32(shapes_bytes, so + 12u64).to_f64()
+                let sw_l = std.f64.max(0.0, gx_f32(shapes_bytes, so + 24u64).to_f64())
+                let sh_l = std.f64.max(0.0, gx_f32(shapes_bytes, so + 28u64).to_f64())
+                let pill_w_px = sw_l * gx_affine_axis_len(sa, sb) * view_scale
+                let pill_h_px = sh_l * gx_affine_axis_len(sc_m, sd) * view_scale
+                if std.f64.min(pill_w_px, pill_h_px) < 4.0 { continue }
+            }
             let .Some(bd_raw) = gx_shape_scissor(ctx, shapes_bytes, first, st.cur_scissor) else { continue }
             let .Some(bd_sc) = gx_narrow_scissor_by_clip(ctx, clips_bytes, aux, bd_raw) else { continue }
             let src_rt = st.cur_rt
             gx_end_pass(mut r, mut st, mut pool)
             gx_ensure_cleared(mut r, mut st, mut pool, src_rt)
-            let .Some(blurred) = gx_blur_texture(mut r, mut st, mut pool, ctx, src_rt, sigma_px, stage_uv, false, .None, .Some(bd_sc)) else {
-                continue
+
+            let blurred_opt: Option<GxRtRef> = .None
+            let uv_r = gx_uv_full()
+            let used_tight = false
+            if !is_export && gx_intersect_rect(bd_sc, stage_scissor) == .Some(bd_sc) {
+                let pad = gx_clamp_f64_to_u32(std.f64.ceil(sigma_px * 3.0) + 4.0, 0u32, gx_max_u32(phys_w, phys_h))
+                let exp_rc = gx_expand_rect(bd_sc, pad, phys_w, phys_h)
+                if gx_intersect_rect(exp_rc, stage_scissor) is .Some(cr) {
+                    let max_dim = gx_max_u32(1u32, r.max_tex_dim)
+                    let tw = gx_min_u32(gx_next_pow2_u32(gx_max_u32(64u32, cr.w)), gx_min_u32(phys_w, max_dim))
+                    let th = gx_min_u32(gx_next_pow2_u32(gx_max_u32(64u32, cr.h)), gx_min_u32(phys_h, max_dim))
+                    if tw >= cr.w && th >= cr.h && tw.to_u64() * th.to_u64() * 2u64 < phys_w.to_u64() * phys_h.to_u64() {
+                        let tight_src = gx_pool_acquire(mut r, mut pool, tw, th, false)
+                        r.rhi.end_pass()
+                        r.rhi.tex_copy(src_rt.tex_id, tight_src.tex_id, cr.x, cr.y, 0u32, 0u32, cr.w, cr.h)
+                        let twf = tw.to_f64()
+                        let thf = th.to_f64()
+                        // 0.002 px inward bias (plus the blur shader's 0.5-texel inset) keeps
+                        // bilinear taps strictly off uncopied padding texels [cr.w..tw, cr.h..th].
+                        let cu1 = if cr.w < tw { (cr.w.to_f64() - 0.002) / twf } else { 1.0 }
+                        let cv1 = if cr.h < th { (cr.h.to_f64() - 0.002) / thf } else { 1.0 }
+                        let tight_clamp = GxUvRect { u0: 0.0f32, v0: 0.0f32, u1: cu1.to_f32(), v1: cv1.to_f32() }
+                        let local_ws = GxRect { x: 0u32, y: 0u32, w: cr.w, h: cr.h }
+                        blurred_opt = gx_blur_texture(mut r, mut st, mut pool, ctx, tight_src, sigma_px, tight_clamp, false, .None, .Some(local_ws))
+                        gx_pool_release(mut pool, tight_src, r.frame_seq)
+                        // Both WebGPU and WebGL2 store offscreen RGBA8_RTs top-down (row 0 = screen y 0,
+                        // WebGL2 renders FBOs with y_flip = -1 and blits without flipping), so uv_rect
+                        // maps screen_uv into tight_rt UV identically on both backends.
+                        uv_r = GxUvRect {
+                            u0: (cr.x.to_f64() / pwf).to_f32(),
+                            v0: (cr.y.to_f64() / phf).to_f32(),
+                            u1: ((cr.x.to_f64() + twf) / pwf).to_f32(),
+                            v1: ((cr.y.to_f64() + thf) / phf).to_f32(),
+                        }
+                        used_tight = true
+                    }
+                }
             }
-            let off = pack_backdrop_ubo(mut r.rhi, first, aux, 0u32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32)
+            if !used_tight {
+                blurred_opt = gx_blur_texture(mut r, mut st, mut pool, ctx, src_rt, sigma_px, stage_uv, false, .None, .Some(bd_sc))
+            }
+            let .Some(blurred) = blurred_opt else { continue }
+            backdrop_count += 1u32
+            let off = pack_backdrop_ubo(mut r.rhi, first, aux, 0u32, 1.0f32, uv_r.u0, uv_r.v0, uv_r.u1, uv_r.v1)
             let _ = gx_use_pipe(mut r, mut st, mut pool, PIPE_BACKDROP, PIPE_BACKDROP)
             r.rhi.bind(frame_ubo_off, off, UBO_BACKDROP, blurred.tex_id, 0u32, 0u32, SAMP_LINEAR_CLAMP, y_flip_neg)
             r.rhi.draw(6u32, 1u32, 0u32, 0u32, true)
@@ -4273,10 +4914,15 @@ priv fn gx_encode_scene(
                 })
                 continue
             }
-            gx_end_pass(mut r, mut st, mut pool)
             let raw_kind = aux & 3u32
             let mask_kind = if raw_kind == 0u32 { BLEND_MASK_ALPHA } else { raw_kind }
             let inverted = (aux & 0x100u32) != 0u32 || (aux & 0x10u32) != 0u32 || (aux & 0x8u32) != 0u32 || (aux & 0x4u32) != 0u32
+            if !inverted && gx_mask_head_definitely_empty(ctx, ops, op_count, oi, shapes_bytes, clips_bytes, imgs, texts, st.cur_scissor) {
+                oi = gx_skip_balanced_op(ops, op_count, oi, scene.OP_PUSH_MASK, scene.OP_POP_MASK)
+                continue
+            }
+            // Flush parent shapes before retargeting, but defer gx_end_pass until the mask actually draws.
+            gx_flush_pending_shapes(mut r, mut st, mut pool)
             let mask_rt = gx_pool_acquire(mut r, mut pool, phys_w, phys_h, true)
             scopes.push(GxScope {
                 kind: GX_SCOPE_MASK, in_content: false,
@@ -4292,10 +4938,13 @@ priv fn gx_encode_scene(
             let top_i = scopes.len() - 1u64
             if scopes[top_i].kind != GX_SCOPE_MASK || scopes[top_i].in_content { continue }
             let mask_rt = scopes[top_i].primary_rt
+            gx_flush_pending_shapes(mut r, mut st, mut pool)
             let mask_empty = gx_rt_needs_clear(st, pool, mask_rt)
-            gx_end_pass(mut r, mut st, mut pool)
             if mask_empty && !scopes[top_i].inverted {
-                // Non-inverted empty mask passes zero pixels: skip content and matching OP_POP_MASK.
+                // Non-inverted empty mask passes zero pixels: keep parent pass open if never broken.
+                if r.rhi.in_pass && st.open_rt_id == mask_rt.tex_id {
+                    gx_end_pass(mut r, mut st, mut pool)
+                }
                 let .Ok(top) = try scopes.pop() else { continue }
                 if real_depth > 0u32 { real_depth -= 1u32 }
                 st.cur_rt = top.parent_rt
@@ -4304,6 +4953,7 @@ priv fn gx_encode_scene(
                 oi = gx_skip_balanced_op(ops, op_count, oi, scene.OP_PUSH_MASK, scene.OP_POP_MASK)
                 continue
             }
+            gx_end_pass(mut r, mut st, mut pool)
             gx_ensure_cleared(mut r, mut st, mut pool, mask_rt)
             let content_rt = gx_pool_acquire(mut r, mut pool, phys_w, phys_h, true)
             if (aux & GX_MASK_SEED_BASE) != 0u32 && !mask_empty {
@@ -4407,6 +5057,7 @@ priv fn gx_encode_scene(
                     let _ = gx_use_pipe(mut r, mut st, mut pool, PIPE_ANTS, PIPE_ANTS)
                     r.rhi.bind(frame_ubo_off, off, UBO_ANTS, sel_mask_rt.tex_id, 0u32, 0u32, SAMP_NEAREST_CLAMP, y_flip_neg)
                     r.rhi.draw(3u32, 1u32, 0u32, 0u32, true)
+                    if sel_view == 0u32 { st.has_animated_ants = true }
                 }
             }
         }
@@ -4419,7 +5070,7 @@ priv fn gx_encode_scene(
         sel_mask_rt = gx_rt_none()
     }
 
-    (st.shapes_drawn, st.need_followup, sel_mask_rt, stage_scissor)
+    (st.shapes_drawn, st.need_followup, sel_mask_rt, stage_scissor, st.has_visible_live_shader, st.has_animated_ants)
 }
 
 priv fn gx_encode_channel_blit(
@@ -4471,7 +5122,47 @@ pub fn GpuRenderer.init_backend(mut r: GpuRenderer, backend: GpuBackend, max_tex
         r.pipelines_dirty = true
         r.box_blur_pipe_ready = false
         r.configured = false
+        r.has_prev_frame = false
+        r.invalidate_frame()
     }
+}
+
+/// Sets the interactive dynamic render-scale factor (clamped to `[0.25, 1.0]`) and low-quality
+/// LOD hint (e.g. during active pan/zoom). Ignored for `FF_EXPORT` frames and `render_export`.
+pub fn GpuRenderer.set_render_scale(mut r: GpuRenderer, scale: f32, low_q: bool) {
+    let clamped = if std.f32.is_finite(scale) {
+        gx_clamp_f32(scale, 0.25f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    if r.render_scale_cfg != clamped || r.low_q_cfg != low_q {
+        r.render_scale_cfg = clamped
+        r.low_q_cfg = low_q
+        r.invalidate_frame()
+    }
+}
+
+/// Returns the effective render scale used on the last rendered frame, or the configured scale
+/// before the first frame has rendered.
+pub fn GpuRenderer.render_scale(r: GpuRenderer) -> f32 {
+    if r.last_has_frame { r.last_eff_scale } else { r.render_scale_cfg }
+}
+
+/// Forces the next `render_frame` call to re-encode instead of idle-skipping.
+pub fn GpuRenderer.invalidate_frame(mut r: GpuRenderer) {
+    r.frame_invalidated = true
+}
+
+/// Returns true when the last rendered interactive frame actually drew a live (`SHADER_FLAG_LIVE`)
+/// shader large enough to warrant continuous animation frames.
+pub fn GpuRenderer.has_visible_live_shader(r: GpuRenderer) -> bool {
+    r.last_has_visible_live_shader
+}
+
+/// Returns true when the most recent `render_frame` encoded a frame into `r.rhi` to flush,
+/// or false when it was idle-skipped or `backend` is `.None`.
+pub fn GpuRenderer.last_frame_submitted(r: GpuRenderer) -> bool {
+    r.last_submitted
 }
 
 /// Resets all GPU-side IDs, generations, RT pool, tile maps, LUT cache, and custom pipelines
@@ -4497,6 +5188,7 @@ pub fn GpuRenderer.on_shader_error(mut r: GpuRenderer, pipe_id: u32, msg: str) {
             r.custom_shaders[i].verified = false
             r.custom_shaders[i].error = msg.clone()
             r.needs_frame = true
+            r.invalidate_frame()
             return
         }
     }
@@ -4519,6 +5211,7 @@ pub fn GpuRenderer.on_pipeline_ready(mut r: GpuRenderer, pipe_id: u32) {
                 r.last_good_custom.insert(move key, pipe_id)
             }
             r.needs_frame = true
+            r.invalidate_frame()
             return
         }
     }
@@ -4564,6 +5257,7 @@ pub fn GpuRenderer.clear_doc_media(mut r: GpuRenderer, mut images: ImageCache, m
     }
     r.custom_shaders.clear()
     r.last_good_custom.clear()
+    r.invalidate_frame()
 }
 
 /// Returns `(shader_id, error)` for every cached custom shader currently in the error state.
@@ -4584,6 +5278,7 @@ pub fn GpuRenderer.custom_shader_errors(r: GpuRenderer) -> Vec<(str, str)> {
 pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoStore) {
     let resync = r.photo_resync_all
     r.photo_resync_all = false
+    let changed = false
 
     // 1. Reap deleted pixel surfaces.
     let pi = r.px_surfaces.len()
@@ -4591,6 +5286,7 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         pi -= 1u64
         let sid = r.px_surfaces[pi].id
         if store.surface_idx(sid) is .None {
+            changed = true
             let freed: Vec<u32> = []
             {
                 let tv = r.px_surfaces[pi].tiles.values_view()
@@ -4622,6 +5318,7 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         mi -= 1u64
         let mid = r.mask_surfaces[mi].id
         if store.mask_idx(mid) is .None {
+            changed = true
             let freed: Vec<u32> = []
             {
                 let tv = r.mask_surfaces[mi].tiles.values_view()
@@ -4652,12 +5349,14 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         let sid = store.surfaces[i].id
         let sw = store.surfaces[i].width
         let sh = store.surfaces[i].height
-        let si = gx_ensure_px_surf(mut r, sid, sw, sh)
+        let (si, s_chg) = gx_ensure_px_surf(mut r, sid, sw, sh)
+        if s_chg { changed = true }
 
         let removed = store.surfaces[i].take_removed()
         for k in 0u64..removed.len() {
             let c = removed[k]
             if r.px_surfaces[si].tiles.remove(photo.tile_key(c.tx, c.ty)) is .Some(old) {
+                changed = true
                 if old.tex_id != 0u32 {
                     r.pending_frees.push(old.tex_id)
                     gx_drop_pending_tile(mut r, old.tex_id)
@@ -4672,6 +5371,7 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         for k in 0u64..coords.len() {
             let c = coords[k]
             if !store.surfaces[i].has_tile(c.tx, c.ty) { continue }
+            changed = true
             let key = photo.tile_key(c.tx, c.ty)
             let tid = match r.px_surfaces[si].tiles.lookup(key) {
                 .Some(rec) => rec.tex_id,
@@ -4695,13 +5395,16 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         let mw = store.masks[i].width
         let mh = store.masks[i].height
         let def = store.masks[i].default_val
+        if store.masks[i].default_dirty { changed = true }
         store.masks[i].default_dirty = false
-        let si = gx_ensure_mask_surf(mut r, mid, mw, mh, def)
+        let (si, m_chg) = gx_ensure_mask_surf(mut r, mid, mw, mh, def)
+        if m_chg { changed = true }
 
         let removed = store.masks[i].take_removed()
         for k in 0u64..removed.len() {
             let c = removed[k]
             if r.mask_surfaces[si].tiles.remove(photo.tile_key(c.tx, c.ty)) is .Some(old) {
+                changed = true
                 if old.tex_id != 0u32 {
                     r.pending_frees.push(old.tex_id)
                     gx_drop_pending_tile(mut r, old.tex_id)
@@ -4716,6 +5419,7 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         for k in 0u64..coords.len() {
             let c = coords[k]
             if !store.masks[i].has_tile(c.tx, c.ty) { continue }
+            changed = true
             let key = photo.tile_key(c.tx, c.ty)
             let tid = match r.mask_surfaces[si].tiles.lookup(key) {
                 .Some(rec) => rec.tex_id,
@@ -4732,11 +5436,14 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
             gx_queue_tile_upload(mut r, TileUploadRef { tex_id: tid, surface_id: mid, is_mask: true, tx: c.tx, ty: c.ty })
         }
     }
+
+    if changed { r.invalidate_frame() }
 }
 
 /// Registers any newly imported `.cube` 3D LUTs keyed by asset hash for live `Lut3d` FX lookup.
 pub fn GpuRenderer.sync_luts(mut r: GpuRenderer, luts: Map<str, photo.CubeLut>) {
     if luts.is_empty() { return }
+    let changed = false
     let ks = luts.keys_view()
     let vs = luts.values_view()
     for i in 0u64..ks.len() {
@@ -4744,16 +5451,23 @@ pub fn GpuRenderer.sync_luts(mut r: GpuRenderer, luts: Map<str, photo.CubeLut>) 
         if k.is_empty() || r.lut_assets.get_view_str(k) is .Some(_) { continue }
         let raw = vs[i].to_bytes()
         r.lut_assets.insert(k.clone(), move raw)
+        changed = true
     }
+    if changed { r.invalidate_frame() }
 }
 
 /// Controls whether `channel_view == 5` inverts the displayed mask inside its bounds.
 pub fn GpuRenderer.set_channel_mask_invert(mut r: GpuRenderer, invert: bool) {
-    r.channel_mask_invert = invert
+    if r.channel_mask_invert != invert {
+        r.channel_mask_invert = invert
+        r.invalidate_frame()
+    }
 }
 
 /// Encodes one interactive frame into `r.rhi` (`main_rt` -> swapchain `0` via `PK_CHANNEL`) and seals it.
 /// Pure pan/zoom (unchanged `fb.scene_gen` and `!force_upload`) emits zero `dirty_bufs`.
+/// Idle-skips (setting `last_frame_submitted() == false`) when all pixel-affecting inputs match the
+/// previous rendered frame (e.g. hover/overlay-only ticks).
 pub fn GpuRenderer.render_frame(
     mut r: GpuRenderer,
     fb: scene.FrameBuf,
@@ -4763,19 +5477,54 @@ pub fn GpuRenderer.render_frame(
     force_upload: bool,
 ) needs { TextMeasureHost } {
     if r.backend is .None {
+        r.last_submitted = false
         r.rhi.reset()
         r.rhi.seal()
         return
     }
 
     let is_export = (hdr.flags & scene.FF_EXPORT) != 0u32
+    let eff_scale = if is_export { 1.0f32 } else { r.render_scale_cfg }
+    let eff_low_q = !is_export && r.low_q_cfg
     let want_cs = if (hdr.flags & scene.FF_DISPLAY_P3) != 0u32 { CS_DISPLAY_P3 } else { CS_SRGB }
     let win_w = std.f64.max(1.0, if std.f32.is_finite(hdr.win_w) && hdr.win_w > 0.0f32 { hdr.win_w.to_f64() } else { 1.0 })
     let win_h = std.f64.max(1.0, if std.f32.is_finite(hdr.win_h) && hdr.win_h > 0.0f32 { hdr.win_h.to_f64() } else { 1.0 })
-    let dpr = std.f64.max(0.1, if std.f32.is_finite(hdr.dpr) && hdr.dpr > 0.0f32 { hdr.dpr.to_f64() } else { 1.0 })
+    let native_dpr = std.f64.max(0.1, if std.f32.is_finite(hdr.dpr) && hdr.dpr > 0.0f32 { hdr.dpr.to_f64() } else { 1.0 })
+    let eff_dpr = std.f64.max(0.025, native_dpr * eff_scale.to_f64())
     let max_dim = gx_max_u32(1u32, r.max_tex_dim)
-    let phys_w = gx_clamp_f64_to_u32(std.f64.round(win_w * dpr), 1u32, max_dim)
-    let phys_h = gx_clamp_f64_to_u32(std.f64.round(win_h * dpr), 1u32, max_dim)
+    let phys_w = gx_clamp_f64_to_u32(std.f64.round(win_w * eff_dpr), 1u32, max_dim)
+    let phys_h = gx_clamp_f64_to_u32(std.f64.round(win_h * eff_dpr), 1u32, max_dim)
+
+    let time_bits = std.f32.to_bits(hdr.time_sec)
+    if !is_export
+        && !force_upload
+        && r.has_prev_frame
+        && !r.frame_invalidated
+        && r.has_uploaded_scene
+        && fb.scene_gen == r.last_scene_gen
+        && !r.pipelines_dirty
+        && r.configured
+        && r.cfg_w == phys_w && r.cfg_h == phys_h && r.cfg_cs == want_cs
+        && r.white_tex_id != 0u32 && r.main_rt_id != 0u32
+        && r.pending_frees.is_empty()
+        && r.pending_tiles.is_empty()
+        && !images.has_deferred_uploads()
+        && images.pending_uploads == 0u32
+        && images.orphan_bmps.is_empty()
+        && images.orphan_texs.is_empty()
+        && !text.has_deferred() {
+        let time_matters = (r.last_has_visible_live_shader || r.last_has_animated_ants)
+            && (hdr.flags & scene.FF_REDUCED_MOTION) == 0u32
+        if !time_matters || time_bits == r.prev_time_bits {
+            let cur_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text)
+            if cur_sig == r.prev_sig {
+                r.last_submitted = false
+                r.rhi.reset()
+                r.rhi.seal()
+                return
+            }
+        }
+    }
 
     gx_begin_submit(mut r)
 
@@ -4800,10 +5549,15 @@ pub fn GpuRenderer.render_frame(
     let target = gx_ensure_main_rt(mut r, phys_w, phys_h)
     let chan_mode = if is_export { 0u32 } else if hdr.channel_view <= 5u32 { hdr.channel_view } else { 0u32 }
     let keep_sel = chan_mode == 5u32
+    let rhdr = if is_export || eff_scale == 1.0f32 {
+        hdr
+    } else {
+        scene.FrameHeader { dpr: eff_dpr.to_f32(), ..hdr }
+    }
 
     let pool = std.mem.replace(mut r.rt_pool, GxRtPool {})
-    let (shapes_drawn, need_followup, sel_mask_rt, stage_sc) =
-        gx_encode_scene(mut r, mut pool, fb, hdr, target, is_export, keep_sel, mut images, mut text)
+    let (shapes_drawn, need_followup, sel_mask_rt, stage_sc, has_live_sh, has_ants) =
+        gx_encode_scene(mut r, mut pool, fb, rhdr, target, is_export, native_dpr, eff_low_q, keep_sel, mut images, mut text)
 
     // Final present pass: main_rt -> swapchain 0 with y_flip = +1 on BOTH WebGPU and WebGL2.
     let mask_tex = if gx_rt_is_some(sel_mask_rt) { sel_mask_rt.tex_id } else { 0u32 }
@@ -4840,10 +5594,18 @@ pub fn GpuRenderer.render_frame(
     r.last_win_h = win_h
     r.last_phys_w = phys_w
     r.last_phys_h = phys_h
+    r.last_eff_scale = eff_scale
     r.last_has_frame = true
     r.last_draw_calls = r.rhi.draw_calls
     r.last_render_passes = r.rhi.pass_count
     r.last_shapes = shapes_drawn
+    r.last_has_visible_live_shader = has_live_sh
+    r.last_has_animated_ants = has_ants
+    r.last_submitted = true
+    r.frame_invalidated = false
+    r.has_prev_frame = true
+    r.prev_time_bits = time_bits
+    r.prev_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text)
     r.needs_frame = need_followup || images.has_pending()
 }
 
@@ -4994,6 +5756,7 @@ pub fn GpuRenderer.render_export(
     mut text: TextCache,
 ) needs { TextMeasureHost } {
     if r.backend is .None {
+        r.last_submitted = false
         r.rhi.reset()
         r.rhi.seal()
         return
@@ -5045,6 +5808,7 @@ pub fn GpuRenderer.render_export(
     // export FrameBuf sharing the same scene_gen never leaves stale data for the next frame.
     gx_push_scene_bufs(mut r, fb)
     r.has_uploaded_scene = false
+    r.invalidate_frame()
 
     r.frame_seq = r.frame_seq.wrapping_add(1u64)
     images.begin_export_frame()
@@ -5077,14 +5841,14 @@ pub fn GpuRenderer.render_export(
         r.next_tex_id = pntid
         r.rhi.tex_alloc(pad_tid, TEX_FMT_RGBA8_RT, rw, rh)
         let pad_rt = GxRtRef { pool_ix: GX_RT_TARGET, tex_id: pad_tid, w: rw, h: rh }
-        let (_shapes, _need, _sel, _sc) =
-            gx_encode_scene(mut r, mut exp_pool, fb, rhdr, pad_rt, true, false, mut images, mut text)
+        let (_shapes, _need, _sel, _sc, _live, _ants) =
+            gx_encode_scene(mut r, mut exp_pool, fb, rhdr, pad_rt, true, eff_dpr.to_f64(), false, false, mut images, mut text)
         r.rhi.end_pass()
         r.rhi.tex_copy(pad_tid, exp_tid, pad_px, pad_px, 0u32, 0u32, ew, eh)
     } else {
         let exp_rt = GxRtRef { pool_ix: GX_RT_TARGET, tex_id: exp_tid, w: ew, h: eh }
-        let (_shapes, _need, _sel, _sc) =
-            gx_encode_scene(mut r, mut exp_pool, fb, ehdr, exp_rt, true, false, mut images, mut text)
+        let (_shapes, _need, _sel, _sc, _live, _ants) =
+            gx_encode_scene(mut r, mut exp_pool, fb, ehdr, exp_rt, true, eff_dpr.to_f64(), false, false, mut images, mut text)
     }
 
     let final_tid = exp_tid
@@ -5177,6 +5941,7 @@ pub fn GpuRenderer.render_export(
     images.end_export_frame()
     text.evict_to_budget(mut r.rhi)
     r.rhi.seal()
+    r.last_submitted = true
     if images.has_pending() { r.needs_frame = true }
 }
 
@@ -5720,6 +6485,7 @@ priv fn gx_test_rich_graph_for(backend: GpuBackend) needs { TextMeasureHost } {
     r.render_frame(bb_fb, hdr, mut imgs, mut txt, true)
     let abb1 = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
     assert abb1.ok && abb1.create_pipes == 1u32 && abb1.blur_draws == 2u32 && abb1.fx_draws == 0u32
+    r.invalidate_frame()
     r.render_frame(bb_fb, hdr, mut imgs, mut txt, false)
     let abb2 = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
     assert abb2.ok && abb2.create_pipes == 0u32 && abb2.blur_draws == 2u32
@@ -5790,9 +6556,11 @@ test "GpuRenderer evicts idle pooled RTs after 120 frames and frees removed phot
         assert r.stats(imgs, txt).rt_count == 2u32 // main_rt + 1 pooled layer RT
 
         for _ in 0u32..120u32 {
+            r.invalidate_frame()
             r.render_frame(fb_empty, hdr, mut imgs, mut txt, false)
         }
         assert r.stats(imgs, txt).rt_count == 2u32 // age == 120, still kept
+        r.invalidate_frame()
         r.render_frame(fb_empty, hdr, mut imgs, mut txt, false)
         assert r.stats(imgs, txt).rt_count == 1u32 // age == 121, evicted!
 
@@ -5894,9 +6662,9 @@ test "GpuRenderer scales selection mask and mismatched pixel-layer mask onto wor
             0.0f32, 0.0f32, 0.0f32, 0.0f32,
         )
         let s2 = gx_test_push_rect(mut fb_bl, -40.0, -40.0, 20.0f32, 20.0f32, 0xffffffffu32)
-        fb_bl.push_op(scene.OP_SHAPES, s0, 1u32, 0u32)
-        fb_bl.push_op(scene.OP_SHAPES, s1, 1u32, 0u32)
-        fb_bl.push_op(scene.OP_SHAPES, s2, 1u32, 0u32)
+        fb_bl.push_op(scene.OP_SHAPES, s0, 1u32, scene.OP_SHAPES_AUX_HAS_BLEND)
+        fb_bl.push_op(scene.OP_SHAPES, s1, 1u32, scene.OP_SHAPES_AUX_HAS_BLEND)
+        fb_bl.push_op(scene.OP_SHAPES, s2, 1u32, scene.OP_SHAPES_AUX_HAS_BLEND)
         assert fb_bl.op_count() == 1u32
         let tv0 = fb_bl.push_vert(-10.0f32, -10.0f32, 0.0f32, 0.0f32, 0xffffffffu32, 1.0f32)
         let tv1 = fb_bl.push_vert(10.0f32, -10.0f32, 1.0f32, 0.0f32, 0xffffffffu32, 1.0f32)
@@ -6289,5 +7057,214 @@ test "GpuRenderer culls off-screen text, clipped text, layers, backdrop blurs, a
         r.render_frame(fb, hdr, mut imgs, mut txt, false)
         let a2 = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
         assert a2.ok && a2.tex_from_c2d == 1u32 && r.stats(imgs, txt).text_rasters == 1u32
+    }
+}
+
+test "GpuRenderer idle-skip, DRS main_rt pooling, LOD coalescing, chunks, tight backdrop blur, and live shader gate" {
+    tx_require_storable<GpuRenderer>()
+    provide { TextMeasureEstimate } {
+        // 1. Idle-skip on hover (overlay_gen/frame_seq/cursor/time_sec/FF_OVERLAY_DIRTY) + re-render triggers.
+        let fb = scene.FrameBuf.new()
+        fb.clear_scene()
+        let r0 = gx_test_push_rect(mut fb, -40.0, -40.0, 80.0f32, 80.0f32, 0xff334455u32)
+        fb.push_op(scene.OP_SHAPES, r0, 1u32, 0u32)
+        let (jo, jl) = fb.push_str("{\"t\":\"Hello\",\"f\":\"Inter\",\"s\":16,\"ar\":2}")
+        let jh = std.hash.wyhash("{\"t\":\"Hello\",\"f\":\"Inter\",\"s\":16,\"ar\":2}", scene.TEXT_DESC_HASH_SEED)
+        let t0 = fb.push_text_meta(geom.Affine.translate(-20.0, -10.0), 0.0, 0.0, 80.0f32, 24.0f32, 1u64, 1u32, NO_INDEX, 0xffffffffu32, 1.0f32, jo, jl, 0u32, 16.0f32, jh)
+        fb.push_op(scene.OP_TEXT, t0, 1u32, 0u32)
+        let r1 = gx_test_push_rect(mut fb, 10.0, 10.0, 40.0f32, 40.0f32, 0xff667788u32)
+        fb.push_op(scene.OP_SHAPES, r1, 1u32, 0u32)
+        fb.seal_scene_strings()
+
+        let hdr = scene.FrameHeader {
+            flags: scene.FF_SCENE_DIRTY | scene.FF_OVERLAY_DIRTY,
+            win_w: 800.0f32, win_h: 600.0f32,
+            stage_x: 0.0f32, stage_y: 0.0f32, stage_w: 800.0f32, stage_h: 600.0f32,
+            dpr: 2.0f32, zoom: 1.0, bg_abgr: 0xff111112u32, bg_visible: true,
+        }
+        let r = GpuRenderer.new()
+        let imgs = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+        let txt = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        r.render_frame(fb, hdr, mut imgs, mut txt, false)
+        assert !r.last_frame_submitted() // backend is .None
+
+        r.init_backend(.WebGpu, 4096u32)
+        r.render_frame(fb, hdr, mut imgs, mut txt, false)
+        assert r.last_frame_submitted() && !r.has_visible_live_shader()
+        let st_before = r.stats(imgs, txt)
+        assert st_before.text_entries == 1u32 && st_before.text_rasters == 1u32
+        let main_1x = r.main_rt_id
+
+        let hdr_hover = scene.FrameHeader {
+            flags: scene.FF_OVERLAY_DIRTY | scene.FF_CHROME_DIRTY,
+            overlay_gen: 2u64, frame_seq: 2u64, cursor: scene.CUR_POINTER, time_sec: 1.25f32,
+            ..hdr
+        }
+        r.render_frame(fb, hdr_hover, mut imgs, mut txt, false)
+        assert !r.last_frame_submitted() && r.rhi.op_count == 0u32
+        assert r.stats(imgs, txt).draw_calls == st_before.draw_calls
+
+        r.invalidate_frame()
+        r.render_frame(fb, hdr_hover, mut imgs, mut txt, false)
+        assert r.last_frame_submitted() && r.rhi.op_count > 0u32
+
+        let hdr_pan = scene.FrameHeader { cam_x: 12.0, ..hdr_hover }
+        r.render_frame(fb, hdr_pan, mut imgs, mut txt, false)
+        assert r.last_frame_submitted()
+
+        fb.scene_gen += 1u64
+        r.render_frame(fb, hdr_pan, mut imgs, mut txt, false)
+        assert r.last_frame_submitted()
+
+        // 2. DRS 1.0 -> 0.5 -> 1.0 pools main_rt and keeps TextCache on native_dpr (0 re-rasters).
+        r.set_render_scale(0.5f32, true)
+        r.render_frame(fb, hdr_pan, mut imgs, mut txt, false)
+        assert r.last_frame_submitted() && r.render_scale() == 0.5f32
+        assert r.last_phys_w == 800u32 && r.last_phys_h == 600u32
+        assert txt.frame_rasters() == 0u32 && txt.entry_count() == 1u32
+        let main_half = r.main_rt_id
+        assert main_half != main_1x
+
+        // FF_EXPORT ignores set_render_scale.
+        let hdr_exp = scene.FrameHeader { flags: scene.FF_EXPORT, ..hdr_pan }
+        r.render_frame(fb, hdr_exp, mut imgs, mut txt, false)
+        assert r.render_scale() == 1.0f32 && r.last_phys_w == 1600u32 && r.main_rt_id == main_1x
+        let a_back = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert a_back.ok && a_back.tex_allocs == 0u32 && a_back.tex_frees == 0u32
+
+        // Toggle back to 0.5 reuses pooled half-res main_rt with 0 allocs/frees.
+        r.render_frame(fb, hdr_pan, mut imgs, mut txt, false)
+        assert r.main_rt_id == main_half
+        let a_half2 = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert a_half2.ok && a_half2.tex_allocs == 0u32 && a_half2.tex_frees == 0u32
+
+        // 3. Sub-pixel text LOD (16 * 0.05 * 2 = 1.6 < 2.0) skips OP_TEXT and coalesces r0 + r1 into 1 draw.
+        r.set_render_scale(1.0f32, false)
+        let hdr_z = scene.FrameHeader { zoom: 0.05, ..hdr }
+        r.render_frame(fb, hdr_z, mut imgs, mut txt, false)
+        let az = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert az.ok && az.tex_draws == 0u32 && az.shape_draws == 1u32 && az.shape_insts == 2u32
+
+        // 4. SceneChunk off-screen skip + tiny-fill (< 6 px) collapse, preserved in export.
+        let fb_ch = scene.FrameBuf.new()
+        fb_ch.clear_scene()
+        let c_fill = gx_test_push_rect(mut fb_ch, 0.0, 0.0, 100.0f32, 100.0f32, 0xffffffffu32)
+        fb_ch.push_op(scene.OP_SHAPES, c_fill, 1u32, 0u32)
+        let (cjo, cjl) = fb_ch.push_str("{\"t\":\"Big\",\"f\":\"Inter\",\"s\":200,\"ar\":2}")
+        let ct = fb_ch.push_text_meta(geom.Affine.translate(0.0, 0.0), 0.0, 0.0, 100.0f32, 100.0f32, 9u64, 1u32, NO_INDEX, 0xff000000u32, 1.0f32, cjo, cjl, 0u32, 200.0f32, 0u64)
+        fb_ch.push_op(scene.OP_TEXT, ct, 1u32, 0u32)
+        let c_off = gx_test_push_rect(mut fb_ch, 90000.0, 90000.0, 100.0f32, 100.0f32, 0xff112233u32)
+        fb_ch.push_op(scene.OP_SHAPES, c_off, 1u32, 0u32)
+        fb_ch.chunks.push(scene.SceneChunk {
+            node_id: geom.NodeId.none(), content_hash: 1u64,
+            op_start: 0u32, op_end: 2u32, first_fill_op_end: 1u32,
+            min_x: 0.0f32, min_y: 0.0f32, max_x: 100.0f32, max_y: 100.0f32,
+            flags: scene.CHUNK_FLAG_CLIPPED | scene.CHUNK_FLAG_HAS_OPAQUE_FILL,
+        })
+        fb_ch.chunks.push(scene.SceneChunk {
+            node_id: geom.NodeId.none(), content_hash: 2u64,
+            op_start: 2u32, op_end: 3u32, first_fill_op_end: 3u32,
+            min_x: 90000.0f32, min_y: 90000.0f32, max_x: 90100.0f32, max_y: 90100.0f32,
+            flags: scene.CHUNK_FLAG_CLIPPED | scene.CHUNK_FLAG_HAS_OPAQUE_FILL,
+        })
+        // 100 * 0.02 * 2 = 4.0 phys px (< 6.0): draws only fill, skips 200px (8 phys px) child text & offscreen chunk.
+        let hdr_tiny = scene.FrameHeader { zoom: 0.02, ..hdr }
+        r.render_frame(fb_ch, hdr_tiny, mut imgs, mut txt, true)
+        let ach = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert ach.ok && ach.shape_insts == 1u32 && ach.tex_draws == 0u32
+        r.render_export(fb_ch, hdr_tiny, 1600u32, 1200u32, EXP_PNG, 92u8, 1u32, mut imgs, mut txt)
+        let ach_e = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert ach_e.ok && ach_e.tex_draws == 1u32
+
+        // 5. Tight pow2 sub-rect OP_BACKDROP_BLUR (both backends) + LOD skip + off-screen mask no pass break.
+        let backends: [GpuBackend; 2] = [.WebGpu, .WebGl2]
+        for bi in 0u64..2u64 {
+            let rb = GpuRenderer.new()
+            rb.init_backend(backends[bi], 4096u32)
+            let fb_bd = scene.FrameBuf.new()
+            fb_bd.clear_scene()
+            let pill = gx_test_push_rect(mut fb_bd, -40.0, -20.0, 80.0f32, 40.0f32, 0x40ffffffu32)
+            fb_bd.push_op(scene.OP_BACKDROP_BLUR, pill, 800u32, NO_INDEX) // sigma = 4 px at 1x
+            let hdr_bd = scene.FrameHeader {
+                win_w: 1000.0f32, win_h: 800.0f32,
+                stage_w: 1000.0f32, stage_h: 800.0f32,
+                dpr: 1.0f32, zoom: 1.0, bg_abgr: 0xff222222u32, bg_visible: true,
+            }
+            rb.render_frame(fb_bd, hdr_bd, mut imgs, mut txt, false)
+            let abd = gx_audit_bdgp(rb.rhi.framed.view_of(), rb.rhi.ubo.len(), 0u32)
+            assert abd.ok && abd.backdrop_draws == 1u32 && abd.tex_copies == 1u32
+            // Pooled blur RTs must be tight pow2 (128x128 for 80x40 + 4px sc + 16px pad = 120x80), never full 1000x800.
+            for pi in 0u64..rb.rt_pool.items.len() {
+                assert rb.rt_pool.items[pi].w <= 128u32 && rb.rt_pool.items[pi].h <= 128u32
+                assert !rb.rt_pool.items[pi].in_use
+            }
+            // Verify BackdropUniforms.uv_rect covers [cr.x, cr.y, cr.x+tw, cr.y+th] / (1000, 800):
+            // pill [-40..40, -20..20] -> screen [460..540, 380..420] -> bd_sc [456..544, 376..424]
+            // -> pad=16 -> cr [440..560, 360..440] (120x80) -> tw=128, th=128.
+            // UBO slots: 0=frame, 1=blur H, 2=blur V, 3=backdrop, 4=channel.
+            let bd_ubo = rb.rhi.ubo.view_of()
+            let bd_off = 3u64 * UBO_ALIGN.to_u64()
+            assert std.f32.abs(gx_f32(bd_ubo, bd_off + 16u64) - 0.44f32) < 1e-5f32
+            assert std.f32.abs(gx_f32(bd_ubo, bd_off + 20u64) - 0.45f32) < 1e-5f32
+            assert std.f32.abs(gx_f32(bd_ubo, bd_off + 24u64) - 0.568f32) < 1e-5f32
+            assert std.f32.abs(gx_f32(bd_ubo, bd_off + 28u64) - 0.61f32) < 1e-5f32
+            // Zoomed out so sigma_px = 4 * 0.1 = 0.4 < 1.0 -> skipped completely (2 passes only).
+            let hdr_bd_z = scene.FrameHeader { zoom: 0.1, ..hdr_bd }
+            rb.render_frame(fb_bd, hdr_bd_z, mut imgs, mut txt, false)
+            let abdz = gx_audit_bdgp(rb.rhi.framed.view_of(), rb.rhi.ubo.len(), 0u32)
+            assert abdz.ok && abdz.backdrop_draws == 0u32 && abdz.blur_draws == 0u32 && abdz.begins == 2u32
+
+            // Off-screen non-inverted OP_PUSH_MASK does not break main_rt pass or allocate a full-window RT.
+            let fb_m = scene.FrameBuf.new()
+            fb_m.clear_scene()
+            let mv0 = gx_test_push_rect(mut fb_m, -10.0, -10.0, 20.0f32, 20.0f32, 0xffffffffu32)
+            let mo = gx_test_push_rect(mut fb_m, 5000.0, 5000.0, 50.0f32, 50.0f32, 0xffffffffu32)
+            fb_m.push_op(scene.OP_SHAPES, mv0, 1u32, 0u32)
+            fb_m.push_op(scene.OP_PUSH_MASK, 0u32, 0u32, BLEND_MASK_ALPHA)
+            fb_m.push_op(scene.OP_SHAPES, mo, 1u32, 0u32)
+            fb_m.push_op(scene.OP_APPLY_MASK, 0u32, 0u32, BLEND_MASK_ALPHA)
+            fb_m.push_op(scene.OP_SHAPES, mv0, 1u32, 0u32)
+            fb_m.push_op(scene.OP_POP_MASK, 0u32, 0u32, 0u32)
+            let pool_before = rb.rt_pool.items.len()
+            rb.render_frame(fb_m, hdr_bd, mut imgs, mut txt, true)
+            let am = gx_audit_bdgp(rb.rhi.framed.view_of(), rb.rhi.ubo.len(), 0u32)
+            assert am.ok && am.begins == 2u32 && rb.rt_pool.items.len() == pool_before
+        }
+
+        // 6. Live-shader rAF gate: 25x9 phys px does not spin rAF; 80x40 phys px does.
+        let fb_sh = scene.FrameBuf.new()
+        fb_sh.clear_scene()
+        let (sio, sil) = fb_sh.push_str("grain_gradient")
+        let sh_small = fb_sh.push_shader(geom.Affine.translate(0.0, 0.0), 0.0, 0.0, 25.0f32, 9.0f32, geom.Radii.zero(), sio, sil, 0u32, 0u32, 0u32, 0u32, NO_INDEX, 1u32, 1.0f32, 0.0f32, scene.SHADER_FLAG_LIVE)
+        fb_sh.push_op(scene.OP_SHADER, sh_small, 1u32, 0u32)
+        let hdr_1x = scene.FrameHeader { dpr: 1.0f32, zoom: 1.0, time_sec: 0.0f32, ..hdr }
+        r.render_frame(fb_sh, hdr_1x, mut imgs, mut txt, true)
+        assert r.last_frame_submitted() && !r.has_visible_live_shader()
+        let hdr_1x_t = scene.FrameHeader { time_sec: 0.5f32, ..hdr_1x }
+        r.render_frame(fb_sh, hdr_1x_t, mut imgs, mut txt, false)
+        assert !r.last_frame_submitted() // tiny live shader stays idle-skipped
+
+        let sh_big = fb_sh.push_shader(geom.Affine.translate(-40.0, -20.0), 0.0, 0.0, 80.0f32, 40.0f32, geom.Radii.zero(), sio, sil, 0u32, 0u32, 0u32, 0u32, NO_INDEX, 1u32, 1.0f32, 0.0f32, scene.SHADER_FLAG_LIVE)
+        fb_sh.push_op(scene.OP_SHADER, sh_big, 1u32, 0u32)
+        fb_sh.scene_gen += 1u64
+        r.render_frame(fb_sh, hdr_1x, mut imgs, mut txt, false)
+        assert r.last_frame_submitted() && r.has_visible_live_shader()
+        r.render_frame(fb_sh, hdr_1x_t, mut imgs, mut txt, false)
+        assert r.last_frame_submitted() // visible live shader re-renders when time_sec changes
+
+        // 7. OP_PUSH_LAYER with sub-pixel spatial FX flattens inline (0 pass breaks).
+        let fb_fl = scene.FrameBuf.new()
+        fb_fl.clear_scene()
+        let fl_fx = fb_fl.push_fx(scene.FX_LAYER_HEADER, 1u32, 0u32, 1.0f32, doc.AdjParams { p0: -100.0f32, p1: -100.0f32, p2: 200.0f32, p3: 200.0f32 }, 0u32, 0u32, 0u32)
+        let _ = fb_fl.push_fx(scene.FX_DROP_SHADOW, 1u32, 0u32, 0.5f32, doc.AdjParams { p0: 0.0f32, p1: 4.0f32, p2: 8.0f32, p3: 0.0f32 }, 0u32, 0u32, 0xff000000u32)
+        let fl_r = gx_test_push_rect(mut fb_fl, -100.0, -100.0, 200.0f32, 200.0f32, 0xffffffffu32)
+        fb_fl.push_op(scene.OP_PUSH_LAYER, fl_fx, 2u32, NO_INDEX)
+        fb_fl.push_op(scene.OP_SHAPES, fl_r, 1u32, 0u32)
+        fb_fl.push_op(scene.OP_POP_LAYER, fl_fx, 2u32, NO_INDEX)
+        // fx_pad = 4 + 16 + 4 = 24; at zoom 0.02, dpr 1.0 -> 0.48 < 0.75 px; layer size = 4 px >= 1 px.
+        let hdr_fl = scene.FrameHeader { dpr: 1.0f32, zoom: 0.02, ..hdr }
+        r.render_frame(fb_fl, hdr_fl, mut imgs, mut txt, true)
+        let afl = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+        assert afl.ok && afl.begins == 2u32 && afl.fx_draws == 0u32 && afl.shape_insts == 1u32
     }
 }

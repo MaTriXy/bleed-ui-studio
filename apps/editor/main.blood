@@ -9,6 +9,7 @@ priv const MN_RET_FRAME: u32 = 1u32
 priv const MN_RET_CHROME: u32 = 2u32
 priv const MN_RET_RAF: u32 = 8u32
 priv const MN_RET_COALESCE: u32 = 16u32
+priv const MN_RET_SETTLE: u32 = 32u32
 priv const MN_CURSOR_SHIFT: u32 = 16u32
 priv const MN_ROOT_MAGIC: u32 = 0x4257_4f50u32
 
@@ -159,6 +160,18 @@ pub struct EditorRuntime {
     pub last_tick_ms: u64 = 0u64
     pub last_presence_ms: u64 = 0u64
     pub last_stats_json: str = ""
+    pub stats_cache_valid: bool = false
+    pub stats_cache_doc_gen: u64 = 0u64
+    pub stats_cache_rev: u64 = 0u64
+    pub stats_cache_layout_rev: u64 = 0u64
+    pub stats_cache_nodes_len: u64 = 0u64
+    pub stats_cache_pages_len: u64 = 0u64
+    pub stats_cache_cols_len: u64 = 0u64
+    pub stats_cache_vars_len: u64 = 0u64
+    pub stats_cache_live_count: u64 = 0u64
+    pub stats_cache_digest: str = ""
+    pub drs_applied_scale: f32 = 1.0f32
+    pub drs_applied_low_q: bool = false
     pub last_only_node: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
     pub last_present_frame: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
     pub pending_hash: str = ""
@@ -270,8 +283,86 @@ pub fn mn_flush_rhi(mut gpu: render.GpuRenderer, fb: scene.FrameBuf, store: phot
     }
 }
 
+priv fn mn_drs_rung_scale(idx: u32) -> f32 {
+    match idx {
+        0u32 => 1.0f32,
+        1u32 => 0.75f32,
+        2u32 => 0.5f32,
+        _ => 0.35f32,
+    }
+}
+
+priv fn mn_drs_scale_rung(s: f32) -> u32 {
+    if s >= 0.9f32 { 0u32 }
+    else if s >= 0.625f32 { 1u32 }
+    else if s >= 0.425f32 { 2u32 }
+    else { 3u32 }
+}
+
+priv fn mn_drs_max_rung(dpr: f32) -> u32 {
+    let sd = if std.f32.is_finite(dpr) && dpr > 0.0f32 { dpr } else { 1.0f32 }
+    let min_eff = if sd >= 1.5f32 { 0.7f32 } else { 0.5f32 }
+    let best = 0u32
+    for i in 1u32..4u32 {
+        if sd * mn_drs_rung_scale(i) + 0.0001f32 >= min_eff { best = i }
+    }
+    best
+}
+
+priv fn mn_drs_settle(mut a: App, decay_ema: bool) {
+    a.drs_scale = 1.0f32
+    a.drs_low_q = false
+    a.drs_slow_streak = 0u32
+    a.drs_fast_streak = 0u32
+    if decay_ema {
+        a.drs_ema_ms = a.drs_ema_ms * 0.5
+        if a.drs_ema_ms < 1.0 { a.drs_ema_ms = 0.0 }
+    }
+}
+
+priv fn mn_drs_update(mut a: App, used_scale: f32, dpr: f32, sample_ms: f64) {
+    let ema = if a.drs_ema_ms <= 0.0 { sample_ms } else { 0.35 * sample_ms + 0.65 * a.drs_ema_ms }
+    a.drs_ema_ms = ema
+    let max_r = mn_drs_max_rung(dpr)
+    let r = mn_drs_scale_rung(used_scale)
+    if sample_ms > 45.0 || ema > 45.0 {
+        let step = if sample_ms > 90.0 { 2u32 } else { 1u32 }
+        let nr = r + step
+        r = if nr > max_r { max_r } else { nr }
+        a.drs_slow_streak = 0u32
+        a.drs_fast_streak = 0u32
+    } else if ema > 22.0 {
+        a.drs_fast_streak = 0u32
+        let s = a.drs_slow_streak + 1u32
+        if s >= 2u32 {
+            if r < max_r { r += 1u32 }
+            a.drs_slow_streak = 0u32
+        } else {
+            a.drs_slow_streak = s
+        }
+    } else if ema < 10.0 {
+        a.drs_slow_streak = 0u32
+        let s = a.drs_fast_streak + 1u32
+        if s >= 8u32 {
+            if r > 0u32 { r -= 1u32 }
+            a.drs_fast_streak = 0u32
+        } else {
+            a.drs_fast_streak = s
+        }
+    } else {
+        a.drs_slow_streak = 0u32
+        a.drs_fast_streak = 0u32
+    }
+    a.drs_scale = mn_drs_rung_scale(r)
+    if ema > 28.0 {
+        a.drs_low_q = true
+    } else if ema < 16.0 {
+        a.drs_low_q = false
+    }
+}
+
 priv fn mn_prepare_chrome(mut a: App) {
-    if a.flat_layers_rev != a.d.rev {
+    if a.layers_panel_visible() && (a.flat_layers_dirty || a.flat_layers_rev != a.d.rev) {
         a.rebuild_flat_layers()
     }
     if a.mode is .Dev {
@@ -402,17 +493,45 @@ priv fn mn_on_fonts_ready(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs 
             let tmp = render.RhiBuf.new()
             rt.text.bump_font_gen(mut tmp)
             hi_submit_rhi_free_buf(true, mut tmp)
+            rt.gpu.invalidate_frame()
             rt.ov.invalidate()
             hi_emit_frame(mut cmds, false)
         }
     }
 }
 
-priv fn mn_build_stats_json(rt: EditorRuntime) -> str {
+priv fn mn_build_stats_json(mut rt: EditorRuntime) -> str {
     let st = rt.gpu.stats(rt.images, rt.text)
-    let dig = compute_doc_digest(rt.app)
-    let nc = rt.app.d.live_count()
-    let b = std.bytes.Bytes.with_capacity(224u64)
+    let cur_gen = rt.app.doc_gen
+    let cur_rev = rt.app.d.rev
+    let cur_lrev = rt.app.d.layout_rev
+    let cur_nlen = rt.app.d.nodes.len()
+    let cur_plen = rt.app.d.pages.len()
+    let cur_clen = rt.app.d.collections.len()
+    let cur_vlen = rt.app.d.variables.len()
+    if !rt.stats_cache_valid
+        || rt.stats_cache_doc_gen != cur_gen
+        || rt.stats_cache_rev != cur_rev
+        || rt.stats_cache_layout_rev != cur_lrev
+        || rt.stats_cache_nodes_len != cur_nlen
+        || rt.stats_cache_pages_len != cur_plen
+        || rt.stats_cache_cols_len != cur_clen
+        || rt.stats_cache_vars_len != cur_vlen
+    {
+        rt.stats_cache_digest = compute_doc_digest(rt.app)
+        rt.stats_cache_live_count = rt.app.d.live_count()
+        rt.stats_cache_doc_gen = cur_gen
+        rt.stats_cache_rev = cur_rev
+        rt.stats_cache_layout_rev = cur_lrev
+        rt.stats_cache_nodes_len = cur_nlen
+        rt.stats_cache_pages_len = cur_plen
+        rt.stats_cache_cols_len = cur_clen
+        rt.stats_cache_vars_len = cur_vlen
+        rt.stats_cache_valid = true
+    }
+    let dig = rt.stats_cache_digest.clone()
+    let nc = rt.stats_cache_live_count
+    let b = std.bytes.Bytes.with_capacity(256u64)
     b.push_str("{\"drawCalls\":")
     b.push_u64(st.draw_calls.to_u64())
     b.push_str(",\"shapes\":")
@@ -447,6 +566,8 @@ priv fn mn_build_stats_json(rt: EditorRuntime) -> str {
     b.push_u64(st.img_evictions.to_u64())
     b.push_str(",\"imgCancels\":")
     b.push_u64(st.img_cancels.to_u64())
+    b.push_str(",\"renderScale\":")
+    doc.push_json_f64(mut b, rt.gpu.render_scale().to_f64())
     b.push_str(",\"nodeCount\":")
     b.push_u64(nc)
     b.push_str(",\"digest\":")
@@ -661,6 +782,9 @@ pub fn bd_init_gpu(handle: u64, backend: u32, max_tex_dim: u32) -> u32 {
     let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
     let be = render.GpuBackend.from_u32(backend)
     bx.host.state.gpu.init_backend(be, max_tex_dim)
+    bx.host.state.gpu.invalidate_frame()
+    bx.host.state.drs_applied_scale = 1.0f32
+    bx.host.state.drs_applied_low_q = false
     bx.host.state.gpu_ready = !(be is .None)
     let tag = be.tag()
     if bx.host.state.app.backend_tag != tag {
@@ -710,6 +834,7 @@ pub fn bd_resize(handle: u64, win_w: f32, win_h: f32, sx: f32, sy: f32, sw: f32,
         }
     }
     let new_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
+    bx.host.state.gpu.invalidate_frame()
     bx.host.state.app.overlay_dirty = true
     let bits = MN_RET_FRAME
     if first_valid || new_pct != old_pct || is_present {
@@ -772,7 +897,7 @@ pub fn bd_wheel(handle: u64, sx: f64, sy: f64, dx: f64, dy: f64, mode: u32, mods
         let r = handle_wheel(mut bx.host.state.app, sx, sy, dx, dy, mode, mods)
         if (r & MN_RET_CHROME) != 0u32 { bx.host.state.app.chrome_dirty = true }
         hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
-        if !bx.host.cmds.is_empty() { r = r | MN_RET_CHROME }
+        if !bx.host.cmds.is_empty() && (r & MN_RET_FRAME) == 0u32 { r = r | MN_RET_CHROME }
         r
     }
     let _ = std.hot.try_box_put<MnBox>(handle, move bx)
@@ -783,8 +908,10 @@ pub fn bd_wheel(handle: u64, sx: f64, sy: f64, dx: f64, dy: f64, mode: u32, mods
 pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
     let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
     let ret = provide { BdHost } {
-        let force = force_scene != 0u32
+        let force = (force_scene & 1u32) != 0u32
+        let force_full_q = force || (force_scene & 2u32) != 0u32
         let now_u = if std.f64.is_finite(now_ms) && now_ms > 0.0 { std.f64.floor(now_ms).to_u64() } else { hi_now_u64() }
+        let now_f = if std.f64.is_finite(now_ms) && now_ms > 0.0 { now_ms } else { now_u.to_f64() }
         if now_u > 0u64 { bx.host.state.app.now_ms = now_u }
         let dt = if std.f32.is_finite(dt_ms) {
             if dt_ms < 0.0f32 { 0.0f32 } else if dt_ms > 100.0f32 { 100.0f32 } else { dt_ms }
@@ -802,8 +929,13 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
         let old_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
         let rm = bx.host.state.app.reduced_motion || bx.host.state.app.qa_mode
         let cam_moved = bx.host.state.app.cam.step(dt_sec, rm)
+        if bx.host.state.app.cam.animating {
+            bx.host.state.app.last_motion_ms = now_f
+        }
         let new_pct = std.f64.round(bx.host.state.app.cam.zoom * 100.0)
-        if new_pct != old_pct { bx.host.state.app.chrome_dirty = true }
+        if new_pct != old_pct && (!(bx.host.state.app.ui_chrome is .CanvasOnly) || (bx.host.state.app.menu is .Zoom)) {
+            bx.host.state.app.chrome_dirty = true
+        }
 
         let peers_moving = bx.host.state.app.peers.step(dt_sec)
         if peers_moving { bx.host.state.app.overlay_dirty = true }
@@ -935,7 +1067,46 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             }
         }
 
+        let motion_age = now_f - bx.host.state.app.last_motion_ms
+        let in_motion = bx.host.state.app.cam.animating
+            || (bx.host.state.app.last_motion_ms > 0.0 && motion_age >= -1000.0 && motion_age < 130.0)
+        let drs_active = in_motion
+            && !force
+            && !force_full_q
+            && !bx.host.state.app.qa_mode
+            && !(bx.host.state.app.tool is .Eyedropper)
+        let prev_f_ms = bx.host.state.app.drs_prev_frame_ms
+        let gap_ms = now_f - prev_f_ms
+        let drs_consecutive = drs_active
+            && bx.host.state.app.drs_prev_active
+            && prev_f_ms > 0.0
+            && gap_ms >= 0.0
+            && gap_ms < 250.0
+        let used_scale = 1.0f32
+        let used_low_q = false
+        if drs_active {
+            if !drs_consecutive && prev_f_ms > 0.0 && gap_ms >= 250.0 {
+                mn_drs_settle(mut bx.host.state.app, true)
+            }
+            let max_r = mn_drs_max_rung(hdr.dpr)
+            let cur_r = mn_drs_scale_rung(bx.host.state.app.drs_scale)
+            let use_r = if cur_r > max_r { max_r } else { cur_r }
+            used_scale = mn_drs_rung_scale(use_r)
+            used_low_q = bx.host.state.app.drs_low_q
+        } else {
+            let was_active = bx.host.state.app.drs_prev_active
+            mn_drs_settle(mut bx.host.state.app, was_active)
+        }
+
+        let t0_ms = if drs_active && bx.host.state.gpu_ready { BdHost.now_ms() } else { 0.0 }
+        let gpu_submitted = false
         if bx.host.state.gpu_ready {
+            bx.host.state.gpu.set_render_scale(used_scale, used_low_q)
+            if used_scale != bx.host.state.drs_applied_scale || used_low_q != bx.host.state.drs_applied_low_q {
+                bx.host.state.gpu.invalidate_frame()
+                bx.host.state.drs_applied_scale = used_scale
+                bx.host.state.drs_applied_low_q = used_low_q
+            }
             bx.host.state.gpu.sync_photo_tiles(mut bx.host.state.app.photo)
             bx.host.state.gpu.sync_luts(bx.host.state.ts.luts)
             bx.host.state.gpu.set_channel_mask_invert(chan_mask_inv)
@@ -949,9 +1120,13 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
                     force,
                 )
             }
-            mn_flush_rhi(mut bx.host.state.gpu, bx.host.state.app.fb, bx.host.state.app.photo)
+            if bx.host.state.gpu.last_frame_submitted() {
+                mn_flush_rhi(mut bx.host.state.gpu, bx.host.state.app.fb, bx.host.state.app.photo)
+                gpu_submitted = true
+            }
         }
 
+        // Overlays and rulers always receive the unscaled full-DPR header.
         let ov_out = bx.host.state.ov.render(
             hdr,
             bx.host.state.app.fb.overlays.view_of(),
@@ -968,6 +1143,22 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             BdHost.c2d_present(MN_C2D_RULER_Y, ov_out.ruler_y_bwc2.view_of())
         }
 
+        if drs_active && bx.host.state.gpu_ready {
+            let end_ms = now_f
+            if gpu_submitted {
+                let t1_ms = BdHost.now_ms()
+                let cpu_ms = if std.f64.is_finite(t0_ms) && std.f64.is_finite(t1_ms) && t1_ms > t0_ms { t1_ms - t0_ms } else { 0.0 }
+                if std.f64.is_finite(t1_ms) && t1_ms > end_ms { end_ms = t1_ms }
+                let sample_ms = if drs_consecutive { geom.max_f64(cpu_ms, dt.to_f64()) } else { cpu_ms }
+                mn_drs_update(mut bx.host.state.app, used_scale, hdr.dpr, sample_ms)
+            }
+            bx.host.state.app.drs_prev_active = gpu_submitted
+            bx.host.state.app.drs_prev_frame_ms = end_ms
+        } else {
+            bx.host.state.app.drs_prev_active = false
+            bx.host.state.app.drs_prev_frame_ms = now_f
+        }
+
         hi_drain_media_requests(mut bx.host.state, mut bx.host.cmds)
         hi_sync_inline_editor(mut bx.host.state, mut bx.host.cmds)
 
@@ -982,7 +1173,7 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
 
         hi_sync_timer(mut bx.host.state, mut bx.host.cmds)
 
-        let live_shader = bx.host.state.app.fb.has_live_shader && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode
+        let live_shader = bx.host.state.gpu.has_visible_live_shader() && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode
         let ants = bx.host.state.app.has_pixel_selection() && !bx.host.state.app.reduced_motion && !bx.host.state.app.qa_mode
         let wants_raf = bx.host.state.app.cam.animating
             || live_shader
@@ -992,11 +1183,16 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             || (bx.host.state.coalescer.pending_len() > 0u64 && !(bx.host.state.app.bw_mode is .OfflineOnly))
         let needs_frame = bx.host.state.images.has_deferred_uploads()
             || bx.host.state.text.has_deferred()
+        let needs_settle = bx.host.state.gpu_ready
+            && (used_scale < 0.999f32 || used_low_q)
+            && !wants_raf
+            && !needs_frame
         let needs_chrome = bx.host.state.app.chrome_dirty || !bx.host.cmds.is_empty()
         let bits = (if needs_frame { MN_RET_FRAME } else { 0u32 })
             | (if needs_chrome { MN_RET_CHROME } else { 0u32 })
             | (if wants_raf { MN_RET_RAF } else { 0u32 })
             | (if is_stroke_tool(bx.host.state.app.tool) { MN_RET_COALESCE } else { 0u32 })
+            | (if needs_settle { MN_RET_SETTLE } else { 0u32 })
         mn_pack_ret(bits, bx.host.state.app.cursor_id)
     }
     let _ = std.hot.try_box_put<MnBox>(handle, move bx)
@@ -1017,6 +1213,7 @@ pub fn bd_sync_chrome(handle: u64, mut out: [u8]) -> u32 {
 pub fn bd_img_decoded(handle: u64, req_id: u32, bmp_id: u32, w: u32, h: u32) -> u32 {
     let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
     bx.host.state.images.on_tile_decoded(req_id, bmp_id, w, h)
+    bx.host.state.gpu.invalidate_frame()
     let ret = if bmp_id != 0u32 || hi_has_waiting_export(bx.host.state) { MN_RET_FRAME } else { 0u32 }
     let _ = std.hot.try_box_put<MnBox>(handle, move bx)
     ret
@@ -1144,7 +1341,7 @@ pub fn bd_rpc_flush(handle: u64, mut out: [u8]) -> u32 {
 @export("bd_stats_json")
 pub fn bd_stats_json(handle: u64, mut out: [u8]) -> u32 {
     let .Some(bx) = std.hot.try_box_take<MnBox>(handle) else { return 0u32 }
-    let s = mn_build_stats_json(bx.host.state)
+    let s = mn_build_stats_json(mut bx.host.state)
     bx.host.state.last_stats_json = s.clone()
     let n = mn_copy_out(s, mut out)
     let _ = std.hot.try_box_put<MnBox>(handle, move bx)

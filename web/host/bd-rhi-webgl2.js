@@ -217,7 +217,7 @@ export async function createWebGl2Rhi(
     const e = texs.get(id);
     if (!e) return;
     texs.delete(id); texBytes -= e.bytes; unbindIfSampled(e.tex);
-    if (e.fbo) gl.deleteFramebuffer(e.fbo);
+    if (e.fbo) { if (curFbo === e.fbo) curFbo = null; gl.deleteFramebuffer(e.fbo); }
     gl.deleteTexture(e.tex);
   }
 
@@ -572,6 +572,11 @@ export async function createWebGl2Rhi(
           if (cw <= 0 || ch <= 0) break;
           if (scissorOn) gl.disable(gl.SCISSOR_TEST);
           const sf = ensureFbo(s), df = ensureFbo(d);
+          if (!s.inited) {
+            gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, sf);
+            gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+            s.inited = true;
+          }
           gl.bindFramebuffer(gl.READ_FRAMEBUFFER, sf); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, df);
           if (!d.inited && !(dx === 0 && dy === 0 && cw === d.w && ch === d.h)) {
             gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
@@ -601,7 +606,7 @@ export async function createWebGl2Rhi(
           inPass = true; curPipe = null;
           break;
         }
-        case 12: inPass = false; curPipe = null; if (scissorOn) { gl.disable(gl.SCISSOR_TEST); scissorOn = false; } break;
+        case 12: inPass = false; curPipe = null; curFbo = null; if (scissorOn) { gl.disable(gl.SCISSOR_TEST); scissorOn = false; } break;
         case 13: case 14: { // RHI_SET_VIEWPORT / RHI_SET_SCISSOR
           const x = u32(), y = u32(), w = u32(), h = u32();
           if (!inPass) break;

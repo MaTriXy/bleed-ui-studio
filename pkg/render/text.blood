@@ -15,7 +15,10 @@ pub const TEXT_MAX_TEX_DIM: u32 = 4096u32
 priv const TX_MAX_RUN_CACHE: u64 = 8192u64
 priv const TX_MAX_METRICS_CACHE: u64 = 1024u64
 priv const TX_MAX_MEASURE_CACHE: u64 = 2048u64
-priv const TX_MAX_BOUNDS_CACHE: u64 = 8192u64
+priv const TX_MAX_BOUNDS_CACHE: u64 = 16384u64
+priv const TX_MAX_ENTRIES: u64 = 4096u64
+priv const TX_COLLISION_PROBES: u64 = 4u64
+priv const TX_COLLISION_SALT: u64 = 0x9e37_79b9_7f4a_7c15u64
 // Per-frame sharpening budget when a fresh stale-bucket fallback is already resident (zero flicker).
 // With batched RHI_TEX_FROM_C2D staging, 96 labels upload in one copyExternalImageToTexture (~2 ms GPU).
 priv const TX_INTERACTIVE_MAX_RASTERS: u32 = 96u32
@@ -1392,15 +1395,45 @@ priv struct TxLayout {
     faces: Vec<(str, u16, bool)>
 }
 
+@derive(Copy, Eq, Show)
+priv struct TxRunRec {
+    rm: RunMetrics
+    last_use: u64
+}
+
 priv struct TxMetricStore {
-    runs: Map<str, RunMetrics>
+    runs: Map<str, TxRunRec>
     fonts: Map<str, TxFontMetrics>
+    tick: u64
 }
 
 priv fn TxMetricStore.new() -> TxMetricStore {
     TxMetricStore {
-        runs: Map.new<str, RunMetrics>(),
+        runs: Map.new<str, TxRunRec>(),
         fonts: Map.new<str, TxFontMetrics>(),
+        tick: 0u64,
+    }
+}
+
+priv fn tx_evict_half_runs(mut ms: TxMetricStore) {
+    let n = ms.runs.len()
+    if n < 2u64 { return }
+    let ticks: Vec<u64> = Vec.with_capacity(n)
+    {
+        let vs = ms.runs.values_view()
+        for i in 0u64..vs.len() { ticks.push(vs[i].last_use) }
+    }
+    ticks.sort_u64()
+    let cutoff = ticks[n / 2u64]
+    ms.runs.retain({ _k, v => v.last_use > cutoff })
+    if ms.runs.len() >= TX_MAX_RUN_CACHE {
+        let drop_n = ms.runs.len() / 2u64
+        let dead: Vec<str> = Vec.with_capacity(drop_n)
+        {
+            let ks = ms.runs.keys_view()
+            for i in 0u64..drop_n { dead.push(ks[i].clone()) }
+        }
+        for i in 0u64..dead.len() { let _ = ms.runs.remove(dead[i]) }
     }
 }
 
@@ -1418,7 +1451,11 @@ priv fn tx_run_key(css_font: str, ls_f32: f32, text: str) -> str {
 priv fn tx_measure_run_cached(mut ms: TxMetricStore, css_font: str, text: str, ls_px: f64) -> RunMetrics needs { TextMeasureHost } {
     let ls_f = if std.f64.is_finite(ls_px) { ls_px.to_f32() } else { 0.0 }
     let key = tx_run_key(css_font, ls_f, text)
-    if ms.runs.lookup_str(key) is .Some(hit) {
+    if ms.runs.index_of_str_opt(key) is .Some(idx) {
+        let hit = ms.runs.values_view()[idx].rm
+        ms.tick = ms.tick.wrapping_add(1u64)
+        let t = ms.tick
+        ms.runs.with_value_mut(idx, { r => r.last_use = t })
         return hit
     }
     let rm = TextMeasureHost.measure_run(css_font, text, ls_f)
@@ -1428,9 +1465,10 @@ priv fn tx_measure_run_cached(mut ms: TxMetricStore, css_font: str, text: str, l
         descent: if std.f32.is_finite(rm.descent) { rm.descent } else { 0.0 },
     }
     if ms.runs.len() >= TX_MAX_RUN_CACHE {
-        ms.runs.clear()
+        tx_evict_half_runs(mut ms)
     }
-    ms.runs.insert(move key, clean)
+    ms.tick = ms.tick.wrapping_add(1u64)
+    ms.runs.insert(move key, TxRunRec { rm: clean, last_use: ms.tick })
     clean
 }
 
@@ -2446,9 +2484,9 @@ priv struct TxMeasureRec {
 
 @derive(Copy, Eq, Hash, Show)
 priv struct TxBoundsKey {
-    node_key: u64
-    bw_q: u64
-    bh_q: u64
+    desc_hash: u64
+    bw_q: i32
+    bh_q: i32
 }
 
 priv struct TxBoundsRec {
@@ -2461,14 +2499,38 @@ priv struct TxBoundsRec {
     font_gen: u64
     families: Vec<str>
     fam_gens: Vec<u64>
+    last_use: u64
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TxContentKey {
+    desc_hash: u64
+    bw_q: i32
+    bh_q: i32
+    col_abgr: u32
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct TxEntryKey {
+    desc_hash: u64
+    bw_q: i32
+    bh_q: i32
+    scale_q: u32
+    col_abgr: u32
+}
+
+@derive(Copy, Eq)
+priv struct TxEvictCand {
+    key: TxEntryKey
+    rank: u8
+    last_use: u64
 }
 
 priv struct TxCacheRec {
     entry: TextTexEntry
-    node_key: u64
-    bw_q: u64
-    bh_q: u64
-    col_key: str
+    content_key: TxContentKey
+    col_is_abgr: bool
+    col_css: str
     desc_hash: u64
     desc_json: str
     bytes: u64
@@ -2479,7 +2541,7 @@ priv struct TxCacheRec {
     last_frame: u64
 }
 
-/// LRU cache of rasterized text GPU textures (`tex_id`), run-width metrics, and layout measurements.
+/// Content-keyed LRU cache of rasterized text GPU textures (`tex_id`), run-width metrics, and layout measurements.
 /// All fields are owned and `std.Storable` (safe inside `std.hot`).
 pub struct TextCache {
     priv max_bytes: u64
@@ -2495,8 +2557,8 @@ pub struct TextCache {
     priv frame_fallbacks: u32
     priv frame_deferred: bool
     priv family_gen: Map<str, u64>
-    priv entries: Map<str, TxCacheRec>
-    priv node_last_key: Map<u64, str>
+    priv entries: Map<TxEntryKey, TxCacheRec>
+    priv content_last_key: Map<TxContentKey, TxEntryKey>
     priv bounds_cache: Map<TxBoundsKey, TxBoundsRec>
     priv measure_cache: Map<str, TxMeasureRec>
     priv metrics: TxMetricStore
@@ -2521,8 +2583,8 @@ pub fn TextCache.new(max_bytes: u64) -> TextCache {
         frame_fallbacks: 0u32,
         frame_deferred: false,
         family_gen: Map.new<str, u64>(),
-        entries: Map.new<str, TxCacheRec>(),
-        node_last_key: Map.new<u64, str>(),
+        entries: Map.new<TxEntryKey, TxCacheRec>(),
+        content_last_key: Map.new<TxContentKey, TxEntryKey>(),
         bounds_cache: Map.new<TxBoundsKey, TxBoundsRec>(),
         measure_cache: Map.new<str, TxMeasureRec>(),
         metrics: TxMetricStore.new(),
@@ -2552,6 +2614,9 @@ pub fn TextCache.set_allow_defer(mut tc: TextCache, allow: bool) {
 pub fn TextCache.has_deferred(tc: TextCache) -> bool {
     tc.frame_deferred
 }
+
+/// Returns the monotonically bumped font generation (incremented on `invalidate_family` and `bump_font_gen`).
+pub fn TextCache.font_gen(tc: TextCache) -> u64 { tc.font_gen }
 
 /// Returns total cached GPU texture bytes (`sum(px_w * px_h * 4)`).
 pub fn TextCache.cache_bytes(tc: TextCache) -> u64 { tc.used_bytes }
@@ -2598,31 +2663,36 @@ priv fn tx_families_match(fams: [str], a: str, b: str) -> bool {
     false
 }
 
-priv fn tx_drop_last_key(mut tc: TextCache, node_key: u64, removed_key: str) {
-    let matches = match tc.node_last_key.get_view(node_key) {
-        .Some(k) => k == removed_key,
-        .None => false,
-    }
-    if matches {
-        let _ = tc.node_last_key.remove(node_key)
+@inline
+priv fn tx_str_eq_bytes(s: str, b: [u8]) -> bool {
+    std.bytes.eq(s, b)
+}
+
+priv fn tx_drop_last_key(mut tc: TextCache, content_key: TxContentKey, removed_key: TxEntryKey) {
+    if tc.content_last_key.lookup(content_key) == .Some(removed_key) {
+        let _ = tc.content_last_key.remove(content_key)
     }
 }
 
-priv fn tx_free_node_entries(mut tc: TextCache, node_key: u64, mut rhi: RhiBuf) {
-    let _ = tc.node_last_key.remove(node_key)
-    let dead: Vec<str> = []
-    let ek = tc.entries.keys_view()
-    let ev = tc.entries.values_view()
-    for i in 0u64..ek.len() {
-        if ev[i].node_key == node_key {
-            dead.push(ek[i].clone())
-        }
+priv fn tx_evict_half_bounds(mut tc: TextCache) {
+    let n = tc.bounds_cache.len()
+    if n < 2u64 { return }
+    let ticks: Vec<u64> = Vec.with_capacity(n)
+    {
+        let vs = tc.bounds_cache.values_view()
+        for i in 0u64..vs.len() { ticks.push(vs[i].last_use) }
     }
-    for i in 0u64..dead.len() {
-        if tc.entries.remove(dead[i]) is .Some(rec) {
-            rhi.tex_free(rec.entry.tex_id)
-            tx_sub_bytes(mut tc, rec.bytes)
+    ticks.sort_u64()
+    let cutoff = ticks[n / 2u64]
+    tc.bounds_cache.retain({ _k, v => v.last_use > cutoff })
+    if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE {
+        let drop_n = tc.bounds_cache.len() / 2u64
+        let dead: Vec<TxBoundsKey> = Vec.with_capacity(drop_n)
+        {
+            let ks = tc.bounds_cache.keys_view()
+            for i in 0u64..drop_n { dead.push(ks[i]) }
         }
+        for i in 0u64..dead.len() { let _ = tc.bounds_cache.remove(dead[i]) }
     }
 }
 
@@ -2677,18 +2747,18 @@ pub fn TextCache.invalidate_family(mut tc: TextCache, family: str, mut rhi: RhiB
         let _ = tc.bounds_cache.remove(dead_b[i])
     }
 
-    let dead_e: Vec<str> = []
+    let dead_e: Vec<TxEntryKey> = []
     let ek = tc.entries.keys_view()
     let ev = tc.entries.values_view()
     for i in 0u64..ek.len() {
         if tx_families_match(ev[i].families.view_of(), mapped_key, raw_key) {
-            dead_e.push(ek[i].clone())
+            dead_e.push(ek[i])
         }
     }
     for i in 0u64..dead_e.len() {
         let dk = dead_e[i]
         if tc.entries.remove(dk) is .Some(rec) {
-            tx_drop_last_key(mut tc, rec.node_key, dk)
+            tx_drop_last_key(mut tc, rec.content_key, dk)
             rhi.tex_free(rec.entry.tex_id)
             tx_sub_bytes(mut tc, rec.bytes)
         }
@@ -2705,7 +2775,7 @@ pub fn TextCache.bump_font_gen(mut tc: TextCache, mut rhi: RhiBuf) {
 /// Drops all GPU texture records after a GPU context loss without emitting `RHI_TEX_FREE`.
 pub fn TextCache.invalidate_gpu(mut tc: TextCache) {
     tc.entries.clear()
-    tc.node_last_key.clear()
+    tc.content_last_key.clear()
     tc.used_bytes = 0u64
 }
 
@@ -2716,7 +2786,7 @@ pub fn TextCache.clear(mut tc: TextCache, mut rhi: RhiBuf) {
         rhi.tex_free(ev[i].entry.tex_id)
     }
     tc.entries.clear()
-    tc.node_last_key.clear()
+    tc.content_last_key.clear()
     tc.bounds_cache.clear()
     tc.used_bytes = 0u64
     tc.frame_deferred = false
@@ -2725,58 +2795,81 @@ pub fn TextCache.clear(mut tc: TextCache, mut rhi: RhiBuf) {
     tc.metrics.fonts.clear()
 }
 
-priv fn tx_evict_for(mut tc: TextCache, incoming_bytes: u64, protect_prev: bool, mut rhi: RhiBuf) {
+/// Single-pass collect + sort LRU eviction enforcing both `max_bytes` (with 4x same-frame hard cap)
+/// and `TX_MAX_ENTRIES`. Uses 85% hysteresis on larger caches (> 64 entries) to avoid rescanning
+/// on every insert while preserving exact LRU counts on tiny budgets.
+priv fn tx_evict_for(mut tc: TextCache, incoming_bytes: u64, incoming_cnt: u64, protect_prev: bool, mut rhi: RhiBuf) {
+    if tc.entries.is_empty() { return }
+    let over_soft_bytes = incoming_bytes > tc.max_bytes || tc.used_bytes > tc.max_bytes - incoming_bytes
+    let over_soft_cnt = tc.entries.len() + incoming_cnt > TX_MAX_ENTRIES
+    if !over_soft_bytes && !over_soft_cnt { return }
+
     let force_all = tc.max_bytes == 0u64
-    let hard_cap = if tc.max_bytes <= std.u64.MAX / 4u64 {
+    let hard_bytes = if tc.max_bytes <= std.u64.MAX / 4u64 {
         tc.max_bytes * 4u64
     } else {
         std.u64.MAX
     }
+    let hard_cnt = TX_MAX_ENTRIES
+    let init_over_hard = force_all
+        || incoming_bytes > hard_bytes
+        || tc.used_bytes > hard_bytes - incoming_bytes
+        || tc.entries.len() + incoming_cnt > hard_cnt
+
+    let use_hyst = !force_all && tc.entries.len() > 64u64
+    let target_bytes = if use_hyst { (tc.max_bytes / 20u64) * 17u64 } else { tc.max_bytes }
+    let target_cnt = if use_hyst { (TX_MAX_ENTRIES / 20u64) * 17u64 } else { TX_MAX_ENTRIES }
+
     let has_prev = tc.frame > 0u64
     let prev_frame = if has_prev { tc.frame - 1u64 } else { 0u64 }
-    while !tc.entries.is_empty() {
-        let over_soft = incoming_bytes > tc.max_bytes || tc.used_bytes > tc.max_bytes - incoming_bytes
-        if !over_soft { break }
-        let over_hard = force_all || incoming_bytes > hard_cap || tc.used_bytes > hard_cap - incoming_bytes
-        let victim_idx: u64 = 0u64
-        let best_rank: u8 = 3u8
-        let best_tick: u64 = std.u64.MAX
-        let found = false
+    let cands: Vec<TxEvictCand> = []
+    {
         let ks = tc.entries.keys_view()
         let vs = tc.entries.values_view()
         for i in 0u64..ks.len() {
             let lf = vs[i].last_frame
             let same_frame = lf == tc.frame
             let is_prev = has_prev && lf == prev_frame
-            // Mid-frame interactive rasters spare previous-frame entries (up to hard_cap) so later
+            // Mid-frame interactive rasters spare previous-frame entries (up to hard caps) so later
             // nodes in the same frame keep their stale-bucket fallback without flickering blank;
             // end-of-frame evict_to_budget passes protect_prev=false to reclaim unused ones.
-            if !over_hard && (same_frame || (protect_prev && is_prev)) { continue }
+            if !init_over_hard && (same_frame || (protect_prev && is_prev)) { continue }
             let rank: u8 = if same_frame { 2u8 } else if is_prev { 1u8 } else { 0u8 }
-            let tick = vs[i].last_use
-            if !found || rank < best_rank || (rank == best_rank && tick < best_tick) {
-                found = true
-                best_rank = rank
-                best_tick = tick
-                victim_idx = i
-            }
+            cands.push(TxEvictCand { key: ks[i], rank, last_use: vs[i].last_use })
         }
-        if !found { break }
-        let victim_key = ks[victim_idx].clone()
-        if tc.entries.remove(victim_key) is .Some(rec) {
-            tx_drop_last_key(mut tc, rec.node_key, victim_key)
+    }
+    if cands.is_empty() { return }
+
+    cands.sort_by({ a, b =>
+        if a.rank < b.rank { .Less }
+        else if a.rank > b.rank { .Greater }
+        else if a.last_use < b.last_use { .Less }
+        else if a.last_use > b.last_use { .Greater }
+        else { .Equal }
+    })
+
+    for i in 0u64..cands.len() {
+        let over_hard = force_all
+            || incoming_bytes > hard_bytes
+            || tc.used_bytes > hard_bytes - incoming_bytes
+            || tc.entries.len() + incoming_cnt > hard_cnt
+        let need_soft = (over_soft_bytes && (incoming_bytes > target_bytes || tc.used_bytes > target_bytes - incoming_bytes))
+            || (over_soft_cnt && tc.entries.len() + incoming_cnt > target_cnt)
+        if !over_hard && !need_soft { break }
+        let cand = cands[i]
+        if !over_hard && (cand.rank == 2u8 || (protect_prev && cand.rank == 1u8)) { break }
+        if tc.entries.remove(cand.key) is .Some(rec) {
+            tx_drop_last_key(mut tc, rec.content_key, cand.key)
             rhi.tex_free(rec.entry.tex_id)
             tx_sub_bytes(mut tc, rec.bytes)
             tc.frame_evictions += 1u32
-        } else {
-            break
         }
     }
 }
 
-/// Evicts least-recently-used GPU text textures (preferring older frames) until `cache_bytes <= max_bytes`.
+/// Evicts least-recently-used GPU text textures (preferring older frames) until under byte and entry budgets.
 pub fn TextCache.evict_to_budget(mut tc: TextCache, mut rhi: RhiBuf) {
-    tx_evict_for(mut tc, 0u64, false, mut rhi)
+    tx_evict_for(mut tc, 0u64, 0u64, false, mut rhi)
 }
 
 /// Measures a `TextDraw` JSON descriptor using the cache's run-width and layout caches.
@@ -2912,12 +3005,14 @@ priv fn tx_compute_geom(desc: TxDesc, layout: TxLayout, bw: f64, bh: f64) -> TxG
 
 priv fn tx_get_or_raster_impl(
     mut tc: TextCache,
-    node_key: u64,
-    desc_json: str,
+    desc_bytes: [u8],
+    desc_hash_in: u64,
     box_w: f64,
     box_h: f64,
     zoom: f64,
     dpr: f64,
+    col_is_abgr: bool,
+    col_abgr_in: u32,
     default_color_css: str,
     cull: bool,
     a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
@@ -2926,60 +3021,84 @@ priv fn tx_get_or_raster_impl(
     mut next_tex_id: u32,
     mut rhi: RhiBuf,
 ) -> Option<TextTexEntry> needs { TextMeasureHost } {
+    if desc_bytes.is_empty() { return .None }
     let z = if std.f64.is_finite(zoom) && zoom > 0.0 { zoom } else { 1.0 }
     let dp = if std.f64.is_finite(dpr) && dpr > 0.0 { dpr } else { 1.0 }
     let bucket_scale = quantize_text_scale(z * dp)
     let bw = if std.f64.is_finite(box_w) && box_w > 0.0 { geom.min_f64(box_w, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
     let bh = if std.f64.is_finite(box_h) && box_h > 0.0 { geom.min_f64(box_h, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
-    let bw_q = std.f64.round(bw * 10.0).to_u64()
-    let bh_q = std.f64.round(bh * 10.0).to_u64()
-    let bounds_key = TxBoundsKey { node_key, bw_q, bh_q }
-    let desc_hash = std.hash.wyhash(desc_json, 0x7478_7431_6264_0001u64)
+    let bw_q = std.f64.round(bw * 10.0).to_i32()
+    let bh_q = std.f64.round(bh * 10.0).to_i32()
+    let desc_hash = if desc_hash_in != 0u64 {
+        desc_hash_in
+    } else {
+        std.hash.wyhash(desc_bytes, scene.TEXT_DESC_HASH_SEED)
+    }
+    let bounds_key = TxBoundsKey { desc_hash, bw_q, bh_q }
 
-    // 1. Scale-independent bounds lookup (exact layout extent for pre-raster viewport culling).
+    // 1. Content-keyed, scale-independent bounds lookup (zero heap alloc on hit).
     let has_bounds = false
-    let stale_bounds = false
     let empty_bounds = false
     let pad_css = 0.0
     let logical_w = 1.0
     let logical_h = 1.0
-    if tc.bounds_cache.get_view(bounds_key) is .Some(brec) {
-        if brec.desc_hash == desc_hash && brec.desc_json == desc_json
-            && tx_fonts_fresh(tc, brec.font_gen, brec.families.view_of(), brec.fam_gens.view_of()) {
-            empty_bounds = brec.empty
-            has_bounds = true
-            pad_css = brec.pad_css
-            logical_w = brec.logical_w
-            logical_h = brec.logical_h
-        } else {
-            stale_bounds = true
+    if tc.bounds_cache.index_of_opt(bounds_key) is .Some(bidx) {
+        {
+            let brec = tc.bounds_cache.values_view()[bidx]
+            if brec.desc_hash == desc_hash && tx_str_eq_bytes(brec.desc_json, desc_bytes)
+                && tx_fonts_fresh(tc, brec.font_gen, brec.families.view_of(), brec.fam_gens.view_of()) {
+                empty_bounds = brec.empty
+                has_bounds = true
+                pad_css = brec.pad_css
+                logical_w = brec.logical_w
+                logical_h = brec.logical_h
+            }
+        }
+        if has_bounds {
+            tc.use_tick = tc.use_tick.wrapping_add(1u64)
+            let btick = tc.use_tick
+            tc.bounds_cache.with_value_mut(bidx, { br => br.last_use = btick })
         }
     }
     if empty_bounds { return .None }
-    if stale_bounds { let _ = tc.bounds_cache.remove(bounds_key) }
 
     let have_layout = false
+    let have_desc_str = false
+    let desc_str = ""
+    let have_col_str = false
+    let col_str = ""
     let parsed_desc = TxDesc {}
     let parsed_layout = TxLayout { styles: [], lines: [], w: 0.0, h: 0.0, baseline: 0.0, max_font_size: 14.0, families: [], faces: [] }
     let geom_box = TxGeomBox { eff_w: 1.0, eff_h: 1.0, offset_y: 0.0, base_pad: 4.0, pad_css: 4.0, logical_w: 1.0, logical_h: 1.0 }
 
     if !has_bounds {
-        let init_col = if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css }
-        let desc = tx_parse_desc(desc_json, init_col)
+        desc_str = std.text.from_utf8_lossy(desc_bytes)
+        have_desc_str = true
+        col_str = if col_is_abgr {
+            gx_abgr_to_css(col_abgr_in)
+        } else if default_color_css.is_empty() {
+            "#FFFFFF"
+        } else {
+            default_color_css.clone()
+        }
+        have_col_str = true
+        let desc = tx_parse_desc(desc_str, col_str)
         if desc.t.is_empty() && desc.base.li == 0u32 {
-            // Free all prior GPU textures (across zoom buckets) held for this node when text becomes empty.
-            tx_free_node_entries(mut tc, node_key, mut rhi)
-            if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tc.bounds_cache.clear() }
+            // Entries are content-keyed and may be shared across duplicated nodes, so do not
+            // eagerly free unrelated textures here; unused textures are reclaimed by LRU eviction.
+            if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tx_evict_half_bounds(mut tc) }
+            tc.use_tick = tc.use_tick.wrapping_add(1u64)
             tc.bounds_cache.insert(bounds_key, TxBoundsRec {
                 empty: true,
                 pad_css: 0.0,
                 logical_w: 1.0,
                 logical_h: 1.0,
                 desc_hash,
-                desc_json: desc_json.clone(),
+                desc_json: desc_str.clone(),
                 font_gen: tc.font_gen,
                 families: [],
                 fam_gens: [],
+                last_use: tc.use_tick,
             })
             return .None
         }
@@ -2996,17 +3115,19 @@ priv fn tx_get_or_raster_impl(
         for fi in 0u64..layout.families.len() {
             b_fgs.push(tc.family_gen.lookup_str(layout.families[fi]) ?? 0u64)
         }
-        if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tc.bounds_cache.clear() }
+        if tc.bounds_cache.len() >= TX_MAX_BOUNDS_CACHE { tx_evict_half_bounds(mut tc) }
+        tc.use_tick = tc.use_tick.wrapping_add(1u64)
         tc.bounds_cache.insert(bounds_key, TxBoundsRec {
             empty: false,
             pad_css,
             logical_w,
             logical_h,
             desc_hash,
-            desc_json: desc_json.clone(),
+            desc_json: desc_str.clone(),
             font_gen: tc.font_gen,
             families: layout.families.clone(),
             fam_gens: move b_fgs,
+            last_use: tc.use_tick,
         })
         have_layout = true
         parsed_desc = move desc
@@ -3038,44 +3159,63 @@ priv fn tx_get_or_raster_impl(
         }
     }
 
-    // 4. Exact-scale GPU texture cache lookup (only reached for visible text).
-    let col_key = if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css.clone() }
-    let scale_q = std.f64.round(scale * 1_000_000.0).to_u64()
-    let cache_key = "$node_key|$scale_q|${bw_q}x${bh_q}|$col_key"
+    // 4. Content-keyed exact-scale GPU texture cache lookup (zero string alloc on ABGR hits).
+    let eff_css = if col_is_abgr { "" } else if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css }
+    let col_abgr = if col_is_abgr { col_abgr_in } else { std.hash.fnv1a32(eff_css) }
+    let scale_q = std.f64.round(scale * 1_000_000.0).to_u32()
+    let content_key = TxContentKey { desc_hash, bw_q, bh_q, col_abgr }
 
-    if tc.entries.index_of_str_opt(cache_key) is .Some(idx) {
-        let hit_ok = false
-        let hit_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
-        let vs = tc.entries.values_view()
-        let rec = vs[idx]
-        if rec.desc_hash == desc_hash && rec.desc_json == desc_json
-            && tx_fonts_fresh(tc, rec.font_gen, rec.families.view_of(), rec.fam_gens.view_of()) {
-            hit_ok = true
-            hit_entry = rec.entry
-        }
-        if hit_ok {
-            tc.use_tick = tc.use_tick.wrapping_add(1u64)
-            let tick = tc.use_tick
-            let cur_frame = tc.frame
-            let cur_fg = tc.font_gen
-            tc.entries.with_value_mut(idx, { r =>
-                r.last_use = tick
-                r.last_frame = cur_frame
-                r.font_gen = cur_fg
-            })
-            let same_last = match tc.node_last_key.get_view(node_key) {
-                .Some(k) => k == cache_key,
-                .None => false,
+    let chosen_key = TxEntryKey { desc_hash, bw_q, bh_q, scale_q, col_abgr }
+    let found_slot = false
+    for attempt in 0u64..TX_COLLISION_PROBES {
+        let kh = if attempt == 0u64 { desc_hash } else { desc_hash ^ attempt.wrapping_mul(TX_COLLISION_SALT) }
+        let ck = TxEntryKey { desc_hash: kh, bw_q, bh_q, scale_q, col_abgr }
+        if tc.entries.index_of_opt(ck) is .Some(idx) {
+            let same_content = false
+            let hit_ok = false
+            let hit_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
+            {
+                let rec = tc.entries.values_view()[idx]
+                let col_ok = if col_is_abgr { rec.col_is_abgr } else { !rec.col_is_abgr && rec.col_css == eff_css }
+                if rec.desc_hash == desc_hash && col_ok && tx_str_eq_bytes(rec.desc_json, desc_bytes) {
+                    same_content = true
+                    if tx_fonts_fresh(tc, rec.font_gen, rec.families.view_of(), rec.fam_gens.view_of()) {
+                        hit_ok = true
+                        hit_entry = rec.entry
+                    }
+                }
             }
-            if !same_last {
-                tc.node_last_key.insert(node_key, move cache_key)
+            if hit_ok {
+                tc.use_tick = tc.use_tick.wrapping_add(1u64)
+                let tick = tc.use_tick
+                let cur_frame = tc.frame
+                let cur_fg = tc.font_gen
+                tc.entries.with_value_mut(idx, { r =>
+                    r.last_use = tick
+                    r.last_frame = cur_frame
+                    r.font_gen = cur_fg
+                })
+                if tc.content_last_key.lookup(content_key) != .Some(ck) {
+                    tc.content_last_key.insert(content_key, ck)
+                }
+                return .Some(hit_entry)
             }
-            return .Some(hit_entry)
-        }
-        if tc.entries.remove(cache_key) is .Some(old) {
-            tx_drop_last_key(mut tc, old.node_key, cache_key)
-            rhi.tex_free(old.entry.tex_id)
-            tx_sub_bytes(mut tc, old.bytes)
+            if same_content {
+                // Stale font generation for identical content: free and reuse this slot.
+                if tc.entries.remove(ck) is .Some(old) {
+                    tx_drop_last_key(mut tc, old.content_key, ck)
+                    rhi.tex_free(old.entry.tex_id)
+                    tx_sub_bytes(mut tc, old.bytes)
+                }
+                chosen_key = ck
+                found_slot = true
+                break
+            }
+            // Rare hash collision with distinct content: probe the next salted slot without corrupting it.
+        } else {
+            chosen_key = ck
+            found_slot = true
+            break
         }
     }
 
@@ -3083,26 +3223,28 @@ priv fn tx_get_or_raster_impl(
     let can_defer = enforce_budget && tc.allow_defer
 
     // 5. Interactive per-frame raster budget:
-    //    - Nodes WITH a fresh stale-bucket fallback defer past TX_INTERACTIVE_MAX_* (zero flicker).
-    //    - Brand-new nodes WITHOUT a fallback get TX_COLD_MAX_* to avoid blank text pop-in.
+    //    - Content WITH a fresh stale-bucket fallback defers past TX_INTERACTIVE_MAX_* (zero flicker).
+    //    - Brand-new content WITHOUT a fallback gets TX_COLD_MAX_* to avoid blank text pop-in.
     if can_defer && tc.frame_rasters > 0u32 {
         let over_cnt = tc.frame_rasters >= TX_INTERACTIVE_MAX_RASTERS
         let over_bytes = bytes > TX_INTERACTIVE_MAX_BYTES || tc.frame_raster_bytes > TX_INTERACTIVE_MAX_BYTES - bytes
         if over_cnt || over_bytes {
-            let fb_idx_opt: Option<u64> = match tc.node_last_key.get_view(node_key) {
-                .Some(fb_k) => tc.entries.index_of_str_opt(fb_k),
+            let fb_idx_opt: Option<u64> = match tc.content_last_key.lookup(content_key) {
+                .Some(fb_k) => tc.entries.index_of_opt(fb_k),
                 .None => .None,
             }
             if fb_idx_opt is .Some(fidx) {
                 let fb_ok = false
                 let fb_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
-                let vs = tc.entries.values_view()
-                let frec = vs[fidx]
-                if frec.bw_q == bw_q && frec.bh_q == bh_q && frec.col_key == col_key
-                    && frec.desc_hash == desc_hash && frec.desc_json == desc_json
-                    && tx_fonts_fresh(tc, frec.font_gen, frec.families.view_of(), frec.fam_gens.view_of()) {
-                    fb_ok = true
-                    fb_entry = frec.entry
+                {
+                    let frec = tc.entries.values_view()[fidx]
+                    let col_ok = if col_is_abgr { frec.col_is_abgr } else { !frec.col_is_abgr && frec.col_css == eff_css }
+                    if frec.content_key == content_key && col_ok
+                        && frec.desc_hash == desc_hash && tx_str_eq_bytes(frec.desc_json, desc_bytes)
+                        && tx_fonts_fresh(tc, frec.font_gen, frec.families.view_of(), frec.fam_gens.view_of()) {
+                        fb_ok = true
+                        fb_entry = frec.entry
+                    }
                 }
                 if fb_ok {
                     tc.use_tick = tc.use_tick.wrapping_add(1u64)
@@ -3132,8 +3274,16 @@ priv fn tx_get_or_raster_impl(
         return .None
     }
 
+    if !have_desc_str {
+        desc_str = std.text.from_utf8_lossy(desc_bytes)
+        have_desc_str = true
+    }
     if !have_layout {
-        let desc = tx_parse_desc(desc_json, col_key)
+        if !have_col_str {
+            col_str = if col_is_abgr { gx_abgr_to_css(col_abgr_in) } else { eff_css.clone() }
+            have_col_str = true
+        }
+        let desc = tx_parse_desc(desc_str, col_str)
         if desc.t.is_empty() && desc.base.li == 0u32 {
             return .None
         }
@@ -3147,7 +3297,17 @@ priv fn tx_get_or_raster_impl(
         geom_box = gb
     }
 
-    tx_evict_for(mut tc, bytes, can_defer, mut rhi)
+    if !found_slot {
+        let last_kh = desc_hash ^ (TX_COLLISION_PROBES - 1u64).wrapping_mul(TX_COLLISION_SALT)
+        chosen_key = TxEntryKey { desc_hash: last_kh, bw_q, bh_q, scale_q, col_abgr }
+        if tc.entries.remove(chosen_key) is .Some(old) {
+            tx_drop_last_key(mut tc, old.content_key, chosen_key)
+            rhi.tex_free(old.entry.tex_id)
+            tx_sub_bytes(mut tc, old.bytes)
+        }
+    }
+
+    tx_evict_for(mut tc, bytes, 1u64, can_defer, mut rhi)
 
     let bwc2 = tx_emit_bwc2(
         mut tc.c2d, parsed_desc, parsed_layout, geom_box.eff_w, geom_box.eff_h, geom_box.offset_y,
@@ -3175,15 +3335,15 @@ priv fn tx_get_or_raster_impl(
         fam_gens.push(tc.family_gen.lookup_str(parsed_layout.families[fi]) ?? 0u64)
     }
 
+    let stored_col_css = if col_is_abgr { "" } else { eff_css.clone() }
     tc.use_tick = tc.use_tick.wrapping_add(1u64)
     let rec = TxCacheRec {
         entry,
-        node_key,
-        bw_q,
-        bh_q,
-        col_key: move col_key,
+        content_key,
+        col_is_abgr,
+        col_css: move stored_col_css,
         desc_hash,
-        desc_json: desc_json.clone(),
+        desc_json: move desc_str,
         bytes,
         font_gen: tc.font_gen,
         families: parsed_layout.families.clone(),
@@ -3191,9 +3351,8 @@ priv fn tx_get_or_raster_impl(
         last_use: tc.use_tick,
         last_frame: tc.frame,
     }
-    let last_k = cache_key.clone()
-    tc.entries.insert(move cache_key, move rec)
-    tc.node_last_key.insert(node_key, move last_k)
+    tc.entries.insert(chosen_key, move rec)
+    tc.content_last_key.insert(content_key, chosen_key)
     tc.used_bytes = if std.u64.MAX - tc.used_bytes >= bytes { tc.used_bytes + bytes } else { std.u64.MAX }
     tc.frame_rasters += 1u32
     tc.frame_raster_bytes = if std.u64.MAX - tc.frame_raster_bytes >= bytes {
@@ -3204,11 +3363,37 @@ priv fn tx_get_or_raster_impl(
     .Some(entry)
 }
 
+/// Zero-alloc-on-hit viewport-culled lookup for `gpu_exec`: takes raw descriptor bytes,
+/// optional precomputed `desc_hash` (`0` = compute `wyhash`), and packed `col_abgr`
+/// (formatting a CSS color string only on a bounds/raster miss).
+priv fn tx_get_or_raster_visible_bytes(
+    mut tc: TextCache,
+    desc_bytes: [u8],
+    desc_hash: u64,
+    box_w: f64,
+    box_h: f64,
+    zoom: f64,
+    dpr: f64,
+    col_abgr: u32,
+    a: f64, b: f64, c: f64, d: f64, tx: f64, ty: f64,
+    vis_wx0: f64, vis_wy0: f64, vis_wx1: f64, vis_wy1: f64,
+    enforce_budget: bool,
+    mut next_tex_id: u32,
+    mut rhi: RhiBuf,
+) -> Option<TextTexEntry> needs { TextMeasureHost } {
+    tx_get_or_raster_impl(
+        mut tc, desc_bytes, desc_hash, box_w, box_h, zoom, dpr,
+        true, col_abgr, "",
+        true, a, b, c, d, tx, ty, vis_wx0, vis_wy0, vis_wx1, vis_wy1,
+        enforce_budget, mut next_tex_id, mut rhi,
+    )
+}
+
 /// Returns a cached GPU text texture or rasterizes `desc_json` into `BWC2` and emits
 /// `rhi.tex_alloc` + `rhi.tex_from_c2d`. Returns `.None` for empty non-list text or exhausted `next_tex_id`.
 pub fn TextCache.get_or_raster(
     mut tc: TextCache,
-    node_key: u64,
+    _node_key: u64,
     desc_json: str,
     box_w: f64,
     box_h: f64,
@@ -3219,7 +3404,8 @@ pub fn TextCache.get_or_raster(
     mut rhi: RhiBuf,
 ) -> Option<TextTexEntry> needs { TextMeasureHost } {
     tx_get_or_raster_impl(
-        mut tc, node_key, desc_json, box_w, box_h, zoom, dpr, default_color_css,
+        mut tc, desc_json, 0u64, box_w, box_h, zoom, dpr,
+        false, 0u32, default_color_css,
         false, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
         false, mut next_tex_id, mut rhi,
     )
@@ -3230,7 +3416,7 @@ pub fn TextCache.get_or_raster(
 /// raster budget when `enforce_budget` is true and `set_allow_defer(true)` is active.
 pub fn TextCache.get_or_raster_visible(
     mut tc: TextCache,
-    node_key: u64,
+    _node_key: u64,
     desc_json: str,
     box_w: f64,
     box_h: f64,
@@ -3244,7 +3430,8 @@ pub fn TextCache.get_or_raster_visible(
     mut rhi: RhiBuf,
 ) -> Option<TextTexEntry> needs { TextMeasureHost } {
     tx_get_or_raster_impl(
-        mut tc, node_key, desc_json, box_w, box_h, zoom, dpr, default_color_css,
+        mut tc, desc_json, 0u64, box_w, box_h, zoom, dpr,
+        false, 0u32, default_color_css,
         true, a, b, c, d, tx, ty, vis_wx0, vis_wy0, vis_wx1, vis_wy1,
         enforce_budget, mut next_tex_id, mut rhi,
     )
@@ -3763,16 +3950,16 @@ test "text: TextCache hit, miss, LRU eviction, invalidate_family, context loss, 
         let .Some(ec2) = tc.get_or_raster(3u64, j_c, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
         assert ec2.tex_id == ec.tex_id && rhi.op_count == 0u32
 
-        // Empty non-list text returns .None and frees any prior entry for the same slot.
+        // Empty non-list text returns .None without freeing shared content-keyed entries.
         rhi.reset()
         let empty_res = tc.get_or_raster(3u64, "{\"t\":\"\"}", 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
         assert empty_res is .None
-        assert tc.entry_count() == 0u32
-        assert tx_collect_freed_tex_ids(rhi).len() == 1u64
+        assert tc.entry_count() == 1u32
+        assert tx_collect_freed_tex_ids(rhi).is_empty()
 
         // Context loss drops entries without emitting tex_free.
         let _ = tc.get_or_raster(4u64, j_b, 80.0, 30.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
-        assert tc.entry_count() == 1u32
+        assert tc.entry_count() == 2u32
         tc.invalidate_gpu()
         assert tc.entry_count() == 0u32 && tc.cache_bytes() == 0u64
 
@@ -3900,11 +4087,32 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         let pr = RhiBuf.new()
         let .Some(pe) = probe.get_or_raster(1u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut pr) else { assert false; return }
         let one_b = pe.px_w.to_u64() * pe.px_h.to_u64() * 4u64
+        // Identical desc_json across distinct node_keys shares 1 cached entry (content-keyed dedup).
+        let tc_dup = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        tc_dup.begin_frame()
+        rhi.reset()
+        let .Some(d0) = tc_dup.get_or_raster(101u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let ops_after_first = rhi.op_count
+        let .Some(d1) = tc_dup.get_or_raster(102u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let .Some(d2) = tc_dup.get_or_raster(103u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert d0.tex_id == d1.tex_id && d1.tex_id == d2.tex_id
+        assert tc_dup.entry_count() == 1u32 && tc_dup.frame_rasters() == 1u32 && rhi.op_count == ops_after_first
+        // Forced desc_hash collision between distinct JSON descriptors probes cleanly without corrupting.
+        let j_col_a = "{\"t\":\"CA\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+        let j_col_b = "{\"t\":\"CB\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+        let .Some(ca) = tx_get_or_raster_visible_bytes(mut tc_dup, j_col_a, 0xdead_beefu64, 80.0, 24.0, 1.0, 1.0, 0xffffffffu32, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi) else { assert false; return }
+        let .Some(cb) = tx_get_or_raster_visible_bytes(mut tc_dup, j_col_b, 0xdead_beefu64, 80.0, 24.0, 1.0, 1.0, 0xffffffffu32, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi) else { assert false; return }
+        assert ca.tex_id != cb.tex_id
+        rhi.reset()
+        let .Some(ca2) = tx_get_or_raster_visible_bytes(mut tc_dup, j_col_a, 0xdead_beefu64, 80.0, 24.0, 1.0, 1.0, 0xffffffffu32, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi) else { assert false; return }
+        assert ca2.tex_id == ca.tex_id && rhi.op_count == 0u32
+
         let tc_ws = TextCache.new(one_b * 2u64)
         tc_ws.begin_frame()
         rhi.reset()
         for k in 1u64..4u64 {
-            let _ = tc_ws.get_or_raster_visible(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+            let jk = "{\"t\":\"H$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let _ = tc_ws.get_or_raster_visible(k, jk, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
         }
         tc_ws.evict_to_budget(mut rhi)
         assert tc_ws.entry_count() == 3u32 && tc_ws.frame_evictions() == 0u32
@@ -3912,23 +4120,26 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         tc_ws.begin_frame()
         rhi.reset()
         for k in 1u64..4u64 {
-            let _ = tc_ws.get_or_raster_visible(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+            let jk = "{\"t\":\"H$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let _ = tc_ws.get_or_raster_visible(k, jk, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
         }
         tc_ws.evict_to_budget(mut rhi)
         assert tc_ws.frame_rasters() == 0u32 && rhi.op_count == 0u32 && tc_ws.entry_count() == 3u32
         // Next frame: only node 1 visible -> nodes 2/3 become stale and shrink back to max_bytes (2 entries).
         tc_ws.begin_frame()
         rhi.reset()
-        let _ = tc_ws.get_or_raster_visible(1u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+        let j1 = "{\"t\":\"H1\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+        let _ = tc_ws.get_or_raster_visible(1u64, j1, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 5.0, 5.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
         tc_ws.evict_to_budget(mut rhi)
         assert tc_ws.entry_count() == 2u32 && tc_ws.frame_evictions() == 1u32
-        // Hard safety ceiling (4x = 8 entries): inserting 12 entries in one frame caps at 8.
+        // Hard safety ceiling (4x = 8 entries): inserting 12 distinct entries in one frame caps at 8.
         tc_ws.begin_frame()
         for k in 10u64..22u64 {
-            let _ = tc_ws.get_or_raster(k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+            let jk = "{\"t\":\"H$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let _ = tc_ws.get_or_raster(k, jk, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
         }
         assert tc_ws.cache_bytes() <= one_b * 8u64 && tc_ws.entry_count() == 8u32
-        assert tc_ws.node_last_key.len() == 8u64 // evicted entries pruned from node_last_key
+        assert tc_ws.content_last_key.len() == 8u64 // evicted entries pruned from content_last_key
 
         // 3. 4096-clamped text does NOT re-rasterize when zooming into higher buckets.
         let tc_big = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
@@ -3952,7 +4163,8 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         tc_def.begin_frame()
         let old_ids: Vec<u32> = []
         for k in 0u64..n_lbl {
-            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            let jk = "{\"t\":\"L$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, jk, 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
             old_ids.push(e.tex_id)
         }
         assert !tc_def.has_deferred() && tc_def.frame_rasters() == 120u32
@@ -3961,7 +4173,8 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         // so protect_prev must spare nodes 96..119's prev-frame fallbacks!).
         tc_def.begin_frame()
         for k in 0u64..n_lbl {
-            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            let jk = "{\"t\":\"L$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, jk, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
             if k >= TX_INTERACTIVE_MAX_RASTERS.to_u64() {
                 assert e.tex_id == old_ids[k]
             } else {
@@ -3971,14 +4184,16 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         assert tc_def.has_deferred() && tc_def.frame_rasters() == TX_INTERACTIVE_MAX_RASTERS
         assert tc_def.frame_fallbacks() == (120u32 - TX_INTERACTIVE_MAX_RASTERS)
         // Color change must NOT return the stale-color fallback.
-        let .Some(ec_new) = tc_def.get_or_raster_visible(1099u64, j_small, 80.0, 24.0, 1.5, 1.0, "#F00", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+        let j_99 = "{\"t\":\"L99\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+        let .Some(ec_new) = tc_def.get_or_raster_visible(1099u64, j_99, 80.0, 24.0, 1.5, 1.0, "#F00", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
         assert ec_new.tex_id != old_ids[99u64]
         tc_def.evict_to_budget(mut rhi)
 
         // Follow-up frame converges cleanly to 0 deferred.
         tc_def.begin_frame()
         for k in 0u64..n_lbl {
-            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+            let jk = "{\"t\":\"L$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let .Some(e) = tc_def.get_or_raster_visible(1000u64 + k, jk, 80.0, 24.0, 1.5, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
             assert e.tex_id != old_ids[k]
         }
         assert !tc_def.has_deferred() && tc_def.frame_fallbacks() == 0u32
@@ -3986,18 +4201,23 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
         // Export (enforce_budget=false) ignores allow_defer and finishes all 120 in 1 frame.
         tc_def.begin_frame()
         for k in 0u64..n_lbl {
-            let res = tc_def.get_or_raster_visible(1000u64 + k, j_small, 80.0, 24.0, 2.25, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi)
+            let jk = "{\"t\":\"L$k\",\"f\":\"Inter\",\"s\":16,\"ar\":2}"
+            let res = tc_def.get_or_raster_visible(1000u64 + k, jk, 80.0, 24.0, 2.25, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi)
             assert res is .Some(_)
         }
         assert !tc_def.has_deferred() && tc_def.frame_rasters() == 120u32
 
-        // Empty text frees ALL zoom buckets for that node_key.
+        // Empty text returns .None and keeps shared content-keyed zoom buckets alive for other nodes.
         let tc_emp = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
-        let _ = tc_emp.get_or_raster(7u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let .Some(e_keep) = tc_emp.get_or_raster(7u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
         let _ = tc_emp.get_or_raster(7u64, j_small, 80.0, 24.0, 2.0, 1.0, "#FFF", mut nid, mut rhi)
         assert tc_emp.entry_count() == 2u32
         rhi.reset()
         assert tc_emp.get_or_raster(7u64, "{\"t\":\"\"}", 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) is .None
+        assert tc_emp.entry_count() == 2u32 && rhi.op_count == 0u32
+        let .Some(e_other) = tc_emp.get_or_raster(8u64, j_small, 80.0, 24.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert e_other.tex_id == e_keep.tex_id && rhi.op_count == 0u32
+        tc_emp.clear(mut rhi)
         assert tc_emp.entry_count() == 0u32 && tx_collect_freed_tex_ids(rhi).len() == 2u64
     }
 

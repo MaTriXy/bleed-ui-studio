@@ -50,7 +50,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const pendingIn = [], pendingQa = new Map(), pendingRpc = new Map(), exportMeta = new Map(), cleanups = [];
   let app = null, rhi = null, destroyed = false, inWasm = false, isReady = false, resolveReady;
   let canvasEl = null, overlayEl = null, stageEl = null, stageOvEl = null, rxEl = null, ryEl = null, ro = null;
-  let rafId = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
+  let rafId = 0, rafChained = false, schedAt = 0, settleTimer = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
   let lastSizeKey = "", tickId = 0, dragCleanup = null, dropDepth = 0, reqSeq = 1, lastDownX = null, lastDownY = null, fontsP = null, fontsTimer = 0;
   const readyPromise = new Promise((ok) => { resolveReady = ok; });
   const u8At = (p, l) => new Uint8Array(memoryRef.memory.buffer, p >>> 0, Number(l));
@@ -101,22 +101,43 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     }
     if (bits & 2) syncChrome();
     if (bits & 9) scheduleFrame(false);
+    if (bits & 32) {
+      if (settleTimer) win.clearTimeout(settleTimer);
+      settleTimer = win.setTimeout(() => { settleTimer = 0; lastTs = 0; scheduleFrame(false); }, 140);
+    }
   }
 
   function scheduleFrame(force = false) {
     if (destroyed) return;
     if (force) forceNext = true;
-    if (!rafId) rafId = win.requestAnimationFrame((ts) => {
-      rafId = 0;
-      const dt = lastTs ? Math.min(100, Math.max(0, ts - lastTs)) : 16.67, f = forceNext;
-      lastTs = ts; forceNext = false; runFrame(f, dt);
-    });
+    if (!rafId) {
+      schedAt = performance.now();
+      rafId = win.requestAnimationFrame((ts) => {
+        rafId = 0;
+        const now = performance.now();
+        let dt = 16.67;
+        if (rafChained && lastTs) {
+          const raw = ts - lastTs;
+          dt = raw >= 0 && raw < 1000 ? Math.min(100, raw) : 16.67;
+        } else if (schedAt) {
+          // Measure rAF/GPU-backpressure wait since scheduling, not idle gaps between discrete wheel ticks.
+          const wait = now - schedAt;
+          dt = wait >= 0 && wait < 1000 ? Math.min(100, Math.max(1, wait)) : 16.67;
+        }
+        const f = forceNext;
+        lastTs = ts; schedAt = 0; forceNext = false; rafChained = false;
+        runFrame(f, dt);
+        rafChained = !!rafId;
+      });
+    }
   }
 
   function runFrame(force, dtMs) {
     if (destroyed || !app || inWasm) return 0;
+    if (settleTimer) { win.clearTimeout(settleTimer); settleTimer = 0; }
+    const flags = typeof force === "number" ? (force >>> 0) : (force ? 1 : 0);
     const t0 = performance.now();
-    const bits = withWasm(() => app.ex.bd_frame(app.handle, Date.now(), dtMs, force ? 1 : 0) >>> 0);
+    const bits = withWasm(() => app.ex.bd_frame(app.handle, Date.now(), dtMs, flags) >>> 0);
     lastFrameMs = performance.now() - t0; frameCount++;
     wantCoalesce = !!(bits & 16); handleRet(bits); flushIn();
     return bits;
@@ -634,7 +655,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       __bd_kind: "rpc", __bd_local_qa: !token, __bd_token: String(token || ""),
       body: cmd && typeof cmd === "object" ? cmd : { v: 1, id: `qa_${reqSeq++}`, cmd: String(cmd || ""), params },
     }),
-    renderNow: (force = true) => { runFrame(!!force, 16.67); return frameCount; },
+    renderNow: (force = true) => { runFrame(force ? 1 : 2, 16.67); return frameCount; },
   };
   for (const [k, a] of Object.entries({ setMode: "set_mode", setTool: "set_tool", setRail: "set_rail", setTab: "set_tab", setView: "set_view", setPanels: "set_panels", setUi: "set_ui", setState: "set_state", loadSample: "load_sample", selectKind: "select_kind", openOverlay: "open_overlay", openAdjustment: "open_adjustment", createNamedNode: "create_named_node" })) debugApi[k] = (v) => qaCmd(a, v);
   const dbgHost = (win.location?.hostname || "").toLowerCase();
@@ -661,6 +682,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (destroyed) return;
     destroyed = true;
     if (rafId) win.cancelAnimationFrame(rafId);
+    if (settleTimer) win.clearTimeout(settleTimer);
     if (tickId) win.clearInterval(tickId);
     if (fontsTimer) win.clearTimeout(fontsTimer);
     if (swTimer) win.clearTimeout(swTimer);
