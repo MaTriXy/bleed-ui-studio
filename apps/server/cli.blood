@@ -331,7 +331,7 @@ priv fn compact_single_line_json(body: str) -> str {
 // ---------------------------------------------------------------------------
 
 /// Only macOS's two fixed system aliases are allowed. Never resolve a user path
-/// through the filesystem: the actual walk starts at "/" or the process cwd.
+/// through the filesystem: the walk starts at the volume root or process cwd.
 priv fn cli_expand_os_prefix(path: str) -> str needs { std.sys.Fs } {
     if !std.os.macos() { return path.clone() }
     if (path == "/tmp" || path.starts_with("/tmp/")) && (try std.sys.Fs.resolve("/tmp")) is .Ok(rt) && rt == "/private/tmp" {
@@ -345,10 +345,17 @@ priv fn cli_expand_os_prefix(path: str) -> str needs { std.sys.Fs } {
     path.clone()
 }
 
+/// Win32 strips trailing spaces from names. Keep user input intact until the
+/// component checks can reject ambiguous spellings.
+priv fn cli_path_arg(raw: str) -> str {
+    if std.os.windows() { raw.clone() } else { raw.trim().clone() }
+}
+
 /// O_NOFOLLOW protects only the last component of openat. Every *at argument
 /// below is a single name, including names received from directory listings.
 priv fn cli_check_leaf(name: str) -> Result<(), str> {
-    if (try std.os.validate_single_leaf_bytes_in(false, name)) is .Err(_) {
+    if (try std.os.validate_single_leaf_bytes_in(std.os.windows(), name)) is .Err(_)
+        || (std.os.windows() && win_invalid_leaf(name)) {
         return .Err("invalid path component '$name'")
     }
     .Ok(())
@@ -402,15 +409,24 @@ priv fn cli_open_dir_nofollow(raw_path: str, create: bool) -> Result<std.os.DirF
     if raw_path.is_empty() || find_byte(raw_path, 0u8, 0u64) < raw_path.len() {
         return .Err("invalid directory path")
     }
-    let path = std.path.normalize(cli_expand_os_prefix(raw_path))
-    // A user can select a sibling via --dir ../sibling. Resolve leading ".."
-    // lexically, never via openat on an untrusted or concurrently moved parent.
-    if path == ".." || path.starts_with("../") {
+    let flavor = std.path.host_flavor()
+    let path = std.path.normalize_in(flavor, cli_expand_os_prefix(raw_path))
+    // Resolve leading ".." lexically, never via openat on a moved parent.
+    if path == ".." || path.starts_with("../") || (std.os.windows() && path.starts_with("..\\")) {
         let .Ok(cwd) = (try std.sys.Fs.resolve(".")) else { return .Err("cannot resolve current directory") }
-        path = std.path.normalize(std.path.join(cwd, path))
+        path = std.path.normalize_in(flavor, std.path.join_in(flavor, cwd, path))
     }
     let anchor = if path.starts_with("/") { "/" } else { "." }
-    let start = match try std.os.DirFd.open_dir(anchor) {
+    if std.os.windows() {
+        let prefix = std.path.parse_win_prefix(path)
+        if !(prefix.kind is .Relative | .Rooted | .DriveAbs) {
+            return .Err("expected a local path with an absolute drive root or a relative path")
+        }
+        if prefix.has_root { anchor = path[0u64..prefix.root_end].clone() }
+        let rel = path[prefix.root_end..path.len()].clone()
+        path = std.text.replace_ascii_byte(rel, '\\', '/')
+    }
+    let start = match try std.os.DirFd.open_dir_nofollow(anchor) {
         .Ok(fd) => move fd,
         .Err(e) => return .Err("cannot open '$anchor': ${e.message()}"),
     }
@@ -421,9 +437,9 @@ priv fn cli_open_dir_nofollow(raw_path: str, create: bool) -> Result<std.os.DirF
 priv fn cli_open_file_parent(path: str, create: bool) -> Result<(std.os.DirFd, str), str>
     needs { std.sys.Fs, std.os.Libc }
 {
-    if path.ends_with("/") { return .Err("invalid file path '$path'") }
-    let .Ok(leaf) = (try std.path.file_name(path)) else { return .Err("invalid file path '$path'") }
-    let .Ok(parent) = (try std.path.parent(path)) else { return .Err("invalid file path '$path'") }
+    if path.ends_with("/") || (std.os.windows() && path.ends_with("\\")) { return .Err("invalid file path '$path'") }
+    let .Ok(leaf) = (try std.path.file_name_in(std.path.host_flavor(), path)) else { return .Err("invalid file path '$path'") }
+    let .Ok(parent) = (try std.path.parent_in(std.path.host_flavor(), path)) else { return .Err("invalid file path '$path'") }
     cli_check_leaf(leaf)?
     let fd = cli_open_dir_nofollow(if parent.is_empty() { "." } else { parent }, create)?
     .Ok((move fd, move leaf))
@@ -452,11 +468,11 @@ priv fn cli_check_at(parent: std.os.DirFd, name: str, directory: bool) -> Result
 priv fn cli_path_is_dir_nofollow(raw_path: str) -> Result<bool, str>
     needs { std.sys.Fs, std.os.Libc }
 {
-    let t = raw_path.trim()
+    let t = cli_path_arg(raw_path)
     if t.is_empty() || find_byte(t, 0u8, 0u64) < t.len() {
         return .Err("invalid path")
     }
-    if t == "." || t == ".." || t == "/" || t.ends_with("/") {
+    if t == "." || t == ".." || t == "/" || t.ends_with("/") || (std.os.windows() && t.ends_with("\\")) {
         let fd = cli_open_dir_nofollow(t, false)?
         std.os.DirFd.close_quiet(move fd)
         return .Ok(true)
@@ -517,15 +533,22 @@ priv fn cli_read_file_nofollow(path: str, max_bytes: u64) -> Result<Vec<u8>, str
 }
 
 /// The temp file and destination share one pinned directory through cleanup
-/// and rename. renameat replaces an entry; it cannot follow a swapped leaf.
+/// and rename. Both platforms replace the entry without following its target.
 priv fn cli_publish_temp(parent: std.os.DirFd, leaf: str, tmp: str, move fd: std.os.Fd, bytes: [u8])
-    -> Result<(), str> needs { std.os.Libc }
+    -> Result<(), str> needs { std.os.Libc, WinApi }
 {
     let published = false
     defer { if !published { let _ = try parent.unlink_at(tmp, 0i32) } }
     let written = try {
         std.os.write_all(fd, bytes)?
         std.os.sync_ordered(fd)?
+    }
+    if std.os.target() is .Windows && written is .Ok(_) {
+        defer std.os.close_quiet(move fd)
+        let exists = cli_check_at(parent, leaf, false)?
+        if win_publish(parent, fd, leaf, exists) != 0i32 { return .Err("cannot publish '$leaf'") }
+        published = true
+        return .Ok(())
     }
     let closed = try std.os.close(move fd)
     if written is .Err(e) { return .Err("failed to write '$leaf': ${e.message()}") }
@@ -539,7 +562,7 @@ priv fn cli_publish_temp(parent: std.os.DirFd, leaf: str, tmp: str, move fd: std
 }
 
 priv fn cli_write_atomic_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<(), str>
-    needs { std.os.Libc, std.sys.Random }
+    needs { std.os.Libc, std.sys.Random, WinApi }
 {
     let _ = cli_check_at(parent, leaf, false)?
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
@@ -557,8 +580,8 @@ priv fn cli_write_atomic_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> Res
     .Err("cannot allocate a unique temporary file for '$leaf'")
 }
 
-/// Returns the `(st_dev, st_ino)` identity of an open `DirFd` via `fstat(2)` without pathname lookup.
-priv fn cli_dir_identity(dir: std.os.DirFd) -> Result<(u64, u64), str> needs { std.os.Libc } {
+/// Returns the volume and complete file number without a pathname lookup.
+priv fn cli_dir_identity(dir: std.os.DirFd) -> Result<std.sys.FileId, str> needs { std.os.Libc } {
     let raw = match try dir.borrow_dir().as_fd().fstat() {
         .Ok(st) => st,
         .Err(e) => return .Err("failed to fstat pinned directory: ${e.message()}"),
@@ -567,36 +590,37 @@ priv fn cli_dir_identity(dir: std.os.DirFd) -> Result<(u64, u64), str> needs { s
     if !(meta.kind is .Dir) {
         return .Err("pinned descriptor is not a directory")
     }
-    .Ok((std.sys.stat_dev(raw), std.sys.stat_ino(raw)))
+    let .Some(id) = meta.file_id() else { return .Err("pinned directory identity unavailable") }
+    .Ok(id)
 }
 
 /// Duplicates a pinned `DirFd` via `openat(dir, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
-/// and verifies the duplicate resolves to the exact same `(st_dev, st_ino)`.
-priv fn cli_dup_dir_pinned(dir: std.os.DirFd) -> Result<(std.os.DirFd, u64, u64), str>
+/// and verifies the duplicate resolves to the same directory identity.
+priv fn cli_dup_dir_pinned(dir: std.os.DirFd) -> Result<(std.os.DirFd, std.sys.FileId), str>
     needs { std.os.Libc }
 {
-    let (dev, ino) = cli_dir_identity(dir)?
+    let dir_id = cli_dir_identity(dir)?
     let dup = match try dir.open_dir_at_nofollow(".") {
         .Ok(fd) => move fd,
         .Err(e) => return .Err("failed to duplicate pinned directory: ${e.message()}"),
     }
-    let (d2, i2) = match cli_dir_identity(dup) {
+    let dup_id = match cli_dir_identity(dup) {
         .Ok(id) => id,
         .Err(msg) => {
             std.os.DirFd.close_quiet(move dup)
             return .Err(move msg)
         }
     }
-    if d2 != dev || i2 != ino {
+    if dup_id != dir_id {
         std.os.DirFd.close_quiet(move dup)
         return .Err("duplicated directory descriptor identity mismatch")
     }
-    .Ok((move dup, dev, ino))
+    .Ok((move dup, dir_id))
 }
 
-/// Returns `(st_dev, st_ino)` for a regular file at `parent/leaf` without following symlinks,
+/// Returns the identity of a regular file at `parent/leaf` without following symlinks,
 /// or `.Ok(.None)` when `leaf` does not exist.
-priv fn cli_file_identity_at(parent: std.os.DirFd, leaf: str) -> Result<Option<(u64, u64)>, str>
+priv fn cli_file_identity_at(parent: std.os.DirFd, leaf: str) -> Result<Option<std.sys.FileId>, str>
     needs { std.os.Libc }
 {
     cli_check_leaf(leaf)?
@@ -611,14 +635,15 @@ priv fn cli_file_identity_at(parent: std.os.DirFd, leaf: str) -> Result<Option<(
     if !(meta.kind is .File) {
         return .Err("'$leaf' is not a regular file")
     }
-    .Ok(.Some((std.sys.stat_dev(raw), std.sys.stat_ino(raw))))
+    let .Some(id) = meta.file_id() else { return .Err("file identity unavailable for '$leaf'") }
+    .Ok(.Some(id))
 }
 
-/// Stages `bytes` in a private random sibling (`0o600`), syncs and closes it, then publishes
-/// it to `leaf` with `linkat(2)` (atomic no-replace, returning `.Exists` on `EEXIST`).
+/// Sync a private random sibling, then publish without replacing any existing
+/// entry: linkat on Unix, handle-relative rename on Windows.
 /// Cleanup only ever unlinks the private staging name, never `leaf`.
 priv fn cli_write_new_excl_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> Result<CliCreateOutcome, str>
-    needs { std.os.Libc, std.sys.Random }
+    needs { std.os.Libc, std.sys.Random, WinApi }
 {
     cli_check_leaf(leaf)?
     // Fast-fail if `leaf` already exists (including symlinks and directories) before staging.
@@ -641,10 +666,22 @@ priv fn cli_write_new_excl_at(parent: std.os.DirFd, leaf: str, bytes: [u8]) -> R
                 return .Err("cannot create staging file for '$leaf': ${e.message()}")
             }
         }
-        defer { let _ = try parent.unlink_at(tmp, 0i32) }
+        let renamed = false
+        defer { if !renamed { let _ = try parent.unlink_at(tmp, 0i32) } }
+        if std.os.windows() && !win_make_private(fd) {
+            std.os.close_quiet(move fd)
+            return .Err("cannot restrict access to staging file for '$leaf'")
+        }
         let written = try {
             std.os.write_all(fd, bytes)?
             std.os.sync_ordered(fd)?
+        }
+        if std.os.target() is .Windows && written is .Ok(_) {
+            defer std.os.close_quiet(move fd)
+            let code = win_publish(parent, fd, leaf, false)
+            if code == 0i32 { renamed = true; return .Ok(.Created) }
+            if code == std.os.EEXIST { return .Ok(.Exists) }
+            return .Err("cannot create '$leaf' (error $code)")
         }
         let closed = try std.os.close(move fd)
         if written is .Err(e) { return .Err("failed to write '$leaf': ${e.message()}") }
@@ -666,13 +703,13 @@ priv fn cli_bleed_create_new(
     d: doc.Doc,
     store: photo.PhotoStore,
     now_ms: u64,
-) -> Result<CliCreateOutcome, str> needs { std.os.Libc, std.sys.Random } {
+) -> Result<CliCreateOutcome, str> needs { std.os.Libc, std.sys.Random, WinApi } {
     let bytes = codec.export_bleed(d, store, codec.BleedExportOpts { now_ms })?
     cli_write_new_excl_at(parent, leaf, bytes.view_of())
 }
 
 priv fn cli_write_file_nofollow(path: str, bytes: [u8]) -> Result<(), str>
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, WinApi }
 {
     let (parent, leaf) = cli_open_file_parent(path, true)?
     defer std.os.DirFd.close_quiet(move parent)
@@ -680,7 +717,7 @@ priv fn cli_write_file_nofollow(path: str, bytes: [u8]) -> Result<(), str>
 }
 
 priv fn cli_write_project_file(root: std.os.DirFd, rel: str, bytes: [u8]) -> Result<(), str>
-    needs { std.os.Libc, std.sys.Random }
+    needs { std.os.Libc, std.sys.Random, WinApi }
 {
     let .Some(safe) = codec.sanitize_rel_path(rel) else { return .Err("unsafe project path '$rel'") }
     let .Some(last) = rfind_byte(safe, '/') else { return cli_write_atomic_at(root, safe, bytes) }
@@ -777,7 +814,7 @@ priv fn load_project_dir(root: std.os.DirFd) -> Result<doc.Doc, str> needs { std
     .Ok(move d)
 }
 
-priv fn save_project_dir(root: std.os.DirFd, d: doc.Doc) -> Result<u64, str> needs { std.os.Libc, std.sys.Random } {
+priv fn save_project_dir(root: std.os.DirFd, d: doc.Doc) -> Result<u64, str> needs { std.os.Libc, std.sys.Random, WinApi } {
     cli_check_project_dirs(root)?
     let pages = cli_open_child(root, "pages", true)?
     defer std.os.DirFd.close_quiet(move pages)
@@ -1068,7 +1105,7 @@ priv fn cli_project_root(dir: str, create: bool) -> Option<std.os.DirFd>
     }
 }
 
-priv fn run_local_init(dir: str, sample: str, name: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+priv fn run_local_init(dir: str, sample: str, name: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio, WinApi } {
     let key = std.text.ascii_lower_str(sample.trim())
     let d = match key {
         "" | "empty" => {
@@ -1108,7 +1145,7 @@ priv fn run_local_init(dir: str, sample: str, name: str) -> u8 needs { std.sys.F
 }
 
 priv fn run_local_exec(dir: str, cmd: str, params_json: str) -> u8
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, WinApi }
 {
     let req_json = match build_cli_rpc_request(cmd, params_json) {
         .Ok(s) => move s,
@@ -1242,7 +1279,7 @@ priv fn cli_render_with_mode(
     tmp_dir: str,
     argv0: str,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, WinApi }
 {
     let rreq = match cli_resolve_render_req(d, node_str, page_str, scale, som, out_path) {
         .Ok(r) => move r,
@@ -1292,7 +1329,7 @@ priv fn run_local_render(
     tmp_dir: str,
     argv0: str,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, WinApi }
 {
     if out_path.trim().is_empty() {
         std.sys.Stdio.eprintln("error: render requires -o <out.png>")
@@ -1343,7 +1380,7 @@ priv fn cli_render_doc_to_file(
     scale: f64,
     som: bool,
     out_path: str,
-) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio, WinApi } {
     let opts = raster.RenderOpts {
         scale,
         bg: .None,
@@ -1670,7 +1707,7 @@ priv fn cli_bleed_save(
     thumbnail_png: Vec<u8>,
     rules_json: str,
     now_ms: u64,
-) -> Result<u64, str> needs { std.os.Libc, std.sys.Random } {
+) -> Result<u64, str> needs { std.os.Libc, std.sys.Random, WinApi } {
     let opts = codec.BleedExportOpts {
         assets: assets.clone(),
         fonts: fonts_v.clone(),
@@ -1717,7 +1754,7 @@ priv fn run_file_inspect(file: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.s
 }
 
 priv fn run_file_exec(file: str, cmd: str, params_json: str) -> u8
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, WinApi }
 {
     let req_json = match build_cli_rpc_request(cmd, params_json) {
         .Ok(s) => move s,
@@ -1808,7 +1845,7 @@ priv fn run_file_render(
     tmp_dir: str,
     argv0: str,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, WinApi }
 {
     if out_path.trim().is_empty() {
         std.sys.Stdio.eprintln("error: render requires -o <out.png>")
@@ -1844,7 +1881,7 @@ priv fn run_file_lint(file: str, page_str: str) -> u8 needs { std.sys.Fs, std.os
 }
 
 priv fn cli_unpack(file: str, out_dir: str) -> Result<u64, str>
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, WinApi }
 {
     let bytes = cli_bleed_read_bytes(file)?
     let entries = codec.unpack_bleed_entries(bytes.view_of())?
@@ -1858,7 +1895,7 @@ priv fn cli_unpack(file: str, out_dir: str) -> Result<u64, str>
 }
 
 priv fn run_file_unpack(file: str, out_dir: str) -> u8
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio, WinApi }
 {
     if out_dir.trim().is_empty() {
         std.sys.Stdio.eprintln("error: unpack requires --out <dir>")
@@ -1877,7 +1914,7 @@ priv fn run_file_unpack(file: str, out_dir: str) -> u8
 }
 
 priv fn cli_pack(dir: str, out_path: str) -> Result<u64, str>
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, WinApi }
 {
     let root = cli_open_dir_nofollow(dir, false)?
     defer std.os.DirFd.close_quiet(move root)
@@ -1916,7 +1953,7 @@ priv fn cli_pack(dir: str, out_path: str) -> Result<u64, str>
     cli_bleed_save(parent, leaf, d, store, assets, fonts_v, luts, history, thumbnail_png, rules_json, d.updated_ms)
 }
 
-priv fn run_pack(dir: str, out_path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio } {
+priv fn run_pack(dir: str, out_path: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Stdio, WinApi } {
     if out_path.trim().is_empty() {
         std.sys.Stdio.eprintln("error: pack requires -o <out.bleed>")
         return 2u8
@@ -2002,7 +2039,7 @@ priv fn cli_load_dir_asset_blobs(root: std.os.DirFd, d: doc.Doc) -> Result<Vec<c
 }
 
 priv fn run_new(target: str, sample: str, name: str, format: str) -> u8
-    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, std.sys.Stdio, WinApi }
 {
     if target.trim().is_empty() {
         std.sys.Stdio.eprintln("error: new requires a non-empty <path_or_name>")
@@ -2028,7 +2065,7 @@ priv fn run_share(
     relay: str,
     allow_insecure_http: bool,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, WinApi }
 {
     let is_dir = match cli_path_is_dir_nofollow(target) {
         .Ok(v) => v,
@@ -2079,7 +2116,7 @@ priv fn run_share(
             _ => "",
         }
         if eff_mode == "live" {
-            let (dev, ino) = match cli_dir_identity(root) {
+            let dir_id = match cli_dir_identity(root) {
                 .Ok(id) => id,
                 .Err(msg) => {
                     std.os.DirFd.close_quiet(move root)
@@ -2095,7 +2132,7 @@ priv fn run_share(
                     return 2u8
                 }
             }
-            let pinned = ClPinnedTarget.ProjectDir { dir: move root, dev, ino }
+            let pinned = ClPinnedTarget.ProjectDir { dir: move root, dir_id }
             return cl_run_live_foreground(move rcfg, move pinned, d, assets, .None, open_browser)
         }
         std.os.DirFd.close_quiet(move root)
@@ -2125,7 +2162,7 @@ priv fn run_share(
         }
     }
     if eff_mode == "live" {
-        let (dev, ino) = match cli_dir_identity(parent) {
+        let dir_id = match cli_dir_identity(parent) {
             .Ok(id) => id,
             .Err(msg) => {
                 std.os.DirFd.close_quiet(move parent)
@@ -2149,7 +2186,7 @@ priv fn run_share(
             thumbnail_png: bundle.thumbnail_png.clone(),
             rules_json: bundle.rules_json.clone(),
         }
-        let pinned = ClPinnedTarget.BleedFile { dir: move parent, dev, ino, leaf: move leaf }
+        let pinned = ClPinnedTarget.BleedFile { dir: move parent, dir_id, leaf: move leaf }
         return cl_run_live_foreground(move rcfg, move pinned, bundle.doc, bundle.assets, .Some(move rb), open_browser)
     }
     std.os.DirFd.close_quiet(move parent)
@@ -2173,7 +2210,7 @@ priv fn run_share(
 }
 
 priv fn run_open(file: str, web: bool, relay: str, allow_insecure_http: bool, home_dir: str) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, WinApi }
 {
     if std.os.macos() && !web {
         let app_path = if cr_file_exists("/Applications/Bleed.app") {
@@ -2260,8 +2297,8 @@ test "inject_rpc_render_result and inject_mcp_render_image embed base64 cleanly"
 }
 
 test "project I/O pins swapped parents, refuses links, and cleans up atomic writes" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
-        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    provide { WinApi, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = cli_tmp_dir()
         let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
         defer std.os.DirFd.close_quiet(move base)
         let rand = std.sys.Random.bytes(16u64)?
@@ -2285,6 +2322,19 @@ test "project I/O pins swapped parents, refuses links, and cleans up atomic writ
         assert cli_write_project_file(root, "../outside/data.bin", b"bad") is .Err(_)
         assert cli_write_project_file(root, "assets/../../outside/data.bin", b"bad") is .Err(_)
         assert cli_read_file_at(root, "../outside/data.bin", 64u64) is .Err(_)
+        if std.os.windows() {
+            for bad in ["NUL", "NuL.txt", "COM1", "LPT².ext", "sub\\leaf", "C:relative",
+                "archive:stream", "name.", "file ", "CONIN$", "bad*name"] {
+                assert cli_check_leaf(bad) is .Err(_)
+            }
+            assert cli_check_leaf("console.bleed") is .Ok(())
+            for invalid in ["C:relative", "\\\\server\\share", "\\\\?\\C:\\"] {
+                if cli_open_dir_nofollow(invalid, false) is .Ok(fd) {
+                    std.os.DirFd.close_quiet(move fd)
+                    assert false
+                }
+            }
+        }
         if std.os.macos() {
             assert cli_expand_os_prefix("/var/test") == "/private/var/test"
             assert cli_expand_os_prefix("/tmp/test") == "/private/tmp/test"
@@ -2292,7 +2342,13 @@ test "project I/O pins swapped parents, refuses links, and cleans up atomic writ
         }
 
         for link in ["assets", "pages", "tiles"] {
-            std.os.symlinkat("../outside", root, link)?
+            if std.os.target() is .Windows {
+                let link_path_w = std.sys.utf8_to_utf16_nul("$project/$link")
+                let target_w = std.sys.utf8_to_utf16_nul("..\\outside")
+                assert WinApi.symlink(link_path_w.view_of(), target_w.view_of(), 3) != 0
+            } else {
+                std.os.symlinkat("../outside", root, link)?
+            }
             assert save_project_dir(root, d) is .Err(_)
             assert cli_write_project_file(root, "$link/data.bin", b"bad") is .Err(_)
             assert cli_read_file_nofollow("$project/$link/data.bin", 64u64) is .Err(_)
@@ -2321,19 +2377,35 @@ test "project I/O pins swapped parents, refuses links, and cleans up atomic writ
         assert cli_read_file_nofollow("$unpacked/assets/data.bin", 6u64) == .Ok(std.bytes.of_str("inside"))
         assert cli_read_file_nofollow("$unpacked/assets/orphan.bin", 64u64) is .Err(_)
 
-        let pages = root.open_dir_at_nofollow("pages")?
-        defer std.os.DirFd.close_quiet(move pages)
-        std.os.symlinkat("../../outside/data.bin", pages, "old.jsonl")?
-        assert save_project_dir(root, d) is .Err(_)
-        pages.unlink_at("old.jsonl", 0i32)?
-        assert cli_write_atomic_at(pages, "old.jsonl", b"stale") is .Ok(_)
+        // Windows cannot rename a directory with an open descendant.
+        {
+            let pages = root.open_dir_at_nofollow("pages")?
+            defer std.os.DirFd.close_quiet(move pages)
+            if std.os.target() is .Windows {
+                let link_path_w = std.sys.utf8_to_utf16_nul("$project/pages/old.jsonl")
+                let target_w = std.sys.utf8_to_utf16_nul("..\\..\\outside\\data.bin")
+                assert WinApi.symlink(link_path_w.view_of(), target_w.view_of(), 2) != 0
+            } else {
+                std.os.symlinkat("../../outside/data.bin", pages, "old.jsonl")?
+            }
+            assert save_project_dir(root, d) is .Err(_)
+            pages.unlink_at("old.jsonl", 0i32)?
+            assert cli_write_atomic_at(pages, "old.jsonl", b"stale") is .Ok(_)
+        }
 
         // Swap a checked leaf before publication. The failed second check must
         // remove the exclusive sibling without replacing the symlink.
         let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
         assert cli_check_at(root, "data.bin", false) == .Ok(false)
         let pending = root.open_at_bytes(".bleed-test.tmp", flags, 420u32)?
-        if (try std.os.symlinkat("../outside/data.bin", root, "data.bin")) is .Err(e) {
+        if std.os.target() is .Windows {
+            let link = std.sys.utf8_to_utf16_nul("$project/data.bin")
+            let dest = std.sys.utf8_to_utf16_nul("..\\outside\\data.bin")
+            if WinApi.symlink(link.view_of(), dest.view_of(), 2) == 0 {
+                std.os.close_quiet(move pending)
+                assert false; return
+            }
+        } else if (try std.os.symlinkat("../outside/data.bin", root, "data.bin")) is .Err(e) {
             std.os.close_quiet(move pending)
             fail e
         }
@@ -2346,14 +2418,31 @@ test "project I/O pins swapped parents, refuses links, and cleans up atomic writ
 
         // Deterministic parent swap between opening the directory and I/O.
         assert cli_write_atomic_at(root, "data.bin", b"inside") is .Ok(_)
-        dir.rename_at_bytes("project", dir, "pinned")?
-        std.os.symlinkat("outside", dir, "project")?
+        if std.os.target() is .Windows {
+            let contender = root.open_at_bytes(".bleed-contender.tmp", flags, 384u32)?
+            let code = win_publish(root, contender, "data.bin", false)
+            std.os.close_quiet(move contender)
+            assert code == std.os.EEXIST
+            root.unlink_at(".bleed-contender.tmp", 0i32)?
+            std.os.rename("$path/project", "$path/pinned")?
+        } else {
+            dir.rename_at_bytes("project", dir, "pinned")?
+        }
+        if std.os.target() is .Windows {
+            let link_path_w = std.sys.utf8_to_utf16_nul(project)
+            let target_w = std.sys.utf8_to_utf16_nul("outside")
+            assert WinApi.symlink(link_path_w.view_of(), target_w.view_of(), 3) != 0
+        } else {
+            std.os.symlinkat("outside", dir, "project")?
+        }
         assert cli_bleed_read_bytes("$project/data.bin") is .Err(_)
         assert cli_write_file_nofollow("$project/data.bin", b"bad") is .Err(_)
         assert cli_unpack(archive, "$project/") is .Err(_)
         assert cli_read_file_at(root, "data.bin", 6u64) == .Ok(std.bytes.of_str("inside"))
         assert cli_write_atomic_at(root, "data.bin", b"updated") is .Ok(_)
         assert save_project_dir(root, d) is .Ok(_)
+        let pages = root.open_dir_at_nofollow("pages")?
+        defer std.os.DirFd.close_quiet(move pages)
         assert cli_check_at(pages, "old.jsonl", false) == .Ok(false)
         assert cli_read_file_nofollow("$path/pinned/data.bin", 7u64) == .Ok(std.bytes.of_str("updated"))
         assert cli_read_file_nofollow("$path/outside/data.bin", 6u64) == .Ok(std.bytes.of_str("secret"))
@@ -2361,8 +2450,18 @@ test "project I/O pins swapped parents, refuses links, and cleans up atomic writ
 
         let .Ok((input, leaf)) = cli_open_file_parent(archive, false) else { assert false; return }
         defer std.os.DirFd.close_quiet(move input)
-        dir.rename_at_bytes("output", dir, "original")?
-        std.os.symlinkat("outside", dir, "output")?
+        if std.os.target() is .Windows {
+            std.os.rename("$path/output", "$path/original")?
+        } else {
+            dir.rename_at_bytes("output", dir, "original")?
+        }
+        if std.os.target() is .Windows {
+            let link_path_w = std.sys.utf8_to_utf16_nul("$path/output")
+            let target_w = std.sys.utf8_to_utf16_nul("outside")
+            assert WinApi.symlink(link_path_w.view_of(), target_w.view_of(), 3) != 0
+        } else {
+            std.os.symlinkat("outside", dir, "output")?
+        }
         assert cli_write_project_file(dir, "outside/doc.bleed", b"outside") is .Ok(_)
         assert cli_bleed_read_bytes(archive) is .Err(_)
         assert cli_read_file_at(input, leaf, MAX_BLEED_FILE_BYTES) == .Ok(blob)

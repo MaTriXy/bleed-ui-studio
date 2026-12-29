@@ -1,0 +1,96 @@
+/// Native operations missing from the descriptor API in Blood 0.0.25.
+namespace server
+
+@target(os: "windows")
+priv shareable extern service WinApi {
+    fn reopen(handle: u64, access: u32, share: u32, flags: u32) -> u64 = "ReOpenFile"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn set_info(handle: u64, @ptr mut status: [u64], @ptr info: [u64], len: u32, class: u32) -> u32 = "NtSetInformationFile"
+    fn token_info(token: u64, class: u32, @ptr mut info: [u64], len: u32, mut used: u32) -> i32 = "GetTokenInformation"
+    fn init_acl(@ptr mut acl: [u64], size: u32, revision: u32) -> i32 = "InitializeAcl"
+    fn allow(@ptr mut acl: [u64], revision: u32, mask: u32, sid: u64) -> i32 = "AddAccessAllowedAce"
+    fn set_security(h: u64, kind: u32, info: u32, owner: u64, group: u64, @ptr acl: [u64], sacl: u64) -> u32 = "SetSecurityInfo"
+    fn symlink(@ptr link: [u16], @ptr dest: [u16], flags: u32) -> u8 = "CreateSymbolicLinkW"
+    fn launch(hwnd: u64, verb: u64, @ptr url: [u16], args: u64, cwd: u64, show: i32) -> i64 = "ShellExecuteW"
+}
+
+/// Device aliases work even with an extension. Win32 also strips trailing
+/// dots and spaces; reject these spellings before any descriptor operation.
+priv fn win_invalid_leaf(name: str) -> bool {
+    if name.ends_with(".") || name.ends_with(" ") { return true }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == '"' || b == '<' || b == '>' || b == '|' || b == '?' || b == '*' { return true }
+    }
+    let dot = find_byte(name, '.', 0u64)
+    while dot > 0u64 && name.byte(dot - 1u64) == ' ' { dot -= 1u64 }
+    let lower = std.text.ascii_lower_str(name)
+    let stem = lower[0u64..dot]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+        || stem == "conin$" || stem == "conout$" || stem == "clock$" { return true }
+    if !stem.starts_with("com") && !stem.starts_with("lpt") { return false }
+    let n = stem[3u64..stem.len()]
+    (n.len() == 1u64 && n.byte(0u64) >= '0' && n.byte(0u64) <= '9') || n == "¹" || n == "²" || n == "³"
+}
+
+/// FILE_RENAME_INFORMATION (Win64): replace flag at 0, parent handle at 8,
+/// UTF-16 byte count at 16 and the single sibling name at 20. Reopen by
+/// handle for DELETE access so neither operand depends on a mutable path.
+priv fn win_publish(parent: std.os.DirFd, fd: std.os.Fd, leaf: str, replace: bool) -> i32
+    needs { WinApi }
+{
+    if std.os.target() is .Windows {
+        let .Some(name) = std.sys.win_nt_rel_wide(leaf) else { return std.os.EINVAL }
+        if name.is_empty() || name.len() > 255u64 { return std.os.EINVAL }
+        let file = fd.borrow()
+        let result = std.os.with_win32_handle<i32>(parent.borrow(), |root: u64| -> i32 {
+            let code = std.os.with_win32_handle<i32>(file, |source: u64| -> i32 {
+                let h = WinApi.reopen(source, 0x10000u32, 7u32, 0x00200000u32)
+                if h == std.os.WIN_INVALID_HANDLE { return std.os.EACCES }
+                defer { let _ = WinApi.close(h) }
+                let info: [u64; 68] = [0u64; 68]
+                info[0] = if replace { 1u64 } else { 0u64 }
+                info[1] = root
+                info[2] = name.len() * 2u64
+                for i in 0u64..name.len() {
+                    let offset = 20u64 + i * 2u64
+                    let word = offset >> 3u64
+                    info[word] |= name[i].to_u64() << ((offset & 7u64) * 8u64)
+                }
+                let status: [u64; 2] = [0u64; 2]
+                let rc = WinApi.set_info(h, mut status, info, 544u32, 10u32)
+                if rc == 0u32 { return 0i32 }
+                if rc == 0xc0000035u32 { return std.os.EEXIST }
+                std.os.EIO
+            })
+            code ?? std.os.EBADF
+        })
+        return result ?? std.os.EBADF
+    }
+    std.os.ENOSYS
+}
+
+/// Windows ignores the mode argument to openat. Before writing private data,
+/// replace inherited permissions with one protected ACE for the process user.
+priv fn win_make_private(fd: std.os.Fd) -> bool needs { WinApi } {
+    if std.os.target() is .Windows {
+        let ok = std.os.with_win32_handle<bool>(fd.borrow(), |source: u64| -> bool {
+            // READ_CONTROL | WRITE_DAC | FILE_APPEND_DATA. Refuse existing
+            // readers while replacing the DACL on the same no-follow handle.
+            let h = WinApi.reopen(source, 0x60004u32, 2u32, 0x00200000u32)
+            if h == std.os.WIN_INVALID_HANDLE { return false }
+            defer { let _ = WinApi.close(h) }
+            // GetCurrentProcessToken() pseudo-handle, TokenUser. The first
+            // word points to the SID within this buffer until the ACE is copied.
+            let user: [u64; 16] = [0u64; 16]
+            let size = 0u32
+            if WinApi.token_info(0xfffffffffffffffc, 1, mut user, 128, mut size) == 0 || size < 24 { return false }
+            let acl: [u64; 16] = [0u64; 16]
+            if WinApi.init_acl(mut acl, 128, 2) == 0 || WinApi.allow(mut acl, 2, 0x1f01ff, user[0]) == 0 { return false }
+            // SE_FILE_OBJECT, PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+            WinApi.set_security(h, 1, 0x80000004, 0, 0, acl, 0) == 0
+        })
+        return ok ?? false
+    }
+    false
+}

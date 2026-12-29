@@ -215,7 +215,7 @@ priv struct ServerMeta {
 /// like `editor.wasm` and `landing.js` stay in RAM. Skips symlinks so the cache cannot escape `root`.
 priv fn load_static_cache(root: str, enabled: bool) -> StaticCache needs { std.sys.Fs } {
     let cache = StaticCache { enabled }
-    if !enabled { return cache }
+    if !enabled || root.is_empty() { return cache }
     let dirs: Vec<(str, str)> = [(root.clone(), "")]
     let di: u64 = 0u64
     while di < dirs.len() && di < 4_096u64 {
@@ -229,7 +229,8 @@ priv fn load_static_cache(root: str, enabled: bool) -> StaticCache needs { std.s
             let kind = entries[ei].kind
             ei += 1u64
             if name.is_empty() || name.starts_with(".") { continue }
-            let full = std.path.join(dir_path, name)
+            if std.os.windows() && cli_check_leaf(name) is .Err(_) { continue }
+            let full = std.path.join_in(std.path.host_flavor(), dir_path, name)
             let rel = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
             match kind {
                 .Dir => dirs.push((move full, move rel)),
@@ -1408,26 +1409,33 @@ priv fn serve_static_from_disk(
     redirect_slash: bool,
 ) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
     if !has_range && rel_opt is .Some(rel) {
-        let base_full = std.path.join(dist_root, rel)
+        let base_full = std.path.join_in(std.path.host_flavor(), dist_root, rel)
         let base_is_file = match try std.sys.Fs.stat(base_full) {
-            .Ok(st) => st.kind is .File || st.kind is .Symlink,
+            .Ok(st) => st.kind is .File || (!std.os.windows() && st.kind is .Symlink),
             .Err(_) => false,
         }
         if base_is_file {
             let has_br = (try std.sys.Fs.exists("$base_full.br")).ok() ?? false
             let has_gz = (try std.sys.Fs.exists("$base_full.gz")).ok() ?? false
             let has_variants = has_br || has_gz
-            let (serve_rel, enc, sniff) = if want_br && has_br {
-                ("$rel.br", ContentEnc.Br, false)
-            } else if want_gz && has_gz {
-                ("$rel.gz", ContentEnc.Gzip, false)
+            // open_static_file decodes the URL. Pass the original escaped name
+            // so a literal percent escape in a filename stays literal.
+            let base = if std.os.windows() && raw_path.contains("%") {
+                if raw_path.ends_with("/") { "${raw_path}index.html" } else { raw_path.clone() }
             } else {
-                (rel.clone(), ContentEnc.Identity, true)
+                rel.clone()
+            }
+            let (serve_rel, enc, sniff) = if want_br && has_br {
+                ("$base.br", ContentEnc.Br, false)
+            } else if want_gz && has_gz {
+                ("$base.gz", ContentEnc.Gzip, false)
+            } else {
+                (base, ContentEnc.Identity, true)
             }
             let opts = http.FileOptions {
                 index: .Some("index.html"),
                 cache_control: .Some(cache_control.clone()),
-                symlinks: .WithinRoot,
+                symlinks: if std.os.windows() { .Forbid } else { .WithinRoot },
                 redirect_trailing_slash: redirect_slash,
                 max_buffered_bytes: MAX_STATIC_FILE_BYTES,
                 nosniff: false,
@@ -1441,7 +1449,7 @@ priv fn serve_static_from_disk(
     let opts = http.FileOptions {
         index: .Some("index.html"),
         cache_control: .Some(cache_control.clone()),
-        symlinks: .WithinRoot,
+        symlinks: if std.os.windows() { .Forbid } else { .WithinRoot },
         redirect_trailing_slash: redirect_slash,
         max_buffered_bytes: MAX_STATIC_FILE_BYTES,
         nosniff: false,
@@ -1476,13 +1484,15 @@ priv fn handle_static(
     }
 
     let rel_opt = normalize_static_rel_path(raw_path)
+    if std.os.windows() && rel_opt is .None { return .Reply(http.Response.status(404u16)) }
     if rel_opt is .Some(want_rel) && is_app_shell_request(want_rel, req.query()) {
         raw_path = APP_SHELL_HTML
         rel_opt = .Some(APP_SHELL_HTML)
     }
     // Never serve pre-compressed `.br`/`.gz` sidecar files directly.
-    if rel_opt is .Some(ref_rel) && (ref_rel.ends_with(".br") || ref_rel.ends_with(".gz")) {
-        return .Reply(http.Response.status(404u16))
+    if rel_opt is .Some(ref_rel) {
+        let name = if std.os.windows() { std.text.ascii_lower_str(ref_rel) } else { ref_rel.clone() }
+        if name.ends_with(".br") || name.ends_with(".gz") { return .Reply(http.Response.status(404u16)) }
     }
 
     let has_range = !(req.header("Range") ?? "").trim().is_empty()
@@ -1507,6 +1517,7 @@ priv fn handle_static(
     }
 
     let dist_root = RelayHub.dist_root()
+    if dist_root.is_empty() { return .Reply(http.Response.status(404u16)) }
     let root = std.path.OsPath.from_str(dist_root)
     let out = serve_static_from_disk(streams, request_id, client_ip, root, dist_root, raw_path, rel_opt, req, cc, want_br, want_gz, has_range, true)
     let is_404 = match out {
@@ -1864,7 +1875,7 @@ priv fn fb_parse_and_format(raw: str, id_hex: str, now_ms: u64) -> Result<str, (
 /// Appends one JSONL line to `path` using `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW` (mode `0o600`).
 /// Safe across overlapping rolling-deploy processes on POSIX filesystems; never reads or overwrites.
 priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16, str)>
-    needs { std.sys.Fs, std.os.Libc }
+    needs { std.sys.Fs, std.os.Libc, WinApi }
 {
     let opened = cli_open_file_parent(path, false)
     let (parent, leaf) = match move opened {
@@ -1889,6 +1900,10 @@ priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16,
         let _ = try std.os.close(move fd)
         return .Err((503u16, "feedback target is not a regular file"))
     }
+    if std.os.windows() && (meta.nlink != 1u64 || !win_make_private(fd)) {
+        std.os.close_quiet(move fd)
+        return .Err((503u16, "cannot restrict access to feedback file"))
+    }
     if meta.len > max_bytes || line.len() > max_bytes - meta.len {
         let _ = try std.os.close(move fd)
         return .Err((503u16, "feedback_full"))
@@ -1901,7 +1916,7 @@ priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16,
 }
 
 priv fn handle_feedback_post(req: http.Request) -> http.Response
-    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
 {
     let ct = std.text.ascii_lower_str((req.header("Content-Type") ?? "").trim())
     if !ct.starts_with("application/json") {
@@ -2174,7 +2189,7 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add_with_plan(.Get, "/*path", ROUTE_STATIC, .Discard)?
 }
 
-priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>): http.Exchange needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>): http.Exchange needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_server_routes(mut b)?
     }
@@ -2345,7 +2360,7 @@ priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>
 
 /// Starts the HTTP/WS/MCP server (defaulting to `127.0.0.1`) and runs until `SIGINT` or `SIGTERM`.
 pub fn run_server(cfg: ServeConfig) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, WinApi }
 {
     let log_fmt = cfg.log_format
     let bind_host = cfg.host.trim()
@@ -2357,9 +2372,21 @@ pub fn run_server(cfg: ServeConfig) -> u8
     let max_rooms = clamp_u64(cfg.max_rooms, MIN_MAX_ROOMS, MAX_MAX_ROOMS)
     let max_ws_per_ip = clamp_u64(cfg.max_ws_per_ip, MIN_MAX_WS_PER_IP, MAX_MAX_WS_PER_IP)
 
-    let resolved_dist = match try std.sys.Fs.resolve(cfg.dist) {
-        .Ok(p) => move p,
-        .Err(_) => cfg.dist.clone(),
+    // Do not canonicalize a Windows junction into a trusted static root.
+    // The relay and health probe can still run without an installed site.
+    let resolved_dist = if std.os.windows() {
+        match cli_open_dir_nofollow(cfg.dist, false) {
+            .Ok(dir) => {
+                std.os.DirFd.close_quiet(move dir)
+                std.path.normalize_in(.Windows, cfg.dist)
+            }
+            .Err(_) => "",
+        }
+    } else {
+        match try std.sys.Fs.resolve(cfg.dist) {
+            .Ok(p) => move p,
+            .Err(_) => cfg.dist.clone(),
+        }
     }
 
     let ws_poller = match try std.sys.Poll.open() {
@@ -2659,7 +2686,7 @@ test "agent completions wake the queue and large downloads release on abort and 
 }
 
 test "async agent lane returns before the browser answers and releases the job on completion" {
-    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SimFs, std.sim.SimDisk, std.sys.SystemStdio, std.os.Libc } {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SimFs, std.sim.SimDisk, std.sys.SystemStdio, std.os.Libc, std.Unsafe, WinApi } {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let waker = std.sys.Poller.waker(mut poller, std.sys.Token { raw: WS_WAKE_TOKEN })?
@@ -2943,16 +2970,16 @@ test "write-only feedback sanitizes input, drops honeypots, appends atomically, 
     let big_s = std.bytes.Bytes.into_str_lossy(move big)
     assert fb_parse_and_format("{\"message\":\"$big_s\"}", "aa", 3u64) is .Err(("message_too_long", _))
 
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
-        let base = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    provide { WinApi, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = cli_tmp_dir()
         let r = std.sys.Random.bytes(8u64)?
         let dir_name = "bleed-fb-test-${std.enc.hex_str(r.view_of())}"
-        let dir_path = std.path.join(base, dir_name)
+        let dir_path = std.path.join_in(std.path.host_flavor(), base, dir_name)
         let base_fd = std.os.DirFd.open_dir(base)?
         defer std.os.DirFd.close_quiet(move base_fd)
         base_fd.mkdir_at_bytes(dir_name, 448u32)?
         defer { let _ = try base_fd.remove_tree_at_bytes(dir_name) }
-        let file_path = std.path.join(dir_path, "feedback.jsonl")
+        let file_path = std.path.join_in(std.path.host_flavor(), dir_path, "feedback.jsonl")
         assert fb_append_line(file_path, line1, 1024u64) is .Ok(())
         assert fb_append_line(file_path, line2, 1024u64) is .Ok(())
         assert fb_append_line(file_path, line1, line1.len() + line2.len()) is .Err((503u16, "feedback_full"))
@@ -2961,8 +2988,14 @@ test "write-only feedback sanitizes input, drops honeypots, appends atomically, 
         let .Ok(got) = cli_read_file_at(box_fd, "feedback.jsonl", 4096u64) else { assert false; return }
         assert std.text.from_utf8_lossy(got.view_of()) == "$line1$line2"
         // Symlink target is refused.
-        let link_path = std.path.join(dir_path, "link.jsonl")
-        std.os.symlinkat("feedback.jsonl", box_fd, "link.jsonl")?
+        let link_path = std.path.join_in(std.path.host_flavor(), dir_path, "link.jsonl")
+        if std.os.target() is .Windows {
+            let link_path_w = std.sys.utf8_to_utf16_nul(link_path)
+            let target_w = std.sys.utf8_to_utf16_nul("feedback.jsonl")
+            assert WinApi.symlink(link_path_w.view_of(), target_w.view_of(), 2) != 0
+        } else {
+            std.os.symlinkat("feedback.jsonl", box_fd, "link.jsonl")?
+        }
         assert fb_append_line(link_path, line1, 4096u64) is .Err((503u16, _))
     }
 }

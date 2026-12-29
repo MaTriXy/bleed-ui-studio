@@ -27,8 +27,8 @@ priv const CL_MAX_BLOB_FETCH_BYTES: u64 = 67_108_928u64
 /// Always consume with `cl_close_pinned_target`.
 priv enum ClPinnedTarget {
     None
-    BleedFile { dir: std.os.DirFd, dev: u64, ino: u64, leaf: str }
-    ProjectDir { dir: std.os.DirFd, dev: u64, ino: u64 }
+    BleedFile { dir: std.os.DirFd, dir_id: std.sys.FileId, leaf: str }
+    ProjectDir { dir: std.os.DirFd, dir_id: std.sys.FileId }
 }
 
 priv fn cl_close_pinned_target(move t: ClPinnedTarget) needs { std.os.Libc } {
@@ -39,11 +39,10 @@ priv fn cl_close_pinned_target(move t: ClPinnedTarget) needs { std.os.Libc } {
     }
 }
 
-priv fn cl_verify_pinned_dir(dir: std.os.DirFd, dev: u64, ino: u64) -> Result<(), str>
+priv fn cl_verify_pinned_dir(dir: std.os.DirFd, dir_id: std.sys.FileId) -> Result<(), str>
     needs { std.os.Libc }
 {
-    let (cur_dev, cur_ino) = cli_dir_identity(dir)?
-    if cur_dev != dev || cur_ino != ino {
+    if cli_dir_identity(dir)? != dir_id {
         return .Err("pinned directory identity changed; aborting autosave")
     }
     .Ok(())
@@ -109,8 +108,7 @@ priv struct ClRoomShared {
     pub assets: Vec<codec.BleedAssetBlob> = []
     pub granted_assets: Set<str> = Set.new()
     pub bundle: Option<ClRoomBundle> = .None
-    pub leaf_dev: u64 = 0u64
-    pub leaf_ino: u64 = 0u64
+    pub leaf_id: Option<std.sys.FileId> = .None
     pub outbound_seq: u64 = 0u64
     pub inbound_seq: u64 = 0u64
     pub inbound_acked: u64 = 0u64
@@ -520,40 +518,33 @@ priv fn cl_send_encrypted(
 // Persistence & ephemeral blob relay HTTP helpers
 // ---------------------------------------------------------------------------
 
-/// Saves strictly through the already-pinned `DirFd` (never reopening any pathname),
-/// aborting if `fstat(2)` fails or `(st_dev, st_ino)` no longer matches.
-priv fn cl_target_leaf_id(target: ClPinnedTarget) -> (u64, u64) needs { std.os.Libc } {
+/// Pin the full file number, including the high 64 bits on Windows.
+priv fn cl_target_leaf_id(target: ClPinnedTarget) -> Result<Option<std.sys.FileId>, str> needs { std.os.Libc } {
     match target {
-        .BleedFile { dir, leaf, .. } => match cli_file_identity_at(dir, leaf) {
-            .Ok(.Some((d, i))) => (d, i),
-            _ => (0u64, 0u64),
-        },
-        _ => (0u64, 0u64),
+        .BleedFile { dir, leaf, .. } => {
+            let .Some(id) = cli_file_identity_at(dir, leaf)? else { return .Err("missing archive '$leaf'") }
+            .Ok(.Some(id))
+        }
+        _ => .Ok(.None),
     }
 }
 
-priv fn cl_sync_leaf_identity(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>, dev: u64, ino: u64) {
+priv fn cl_sync_leaf_identity(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>, id: std.sys.FileId) {
     std.sync.Shared.with_mutex(shared) { mut st =>
-        if st.active && !st.stop {
-            st.leaf_dev = dev
-            st.leaf_ino = ino
-        }
+        if st.active && !st.stop { st.leaf_id = .Some(id) }
     }
 }
 
 priv fn cl_save_locked(mut st: ClRoomShared, target: ClPinnedTarget, now_ms: u64) -> Result<(), str>
-    needs { std.os.Libc, std.sys.Random }
+    needs { std.os.Libc, std.sys.Random, WinApi }
 {
     let .Some(d) = st.doc else { return .Ok(()) }
     match target {
         .None => .Ok(()),
-        .BleedFile { dir, dev, ino, leaf } => {
-            cl_verify_pinned_dir(dir, dev, ino)?
-            if st.leaf_dev != 0u64 || st.leaf_ino != 0u64 {
-                let cur = cli_file_identity_at(dir, leaf)?
-                if cur != .Some((st.leaf_dev, st.leaf_ino)) {
-                    return .Err("archive '$leaf' was moved or replaced; aborting autosave")
-                }
+        .BleedFile { dir, dir_id, leaf } => {
+            cl_verify_pinned_dir(dir, dir_id)?
+            if cli_file_identity_at(dir, leaf)? != st.leaf_id {
+                return .Err("archive '$leaf' was moved or replaced; aborting autosave")
             }
             match st.bundle {
                 .Some(b) => {
@@ -570,14 +561,12 @@ priv fn cl_save_locked(mut st: ClRoomShared, target: ClPinnedTarget, now_ms: u64
                     )?
                 }
             }
-            if cli_file_identity_at(dir, leaf) is .Ok(.Some((nd, ni))) {
-                st.leaf_dev = nd
-                st.leaf_ino = ni
-            }
+            let .Some(id) = cli_file_identity_at(dir, leaf)? else { return .Err("missing archive '$leaf'") }
+            st.leaf_id = .Some(id)
             .Ok(())
         }
-        .ProjectDir { dir, dev, ino } => {
-            cl_verify_pinned_dir(dir, dev, ino)?
+        .ProjectDir { dir, dir_id } => {
+            cl_verify_pinned_dir(dir, dir_id)?
             let _ = save_project_dir(dir, d)?
             if !st.assets.is_empty() {
                 let adir = cli_open_child(dir, "assets", true)?
@@ -648,7 +637,7 @@ priv fn cl_fetch_and_store_blob(
     shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
     my_gen: u64,
     mut ss: ClSessionState,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio, WinApi } {
     if !cl_is_canon_hex64(hash) { return }
     let (want, meta_ext, meta_mime) = std.sync.Shared.with_mutex(shared) { st =>
         if st.session_gen != my_gen || st.stop { return (false, "", "") }
@@ -802,7 +791,7 @@ priv fn cl_handle_sync_msg(
     sender: u64,
     inner: [u8],
 ) -> Result<(), str>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio, WinApi }
 {
     if inner.len() == crdt.BDC1_FRAME_LEN && (crdt.decode_cursor_tiny(inner) is .Some(_)) {
         return .Ok(())
@@ -1034,7 +1023,7 @@ priv fn cl_run_one_conn(
     my_gen: u64,
     mut ss: ClSessionState,
 ) -> (bool, str)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio, WinApi }
 {
     let auth_msg = crdt.format_room_auth(cfg.room_cap)
     let auth_dl = http.read_deadline(std.sys.Clock.now(), CL_AUTH_TIMEOUT_MS)
@@ -1208,7 +1197,7 @@ priv fn cl_run_room_session(
     my_gen: u64,
     move target: ClPinnedTarget,
     shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio, WinApi } {
     defer cl_close_pinned_target(move target)
     let ss = ClSessionState {
         log: crdt.CrdtLog.new(cfg.peer_id),
@@ -1296,7 +1285,7 @@ priv fn cl_run_room_session(
 priv fn cl_room_worker(
     cmd_ch: std.sync.Channel<ClRoomCmd>,
     shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Stdio, WinApi } {
     loop {
         let cmd = match try cmd_ch.recv() {
             .Ok(c) => move c,
@@ -1332,8 +1321,7 @@ priv fn cl_stop_room(shared: std.sync.Shared<std.sync.Mutex<ClRoomShared>>) need
         st.assets = []
         st.granted_assets = Set.new()
         st.bundle = .None
-        st.leaf_dev = 0u64
-        st.leaf_ino = 0u64
+        st.leaf_id = .None
     }
 }
 
@@ -1351,7 +1339,10 @@ priv fn cl_start_room(
     let share_url = cfg.share_url.clone()
     let init_granted = cl_initial_granted_assets(d, assets.view_of())
     let init_assets = cm_filter_live_assets(assets.view_of(), init_granted)
-    let (ldev, lino) = cl_target_leaf_id(target)
+    let leaf_id = match cl_target_leaf_id(target) {
+        .Ok(id) => id,
+        .Err(e) => { cl_close_pinned_target(move target); return .Err(move e) }
+    }
     let gen = std.sync.Shared.with_mutex(shared) { mut st =>
         st.session_gen += 1u64
         st.active = true
@@ -1366,8 +1357,7 @@ priv fn cl_start_room(
         st.assets = move init_assets
         st.granted_assets = move init_granted
         st.bundle = move bundle
-        st.leaf_dev = ldev
-        st.leaf_ino = lino
+        st.leaf_id = leaf_id
         st.outbound_seq = 0u64
         st.inbound_seq = 0u64
         st.inbound_acked = 0u64
@@ -1445,7 +1435,7 @@ priv fn cl_run_live_foreground(
     move bundle: Option<ClRoomBundle>,
     open_browser: bool,
 ) -> u8
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.os.Libc, std.sys.Signals, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, WinApi }
 {
     let sigs = match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) {
         .Ok(s) => move s,
@@ -1459,7 +1449,15 @@ priv fn cl_run_live_foreground(
     let room_id = cfg.room_id.clone()
     let init_granted = cl_initial_granted_assets(d, assets.view_of())
     let init_assets = cm_filter_live_assets(assets.view_of(), init_granted)
-    let (ldev, lino) = cl_target_leaf_id(target)
+    let leaf_id = match cl_target_leaf_id(target) {
+        .Ok(id) => id,
+        .Err(e) => {
+            cl_close_pinned_target(move target)
+            let _ = try std.sys.Signals.close(move sigs)
+            std.sys.Stdio.eprintln("error: $e")
+            return 1u8
+        }
+    }
     let shared = std.sync.Shared.new_mutex<ClRoomShared>(ClRoomShared {
         active: true,
         stop: false,
@@ -1471,8 +1469,7 @@ priv fn cl_run_live_foreground(
         assets: move init_assets,
         granted_assets: move init_granted,
         bundle: move bundle,
-        leaf_dev: ldev,
-        leaf_ino: lino,
+        leaf_id,
     })
     let cmd_ch = std.sync.Channel.new<ClRoomCmd>(2u64)
     let sr = cmd_ch.try_send(.Start { cfg: move cfg, gen: 1u64, target: move target })
@@ -1627,8 +1624,8 @@ test "cli_room granted_assets blocks deleted/ungranted media and pinned autosave
     assert cl_safe_asset_ext("a.b") == "bin"
 
     // Finding #4: pinned DirFd autosave stays on original inode after rename + replacement.
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
-        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    provide { WinApi, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let tmp = cli_tmp_dir()
         let .Ok(base) = cli_open_dir_nofollow(tmp, false) else { assert false; return }
         defer std.os.DirFd.close_quiet(move base)
         let rand = std.sys.Random.bytes(8u64)?
@@ -1639,15 +1636,19 @@ test "cli_room granted_assets blocks deleted/ungranted media and pinned autosave
         defer std.os.DirFd.close_quiet(move box_fd)
         box_fd.mkdir_at_bytes("orig", 448u32)?
         let orig = box_fd.open_dir_at_nofollow("orig")?
-        let .Ok((dup, dev, ino)) = cli_dup_dir_pinned(orig) else {
+        let .Ok((dup, dir_id)) = cli_dup_dir_pinned(orig) else {
             std.os.DirFd.close_quiet(move orig)
             assert false; return
         }
         std.os.DirFd.close_quiet(move orig)
-        let target = ClPinnedTarget.BleedFile { dir: move dup, dev, ino, leaf: "doc.bleed" }
+        let target = ClPinnedTarget.BleedFile { dir: move dup, dir_id, leaf: "doc.bleed" }
         defer cl_close_pinned_target(move target)
         // Rename orig -> moved, put a replacement directory at orig.
-        box_fd.rename_at_bytes("orig", box_fd, "moved")?
+        if std.os.target() is .Windows {
+            std.os.rename("$tmp/$name/orig", "$tmp/$name/moved")?
+        } else {
+            box_fd.rename_at_bytes("orig", box_fd, "moved")?
+        }
         box_fd.mkdir_at_bytes("orig", 448u32)?
 
         let st = ClRoomShared { doc: .Some(doc.Doc.new("p1", "Pinned", 1u64)) }
@@ -1660,14 +1661,19 @@ test "cli_room granted_assets blocks deleted/ungranted media and pinned autosave
         assert cli_check_at(moved, "doc.bleed", false) == .Ok(true)
         assert cli_check_at(repl, "doc.bleed", false) == .Ok(false)
         // Replacing the archive leaf inside the pinned directory aborts autosave.
-        moved.rename_at_bytes("doc.bleed", moved, "doc-orig.bleed")?
+        if std.os.target() is .Windows {
+            std.os.rename("$tmp/$name/moved/doc.bleed", "$tmp/$name/moved/doc-orig.bleed")?
+        } else {
+            moved.rename_at_bytes("doc.bleed", moved, "doc-orig.bleed")?
+        }
         assert cli_write_new_excl_at(moved, "doc.bleed", "DECOY") == .Ok(.Created)
         assert cl_save_locked(mut st, target, 102u64) is .Err(_)
         let .Ok(decoy_bs) = cli_read_file_at(moved, "doc.bleed", 64u64) else { assert false; return }
         assert std.bytes.eq(decoy_bs.view_of(), "DECOY")
         // Wrong inode aborts save.
-        let .Ok((rdup, rdev, rino)) = cli_dup_dir_pinned(repl) else { assert false; return }
-        let bad = ClPinnedTarget.ProjectDir { dir: move rdup, dev: rdev, ino: rino ^ 1u64 }
+        let .Ok((rdup, wrong_id)) = cli_dup_dir_pinned(repl) else { assert false; return }
+        wrong_id.high = wrong_id.high ^ 1u64
+        let bad = ClPinnedTarget.ProjectDir { dir: move rdup, dir_id: wrong_id }
         defer cl_close_pinned_target(move bad)
         assert cl_save_locked(mut st, bad, 101u64) is .Err(_)
     }
