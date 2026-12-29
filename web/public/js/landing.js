@@ -570,9 +570,12 @@ vec4 frag(vec2 xy) {
   vec2 m = (q - vec2(${LIGHT.x}.0, ${LIGHT.y}.0)) / vec2(${LIGHT.w}.0, ${LIGHT.h}.0);
   if (m.x > 0.0 && m.y > 0.0 && m.x < 1.0 && m.y < 1.0) {
     vec4 l = tex2(m);
+    float edge = smoothstep(0.0, 0.06, m.x) * (1.0 - smoothstep(0.94, 1.0, m.x))
+      * smoothstep(0.0, 0.06, m.y) * (1.0 - smoothstep(0.94, 1.0, m.y))
+      * (1.0 - smoothstep(0.9, 1.0, uv.y));
     float shade = clamp(l.w, 0.0, 1.0);
     vec3 lit = vec3(1.0 - shade) + l.xyz * u.caustic;
-    col = mix(col, (col + vec3(u.lift)) * lit - vec3(u.lift * (1.0 - shade)), u.glass * u.light);
+    col = mix(col, (col + vec3(u.lift)) * lit - vec3(u.lift * (1.0 - shade)), u.glass * u.light * edge);
   }
   return vec4(toSrgb(col) + vec3(dither(xy)), 1.0);
 }`;
