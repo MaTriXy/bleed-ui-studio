@@ -35,6 +35,7 @@ priv const FIG_MAX_FIELDS_PER_DEF: u64 = 4_096u64
 priv const FIG_MAX_DEPTH: u32 = 64u32
 priv const FIG_MAX_ARRAY_LEN: u64 = 4_194_304u64
 priv const FIG_MAX_NODES: u64 = 500_000u64
+priv const FIG_MAX_VAR_ENTRIES: u64 = 4_096u64
 priv const FIG_MAX_BLOBS: u64 = 500_000u64
 priv const FIG_MAX_BLOB_TOTAL: u64 = 268_435_456u64
 priv const FIG_MAX_VERTS: u64 = 1_000_000u64
@@ -577,6 +578,26 @@ priv fn fig_guid_key(g: FigGuid) -> u64 {
     (g.session.to_u64() << 32u64) | g.local.to_u64()
 }
 
+priv fn fig_guid_str(g: FigGuid) -> str {
+    "${g.session}:${g.local}"
+}
+
+// Shared across the whole message, including nested symbol and text overrides.
+priv struct FigDecodeBudget {
+    overrides_left: u64 = 65_536u64
+    var_entries_left: u64 = FIG_MAX_NODES
+    aliases_left: u64 = FIG_MAX_NODES
+}
+
+// A mode definition, a value in a mode, or a node's explicit mode selection.
+priv struct FigVarEntry {
+    mode_id: str = ""
+    name: str = ""
+    set_ref: str = ""
+    color: Option<geom.Color> = .None
+    alias: str = ""
+}
+
 @derive(Copy)
 priv struct FigMatrix {
     invalid: bool = false
@@ -624,13 +645,20 @@ priv struct FigFontName {
     style: str
 }
 
+priv struct FigStopRaw {
+    color: Option<geom.Color> = .None
+    position: Option<f32> = .None
+    color_var: str = ""
+}
+
 priv struct FigPaintRaw {
     kind_name: str
     color: geom.Color
+    color_var: str = ""
     opacity: f32
     visible: bool
     blend_name: str
-    stops: Vec<doc.GradStop>
+    stops: Vec<FigStopRaw>
     has_transform: bool
     transform: FigMatrix
     image_hash: str
@@ -669,6 +697,7 @@ priv struct FigTextOverride {
     case_name: str
     has_color: bool
     color: geom.Color
+    color_var: str = ""
 }
 
 priv struct FigTextRaw {
@@ -699,6 +728,14 @@ priv struct FigNodeRaw {
     guid_path: Option<Vec<FigGuid>> = .None
     overridden_symbol: Option<FigGuid> = .None
     symbol_overrides: Vec<FigNodeRaw> = []
+
+    var_key: str = ""
+    var_set: str = ""
+    var_type: str = ""
+    description: str = ""
+    var_modes: Vec<FigVarEntry> = []
+    var_values: Vec<FigVarEntry> = []
+    mode_choices: Vec<FigVarEntry> = []
 
     has_guid: bool
     guid: FigGuid
@@ -1205,13 +1242,135 @@ priv fn fig_decode_arc_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, typ
     .Ok(out)
 }
 
-priv fn fig_decode_color_stop(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<doc.GradStop, str> {
+// Variable and collection references can be bare GUIDs, wrapped GUIDs, or
+// published keys. Only keys with a matching definition in this file are local.
+priv fn fig_decode_var_ref(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<str, str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
-    let col = geom.Color.black()
-    let p: f32 = 0.0f32
     if !fig_is_composite(schema, type_id) {
         fig_skip_value(data, mut pos, schema, type_id, depth)?
-        return .Ok(doc.GradStop.new(p, col))
+        return .Ok("")
+    }
+    let start = pos
+    let tid = type_id.to_u64()
+    let it = 0u64
+    let g = FigGuid { session: 0u32, local: 0u32 }
+    let has_guid = false
+    let key = ""
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let f = schema.defs[tid].fields[fi]
+        let nd = depth + 1u32
+        if f.name == "guid" && !f.is_array && fig_is_composite(schema, f.type_id) {
+            g = fig_decode_guid(data, mut pos, schema, f.type_id, nd)?
+            has_guid = true
+        } else if f.name == "sessionID" || f.name == "localID" {
+            if fig_read_u32_field(data, mut pos, schema, f.type_id, f.is_array, nd)? is .Some(v) {
+                if f.name == "sessionID" { g.session = v } else { g.local = v }
+                has_guid = true
+            }
+        } else if f.name == "assetRef" && !f.is_array {
+            let asset = fig_decode_var_ref(data, mut pos, schema, f.type_id, nd)?
+            if asset.starts_with("key:") { key = move asset }
+        } else if f.name == "key" {
+            if fig_read_str_field(data, mut pos, schema, f.type_id, f.is_array, nd)? is .Some(s) && !s.is_empty() && s.len() <= 256u64 {
+                key = "key:$s"
+            }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, f.type_id, f.is_array, nd)?
+        }
+    }
+    if pos == start { return .Err("Kiwi zero-byte variable reference rejected") }
+    if has_guid { return .Ok(fig_guid_str(g)) }
+    .Ok(move key)
+}
+
+// Read VariableData.value and the same fields when inlined into an entry.
+priv fn fig_decode_var_entry(
+    data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget,
+) -> Result<FigVarEntry, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let entry = FigVarEntry {}
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move entry)
+    }
+    let start = pos
+    let tid = type_id.to_u64()
+    let it = 0u64
+    let color_type = true
+    loop {
+        let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+        let f = schema.defs[tid].fields[fi]
+        let nd = depth + 1u32
+        if (f.name == "variableData" || f.name == "value") && !f.is_array {
+            let inner = fig_decode_var_entry(data, mut pos, schema, f.type_id, nd, mut budget)?
+            entry.color = inner.color
+            entry.alias = move inner.alias
+        } else if f.name == "alias" && !f.is_array {
+            if budget.aliases_left == 0u64 { return .Err("Kiwi variable alias limit exceeded") }
+            budget.aliases_left -= 1u64
+            entry.alias = fig_decode_var_ref(data, mut pos, schema, f.type_id, nd)?
+            if entry.alias.is_empty() { entry.alias = "unknown" }
+        } else if f.name == "colorValue" && !f.is_array && fig_is_composite(schema, f.type_id) {
+            entry.color = .Some(fig_decode_color(data, mut pos, schema, f.type_id, nd)?)
+        } else if f.name == "dataType" || f.name == "resolvedDataType" {
+            if fig_read_enum_field(data, mut pos, schema, f.type_id, f.is_array, nd)? is .Some(s) {
+                if !s.is_empty() && s != "COLOR" && s != "ALIAS" { color_type = false }
+            }
+        } else if (f.name == "id" || f.name == "modeID" || f.name == "variableModeID" || f.name == "modeId") && !f.is_array {
+            entry.mode_id = fig_guid_str(fig_decode_guid(data, mut pos, schema, f.type_id, nd)?)
+        } else if (f.name == "variableSetID" || f.name == "variableSetId" || f.name == "collectionID") && !f.is_array {
+            entry.set_ref = fig_decode_var_ref(data, mut pos, schema, f.type_id, nd)?
+        } else if f.name == "name" {
+            if fig_read_str_field(data, mut pos, schema, f.type_id, f.is_array, nd)? is .Some(s) { entry.name = move s }
+        } else {
+            fig_skip_field_raw(data, mut pos, schema, f.type_id, f.is_array, nd)?
+        }
+    }
+    if pos == start { return .Err("Kiwi zero-byte variable entry rejected") }
+    if !color_type { entry.alias = ""; entry.color = .None }
+    .Ok(move entry)
+}
+
+priv fn fig_decode_var_entries(
+    data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32,
+    label: str, mut entries: Vec<FigVarEntry>, mut budget: FigDecodeBudget,
+) -> Result<(), str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    if is_array {
+        let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
+        if cnt > data.len() - pos || cnt > FIG_MAX_VAR_ENTRIES - entries.len() || cnt > budget.var_entries_left {
+            return .Err("Kiwi $label array truncated or too large ($cnt)")
+        }
+        budget.var_entries_left -= cnt
+        for i in 0u64..cnt {
+            let e = fig_decode_var_entry(data, mut pos, schema, type_id, depth + 1u32, mut budget)?
+            entries.push(move e)
+        }
+    } else if fig_is_composite(schema, type_id) {
+        let tid = type_id.to_u64()
+        let it = 0u64
+        loop {
+            let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
+            let f = schema.defs[tid].fields[fi]
+            if f.name == "entries" && f.is_array {
+                fig_decode_var_entries(data, mut pos, schema, f.type_id, true, depth + 1u32, label, mut entries, mut budget)?
+            } else {
+                fig_skip_field_raw(data, mut pos, schema, f.type_id, f.is_array, depth + 1u32)?
+            }
+        }
+    } else {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+    }
+    .Ok(())
+}
+
+priv fn fig_decode_color_stop(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget) -> Result<FigStopRaw, str> {
+    if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
+    let stop = FigStopRaw {}
+    if !fig_is_composite(schema, type_id) {
+        fig_skip_value(data, mut pos, schema, type_id, depth)?
+        return .Ok(move stop)
     }
     let tid = type_id.to_u64()
     let it: u64 = 0u64
@@ -1221,14 +1380,17 @@ priv fn fig_decode_color_stop(data: [u8], mut pos: u64, schema: FigKiwiSchema, t
         let ft = schema.defs[tid].fields[fi].type_id
         let fa = schema.defs[tid].fields[fi].is_array
         if fnm == "color" && !fa {
-            col = fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?
+            stop.color = .Some(fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?)
+        } else if (fnm == "colorVar" || fnm == "colorVariable") && !fa {
+            let binding = fig_decode_var_entry(data, mut pos, schema, ft, depth + 1u32, mut budget)?
+            stop.color_var = move binding.alias
         } else if fnm == "position" {
-            if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p = v }
+            stop.position = fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)?
         } else {
             fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
         }
     }
-    .Ok(doc.GradStop.new(p, col))
+    .Ok(move stop)
 }
 
 priv fn fig_decode_image_ref(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<str, str> {
@@ -1277,9 +1439,10 @@ priv fn fig_default_paint() -> FigPaintRaw {
     }
 }
 
-priv fn fig_decode_paint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigPaintRaw, str> {
+priv fn fig_decode_paint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget) -> Result<FigPaintRaw, str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
     let p = fig_default_paint()
+    let stop_vars: Vec<FigStopRaw> = []
     if !fig_is_composite(schema, type_id) {
         fig_skip_value(data, mut pos, schema, type_id, depth)?
         return .Ok(move p)
@@ -1295,21 +1458,25 @@ priv fn fig_decode_paint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_i
             if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { p.kind_name = move s }
         } else if fnm == "color" && !fa {
             p.color = fig_decode_color(data, mut pos, schema, ft, depth + 1u32)?
+        } else if (fnm == "colorVar" || fnm == "colorVariable") && !fa {
+            let binding = fig_decode_var_entry(data, mut pos, schema, ft, depth + 1u32, mut budget)?
+            p.color_var = move binding.alias
         } else if fnm == "opacity" {
             if fig_read_f32_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.opacity = geom.clamp_f32(v, 0.0f32, 1.0f32) }
         } else if fnm == "visible" {
             if fig_read_bool_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(v) { p.visible = v }
         } else if fnm == "blendMode" {
             if fig_read_enum_field(data, mut pos, schema, ft, fa, depth + 1u32)? is .Some(s) { p.blend_name = move s }
-        } else if fnm == "stops" && fa {
+        } else if (fnm == "stops" || fnm == "stopsVar") && fa {
             let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
-            if cnt > data.len() - pos || cnt > 4_096u64 {
+            let prev = if fnm == "stops" { p.stops.len() } else { stop_vars.len() }
+            if cnt > data.len() - pos || cnt > 4_096u64 - prev {
                 return .Err("Kiwi gradient stops array truncated or too large")
             }
             let si: u64 = 0u64
             while si < cnt {
-                let st = fig_decode_color_stop(data, mut pos, schema, ft, depth + 1u32)?
-                p.stops.push(st)
+                let st = fig_decode_color_stop(data, mut pos, schema, ft, depth + 1u32, mut budget)?
+                if fnm == "stops" { p.stops.push(move st) } else { stop_vars.push(move st) }
                 si += 1u64
             }
         } else if fnm == "transform" && !fa {
@@ -1333,10 +1500,20 @@ priv fn fig_decode_paint(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_i
             fig_skip_field_raw(data, mut pos, schema, ft, fa, depth + 1u32)?
         }
     }
+    // Some schemas store the binding separately from the legacy stop array.
+    for i in 0u64..stop_vars.len() {
+        if i < p.stops.len() {
+            if stop_vars[i].color is .Some(c) { p.stops[i].color = .Some(c) }
+            if stop_vars[i].position is .Some(v) { p.stops[i].position = .Some(v) }
+            if !stop_vars[i].color_var.is_empty() { p.stops[i].color_var = stop_vars[i].color_var.clone() }
+        } else {
+            p.stops.push(std.mem.replace(mut stop_vars[i], FigStopRaw {}))
+        }
+    }
     .Ok(move p)
 }
 
-priv fn fig_decode_paint_array(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32) -> Result<Vec<FigPaintRaw>, str> {
+priv fn fig_decode_paint_array(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, is_array: bool, depth: u32, mut budget: FigDecodeBudget) -> Result<Vec<FigPaintRaw>, str> {
     if !is_array {
         fig_skip_field_raw(data, mut pos, schema, type_id, is_array, depth)?
         return .Ok(Vec.new<FigPaintRaw>())
@@ -1348,7 +1525,7 @@ priv fn fig_decode_paint_array(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
     let out: Vec<FigPaintRaw> = Vec.with_capacity(cnt)
     let i: u64 = 0u64
     while i < cnt {
-        let p = fig_decode_paint(data, mut pos, schema, type_id, depth + 1u32)?
+        let p = fig_decode_paint(data, mut pos, schema, type_id, depth + 1u32, mut budget)?
         out.push(move p)
         i += 1u64
     }
@@ -1466,7 +1643,7 @@ priv fn fig_decode_vector_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
     .Ok(move out)
 }
 
-priv fn fig_decode_text_override(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigTextOverride, str> {
+priv fn fig_decode_text_override(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget) -> Result<FigTextOverride, str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
     let ov = FigTextOverride {
         style_id: 0u32,
@@ -1519,12 +1696,13 @@ priv fn fig_decode_text_override(data: [u8], mut pos: u64, schema: FigKiwiSchema
                 ov.has_case = true
             }
         } else if fnm == "fillPaints" && fa {
-            let ps = fig_decode_paint_array(data, mut pos, schema, ft, fa, depth + 1u32)?
+            let ps = fig_decode_paint_array(data, mut pos, schema, ft, fa, depth + 1u32, mut budget)?
             let pi: u64 = 0u64
             while pi < ps.len() {
                 if ps[pi].visible && ps[pi].kind_name == "SOLID" {
                     let c = ps[pi].color
                     ov.color = c.with_alpha(c.a * ps[pi].opacity)
+                    ov.color_var = ps[pi].color_var.clone()
                     ov.has_color = true
                     break
                 }
@@ -1537,7 +1715,7 @@ priv fn fig_decode_text_override(data: [u8], mut pos: u64, schema: FigKiwiSchema
     .Ok(move ov)
 }
 
-priv fn fig_decode_text_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32) -> Result<FigTextRaw, str> {
+priv fn fig_decode_text_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget) -> Result<FigTextRaw, str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
     let out = FigTextRaw { characters: "", char_style_ids: [], overrides: [] }
     if !fig_is_composite(schema, type_id) {
@@ -1579,7 +1757,7 @@ priv fn fig_decode_text_data(data: [u8], mut pos: u64, schema: FigKiwiSchema, ty
             }
             let i: u64 = 0u64
             while i < cnt {
-                let ov = fig_decode_text_override(data, mut pos, schema, ft, depth + 1u32)?
+                let ov = fig_decode_text_override(data, mut pos, schema, ft, depth + 1u32, mut budget)?
                 out.overrides.push(move ov)
                 i += 1u64
             }
@@ -1619,7 +1797,7 @@ priv fn fig_decode_guid_path(data: [u8], mut pos: u64, schema: FigKiwiSchema, ty
 
 priv fn fig_decode_symbol_data(
     data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32,
-    mut nc: FigNodeRaw, mut overrides_left: u64,
+    mut nc: FigNodeRaw, mut budget: FigDecodeBudget,
 ) -> Result<(), str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
     if !fig_is_composite(schema, type_id) {
@@ -1638,13 +1816,13 @@ priv fn fig_decode_symbol_data(
             nc.overridden_symbol = .Some(fig_decode_guid(data, mut pos, schema, ft, depth + 1u32)?)
         } else if field.name == "symbolOverrides" && field.is_array {
             let cnt = fig_read_var_uint(data, mut pos)?.to_u64()
-            if cnt > data.len() - pos || cnt > 4_096u64 - nc.symbol_overrides.len() || cnt > overrides_left {
+            if cnt > data.len() - pos || cnt > 4_096u64 - nc.symbol_overrides.len() || cnt > budget.overrides_left {
                 return .Err("Kiwi symbolOverrides[] truncated or too large ($cnt)")
             }
             // Reserve the entire batch before descending into nested symbolData.
-            overrides_left -= cnt
+            budget.overrides_left -= cnt
             for i in 0u64..cnt {
-                let ov = fig_decode_node_change(data, mut pos, schema, ft, depth + 1u32, mut overrides_left)?
+                let ov = fig_decode_node_change(data, mut pos, schema, ft, depth + 1u32, mut budget)?
                 nc.symbol_overrides.push(move ov)
             }
         } else {
@@ -1717,7 +1895,7 @@ priv fn fig_decode_export_setting(data: [u8], mut pos: u64, schema: FigKiwiSchem
     .Ok(move out)
 }
 
-priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut overrides_left: u64) -> Result<FigNodeRaw, str> {
+priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, type_id: i32, depth: u32, mut budget: FigDecodeBudget) -> Result<FigNodeRaw, str> {
     if depth > FIG_MAX_DEPTH { return .Err("Kiwi nesting depth limit exceeded") }
     let nc = fig_node_raw_default()
     if !fig_is_composite(schema, type_id) {
@@ -1727,6 +1905,7 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
     let tid = type_id.to_u64()
     let it: u64 = 0u64
     let nd = depth + 1u32
+    let soft_deleted = false
     loop {
         let .Some(fi) = fig_next_field(data, mut pos, schema, tid, mut it)? else { break }
         let fnm: view str = schema.defs[tid].fields[fi].name
@@ -1746,6 +1925,24 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
             if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) {
                 if s == "REMOVED" { nc.removed = true }
             }
+        } else if fnm == "isSoftDeleted" {
+            if fig_read_bool_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { soft_deleted = v }
+        } else if fnm == "key" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) && !s.is_empty() && s.len() <= 256u64 {
+                nc.var_key = "key:$s"
+            }
+        } else if fnm == "description" {
+            if fig_read_str_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.description = move s }
+        } else if fnm == "variableResolvedType" {
+            if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.var_type = move s }
+        } else if (fnm == "variableSetID" || fnm == "variableSetId") && !fa {
+            nc.var_set = fig_decode_var_ref(data, mut pos, schema, ft, nd)?
+        } else if fnm == "variableSetModes" {
+            fig_decode_var_entries(data, mut pos, schema, ft, fa, nd, fnm, mut nc.var_modes, mut budget)?
+        } else if fnm == "variableDataValues" {
+            fig_decode_var_entries(data, mut pos, schema, ft, fa, nd, fnm, mut nc.var_values, mut budget)?
+        } else if fnm == "variableModeBySetMap" || fnm == "explicitVariableModes" || fnm == "variableModeByGUID" {
+            fig_decode_var_entries(data, mut pos, schema, ft, fa, nd, fnm, mut nc.mode_choices, mut budget)?
         } else if fnm == "parentIndex" && !fa {
             let (hg, pg, pstr) = fig_decode_parent_index(data, mut pos, schema, ft, nd)?
             nc.has_parent = hg
@@ -1820,10 +2017,10 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
             if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.bool_op_name = move s }
         } else if fnm == "fillPaints" {
             nc.has_fills = fa
-            nc.fills = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd)?
+            nc.fills = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd, mut budget)?
         } else if fnm == "strokePaints" {
             nc.has_strokes = fa
-            nc.strokes = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd)?
+            nc.strokes = fig_decode_paint_array(data, mut pos, schema, ft, fa, nd, mut budget)?
         } else if fnm == "strokeWeight" {
             if fig_read_f32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.stroke_weight = if v < 0.0f32 { 0.0f64 } else { v.to_f64() }; nc.has_stroke_weight = true }
         } else if fnm == "borderStrokeWeightsIndependent" {
@@ -1872,7 +2069,7 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
         } else if fnm == "vectorData" && !fa {
             nc.vec_data = fig_decode_vector_data(data, mut pos, schema, ft, nd)?
         } else if fnm == "textData" && !fa {
-            nc.text_data = fig_decode_text_data(data, mut pos, schema, ft, nd)?
+            nc.text_data = fig_decode_text_data(data, mut pos, schema, ft, nd, mut budget)?
             nc.has_text = true
         } else if fnm == "fontName" && !fa {
             nc.font = fig_decode_font_name(data, mut pos, schema, ft, nd)?
@@ -1910,7 +2107,7 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
         } else if fnm == "maxLines" {
             if fig_read_u32_field(data, mut pos, schema, ft, fa, nd)? is .Some(v) { nc.max_lines = v; nc.has_max_lines = true }
         } else if fnm == "symbolData" && !fa {
-            fig_decode_symbol_data(data, mut pos, schema, ft, nd, mut nc, mut overrides_left)?
+            fig_decode_symbol_data(data, mut pos, schema, ft, nd, mut nc, mut budget)?
         } else if fnm == "stackMode" {
             if fig_read_enum_field(data, mut pos, schema, ft, fa, nd)? is .Some(s) { nc.stack_mode = move s }
         } else if fnm == "stackWrap" {
@@ -1976,6 +2173,7 @@ priv fn fig_decode_node_change(data: [u8], mut pos: u64, schema: FigKiwiSchema, 
             fig_skip_field_raw(data, mut pos, schema, ft, fa, nd)?
         }
     }
+    if soft_deleted && (nc.node_type == "VARIABLE" || nc.node_type == "VARIABLE_SET") { nc.removed = true }
     if nc.overridden_symbol is .Some(sid) {
         nc.has_symbol_id = true
         nc.symbol_id = sid
@@ -2019,7 +2217,7 @@ priv fn fig_decode_message(data: [u8], schema: FigKiwiSchema) -> Result<FigMessa
     let msg = FigMessageRaw { msg_type: "", paste_asset_type: "", nodes: [], blobs: [] }
     let pos: u64 = 0u64
     let it: u64 = 0u64
-    let overrides_left = 65_536u64
+    let budget = FigDecodeBudget {}
     let blob_total: u64 = 0u64
     loop {
         let .Some(fi) = fig_next_field(data, mut pos, schema, msg_tid, mut it)? else { break }
@@ -2041,7 +2239,7 @@ priv fn fig_decode_message(data: [u8], schema: FigKiwiSchema) -> Result<FigMessa
             msg.nodes.reserve(cnt)
             let i: u64 = 0u64
             while i < cnt {
-                let nc = fig_decode_node_change(data, mut pos, schema, ft, 1u32, mut overrides_left)?
+                let nc = fig_decode_node_change(data, mut pos, schema, ft, 1u32, mut budget)?
                 msg.nodes.push(move nc)
                 i += 1u64
             }
@@ -2346,6 +2544,205 @@ priv fn fig_decode_vector_network_blob(blob: [u8], sx: f64, sy: f64, mut geom_us
 // Figma -> doc.Doc mapping helpers
 // ---------------------------------------------------------------------------
 
+// All IDs allocated by this importer share one peer. Index by sequence and
+// mode to avoid scanning the whole variable list once for every bound paint.
+priv struct FigVariables {
+    sets: Map<str, geom.NodeId> = Map.new()
+    ids: Map<str, geom.NodeId> = Map.new()
+    modes: Map<str, str> = Map.new()
+    by_id: Map<geom.NodeId, u64> = Map.new()
+    value_at: Map<str, u64> = Map.new()
+    choices: Map<str, str> = Map.new()
+}
+
+priv fn fig_mode_choices(vars: FigVariables, entries: [FigVarEntry]) -> Vec<doc.ModeOverride> {
+    let out: Vec<doc.ModeOverride> = []
+    let seen: Set<geom.NodeId> = []
+    for i in 0u64..entries.len() {
+        let .Some(cid) = vars.sets.lookup_str(entries[i].set_ref) else { continue }
+        let .Some(mid) = vars.modes.lookup_str("${cid.seq}:${entries[i].mode_id}") else { continue }
+        if !seen.insert(cid) { continue }
+        out.push(doc.ModeOverride { collection_id: cid, mode_id: mid })
+    }
+    out
+}
+
+priv fn fig_selected_mode(d: doc.Doc, vars: FigVariables, node: geom.NodeId, cid: geom.NodeId) -> str {
+    if vars.choices.is_empty() { return "m1" }
+    let cur = node
+    for depth in 0u32..FIG_MAX_DEPTH {
+        if cur.is_none() { break }
+        if vars.choices.lookup_str("${cur.seq}:${cid.seq}") is .Some(mid) { return mid }
+        let .Some(ni) = d.idx_of(cur) else { break }
+        cur = d.nodes[ni].parent
+    }
+    vars.choices.lookup_str("0:${cid.seq}") ?? "m1"
+}
+
+priv fn fig_var_color(
+    d: doc.Doc, vars: FigVariables, id: geom.NodeId, node: geom.NodeId,
+    check_set: geom.NodeId, check_mode: str,
+) -> Option<geom.Color> {
+    let cur = id
+    // Match Doc.resolve_var_raw's alias limit, including on cycles across sets.
+    for hop in 0u32..16u32 {
+        let .Some(vi) = vars.by_id.lookup(cur) else { return .None }
+        let v = d.variables[vi]
+        if v.values.is_empty() { return .None }
+        let mid = if v.collection_id == check_set {
+            check_mode.clone()
+        } else {
+            fig_selected_mode(d, vars, node, v.collection_id)
+        }
+        let slot = vars.value_at.lookup_str("${cur.seq}:$mid") ?? 0u64
+        if v.values[slot].alias_of.is_none() { return geom.Color.parse_hex(v.values[slot].raw) }
+        cur = v.values[slot].alias_of
+        if cur == id { return .None }
+    }
+    .None
+}
+
+priv fn fig_import_variables(
+    mut d: doc.Doc, nodes: [FigNodeRaw], latest: Map<u64, u64>, mut warnings: Vec<str>,
+) -> FigVariables {
+    let vars = FigVariables {}
+    let pending: Vec<u64> = []
+    for i in 0u64..nodes.len() {
+        let nc = nodes[i]
+        if nc.node_type != "VARIABLE" && nc.node_type != "VARIABLE_SET" { continue }
+        if nc.removed || !nc.has_guid || latest.lookup(fig_guid_key(nc.guid)) != .Some(i) { continue }
+        if nc.node_type == "VARIABLE_SET" {
+            let cid = d.alloc_id()
+            vars.sets.insert(fig_guid_str(nc.guid), cid)
+            if !nc.var_key.is_empty() { vars.sets.insert(nc.var_key.clone(), cid) }
+            let col = doc.VarCollection { id: cid, name: nc.name.clone() }
+            for mi in 0u64..nc.var_modes.len() {
+                let mode = nc.var_modes[mi]
+                let key = "${cid.seq}:${mode.mode_id}"
+                if vars.modes.contains(key) { continue }
+                let n = col.modes.len() + 1u64
+                let name = if mode.name.is_empty() { "Mode $n" } else { mode.name.clone() }
+                vars.modes.insert(move key, "m$n")
+                col.modes.push(doc.VarMode { id: "m$n", name: move name })
+            }
+            if col.modes.is_empty() { col.modes.push(doc.VarMode { id: "m1", name: "Mode 1" }) }
+            col.default_mode = col.modes[0u64].id.clone()
+            d.collections.push(move col)
+        } else if nc.var_type == "COLOR" || nc.var_type.is_empty() {
+            if nc.var_type.is_empty() {
+                let has_color = false
+                for j in 0u64..nc.var_values.len() {
+                    if nc.var_values[j].color.is_some() || !nc.var_values[j].alias.is_empty() { has_color = true; break }
+                }
+                if !has_color { continue }
+            }
+            pending.push(i)
+        }
+    }
+
+    // Allocate every local ID before linking aliases or looking at paints.
+    let sources: Vec<u64> = []
+    for p in 0u64..pending.len() {
+        let nc = nodes[pending[p]]
+        let .Some(cid) = vars.sets.lookup_str(nc.var_set) else {
+            fig_warn(mut warnings, "fig.unresolved_variable: skipped color ${fig_guid_str(nc.guid)} with a missing collection")
+            continue
+        }
+        let id = d.alloc_id()
+        vars.ids.insert(fig_guid_str(nc.guid), id)
+        if !nc.var_key.is_empty() { vars.ids.insert(nc.var_key.clone(), id) }
+        vars.by_id.insert(id, d.variables.len())
+        d.variables.push(doc.Variable {
+            id, collection_id: cid, name: nc.name.clone(), kind: .Color, description: nc.description.clone(),
+        })
+        sources.push(pending[p])
+    }
+    for vi in 0u64..sources.len() {
+        let nc = nodes[sources[vi]]
+        let cid = d.variables[vi].collection_id
+        let id = d.variables[vi].id
+        for j in 0u64..nc.var_values.len() {
+            let e = nc.var_values[j]
+            let mode = vars.modes.lookup_str("${cid.seq}:${e.mode_id}") ?? "m1"
+            let key = "${id.seq}:$mode"
+            if vars.value_at.contains(key) { continue }
+            let val = doc.VarValue { mode_id: move mode, raw: "" }
+            if !e.alias.is_empty() {
+                if vars.ids.lookup_str(e.alias) is .Some(target) {
+                    val.alias_of = target
+                } else {
+                    fig_warn(mut warnings, "fig.unresolved_variable: missing color alias '${e.alias}'")
+                }
+            }
+            if val.alias_of.is_none() && e.color is .Some(c) { val.raw = c.to_css_hex() }
+            // A missing alias still occupies its mode: selecting that mode must
+            // use the paint fallback instead of another mode's color.
+            vars.value_at.insert(move key, d.variables[vi].values.len())
+            d.variables[vi].values.push(move val)
+        }
+    }
+    for vi in 0u64..d.variables.len() {
+        let v = d.variables[vi]
+        for j in 0u64..v.values.len() {
+            if v.values[j].alias_of.is_some() &&
+                fig_var_color(d, vars, v.id, geom.NodeId.none(), v.collection_id, v.values[j].mode_id).is_none() {
+                fig_warn(mut warnings, "fig.unresolved_variable: cyclic or unresolved color alias; kept the paint fallback")
+            }
+        }
+    }
+    vars
+}
+
+priv fn fig_binding(vars: FigVariables, key: str, mut warnings: Vec<str>) -> geom.NodeId {
+    if key.is_empty() { return geom.NodeId.none() }
+    if vars.ids.lookup_str(key) is .Some(id) { return id }
+    fig_warn(mut warnings, "fig.unresolved_variable: color '$key' is unavailable; kept the static paint")
+    geom.NodeId.none()
+}
+
+priv fn fig_finish_paint(mut p: doc.Paint, d: doc.Doc, vars: FigVariables, node: geom.NodeId) {
+    if p.var_id.is_some() && p.color.a >= 0.999f32 && p.opacity < 1.0f32 {
+        // An opaque fallback can carry the variable's alpha in opacity. Move
+        // that alpha back into the fallback, preserving independent opacity.
+        if fig_var_color(d, vars, p.var_id, node, geom.NodeId.none(), "") is .Some(c) &&
+            c.a < 0.999f32 && std.f32.abs(p.opacity - c.a) <= 0.01f32 {
+            p.color.a = p.opacity
+            p.opacity = 1.0f32
+        }
+    }
+    for i in 0u64..p.stops.len() {
+        let vid = p.stops[i].var_id
+        if vid.is_some() && fig_var_color(d, vars, vid, node, geom.NodeId.none(), "") is .Some(c) {
+            p.stops[i].color = c
+        }
+    }
+}
+
+// Resolve cached colors after instance expansion, when each paint's actual
+// mode (including inherited mode overrides) is known.
+priv fn fig_finish_bindings(mut d: doc.Doc, mut vars: FigVariables) {
+    if d.variables.is_empty() { return }
+    for j in 0u64..d.active_modes.len() {
+        let m = d.active_modes[j]
+        vars.choices.insert("0:${m.collection_id.seq}", m.mode_id.clone())
+    }
+    for i in 0u64..d.nodes.len() {
+        for j in 0u64..d.nodes[i].mode_overrides.len() {
+            let m = d.nodes[i].mode_overrides[j]
+            vars.choices.insert("${d.nodes[i].id.seq}:${m.collection_id.seq}", m.mode_id.clone())
+        }
+    }
+    for i in 0u64..d.nodes.len() {
+        let id = d.nodes[i].id
+        let fills = std.mem.replace(mut d.nodes[i].fills, Vec.new<doc.Paint>())
+        let strokes = std.mem.replace(mut d.nodes[i].strokes, Vec.new<doc.Stroke>())
+        for j in 0u64..fills.len() { fig_finish_paint(mut fills[j], d, vars, id) }
+        for j in 0u64..strokes.len() { fig_finish_paint(mut strokes[j].paint, d, vars, id) }
+        d.nodes[i].fills = move fills
+        d.nodes[i].strokes = move strokes
+    }
+}
+
 priv fn fig_map_blend(name: str, mut warnings: Vec<str>) -> doc.BlendMode {
     match name {
         "" | "NORMAL" => .Normal,
@@ -2405,6 +2802,7 @@ priv fn fig_map_paint(
     asset_dims: Map<str, (u32, u32)>,
     has_bundle: bool,
     mut warnings: Vec<str>,
+    vars: FigVariables = FigVariables {},
 ) -> Option<doc.Paint> {
     let blend = fig_map_blend(raw.blend_name, mut warnings)
     let p = doc.Paint {
@@ -2417,6 +2815,7 @@ priv fn fig_map_paint(
     let kn: view str = raw.kind_name
     if kn == "SOLID" || kn == "" {
         p.kind = .Solid
+        p.var_id = fig_binding(vars, raw.color_var, mut warnings)
         return .Some(move p)
     }
     if kn == "GRADIENT_LINEAR" || kn == "GRADIENT_RADIAL" || kn == "GRADIENT_ANGULAR" || kn == "GRADIENT_DIAMOND" {
@@ -2429,7 +2828,11 @@ priv fn fig_map_paint(
         } else {
             .Diamond
         }
-        p.stops = raw.stops.clone()
+        for i in 0u64..raw.stops.len() {
+            let st = doc.GradStop.new(raw.stops[i].position ?? 0.0f32, raw.stops[i].color ?? geom.Color.black())
+            st.var_id = fig_binding(vars, raw.stops[i].color_var, mut warnings)
+            p.stops.push(st)
+        }
         if !p.stops.is_empty() {
             p.color = p.stops[0u64].color
         }
@@ -2609,7 +3012,7 @@ priv fn fig_map_text_case(name: str) -> doc.TextCase {
     }
 }
 
-priv fn fig_build_text_spans(content: str, base: doc.TextStyle, raw: FigTextRaw) -> Vec<doc.TextSpan> {
+priv fn fig_build_text_spans(content: str, base: doc.TextStyle, raw: FigTextRaw, vars: FigVariables, mut warnings: Vec<str>) -> Vec<doc.TextSpan> {
     let spans: Vec<doc.TextSpan> = []
     if raw.char_style_ids.is_empty() || raw.overrides.is_empty() || content.is_empty() {
         return spans
@@ -2678,6 +3081,7 @@ priv fn fig_build_text_spans(content: str, base: doc.TextStyle, raw: FigTextRaw)
                     }
                     if raw.overrides[idx].has_color {
                         st.color = raw.overrides[idx].color
+                        st.color_var_id = fig_binding(vars, raw.overrides[idx].color_var, mut warnings)
                         st.has_color = true
                     }
                     spans.push(doc.TextSpan { start: b0, end: b1, style: move st })
@@ -3018,7 +3422,7 @@ priv fn fig_classify_kind(nc: FigNodeRaw, has_children: bool) -> (Option<doc.Nod
     }
 }
 
-priv fn fig_apply_text(mut td: doc.TextData, nc: FigNodeRaw, fills: [doc.Paint]) {
+priv fn fig_apply_text(mut td: doc.TextData, nc: FigNodeRaw, fills: [doc.Paint], vars: FigVariables, mut warnings: Vec<str>) {
     if nc.has_font {
         td.style.font_family = nc.font.family.clone()
         let (fw, fital) = fig_parse_font_style(nc.font.style)
@@ -3034,10 +3438,12 @@ priv fn fig_apply_text(mut td: doc.TextData, nc: FigNodeRaw, fills: [doc.Paint])
     if !nc.text_case.is_empty() { td.style.text_case = fig_map_text_case(nc.text_case) }
     if nc.has_fills {
         td.style.has_color = false
+        td.style.color_var_id = geom.NodeId.none()
         for i in 0u64..fills.len() {
             if fills[i].visible && fills[i].kind is .Solid {
                 let c = fills[i].color
                 td.style.color = c.with_alpha(c.a * fills[i].opacity)
+                td.style.color_var_id = fills[i].var_id
                 td.style.has_color = true
                 break
             }
@@ -3045,7 +3451,7 @@ priv fn fig_apply_text(mut td: doc.TextData, nc: FigNodeRaw, fills: [doc.Paint])
     }
     if nc.text_data.has_characters { td.content = nc.text_data.characters.clone() }
     if nc.text_data.has_characters || nc.text_data.has_styles {
-        td.spans = fig_build_text_spans(td.content, td.style, nc.text_data)
+        td.spans = fig_build_text_spans(td.content, td.style, nc.text_data, vars, mut warnings)
     }
     if !nc.text_align_h.is_empty() {
         td.align_h = match nc.text_align_h {
@@ -3094,11 +3500,11 @@ priv fn fig_apply_radii(mut r: geom.Radii, nc: FigNodeRaw) {
 
 priv fn fig_fills(
     paints: [FigPaintRaw], asset_dims: Map<str, (u32, u32)>, has_bundle: bool,
-    mut d: doc.Doc, mut warnings: Vec<str>,
+    vars: FigVariables, mut d: doc.Doc, mut warnings: Vec<str>,
 ) -> Vec<doc.Paint> {
     let out: Vec<doc.Paint> = []
     for i in 0u64..paints.len() {
-        if fig_map_paint(paints[i], d.alloc_local_id(), asset_dims, has_bundle, mut warnings) is .Some(p) {
+        if fig_map_paint(paints[i], d.alloc_local_id(), asset_dims, has_bundle, mut warnings, vars) is .Some(p) {
             out.push(move p)
         }
     }
@@ -3122,6 +3528,7 @@ priv fn fig_convert_node(
     guid_to_id: Map<u64, geom.NodeId>,
     asset_dims: Map<str, (u32, u32)>,
     has_bundle: bool,
+    vars: FigVariables,
     mut d: doc.Doc,
     mut geom_used: u64,
     mut warnings: Vec<str>,
@@ -3141,6 +3548,7 @@ priv fn fig_convert_node(
     let nm = if nc.name.is_empty() { kind.label() } else { nc.name.clone() }
     let node = doc.Node.new(id, kind, nm)
     node.component_id = comp_id
+    node.mode_overrides = fig_mode_choices(vars, nc.mode_choices.view_of())
     node.visible = nc.visible
     node.locked = nc.locked
     node.opacity = nc.opacity
@@ -3188,7 +3596,7 @@ priv fn fig_convert_node(
     fig_apply_radii(mut node.radii, nc)
 
     // Fills (with legacy frame backgroundColor fallback when fillPaints is absent).
-    node.fills = fig_fills(nc.fills.view_of(), asset_dims, has_bundle, mut d, mut warnings)
+    node.fills = fig_fills(nc.fills.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
     if node.fills.is_empty() && nc.has_bg && nc.bg_enabled && kind.is_frame_like() {
         let bgp = doc.Paint.solid(nc.bg_color)
         bgp.id = d.alloc_local_id()
@@ -3225,7 +3633,7 @@ priv fn fig_convert_node(
         let si: u64 = 0u64
         while si < nc.strokes.len() {
             let pid = d.alloc_local_id()
-            if fig_map_paint(nc.strokes[si], pid, asset_dims, has_bundle, mut warnings) is .Some(sp) {
+            if fig_map_paint(nc.strokes[si], pid, asset_dims, has_bundle, mut warnings, vars) is .Some(sp) {
                 node.strokes.push(doc.Stroke {
                     paint: move sp,
                     weight: nc.stroke_weight,
@@ -3286,7 +3694,7 @@ priv fn fig_convert_node(
 
     if kind is .Text {
         let td = doc.TextData { style: doc.TextStyle { font_size: 12.0 }, auto_resize: .Fixed }
-        fig_apply_text(mut td, nc, node.fills.view_of())
+        fig_apply_text(mut td, nc, node.fills.view_of(), vars, mut warnings)
         node.text = .Some(move td)
     }
 
@@ -3386,7 +3794,7 @@ priv fn fig_charge_clone(n: doc.Node, mut ctx: FigInstances) -> Result<(), str> 
     }
     // Bound amplification of variable-size data as well as the number of nodes.
     let bytes = n.name.len() + n.children.len() * 16u64 + n.effects.len() * 128u64
-        + n.overrides.len() * 96u64 + n.exports.len() * 64u64
+        + n.overrides.len() * 96u64 + n.exports.len() * 64u64 + n.mode_overrides.len() * 64u64
     for i in 0u64..n.fills.len() {
         bytes += 512u64 + n.fills[i].stops.len() * 64u64 + n.fills[i].asset_hash.len()
     }
@@ -3463,8 +3871,11 @@ priv fn fig_pin(mut d: doc.Doc, instance: u64, target: u64, prop: str) {
 
 priv fn fig_apply_override(
     mut d: doc.Doc, instance: u64, target: u64, ov: FigNodeRaw, split_vector: bool,
-    asset_dims: Map<str, (u32, u32)>, has_bundle: bool, mut warnings: Vec<str>,
+    asset_dims: Map<str, (u32, u32)>, has_bundle: bool, vars: FigVariables, mut warnings: Vec<str>,
 ) {
+    if !ov.mode_choices.is_empty() {
+        d.nodes[target].mode_overrides = fig_mode_choices(vars, ov.mode_choices.view_of())
+    }
     if ov.has_name {
         d.nodes[target].name = ov.name.clone()
         fig_pin(mut d, instance, target, "name")
@@ -3502,12 +3913,12 @@ priv fn fig_apply_override(
         if d.idx_of(d.nodes[target].children[1u64]) is .Some(i) { si = i }
     }
     if ov.has_fills {
-        let fills = fig_fills(ov.fills.view_of(), asset_dims, has_bundle, mut d, mut warnings)
+        let fills = fig_fills(ov.fills.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
         d.nodes[fi].fills = move fills
         fig_pin(mut d, instance, fi, "fills")
     }
     if ov.has_strokes {
-        let paints = fig_fills(ov.strokes.view_of(), asset_dims, has_bundle, mut d, mut warnings)
+        let paints = fig_fills(ov.strokes.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
         let strokes: Vec<doc.Stroke> = []
         for i in 0u64..paints.len() {
             let stroke = if i < d.nodes[si].strokes.len() {
@@ -3535,7 +3946,7 @@ priv fn fig_apply_override(
     if d.nodes[target].kind is .Text && (ov.has_text || style) {
         let prev = std.mem.replace(mut d.nodes[target].text, .None)
         if prev is .Some(td) {
-            fig_apply_text(mut td, ov, d.nodes[target].fills.view_of())
+            fig_apply_text(mut td, ov, d.nodes[target].fills.view_of(), vars, mut warnings)
             d.nodes[target].text = .Some(move td)
             if ov.text_data.has_characters { fig_pin(mut d, instance, target, "text") }
             if style { fig_pin(mut d, instance, target, "text_style") }
@@ -3546,7 +3957,7 @@ priv fn fig_apply_override(
 priv fn fig_apply_overrides(
     mut d: doc.Doc, nodes: [FigNodeRaw], mut ctx: FigInstances, instance: u64, base: u64,
     overrides: [FigNodeRaw], asset_dims: Map<str, (u32, u32)>, has_bundle: bool,
-    mut warnings: Vec<str>, depth: u32,
+    vars: FigVariables, mut warnings: Vec<str>, depth: u32,
 ) -> Result<(), str> {
     if depth > FIG_MAX_DEPTH { return .Err(".fig instance override depth limit exceeded") }
     for i in 0u64..overrides.len() {
@@ -3572,7 +3983,7 @@ priv fn fig_apply_overrides(
         }
         let ri = ctx.raw_at[target]
         let split = ri < nodes.len() && nodes[ri].node_type == "VECTOR" && d.nodes[target].kind is .Group
-        fig_apply_override(mut d, instance, target, ov, split, asset_dims, has_bundle, mut warnings)
+        fig_apply_override(mut d, instance, target, ov, split, asset_dims, has_bundle, vars, mut warnings)
         if ov.has_symbol_id {
             let .Some(ci) = d.idx_of(d.nodes[target].component_id) else { continue }
             let cri = ctx.raw_at[ci]
@@ -3583,7 +3994,7 @@ priv fn fig_apply_overrides(
         }
         if !ov.symbol_overrides.is_empty() {
             fig_apply_overrides(mut d, nodes, mut ctx, instance, target, ov.symbol_overrides.view_of(),
-                asset_dims, has_bundle, mut warnings, depth + 1u32)?
+                asset_dims, has_bundle, vars, mut warnings, depth + 1u32)?
         }
     }
     .Ok(())
@@ -3610,6 +4021,7 @@ priv fn fig_inherit_instance(mut d: doc.Doc, ii: u64, ci: u64, nc: FigNodeRaw) {
     else if d.nodes[ii].layout.mode == d.nodes[ci].layout.mode { d.nodes[ii].layout.gap = d.nodes[ci].layout.gap }
     if !nc.has_fills && !nc.has_bg { d.nodes[ii].fills = d.nodes[ci].fills.clone() }
     else if d.nodes[ii].fills != d.nodes[ci].fills { fig_pin(mut d, ii, ii, "fills") }
+    if nc.mode_choices.is_empty() { d.nodes[ii].mode_overrides = d.nodes[ci].mode_overrides.clone() }
     if !nc.has_strokes { d.nodes[ii].strokes = d.nodes[ci].strokes.clone() }
     else if d.nodes[ii].strokes != d.nodes[ci].strokes { fig_pin(mut d, ii, ii, "strokes") }
     if !nc.has_effects { d.nodes[ii].effects = d.nodes[ci].effects.clone() }
@@ -3701,9 +4113,10 @@ priv fn fig_build_doc(
 
     let i: u64 = 0u64
     while i < n {
-        if !msg.nodes[i].removed && msg.nodes[i].has_guid {
+        if msg.nodes[i].has_guid {
             let k = fig_guid_key(msg.nodes[i].guid)
             guid_to_raw.insert(k, i)
+            if msg.nodes[i].removed { i += 1u64; continue }
             if msg.nodes[i].node_type == "DOCUMENT" {
                 doc_guids.insert(k)
             } else if msg.nodes[i].node_type == "CANVAS" && msg.nodes[i].internal_only {
@@ -3715,6 +4128,8 @@ priv fn fig_build_doc(
         }
         i += 1u64
     }
+
+    let vars = fig_import_variables(mut d, msg.nodes.view_of(), guid_to_raw, mut warnings)
 
     // Pass 1: decide which nodes to keep and allocate NodeIds.
     let kept_kind: Vec<Option<doc.NodeKind>> = Vec.with_capacity(n)
@@ -3732,6 +4147,9 @@ priv fn fig_build_doc(
             // Skip duplicate earlier entry for the same GUID (last NodeChange wins).
             let is_latest = !msg.nodes[i1].has_guid || guid_to_raw.lookup(gk) == .Some(i1)
             if is_latest {
+                if msg.nodes[i1].node_type == "DOCUMENT" {
+                    d.active_modes = fig_mode_choices(vars, msg.nodes[i1].mode_choices.view_of())
+                }
                 let has_kids = msg.nodes[i1].has_guid && has_child_set.contains(gk)
                 let (ko, is_unknown) = fig_classify_kind(msg.nodes[i1], has_kids)
                 if ko is .Some(k) {
@@ -3864,6 +4282,7 @@ priv fn fig_build_doc(
                 guid_to_id,
                 asset_dims,
                 has_bundle,
+                vars,
                 mut d,
                 mut geom_used,
                 mut warnings,
@@ -3896,10 +4315,11 @@ priv fn fig_build_doc(
             fig_inherit_instance(mut d, ii, ci, msg.nodes[raw])
             fig_clone_children(mut d, ci, ii, mut ctx, 0u32)?
             fig_apply_overrides(mut d, msg.nodes.view_of(), mut ctx, ii, ii, msg.nodes[raw].symbol_overrides.view_of(),
-                asset_dims, has_bundle, mut warnings, 0u32)?
+                asset_dims, has_bundle, vars, mut warnings, 0u32)?
         }
         if !order.is_empty() { d.recompute_all_transforms() }
     }
+    fig_finish_bindings(mut d, mut vars)
     .Ok(move d)
 }
 
@@ -4372,8 +4792,8 @@ priv fn fig_test_wrap_kiwi(schema: [u8], msg: [u8], use_zstd: bool) -> Vec<u8> {
     out
 }
 
-priv fn fig_test_schema() -> Vec<u8> {
-    // Build a compact Kiwi schema with 31 definitions:
+priv fn fig_test_schema(direct_vars: bool = false) -> Vec<u8> {
+    // Build a compact Kiwi schema with 42 definitions:
     //  0: MessageType (ENUM)
     //  1: NodeType (ENUM)
     //  2: PaintType (ENUM)
@@ -4405,14 +4825,15 @@ priv fn fig_test_schema() -> Vec<u8> {
     // 28: NodeChange (MESSAGE)
     // 29: Message (MESSAGE)
     // 30: GUIDPath (STRUCT)
+    // 31..41: variable references, mode entries and bound gradient stops
     let sc: Vec<u8> = []
-    fig_test_put_var_uint(mut sc, 31u32)
+    fig_test_put_var_uint(mut sc, 42u32)
 
     // 0: MessageType
     fig_test_put_def_hdr(mut sc, "MessageType", 0u8, 1u32)
     fig_test_put_field(mut sc, "NODE_CHANGES", 0i32, false, 1u32)
     // 1: NodeType
-    fig_test_put_def_hdr(mut sc, "NodeType", 0u8, 9u32)
+    fig_test_put_def_hdr(mut sc, "NodeType", 0u8, 11u32)
     fig_test_put_field(mut sc, "DOCUMENT", 0i32, false, 1u32)
     fig_test_put_field(mut sc, "CANVAS", 0i32, false, 2u32)
     fig_test_put_field(mut sc, "FRAME", 0i32, false, 3u32)
@@ -4422,6 +4843,8 @@ priv fn fig_test_schema() -> Vec<u8> {
     fig_test_put_field(mut sc, "ELLIPSE", 0i32, false, 7u32)
     fig_test_put_field(mut sc, "SYMBOL", 0i32, false, 8u32)
     fig_test_put_field(mut sc, "INSTANCE", 0i32, false, 9u32)
+    fig_test_put_field(mut sc, "VARIABLE", 0i32, false, 10u32)
+    fig_test_put_field(mut sc, "VARIABLE_SET", 0i32, false, 11u32)
     // 2: PaintType
     fig_test_put_def_hdr(mut sc, "PaintType", 0u8, 3u32)
     fig_test_put_field(mut sc, "SOLID", 0i32, false, 0u32)
@@ -4492,13 +4915,16 @@ priv fn fig_test_schema() -> Vec<u8> {
     fig_test_put_def_hdr(mut sc, "Image", 2u8, 1u32)
     fig_test_put_field(mut sc, "hash", -2i32, true, 1u32)
     // 18: Paint
-    fig_test_put_def_hdr(mut sc, "Paint", 2u8, 6u32)
+    fig_test_put_def_hdr(mut sc, "Paint", 2u8, 9u32)
     fig_test_put_field(mut sc, "type", 2i32, false, 1u32)
     fig_test_put_field(mut sc, "color", 15i32, false, 2u32)
     fig_test_put_field(mut sc, "opacity", -5i32, false, 3u32)
     fig_test_put_field(mut sc, "visible", -1i32, false, 4u32)
     fig_test_put_field(mut sc, "stops", 16i32, true, 5u32)
     fig_test_put_field(mut sc, "image", 17i32, false, 6u32)
+    fig_test_put_field(mut sc, "colorVar", 34i32, false, 7u32)
+    fig_test_put_field(mut sc, "stopsVar", 41i32, true, 8u32)
+    fig_test_put_field(mut sc, "colorVariable", 34i32, false, 9u32)
     // 19: Effect
     fig_test_put_def_hdr(mut sc, "Effect", 2u8, 4u32)
     fig_test_put_field(mut sc, "type", 9i32, false, 1u32)
@@ -4537,7 +4963,8 @@ priv fn fig_test_schema() -> Vec<u8> {
     fig_test_put_def_hdr(mut sc, "Blob", 2u8, 1u32)
     fig_test_put_field(mut sc, "bytes", -2i32, true, 1u32)
     // 28: NodeChange (including unknown future field tag 99)
-    fig_test_put_def_hdr(mut sc, "NodeChange", 2u8, 33u32)
+    let ref_type = if direct_vars { 11i32 } else { 31i32 }
+    fig_test_put_def_hdr(mut sc, "NodeChange", 2u8, 42u32)
     fig_test_put_field(mut sc, "guid", 11i32, false, 1u32)
     fig_test_put_field(mut sc, "parentIndex", 12i32, false, 2u32)
     fig_test_put_field(mut sc, "type", 1i32, false, 3u32)
@@ -4570,6 +4997,15 @@ priv fn fig_test_schema() -> Vec<u8> {
     fig_test_put_field(mut sc, "symbolData", 26i32, false, 30u32)
     fig_test_put_field(mut sc, "guidPath", 30i32, false, 31u32)
     fig_test_put_field(mut sc, "overrideKey", 11i32, false, 32u32)
+    fig_test_put_field(mut sc, "variableSetModes", 37i32, true, 33u32)
+    fig_test_put_field(mut sc, "variableSetID", ref_type, false, 34u32)
+    fig_test_put_field(mut sc, "variableResolvedType", 38i32, false, 35u32)
+    fig_test_put_field(mut sc, "variableDataValues", if direct_vars { 35i32 } else { 36i32 }, direct_vars, 36u32)
+    fig_test_put_field(mut sc, "description", -6i32, false, 37u32)
+    fig_test_put_field(mut sc, "isSoftDeleted", -1i32, false, 38u32)
+    fig_test_put_field(mut sc, "phase", -6i32, false, 39u32)
+    fig_test_put_field(mut sc, "key", -6i32, false, 40u32)
+    fig_test_put_field(mut sc, "variableModeBySetMap", 40i32, false, 41u32)
     fig_test_put_field(mut sc, "futureUnknownField", -6i32, true, 99u32)
     // 29: Message (with unknown tag 47 placed before nodeChanges)
     fig_test_put_def_hdr(mut sc, "Message", 2u8, 4u32)
@@ -4580,6 +5016,40 @@ priv fn fig_test_schema() -> Vec<u8> {
 
     fig_test_put_def_hdr(mut sc, "GUIDPath", 1u8, 1u32)
     fig_test_put_field(mut sc, "guids", 11i32, true, 1u32)
+    fig_test_put_def_hdr(mut sc, "VariableID", 2u8, 2u32)
+    fig_test_put_field(mut sc, "guid", 11i32, false, 1u32)
+    fig_test_put_field(mut sc, "assetRef", 32i32, false, 2u32)
+    fig_test_put_def_hdr(mut sc, "AssetRef", 2u8, 1u32)
+    fig_test_put_field(mut sc, "key", -6i32, false, 1u32)
+    fig_test_put_def_hdr(mut sc, "VariableAnyValue", 2u8, 2u32)
+    fig_test_put_field(mut sc, "alias", ref_type, false, 4u32)
+    fig_test_put_field(mut sc, "colorValue", 15i32, false, 5u32)
+    fig_test_put_def_hdr(mut sc, "VariableData", 2u8, 3u32)
+    fig_test_put_field(mut sc, "value", 33i32, false, 1u32)
+    fig_test_put_field(mut sc, "dataType", 38i32, false, 2u32)
+    fig_test_put_field(mut sc, "resolvedDataType", 38i32, false, 3u32)
+    fig_test_put_def_hdr(mut sc, "VariableDataValuesEntry", 2u8, 2u32)
+    fig_test_put_field(mut sc, "modeID", 11i32, false, 1u32)
+    fig_test_put_field(mut sc, "variableData", 34i32, false, 2u32)
+    fig_test_put_def_hdr(mut sc, "VariableDataValues", 2u8, 1u32)
+    fig_test_put_field(mut sc, "entries", 35i32, true, 1u32)
+    fig_test_put_def_hdr(mut sc, "VariableSetMode", 2u8, 3u32)
+    fig_test_put_field(mut sc, "id", 11i32, false, 1u32)
+    fig_test_put_field(mut sc, "name", -6i32, false, 2u32)
+    fig_test_put_field(mut sc, "sortPosition", -6i32, false, 3u32)
+    fig_test_put_def_hdr(mut sc, "VariableDataType", 0u8, 3u32)
+    fig_test_put_field(mut sc, "FLOAT", 0i32, false, 1u32)
+    fig_test_put_field(mut sc, "ALIAS", 0i32, false, 3u32)
+    fig_test_put_field(mut sc, "COLOR", 0i32, false, 4u32)
+    fig_test_put_def_hdr(mut sc, "VariableModeBySetMapEntry", 2u8, 2u32)
+    fig_test_put_field(mut sc, "variableSetID", ref_type, false, 1u32)
+    fig_test_put_field(mut sc, "variableModeID", 11i32, false, 2u32)
+    fig_test_put_def_hdr(mut sc, "VariableModeBySetMap", 2u8, 1u32)
+    fig_test_put_field(mut sc, "entries", 39i32, true, 1u32)
+    fig_test_put_def_hdr(mut sc, "ColorStopVar", 2u8, 3u32)
+    fig_test_put_field(mut sc, "color", 15i32, false, 1u32)
+    fig_test_put_field(mut sc, "colorVar", 34i32, false, 2u32)
+    fig_test_put_field(mut sc, "position", -5i32, false, 3u32)
     sc
 }
 
@@ -5407,6 +5877,222 @@ test ".fig import: nested GUID paths, explicit empty values, and cyclic componen
     let .Ok(cycle) = fig_build_doc(msg, "Cycle", 1u64, dims, false, mut warnings) else { assert false; return }
     assert cycle.nodes.len() == 6u64 && warnings.len() == 1u64 && warnings[0u64].starts_with("fig.instance_cycle:")
     let _ = cycle.sync_all_instances()
+}
+
+test ".fig import: shared color, forward alias, mode switches and both alpha encodings" {
+    for pass in 0u64..2u64 {
+        let direct = pass == 1u64
+        let sc = fig_test_schema(direct)
+        let m: Vec<u8> = [4u8, 7u8] // Two rectangles, text, alias, color, set and document.
+        let refs: Vec<Vec<u8>> = []
+        for id in 4u8..7u8 {
+            let r: Vec<u8> = []
+            if !direct { r.push_byte(1u8) }
+            r.push_bytes([1u8, id])
+            if !direct { r.push_byte(0u8) }
+            refs.push(move r)
+        }
+        // 1:4 is the set, 1:5 the alias, 1:6 its target.
+        let alias: Vec<u8> = [1u8, 4u8]
+        alias.push_bytes(refs[2u64].view_of())
+        alias.push_bytes([0u8, 2u8, 3u8, 3u8, 4u8, 0u8])
+        let indirect: Vec<u8> = [1u8, 4u8]
+        indirect.push_bytes(refs[1u64].view_of())
+        indirect.push_bytes([0u8, 2u8, 3u8, 3u8, 4u8, 0u8])
+        for i in 1u8..4u8 {
+            m.push_bytes([1u8, 1u8, i, 3u8, if i == 3u8 { 5u8 } else { 4u8 }])
+            m.push_bytes([7u8, 1u8, 2u8])
+            fig_test_put_var_float(mut m, 1.0f32)
+            m.push_bytes([0u8, 0u8])
+            fig_test_put_var_float(mut m, if i == 1u8 { 0.5f32 } else { 1.0f32 })
+            m.push_byte(3u8)
+            fig_test_put_var_float(mut m, if i == 1u8 { 1.0f32 } else if i == 2u8 { 0.5f32 } else { 0.25f32 })
+            m.push_byte(if direct { 9u8 } else { 7u8 })
+            if i == 3u8 { m.push_bytes(indirect.view_of()) } else { m.push_bytes(alias.view_of()) }
+            m.push_byte(0u8)
+            if i == 1u8 {
+                // A genuinely separate paint opacity on an aliased stroke.
+                m.push_bytes([8u8, 1u8, 3u8]); fig_test_put_var_float(mut m, 0.75f32)
+                m.push_byte(7u8); m.push_bytes(indirect.view_of()); m.push_byte(0u8)
+            } else if i == 2u8 {
+                m.push_bytes([8u8, 1u8, 1u8, 1u8, 8u8, 1u8, 2u8])
+                m.push_bytes(indirect.view_of()); m.push_bytes([0u8, 0u8])
+            } else {
+                // Text pins Dark even when the document uses Light.
+                m.push_bytes([41u8, 1u8, 1u8, 1u8]); m.push_bytes(refs[0u64].view_of())
+                m.push_bytes([2u8, 2u8, 2u8, 0u8, 0u8])
+            }
+            m.push_byte(0u8)
+        }
+        for id in 5u8..7u8 {
+            m.push_bytes([1u8, 1u8, id, 3u8, 10u8, 4u8])
+            fig_test_put_str(mut m, if id == 5u8 { "Surface" } else { "Red" })
+            m.push_byte(37u8); fig_test_put_str(mut m, "Shared color")
+            m.push_byte(34u8); m.push_bytes(refs[0u64].view_of())
+            m.push_bytes([35u8, 4u8, 36u8])
+            if !direct { m.push_byte(1u8) }
+            m.push_byte(2u8)
+            for mode in 1u8..3u8 {
+                m.push_bytes([1u8, 2u8, mode, 2u8])
+                if id == 5u8 {
+                    m.push_bytes(alias.view_of())
+                } else {
+                    m.push_bytes([1u8, 5u8])
+                    fig_test_put_var_float(mut m, if mode == 1u8 { 1.0f32 } else { 0.0f32 })
+                    m.push_byte(0u8)
+                    fig_test_put_var_float(mut m, if mode == 1u8 { 0.0f32 } else { 1.0f32 })
+                    fig_test_put_var_float(mut m, if mode == 1u8 { 0.5f32 } else { 0.25f32 })
+                    m.push_bytes([0u8, 2u8, 4u8, 3u8, 4u8, 0u8])
+                }
+                m.push_byte(0u8)
+            }
+            if !direct { m.push_byte(0u8) }
+            m.push_byte(0u8)
+        }
+        m.push_bytes([1u8, 1u8, 4u8, 3u8, 11u8, 4u8]); fig_test_put_str(mut m, "Theme")
+        m.push_bytes([33u8, 2u8])
+        for mode in 1u8..3u8 {
+            m.push_bytes([1u8, 2u8, mode, 2u8])
+            fig_test_put_str(mut m, if mode == 1u8 { "Light" } else { "Dark" })
+            m.push_byte(0u8)
+        }
+        m.push_bytes([0u8, 1u8, 0u8, 0u8, 3u8, 1u8, 41u8, 1u8, 1u8, 1u8])
+        m.push_bytes(refs[0u64].view_of()); m.push_bytes([2u8, 2u8, 1u8, 0u8, 0u8, 0u8, 0u8])
+        let raw = fig_test_wrap_kiwi(sc.view_of(), m.view_of(), false)
+        let .Ok(imp) = import_fig(raw.view_of(), "theme.fig", 17u64) else { assert false; return }
+        assert imp.warnings.is_empty()
+        let d = move imp.doc
+        assert d.collections.len() == 1u64 && d.variables.len() == 2u64
+        let col = d.collections[0u64].clone()
+        assert col.name == "Theme" && col.modes.len() == 2u64 && col.default_mode == col.modes[0u64].id
+        assert col.modes[0u64].name == "Light" && col.modes[1u64].name == "Dark"
+        assert d.active_modes.len() == 1u64 && d.active_modes[0u64].mode_id == col.default_mode
+        let vid = d.variables[1u64].id
+        let aid = d.variables[0u64].id
+        assert vid.is_some() && aid != vid && d.variables[1u64].collection_id == col.id
+        assert d.variables[0u64].values[0u64].alias_of == vid && d.variables[0u64].values[0u64].raw.is_empty()
+        assert d.variables[1u64].description == "Shared color" && d.variables[1u64].values[0u64].raw == "#FF000080"
+        let .Some(page) = d.get_cloned(d.pages[0u64]) else { assert false; return }
+        assert page.children.len() == 3u64
+        let .Some(label) = d.get_cloned(page.children[2u64]) else { assert false; return }
+        let .Some(td) = label.text else { assert false; return }
+        assert td.style.color_var_id == aid && label.fills[0u64].opacity == 1.0f32
+        assert d.resolve_var_color(aid, label.id) == .Some(geom.Color.rgba_u32(0x0000ff40u32))
+        for step in 0u64..3u64 {
+            if step == 1u64 { d.variables[1u64].values[0u64].raw = "#00FF0080" }
+            if step == 2u64 { d.active_modes[0u64].mode_id = col.modes[1u64].id.clone() }
+            let _ = d.apply_variable_bindings()
+            let expected = if step == 0u64 { 0xff000080u32 } else if step == 1u64 { 0x00ff0080u32 } else { 0x0000ff40u32 }
+            for i in 0u64..2u64 {
+                let .Some(rect) = d.get_cloned(page.children[i]) else { assert false; return }
+                assert rect.kind is .Rect && rect.fills[0u64].var_id == vid
+                let p = rect.fills[0u64]
+                let c = d.resolve_paint_color(p, rect.id)
+                assert c.to_rgba_u32() == expected
+                let alpha = if step < 2u64 { 0.5f32 } else { 0.25f32 }
+                assert std.f32.abs(c.a * p.opacity - alpha) < 0.003f32
+                let sp = rect.strokes[0u64].paint
+                if i == 0u64 {
+                    assert sp.var_id == aid && sp.opacity == 0.75f32
+                    assert d.resolve_paint_color(sp, rect.id) == c
+                } else {
+                    assert sp.stops[0u64].var_id == aid && sp.stops[0u64].color == c
+                }
+            }
+        }
+    }
+}
+
+test ".fig import: a symbol override binds a local color by published key" {
+    let sc = fig_test_schema()
+    let m: Vec<u8> = [4u8, 5u8]
+    // Instance 1:1 overrides child 1:3 of component 1:2.
+    m.push_bytes([1u8, 1u8, 1u8, 3u8, 9u8, 30u8, 1u8, 1u8, 2u8, 2u8, 1u8])
+    m.push_bytes([31u8, 1u8, 1u8, 3u8, 7u8, 1u8, 3u8]); fig_test_put_var_float(mut m, 0.5f32)
+    m.push_bytes([7u8, 1u8, 4u8, 2u8, 1u8]); fig_test_put_str(mut m, "local-key")
+    m.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    m.push_bytes([1u8, 1u8, 2u8, 3u8, 8u8, 0u8])
+    m.push_bytes([1u8, 1u8, 3u8, 3u8, 4u8, 2u8, 1u8, 2u8, 0u8, 0u8])
+    m.push_bytes([1u8, 1u8, 4u8, 3u8, 11u8, 0u8])
+    m.push_bytes([1u8, 1u8, 5u8, 3u8, 10u8, 40u8]); fig_test_put_str(mut m, "local-key")
+    m.push_bytes([34u8, 1u8, 1u8, 4u8, 0u8, 35u8, 4u8, 36u8, 1u8, 1u8, 2u8, 1u8, 5u8])
+    m.push_bytes([0u8, 0u8]); fig_test_put_var_float(mut m, 1.0f32); fig_test_put_var_float(mut m, 0.5f32)
+    m.push_bytes([0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let raw = fig_test_wrap_kiwi(sc.view_of(), m.view_of(), false)
+    let .Ok(imp) = import_fig(raw.view_of(), "override.fig", 1u64) else { assert false; return }
+    assert imp.warnings.is_empty() && imp.doc.variables.len() == 1u64
+    let d = move imp.doc
+    let _ = d.sync_all_instances()
+    let .Some(rect) = d.get_cloned(d.nodes[1u64].children[0u64]) else { assert false; return }
+    let p = rect.fills[0u64]
+    assert p.var_id == d.variables[0u64].id && p.opacity == 1.0f32
+    assert d.resolve_paint_color(p, rect.id) == geom.Color.rgba_u32(0x0000ff80u32)
+    assert d.nodes[3u64].fills.is_empty()
+}
+
+test ".fig import: unavailable external colors keep static opacity and color" {
+    let sc = fig_test_schema()
+    let m: Vec<u8> = [4u8, 1u8, 1u8, 1u8, 1u8, 3u8, 4u8, 7u8, 2u8]
+    for i in 0u64..2u64 {
+        m.push_bytes([2u8, 0u8, 0u8]); fig_test_put_var_float(mut m, 1.0f32)
+        fig_test_put_var_float(mut m, 0.5f32); m.push_byte(3u8); fig_test_put_var_float(mut m, 0.75f32)
+        m.push_bytes([7u8, 1u8, 4u8])
+        if i == 0u64 {
+            m.push_bytes([2u8, 1u8]); fig_test_put_str(mut m, "library-color"); m.push_byte(0u8)
+        } else { m.push_bytes([1u8, 9u8, 42u8]) }
+        m.push_bytes([0u8, 0u8, 0u8, 0u8])
+    }
+    m.push_bytes([0u8, 0u8])
+    let raw = fig_test_wrap_kiwi(sc.view_of(), m.view_of(), false)
+    let .Ok(imp) = import_fig(raw.view_of(), "external.fig", 1u64) else { assert false; return }
+    assert imp.warnings.len() == 2u64 && imp.doc.nodes.len() == 2u64
+    for i in 0u64..2u64 {
+        let p = imp.doc.nodes[1u64].fills[i]
+        assert imp.warnings[i].starts_with("fig.unresolved_variable:")
+        assert p.var_id.is_none() && p.color.b == 1.0f32 && p.color.a == 0.5f32 && p.opacity == 0.75f32
+    }
+}
+
+test ".fig import: cyclic aliases fall back, deleted and non-color records stay out" {
+    let sc = fig_test_schema(true)
+    let m: Vec<u8> = [4u8, 8u8, 1u8, 1u8, 1u8, 3u8, 11u8, 0u8]
+    for id in 2u8..4u8 {
+        m.push_bytes([1u8, 1u8, id, 3u8, 10u8, 34u8, 1u8, 1u8, 35u8, 4u8, 36u8, 1u8])
+        m.push_bytes([2u8, 1u8, 4u8, 1u8, 5u8 - id, 0u8, 0u8, 0u8, 0u8])
+    }
+    m.push_bytes([1u8, 1u8, 4u8, 3u8, 10u8, 34u8, 1u8, 1u8, 35u8, 1u8, 0u8])
+    m.push_bytes([1u8, 1u8, 5u8, 3u8, 10u8, 34u8, 1u8, 1u8, 35u8, 4u8, 38u8, 1u8, 0u8])
+    m.push_bytes([1u8, 1u8, 6u8, 3u8, 11u8, 39u8]); fig_test_put_str(mut m, "REMOVED"); m.push_byte(0u8)
+    m.push_bytes([1u8, 1u8, 7u8, 3u8, 10u8, 34u8, 1u8, 6u8, 35u8, 4u8, 0u8])
+    m.push_bytes([1u8, 1u8, 8u8, 3u8, 4u8, 7u8, 1u8, 7u8, 1u8, 4u8, 1u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let raw = fig_test_wrap_kiwi(sc.view_of(), m.view_of(), false)
+    let .Ok(imp) = import_fig(raw.view_of(), "cycle.fig", 1u64) else { assert false; return }
+    let d = imp.doc
+    assert d.collections.len() == 1u64 && d.collections[0u64].modes[0u64].name == "Mode 1"
+    assert d.variables.len() == 2u64 && imp.warnings.len() >= 2u64
+    let n = d.nodes[1u64]
+    assert d.resolve_var_color(d.variables[0u64].id, n.id).is_none()
+    assert d.resolve_paint_color(n.fills[0u64], n.id) == geom.Color.black()
+}
+
+test ".fig import: oversized mode and value arrays and recursive bindings are rejected" {
+    let sc = fig_test_schema()
+    let .Ok(schema) = fig_parse_schema(sc.view_of()) else { assert false; return }
+    for pass in 0u64..2u64 {
+        let m: Vec<u8> = [4u8, 1u8]
+        if pass == 0u64 { m.push_byte(33u8) } else { m.push_bytes([36u8, 1u8]) }
+        fig_test_put_var_uint(mut m, 4_097u32)
+        let empty = Vec.zeroed_u8(4_100u64)
+        m.push_bytes(empty.view_of())
+        let .Err(err) = fig_decode_message(m.view_of(), schema) else { assert false; return }
+        assert err.contains(if pass == 0u64 { "variableSetModes" } else { "variableDataValues" })
+    }
+    // An untrusted schema can point the value field back to its own type.
+    schema.defs[34u64].fields[0u64].type_id = 34i32
+    let nested: Vec<u8> = [4u8, 1u8, 7u8, 1u8, 7u8]
+    for i in 0u32..FIG_MAX_DEPTH { nested.push_byte(1u8) }
+    let .Err(depth_err) = fig_decode_message(nested.view_of(), schema) else { assert false; return }
+    assert depth_err.contains("nesting depth")
 }
 
 test ".fig import: oversized symbol override batches are rejected before expansion" {
