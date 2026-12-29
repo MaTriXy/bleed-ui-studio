@@ -58,6 +58,18 @@ priv struct PtStop {
     font_size: f64
 }
 
+/// One visually ordered, single-direction run on a bidi `PtLine` (left-to-right in `PositionedText.runs`).
+@derive(Copy, Eq, Show)
+priv struct PtRun {
+    src_start: u32
+    src_end: u32
+    x0: f64
+    x1: f64
+    rtl: bool
+    stop_start: u32
+    stop_end: u32
+}
+
 @derive(Eq, Show)
 priv struct PtLine {
     src_start: u32
@@ -66,8 +78,12 @@ priv struct PtLine {
     break_end: u32
     is_para_end: bool
     has_hard_break: bool
+    has_bidi: bool = false
+    base_rtl: bool = false
     start_x: f64
+    min_x: f64
     prefix_x: f64
+    prefix_end_x: f64
     end_x: f64
     y0: f64
     y1: f64
@@ -79,6 +95,8 @@ priv struct PtLine {
     max_font_size: f64
     stop_start: u32
     stop_end: u32
+    run_start: u32 = 0u32
+    run_end: u32 = 0u32
 }
 
 /// Precomputed node-local positioned text layout with kerning-aware grapheme caret stops.
@@ -89,6 +107,7 @@ pub struct PositionedText {
     pub baseline: f64
     priv lines: Vec<PtLine>
     priv stops: Vec<PtStop>
+    priv runs: Vec<PtRun>
 }
 
 @inline
@@ -152,6 +171,92 @@ priv fn te_measure_suffix_width(
     .Some(w)
 }
 
+/// Measures the logical advance `d_k` in `[prev_base_dx, piece_w]` at grapheme boundary `gi`
+/// inside an RTL piece. At cursively joining Arabic boundaries, appends/prepends ZWJ (`U+200D`)
+/// so the adjacent letters keep their initial/medial/final contextual forms instead of snapping
+/// to isolated/final widths; at `lam-alef` ligatures, interpolates cleanly across the ligature.
+priv fn te_measure_rtl_piece_dx(
+    mut ms: TxMetricStore,
+    css_font: str,
+    ls_px: f64,
+    ptext: str,
+    g_ends: [u64],
+    gi: u64,
+    piece_w: f64,
+    prev_base_dx: f64,
+    allow_cache: bool,
+    mut zwj_w_opt: Option<f64>,
+    mut host_calls: u64,
+    mut host_bytes: u64,
+) -> f64 needs { TextMeasureHost } {
+    let pn = ptext.len()
+    let m = g_ends.len()
+    let gk = g_ends[gi]
+    let rem = (m - gi).to_f64()
+    let pre = ptext[0u64..gk]
+    let suf = ptext[gk..pn]
+    let (joins, is_la) = bidi_arabic_joins_across(pre, suf)
+    if !joins {
+        return match te_measure_suffix_width(
+            mut ms, css_font, suf, ls_px, allow_cache, mut host_calls, mut host_bytes,
+        ) {
+            .Some(sw) => geom.clamp_f64(piece_w - sw, prev_base_dx, piece_w),
+            .None => prev_base_dx + (piece_w - prev_base_dx) / rem,
+        }
+    }
+    if is_la {
+        // Alef is right-joining, so the boundary after the lam-alef ligature never joins.
+        let d_after = if gi + 2u64 >= m {
+            piece_w
+        } else {
+            let ae = g_ends[gi + 1u64]
+            match te_measure_suffix_width(
+                mut ms, css_font, ptext[ae..pn], ls_px, allow_cache, mut host_calls, mut host_bytes,
+            ) {
+                .Some(sw) => geom.clamp_f64(piece_w - sw, prev_base_dx, piece_w),
+                .None => geom.clamp_f64(prev_base_dx + (piece_w - prev_base_dx) * (2.0 / rem), prev_base_dx, piece_w),
+            }
+        }
+        return geom.clamp_f64(0.5 * (prev_base_dx + d_after), prev_base_dx, piece_w)
+    }
+    let zwj_w = match zwj_w_opt {
+        .Some(v) => v,
+        .None => {
+            let v = te_measure_suffix_width(
+                mut ms, css_font, "\u{200D}", ls_px, true, mut host_calls, mut host_bytes,
+            ) ?? 0.0
+            zwj_w_opt = .Some(v)
+            v
+        },
+    }
+    let pb = std.bytes.Bytes.with_capacity(pre.len() + 3u64)
+    pb.push_str(pre)
+    pb.push_str("\u{200D}")
+    let pre_z = std.bytes.Bytes.into_str_lossy(move pb)
+    let sb = std.bytes.Bytes.with_capacity(suf.len() + 3u64)
+    sb.push_str("\u{200D}")
+    sb.push_str(suf)
+    let suf_z = std.bytes.Bytes.into_str_lossy(move sb)
+    let wp_opt = te_measure_suffix_width(
+        mut ms, css_font, pre_z, ls_px, allow_cache, mut host_calls, mut host_bytes,
+    )
+    let ws_opt = te_measure_suffix_width(
+        mut ms, css_font, suf_z, ls_px, allow_cache, mut host_calls, mut host_bytes,
+    )
+    match (wp_opt, ws_opt) {
+        (.Some(wp), .Some(wsr)) => {
+            let ws = geom.max_f64(0.0, wsr - zwj_w)
+            geom.clamp_f64(0.5 * (wp + (piece_w - ws)), prev_base_dx, piece_w)
+        },
+        (.Some(wp), .None) => geom.clamp_f64(wp, prev_base_dx, piece_w),
+        (.None, .Some(wsr)) => {
+            let ws = geom.max_f64(0.0, wsr - zwj_w)
+            geom.clamp_f64(piece_w - ws, prev_base_dx, piece_w)
+        },
+        (.None, .None) => prev_base_dx + (piece_w - prev_base_dx) / rem,
+    }
+}
+
 /// Builds a positioned layout using the exact same parser, line breaker, alignment, justify,
 /// `trim_cap`, and vertical offset (`tx_compute_geom`) as `tx_emit_bwc2`, reusing `tc.metrics`.
 /// `editing = true` temporarily reveals full text (ignores `max_lines` and `.Truncate` `max_h`).
@@ -190,6 +295,7 @@ pub fn TextCache.build_positioned(
     let nlines = layout.lines.len()
     let pt_lines: Vec<PtLine> = Vec.with_capacity(nlines)
     let stops: Vec<PtStop> = Vec.with_capacity(desc.t.len() + nlines + 1u64)
+    let pt_runs: Vec<PtRun> = []
     let g_ends: Vec<u64> = []
     let suffix_calls: u64 = 0u64
     let suffix_bytes: u64 = 0u64
@@ -199,6 +305,12 @@ pub fn TextCache.build_positioned(
         let pl = tx_place_line(desc.ah, ln, gb.eff_w, gb.offset_y)
         let li_u32 = li.to_u32()
         let stop_start = stops.len().to_u32()
+        let run_start = pt_runs.len().to_u32()
+        let prefix_end_x = match ln.prefix {
+            .Some(pf) => pl.prefix_x + pf.width,
+            .None => pl.start_x,
+        }
+        let min_x = pl.start_x
         let x = pl.start_x
 
         if ln.items.is_empty() {
@@ -211,7 +323,7 @@ pub fn TextCache.build_positioned(
                 descent: ln.descent,
                 font_size: ln.max_font_size,
             })
-        } else {
+        } else if !ln.has_bidi {
             let first_info = layout.styles[ln.items[0u64].style_idx.to_u64()]
             stops.push(PtStop {
                 byte: ln.src_start,
@@ -306,9 +418,157 @@ pub fn TextCache.build_positioned(
                 let last_si = stops.len() - 1u64
                 stops[last_si].affinity = .Upstream
             }
+        } else {
+            // Share exact L1/L2 visual placement with `tx_emit_glyph_pass`, while appending
+            // `stops` in logical item order so `pt.stops` remains globally sorted by `byte`
+            // and `Upstream`/`Downstream` disambiguate every bidi-run and soft-wrap boundary.
+            let vis = tx_line_visual_items(ln, pl, true)
+            let ni = ln.items.len()
+            let item_x: Vec<f64> = Vec.with_capacity(ni)
+            let item_adv: Vec<f64> = Vec.with_capacity(ni)
+            let item_lvl: Vec<u8> = Vec.with_capacity(ni)
+            let item_run: Vec<Option<PtRun>> = Vec.with_capacity(ni)
+            for _k in 0u64..ni {
+                item_x.push(pl.start_x)
+                item_adv.push(0.0)
+                item_lvl.push(0u8)
+                item_run.push(.None)
+            }
+            for vi in 0u64..vis.len() {
+                let vp = vis[vi]
+                let idx = vp.item_idx.to_u64()
+                item_x[idx] = vp.x
+                item_adv[idx] = vp.adv
+                item_lvl[idx] = vp.level
+                if vp.x < min_x { min_x = vp.x }
+                if vp.x + vp.adv > x { x = vp.x + vp.adv }
+            }
+
+            for ii in 0u64..ni {
+                let it = ln.items[ii]
+                if it.src_end <= it.src_start { continue }
+                let info = layout.styles[it.style_idx.to_u64()]
+                let vx = item_x[ii]
+                let adv = item_adv[ii]
+                let rtl = (item_lvl[ii] & 1u8) == 1u8
+                let is_just_sp = it.is_space && !it.hanging && pl.justify_extra > 0.0
+                let ptext = it.text
+                let pn = ptext.len()
+                g_ends.clear()
+                let pos: u64 = 0u64
+                while pos < pn {
+                    let nxt = std.text.next_grapheme(ptext, pos)
+                    let ep = if nxt > pos { nxt } else { pos + 1u64 }
+                    g_ends.push(ep)
+                    pos = ep
+                }
+                let m = g_ends.len()
+                if m == 0u64 { continue }
+
+                let rs = stops.len().to_u32()
+                stops.push(PtStop {
+                    byte: it.src_start,
+                    line: li_u32,
+                    affinity: .Downstream,
+                    x: if rtl { vx + adv } else { vx },
+                    ascent: info.ascent,
+                    descent: info.descent,
+                    font_size: info.size,
+                })
+
+                let allow_cache = m <= TE_CACHE_MAX_PIECE_GRAPHEMES && pn <= TE_CACHE_MAX_PIECE_BYTES
+                let uniform_just_sp = is_just_sp && te_is_all_ascii_space(ptext)
+                let prev_dx: f64 = 0.0
+                let prev_base_dx: f64 = 0.0
+                let m_f = m.to_f64()
+                let zwj_w_opt: Option<f64> = .None
+
+                for gi in 0u64..m {
+                    let gk = g_ends[gi]
+                    let is_last = gi + 1u64 == m
+                    let dx: f64 = if is_last || it.bidi_ctrl {
+                        adv
+                    } else if uniform_just_sp {
+                        geom.clamp_f64(adv * ((gi + 1u64).to_f64() / m_f), prev_dx, adv)
+                    } else if rtl && !it.is_space {
+                        let base_dx = te_measure_rtl_piece_dx(
+                            mut tc.metrics, info.css_font, info.ls_px, ptext, g_ends.view_of(),
+                            gi, it.width, prev_base_dx, allow_cache, mut zwj_w_opt,
+                            mut suffix_calls, mut suffix_bytes,
+                        )
+                        prev_base_dx = base_dx
+                        geom.clamp_f64(base_dx, prev_dx, it.width)
+                    } else {
+                        let rem = (m - gi).to_f64()
+                        let suf = ptext[gk..pn]
+                        let base_dx = match te_measure_suffix_width(
+                            mut tc.metrics, info.css_font, suf, info.ls_px,
+                            allow_cache, mut suffix_calls, mut suffix_bytes,
+                        ) {
+                            .Some(sw) => geom.clamp_f64(it.width - sw, prev_base_dx, it.width),
+                            .None => prev_base_dx + (it.width - prev_base_dx) / rem,
+                        }
+                        prev_base_dx = base_dx
+                        if is_just_sp {
+                            let frac = if it.width > 0.0 { base_dx / it.width } else { (gi + 1u64).to_f64() / m_f }
+                            geom.clamp_f64(base_dx + pl.justify_extra * frac, prev_dx, adv)
+                        } else {
+                            geom.clamp_f64(base_dx, prev_dx, it.width)
+                        }
+                    }
+                    prev_dx = dx
+                    let src_b = if is_last {
+                        it.src_end
+                    } else {
+                        let cand = it.src_start.to_u64() + gk
+                        if cand > it.src_end.to_u64() { it.src_end } else { cand.to_u32() }
+                    }
+                    stops.push(PtStop {
+                        byte: src_b,
+                        line: li_u32,
+                        affinity: if is_last { .Upstream } else { .Downstream },
+                        x: if rtl { vx + adv - dx } else { vx + dx },
+                        ascent: info.ascent,
+                        descent: info.descent,
+                        font_size: info.size,
+                    })
+                }
+                let re = stops.len().to_u32()
+                item_run[ii] = .Some(PtRun {
+                    src_start: it.src_start,
+                    src_end: it.src_end,
+                    x0: vx,
+                    x1: vx + adv,
+                    rtl,
+                    stop_start: rs,
+                    stop_end: re,
+                })
+            }
+
+            if stops.len() == stop_start.to_u64() {
+                stops.push(PtStop {
+                    byte: ln.src_start,
+                    line: li_u32,
+                    affinity: .Downstream,
+                    x: if ln.is_rtl { pl.start_x + ln.width } else { pl.start_x },
+                    ascent: ln.ascent,
+                    descent: ln.descent,
+                    font_size: ln.max_font_size,
+                })
+            } else if ln.is_para_end {
+                let last_si = stops.len() - 1u64
+                stops[last_si].affinity = .Downstream
+            }
+
+            for vi in 0u64..vis.len() {
+                if item_run[vis[vi].item_idx.to_u64()] is .Some(r) {
+                    pt_runs.push(r)
+                }
+            }
         }
 
         let stop_end = stops.len().to_u32()
+        let run_end = pt_runs.len().to_u32()
         pt_lines.push(PtLine {
             src_start: ln.src_start,
             visible_end: ln.visible_end,
@@ -316,8 +576,12 @@ pub fn TextCache.build_positioned(
             break_end: ln.break_end,
             is_para_end: ln.is_para_end,
             has_hard_break: ln.has_hard_break,
+            has_bidi: ln.has_bidi,
+            base_rtl: ln.is_rtl,
             start_x: pl.start_x,
+            min_x,
             prefix_x: pl.prefix_x,
+            prefix_end_x,
             end_x: x,
             y0: pl.y0,
             y1: pl.y1,
@@ -329,6 +593,8 @@ pub fn TextCache.build_positioned(
             max_font_size: ln.max_font_size,
             stop_start,
             stop_end,
+            run_start,
+            run_end,
         })
     }
 
@@ -380,12 +646,13 @@ pub fn TextCache.build_positioned(
         baseline: layout.baseline,
         lines: move pt_lines,
         stops: move stops,
+        runs: move pt_runs,
     }
 }
 
 /// Returns an empty `PositionedText` with zero lines (placeholder before first measurement).
 pub fn PositionedText.empty() -> PositionedText {
-    PositionedText { w: 0.0, h: 0.0, baseline: 0.0, lines: [], stops: [] }
+    PositionedText { w: 0.0, h: 0.0, baseline: 0.0, lines: [], stops: [], runs: [] }
 }
 
 /// Returns the number of positioned visual lines.
@@ -408,8 +675,8 @@ pub fn PositionedText.content_bounds(pt: PositionedText) -> geom.Rect {
     let max_y = std.f64.NEG_INFINITY
     for i in 0u64..pt.lines.len() {
         let ln = pt.lines[i]
-        let lx0 = geom.min_f64(ln.start_x, ln.prefix_x)
-        let lx1 = geom.max_f64(ln.end_x, ln.start_x)
+        let lx0 = geom.min_f64(ln.min_x, ln.prefix_x)
+        let lx1 = geom.max_f64(ln.end_x, geom.max_f64(ln.start_x, ln.prefix_end_x))
         let ly0 = geom.min_f64(ln.y0, ln.baseline - ln.ascent)
         let ly1 = geom.max_f64(ln.y1, ln.baseline + ln.descent)
         if lx0 < min_x { min_x = lx0 }
@@ -481,8 +748,128 @@ priv fn te_line_stop_for_byte(pt: PositionedText, ln: PtLine, byte: u32) -> u64 
     if byte - pt.stops[prev].byte <= pt.stops[lo].byte - byte { prev } else { lo }
 }
 
+/// Finds the stop index inside a single `PtRun` closest to `byte` (clamped to `[r.src_start, r.src_end]`).
+priv fn te_run_stop_for_byte(pt: PositionedText, r: PtRun, byte: u32) -> u64 {
+    let s0 = r.stop_start.to_u64()
+    let s1 = r.stop_end.to_u64()
+    if byte <= r.src_start || s1 <= s0 + 1u64 { return s0 }
+    if byte >= r.src_end { return s1 - 1u64 }
+    let lo = s0
+    let hi = s1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pt.stops[mid].byte < byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo <= s0 { return s0 }
+    if lo >= s1 { return s1 - 1u64 }
+    if pt.stops[lo].byte == byte { return lo }
+    let prev = lo - 1u64
+    if byte - pt.stops[prev].byte <= pt.stops[lo].byte - byte { prev } else { lo }
+}
+
+/// Appends `[rx0, rx1]` on the current line, merging adjacent/touching quads so the GPU
+/// selection underlay never double-blends a seam.
+priv fn te_push_merged_rect(mut out: Vec<geom.Rect>, line_start: u64, rx0: f64, rx1: f64, y: f64, h: f64) {
+    if rx1 <= rx0 { return }
+    if out.len() > line_start {
+        let last = out.len() - 1u64
+        let prev = out[last]
+        let prev_r = prev.x + prev.w
+        if rx0 <= prev_r + 0.01 && rx1 >= prev.x - 0.01 {
+            let nx0 = geom.min_f64(prev.x, rx0)
+            let nx1 = geom.max_f64(prev_r, rx1)
+            out[last] = geom.Rect.new(nx0, y, nx1 - nx0, h)
+            return
+        }
+    }
+    out.push(geom.Rect.new(rx0, y, rx1 - rx0, h))
+}
+
+/// Picks the nearest caret stop on a bidi `ln` by visual run and midpoint in `x`.
+priv fn te_hit_bidi_line_x(pt: PositionedText, ln: PtLine, lx: f64) -> TextPos {
+    let s0 = ln.stop_start.to_u64()
+    let s1 = ln.stop_end.to_u64()
+    let r0 = ln.run_start.to_u64()
+    let r1 = ln.run_end.to_u64()
+    if r1 <= r0 || s1 <= s0 + 1u64 || std.f64.is_nan(lx) {
+        let st = pt.stops[s0]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let left_x = pt.runs[r0].x0
+    let right_x = pt.runs[r1 - 1u64].x1
+    if lx <= left_x {
+        let st = if ln.base_rtl { pt.stops[s1 - 1u64] } else { pt.stops[s0] }
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    if lx >= right_x {
+        let st = if ln.base_rtl { pt.stops[s0] } else { pt.stops[s1 - 1u64] }
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+
+    let chosen = r0
+    let best_dist = std.f64.INFINITY
+    for ri in r0..r1 {
+        let r = pt.runs[ri]
+        if r.x1 > r.x0 && lx >= r.x0 && lx <= r.x1 {
+            chosen = ri
+            break
+        }
+        let d = if lx < r.x0 { r.x0 - lx } else if lx > r.x1 { lx - r.x1 } else { 0.0 }
+        if d < best_dist {
+            best_dist = d
+            chosen = ri
+        }
+    }
+
+    let r = pt.runs[chosen]
+    let rs0 = r.stop_start.to_u64()
+    let rs1 = r.stop_end.to_u64()
+    if rs1 <= rs0 + 1u64 {
+        let st = pt.stops[rs0]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let lo = rs0
+    let hi = rs1
+    if !r.rtl {
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if pt.stops[mid].x < lx { lo = mid + 1u64 } else { hi = mid }
+        }
+    } else {
+        // RTL run: `stops[k].x` is monotonically non-increasing as `k` increases.
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if pt.stops[mid].x > lx { lo = mid + 1u64 } else { hi = mid }
+        }
+    }
+    if lo <= rs0 {
+        let st = pt.stops[rs0]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    if lo >= rs1 {
+        let st = pt.stops[rs1 - 1u64]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let prev = lo - 1u64
+    let mid_x = 0.5 * (pt.stops[prev].x + pt.stops[lo].x)
+    let pick = if !r.rtl {
+        if lx < mid_x { prev } else { lo }
+    } else {
+        if lx > mid_x { prev } else { lo }
+    }
+    let st = pt.stops[pick]
+    TextPos { byte: st.byte, affinity: st.affinity }
+}
+
 /// Picks the nearest caret stop on `ln` by midpoint in `x`.
 priv fn te_hit_line_x(pt: PositionedText, ln: PtLine, lx: f64) -> TextPos {
+    if ln.has_bidi {
+        return te_hit_bidi_line_x(pt, ln, lx)
+    }
     let s0 = ln.stop_start.to_u64()
     let s1 = ln.stop_end.to_u64()
     if s1 <= s0 + 1u64 || std.f64.is_nan(lx) || lx <= pt.stops[s0].x {
@@ -519,6 +906,13 @@ priv fn te_hit_line_x(pt: PositionedText, ln: PtLine, lx: f64) -> TextPos {
     TextPos { byte: st.byte, affinity: st.affinity }
 }
 
+/// Returns true when the visual line containing `pos` belongs to an RTL base-direction paragraph.
+pub fn PositionedText.line_is_rtl(pt: PositionedText, pos: TextPos) -> bool {
+    if pt.lines.is_empty() || pt.stops.is_empty() { return false }
+    let (li, _) = te_find_stop(pt, pos)
+    pt.lines[li].base_rtl
+}
+
 /// Returns node-local caret geometry for `pos`.
 pub fn PositionedText.caret_geom(pt: PositionedText, pos: TextPos) -> CaretGeom {
     if pt.lines.is_empty() || pt.stops.is_empty() {
@@ -538,8 +932,8 @@ pub fn PositionedText.caret_geom(pt: PositionedText, pos: TextPos) -> CaretGeom 
 }
 
 /// Returns non-overlapping node-local selection rectangles covering `[min(a, b), max(a, b))`
-/// using logical line cells `[y0, y1)`. Selected hard newlines extend `x1` by
-/// `max(4.0, 0.35 * line.max_font_size)` so empty lines and trailing newlines are visible.
+/// using logical line cells `[y0, y1)`. Selected hard newlines extend the line's trailing edge
+/// by `max(4.0, 0.35 * line.max_font_size)` so empty lines and trailing newlines are visible.
 pub fn PositionedText.selection_rects(pt: PositionedText, a_byte: u32, b_byte: u32) -> Vec<geom.Rect> {
     let lo = if a_byte <= b_byte { a_byte } else { b_byte }
     let hi = if a_byte <= b_byte { b_byte } else { a_byte }
@@ -567,13 +961,42 @@ pub fn PositionedText.selection_rects(pt: PositionedText, a_byte: u32, b_byte: u
         if h <= 0.0 { continue }
         let seg_lo = if lo > ln.src_start { lo } else { ln.src_start }
         let seg_hi = if hi < ln.src_end { hi } else { ln.src_end }
-        let x0 = pt.stops[te_line_stop_for_byte(pt, ln, seg_lo)].x
-        let x1 = pt.stops[te_line_stop_for_byte(pt, ln, seg_hi)].x
-        if ln.has_hard_break && hi > ln.src_end && lo < ln.break_end {
-            x1 += geom.max_f64(4.0, 0.35 * ln.max_font_size)
-        }
-        if x1 > x0 {
-            out.push(geom.Rect.new(x0, ln.sel_y0, x1 - x0, h))
+        let sel_nl = ln.has_hard_break && hi > ln.src_end && lo < ln.break_end
+        if !ln.has_bidi {
+            let x0 = pt.stops[te_line_stop_for_byte(pt, ln, seg_lo)].x
+            let x1 = pt.stops[te_line_stop_for_byte(pt, ln, seg_hi)].x
+            if sel_nl {
+                x1 += geom.max_f64(4.0, 0.35 * ln.max_font_size)
+            }
+            if x1 > x0 {
+                out.push(geom.Rect.new(x0, ln.sel_y0, x1 - x0, h))
+            }
+        } else {
+            let line_out_start = out.len()
+            let strip_w = geom.max_f64(4.0, 0.35 * ln.max_font_size)
+            if sel_nl && ln.base_rtl {
+                if ln.run_end > ln.run_start {
+                    te_push_merged_rect(mut out, line_out_start, ln.min_x - strip_w, ln.min_x, ln.sel_y0, h)
+                } else {
+                    te_push_merged_rect(mut out, line_out_start, ln.start_x, ln.start_x + strip_w, ln.sel_y0, h)
+                }
+            }
+            if seg_hi > seg_lo {
+                for ri in ln.run_start.to_u64()..ln.run_end.to_u64() {
+                    let r = pt.runs[ri]
+                    let rlo = if seg_lo > r.src_start { seg_lo } else { r.src_start }
+                    let rhi = if seg_hi < r.src_end { seg_hi } else { r.src_end }
+                    if rlo >= rhi { continue }
+                    let xa = pt.stops[te_run_stop_for_byte(pt, r, rlo)].x
+                    let xb = pt.stops[te_run_stop_for_byte(pt, r, rhi)].x
+                    let rx0 = geom.min_f64(xa, xb)
+                    let rx1 = geom.max_f64(xa, xb)
+                    te_push_merged_rect(mut out, line_out_start, rx0, rx1, ln.sel_y0, h)
+                }
+            }
+            if sel_nl && !ln.base_rtl {
+                te_push_merged_rect(mut out, line_out_start, ln.end_x, ln.end_x + strip_w, ln.sel_y0, h)
+            }
         }
     }
     out
@@ -591,18 +1014,47 @@ pub fn PositionedText.underline_segs(pt: PositionedText, a_byte: u32, b_byte: u3
         if lo >= ln.src_end { continue }
         let seg_lo = if lo > ln.src_start { lo } else { ln.src_start }
         let seg_hi = if hi < ln.src_end { hi } else { ln.src_end }
-        let si0 = te_line_stop_for_byte(pt, ln, seg_lo)
-        let si1 = te_line_stop_for_byte(pt, ln, seg_hi)
-        let x0 = pt.stops[si0].x
-        let x1 = pt.stops[si1].x
-        if x1 > x0 {
-            let fs: f64 = 0.0
-            for k in (si0 + 1u64)..(si1 + 1u64) {
-                if pt.stops[k].font_size > fs { fs = pt.stops[k].font_size }
+        if !ln.has_bidi {
+            let si0 = te_line_stop_for_byte(pt, ln, seg_lo)
+            let si1 = te_line_stop_for_byte(pt, ln, seg_hi)
+            let x0 = pt.stops[si0].x
+            let x1 = pt.stops[si1].x
+            if x1 > x0 {
+                let fs: f64 = 0.0
+                for k in (si0 + 1u64)..(si1 + 1u64) {
+                    if pt.stops[k].font_size > fs { fs = pt.stops[k].font_size }
+                }
+                if fs <= 0.0 { fs = ln.max_font_size }
+                let y = ln.baseline + geom.max_f64(1.5, fs * 0.06)
+                out.push(UnderlineSeg { x0, x1, y })
             }
-            if fs <= 0.0 { fs = ln.max_font_size }
-            let y = ln.baseline + geom.max_f64(1.5, fs * 0.06)
-            out.push(UnderlineSeg { x0, x1, y })
+        } else {
+            let line_out_start = out.len()
+            for ri in ln.run_start.to_u64()..ln.run_end.to_u64() {
+                let r = pt.runs[ri]
+                let rlo = if seg_lo > r.src_start { seg_lo } else { r.src_start }
+                let rhi = if seg_hi < r.src_end { seg_hi } else { r.src_end }
+                if rlo >= rhi { continue }
+                let si0 = te_run_stop_for_byte(pt, r, rlo)
+                let si1 = te_run_stop_for_byte(pt, r, rhi)
+                let xa = pt.stops[si0].x
+                let xb = pt.stops[si1].x
+                let x0 = geom.min_f64(xa, xb)
+                let x1 = geom.max_f64(xa, xb)
+                if x1 <= x0 { continue }
+                let fs = pt.stops[si0].font_size
+                let use_fs = if fs > 0.0 { fs } else { ln.max_font_size }
+                let y = ln.baseline + geom.max_f64(1.5, use_fs * 0.06)
+                if out.len() > line_out_start {
+                    let last = out.len() - 1u64
+                    let prev = out[last]
+                    if x0 <= prev.x1 + 0.01 && std.f64.abs(prev.y - y) <= 0.01 {
+                        out[last] = UnderlineSeg { x0: geom.min_f64(prev.x0, x0), x1: geom.max_f64(prev.x1, x1), y }
+                        continue
+                    }
+                }
+                out.push(UnderlineSeg { x0, x1, y })
+            }
         }
     }
     out
@@ -646,8 +1098,8 @@ pub fn PositionedText.hit_any_line(pt: PositionedText, lx: f64, ly: f64, pad_x: 
     let py = if std.f64.is_finite(pad_y) { pad_y } else { 0.0 }
     for i in 0u64..pt.lines.len() {
         let ln = pt.lines[i]
-        let x0 = geom.min_f64(ln.start_x, ln.prefix_x) - px
-        let x1 = geom.max_f64(ln.end_x, ln.start_x + 4.0) + px
+        let x0 = geom.min_f64(ln.min_x, ln.prefix_x) - px
+        let x1 = geom.max_f64(ln.end_x, geom.max_f64(ln.start_x + 4.0, ln.prefix_end_x)) + px
         let y0 = ln.y0 - py
         let y1 = ln.y1 + py
         if lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1 {
@@ -1312,4 +1764,171 @@ test "text_edit: pure grapheme, word, paragraph, UTF-8/UTF-16, and newline helpe
     // Newline normalization.
     assert text_normalize_newlines("a\nb") == "a\nb"
     assert text_normalize_newlines("a\r\nb\rc\r\n\r") == "a\nb\nc\n\n"
+}
+
+/// Mock measure host simulating Arabic contextual shaping:
+/// `ب` (U+0628) is 6px when joined on the left (initial/medial) and 12px otherwise (final/isolated);
+/// `لا` (U+0644 U+0627) forms a 10px ligature (instead of 6 + 6); `ZWJ` (U+200D) has 0px width.
+priv layer TeArabicShapeMockMeasure: TextMeasureHost {
+    fn measure_run(font_css: str, text: str, _letter_spacing: f32) -> RunMetrics {
+        let sz = tx_parse_font_css_size(font_css)
+        let cps: Vec<u32> = []
+        let i: u64 = 0u64
+        while i < text.len() {
+            let (cp, len) = tx_utf8_scalar_at(text, i)
+            cps.push(cp)
+            i += if len > 0u64 { len } else { 1u64 }
+        }
+        let w: f64 = 0.0
+        let k: u64 = 0u64
+        let n = cps.len()
+        while k < n {
+            let cp = cps[k]
+            if cp == 0x200du32 {
+                k += 1u64
+                continue
+            }
+            if cp == 0x0644u32 && k + 1u64 < n && cps[k + 1u64] == 0x0627u32 {
+                w += 10.0
+                k += 2u64
+                continue
+            }
+            let joins_left = k + 1u64 < n && (cps[k + 1u64] == 0x200du32 || cps[k + 1u64] == 0x0628u32 || cps[k + 1u64] == 0x0644u32 || cps[k + 1u64] == 0x0627u32)
+            if cp == 0x0628u32 {
+                w += if joins_left { 6.0 } else { 12.0 }
+            } else {
+                w += 6.0
+            }
+            k += 1u64
+        }
+        RunMetrics { width: w.to_f32(), ascent: (sz * 0.8).to_f32(), descent: (sz * 0.2).to_f32() }
+    }
+}
+
+test "text_edit: RTL/bidi caret, hit_test, selection_rects, justify, lists, and Arabic shaping stops" {
+    provide { TxMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let rhi = RhiBuf.new()
+        let nid: u32 = 1u32
+
+        // "تجربة نص عربي": 5 + 1 + 2 + 1 + 4 = 13 graphemes = 130px @ s=20.
+        let ar_s = "تجربة نص عربي"
+        let ar_len = ar_s.len().to_u32()
+        let j_ar = "{\"t\":\"تجربة نص عربي\",\"s\":20,\"ar\":0}"
+        let _ = tc.get_or_raster(10u64, j_ar, 130.0, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let ars = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert ars.texts.len() == 3u64
+        assert ars.texts[0u64].text == "عربي" && geom.approx_eq(ars.texts[0u64].x.to_f64(), 0.0, 0.001)
+        assert ars.texts[1u64].text == "نص" && geom.approx_eq(ars.texts[1u64].x.to_f64(), 50.0, 0.001)
+        assert ars.texts[2u64].text == "تجربة" && geom.approx_eq(ars.texts[2u64].x.to_f64(), 80.0, 0.001)
+
+        let pt_ar = tc.build_positioned(j_ar, 130.0, 20.0, -1.0, true)
+        assert pt_ar.line_is_rtl(TextPos { byte: 0u32 })
+        // Caret at byte 0 is on the RIGHT (130), caret at end is on the LEFT (0).
+        assert geom.approx_eq(pt_ar.caret_geom(TextPos { byte: 0u32 }).x, 130.0, 0.001)
+        assert geom.approx_eq(pt_ar.caret_geom(TextPos { byte: ar_len }).x, 0.0, 0.001)
+        // First letter "ت" (2 bytes) advances 10px leftward from 130 -> 120.
+        assert geom.approx_eq(pt_ar.caret_geom(TextPos { byte: 2u32 }).x, 120.0, 0.001)
+        // hit_test on right half returns earlier logical byte than left half.
+        let hr = pt_ar.hit_test(110.0, 10.0)
+        let hl = pt_ar.hit_test(20.0, 10.0)
+        assert hr.byte < hl.byte
+        assert pt_ar.hit_test(200.0, 10.0).byte == 0u32
+        assert pt_ar.hit_test(-20.0, 10.0).byte == ar_len
+        assert pt_ar.move_line_edge(TextPos { byte: 4u32 }, false).byte == 0u32
+        assert pt_ar.move_line_edge(TextPos { byte: 4u32 }, true).byte == ar_len
+
+        // "مرحبا Hello عالم": bytes مرحبا(0..10) ' '(10..11) Hello(11..16) ' '(16..17) عالم(17..25).
+        // Visual LTR: عالم[0,40] ' '[40,50] Hello[50,100] ' '[100,110] مرحبا[110,160].
+        let mix_s = "مرحبا Hello عالم"
+        let pt_mix = tc.build_positioned("{\"t\":\"مرحبا Hello عالم\",\"s\":20,\"ar\":0}", 160.0, 20.0, -1.0, true)
+        assert pt_mix.line_is_rtl(TextPos {})
+        // Bidi-boundary affinity at byte 11 (between RTL space and LTR "Hello").
+        assert geom.approx_eq(pt_mix.caret_geom(TextPos { byte: 11u32, affinity: .Upstream }).x, 100.0, 0.001)
+        assert geom.approx_eq(pt_mix.caret_geom(TextPos { byte: 11u32, affinity: .Downstream }).x, 50.0, 0.001)
+        // Partial selection [4, 13) = "حبا He" -> disjoint [50, 70] and [100, 140].
+        let part = pt_mix.selection_rects(4u32, 13u32)
+        assert part.len() == 2u64
+        assert geom.approx_eq(part[0u64].x, 50.0, 0.001) && geom.approx_eq(part[0u64].w, 20.0, 0.001)
+        assert geom.approx_eq(part[1u64].x, 100.0, 0.001) && geom.approx_eq(part[1u64].w, 40.0, 0.001)
+        assert part[0u64].x + part[0u64].w <= part[1u64].x
+        // Underline segments match the same disjoint visual spans.
+        let usegs = pt_mix.underline_segs(4u32, 13u32)
+        assert usegs.len() == 2u64
+        assert geom.approx_eq(usegs[0u64].x0, 50.0, 0.001) && geom.approx_eq(usegs[0u64].x1, 70.0, 0.001)
+        assert geom.approx_eq(usegs[1u64].x0, 100.0, 0.001) && geom.approx_eq(usegs[1u64].x1, 140.0, 0.001)
+        // Full select-all merges into 1 seamless rect [0, 160].
+        let all = pt_mix.selection_rects(0u32, mix_s.len().to_u32())
+        assert all.len() == 1u64
+        assert geom.approx_eq(all[0u64].x, 0.0, 0.001) && geom.approx_eq(all[0u64].w, 160.0, 0.001)
+
+        // Forced RTL (dir: 2) on "Hello world" and "Hello world!".
+        let pt_hw = tc.build_positioned("{\"t\":\"Hello world\",\"s\":20,\"dir\":2,\"ar\":0}", 110.0, 20.0, -1.0, true)
+        assert pt_hw.line_is_rtl(TextPos {})
+        let hw_all = pt_hw.selection_rects(0u32, 11u32)
+        assert hw_all.len() == 1u64 && geom.approx_eq(hw_all[0u64].w, 110.0, 0.001)
+        rhi.reset()
+        let _ = tc.get_or_raster(11u64, "{\"t\":\"Hello world!\",\"s\":20,\"dir\":2,\"ar\":0}", 120.0, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let hws = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert hws.texts.len() == 3u64 && hws.texts[0u64].text == "!" && hws.texts[1u64].text == "Hello" && hws.texts[2u64].text == "world"
+
+        // RTL trailing hanging spaces hang on the LEFT without shifting right-aligned visible text.
+        let pt_tr = tc.build_positioned("{\"t\":\"نص  \",\"s\":20,\"ah\":2,\"ar\":1}", 100.0, 20.0, -1.0, true)
+        assert geom.approx_eq(pt_tr.caret_geom(TextPos { byte: 0u32 }).x, 100.0, 0.001)
+        assert geom.approx_eq(pt_tr.caret_geom(TextPos { byte: 4u32 }).x, 80.0, 0.001)
+        assert geom.approx_eq(pt_tr.caret_geom(TextPos { byte: 6u32 }).x, 60.0, 0.001)
+
+        // RTL selected trailing newline places the narrow strip on the LEFT edge.
+        let pt_nl = tc.build_positioned("{\"t\":\"نص\\n\",\"s\":20,\"ah\":2,\"ar\":1}", 100.0, 40.0, -1.0, true)
+        let nlr = pt_nl.selection_rects(0u32, 5u32)
+        assert nlr.len() == 2u64
+        assert geom.approx_eq(nlr[0u64].x, 73.0, 0.001) && geom.approx_eq(nlr[0u64].w, 27.0, 0.001) // 80 - 7 .. 100
+
+        // RTL justified paragraph aligns the last line to the RIGHT.
+        rhi.reset()
+        let j_rj = "{\"t\":\"اب جد هوزحط\",\"s\":20,\"ah\":3,\"ar\":1}"
+        let _ = tc.get_or_raster(12u64, j_rj, 100.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let rjs = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert rjs.texts.len() == 3u64
+        // Line 0: "اب جد" (50px in 100px) -> "جد" at 0, "اب" at 80.
+        assert rjs.texts[0u64].text == "جد" && geom.approx_eq(rjs.texts[0u64].x.to_f64(), 0.0, 0.001)
+        assert rjs.texts[1u64].text == "اب" && geom.approx_eq(rjs.texts[1u64].x.to_f64(), 80.0, 0.001)
+        // Line 1 (last line): "هوزحط" (50px in 100px) -> right-aligned at x = 50.
+        assert rjs.texts[2u64].text == "هوزحط" && geom.approx_eq(rjs.texts[2u64].x.to_f64(), 50.0, 0.001)
+
+        // RTL bullet list prefix sits on the RIGHT [80, 100] with text at [60, 80].
+        rhi.reset()
+        let j_li = "{\"t\":\"نص\",\"s\":20,\"ah\":2,\"li\":1,\"ar\":2}"
+        let _ = tc.get_or_raster(13u64, j_li, 100.0, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let lis = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert lis.texts.len() == 2u64
+        assert lis.texts[0u64].text == " •" && geom.approx_eq(lis.texts[0u64].x.to_f64(), 80.0, 0.001)
+        assert lis.texts[1u64].text == "نص" && geom.approx_eq(lis.texts[1u64].x.to_f64(), 60.0, 0.001)
+        let pt_li = tc.build_positioned(j_li, 100.0, 20.0, -1.0, true)
+        assert pt_li.hit_any_line(90.0, 10.0, 0.0, 0.0)
+        assert geom.approx_eq(pt_li.content_bounds().x + pt_li.content_bounds().w, 100.0, 0.001)
+
+        // RTL truncation ellipsis appears on the visual LEFT.
+        rhi.reset()
+        let _ = tc.get_or_raster(14u64, "{\"t\":\"تجربة نص عربي\",\"s\":20,\"ar\":3,\"ml\":1}", 60.0, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let els = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert els.texts.len() >= 2u64 && els.texts[0u64].text == "…"
+    }
+
+    // Contextual Arabic shaping stops (ZWJ-aware + lam-alef ligature midpoint).
+    provide { TeArabicShapeMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        // "بب": initial ب = 6px (right, [12, 18]), final ب = 12px (left, [0, 12]).
+        let bb = tc.build_positioned("{\"t\":\"بب\",\"s\":20,\"ar\":0}", 18.0, 20.0, -1.0, true)
+        assert geom.approx_eq(bb.caret_geom(TextPos { byte: 0u32 }).x, 18.0, 0.001)
+        assert geom.approx_eq(bb.caret_geom(TextPos { byte: 2u32 }).x, 12.0, 0.001)
+        assert geom.approx_eq(bb.caret_geom(TextPos { byte: 4u32 }).x, 0.0, 0.001)
+
+        // "بلا": initial ب = 6px ([10, 16]), لا ligature = 10px ([0, 10]), midpoint at 5.0.
+        let bla = tc.build_positioned("{\"t\":\"بلا\",\"s\":20,\"ar\":0}", 16.0, 20.0, -1.0, true)
+        assert geom.approx_eq(bla.caret_geom(TextPos { byte: 0u32 }).x, 16.0, 0.001)
+        assert geom.approx_eq(bla.caret_geom(TextPos { byte: 2u32 }).x, 10.0, 0.001)
+        assert geom.approx_eq(bla.caret_geom(TextPos { byte: 4u32 }).x, 5.0, 0.001)
+        assert geom.approx_eq(bla.caret_geom(TextPos { byte: 6u32 }).x, 0.0, 0.001)
+    }
 }

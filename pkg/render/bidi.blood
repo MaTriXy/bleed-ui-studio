@@ -1,0 +1,1372 @@
+/// Pure-Blood Unicode Bidirectional Algorithm (UAX #9) engine (`caps: []`).
+///
+/// Covers Bidi_Class classification, ASCII-skip fast path (`bidi_needs_processing`),
+/// paragraph base level (P2–P3), explicit embeddings/overrides/isolates (X1–X10,
+/// `max_depth = 125`), weak types (W1–W7), paired brackets (N0, BD16 stack of 63),
+/// neutrals (N1–N2), implicit levels (I1–I2), per-line whitespace reset (L1),
+/// visual reordering (L2), bracket/symbol mirroring (L4), and Arabic contextual
+/// joining classification for shaping-aware caret stops.
+///
+/// Note: uses free functions only so sibling files in `namespace render` resolve them.
+namespace render
+
+priv const BC_L: u8 = 0u8
+priv const BC_R: u8 = 1u8
+priv const BC_AL: u8 = 2u8
+priv const BC_EN: u8 = 3u8
+priv const BC_ES: u8 = 4u8
+priv const BC_ET: u8 = 5u8
+priv const BC_AN: u8 = 6u8
+priv const BC_CS: u8 = 7u8
+priv const BC_NSM: u8 = 8u8
+priv const BC_BN: u8 = 9u8
+priv const BC_B: u8 = 10u8
+priv const BC_S: u8 = 11u8
+priv const BC_WS: u8 = 12u8
+priv const BC_ON: u8 = 13u8
+priv const BC_LRE: u8 = 14u8
+priv const BC_RLE: u8 = 15u8
+priv const BC_PDF: u8 = 16u8
+priv const BC_LRO: u8 = 17u8
+priv const BC_RLO: u8 = 18u8
+priv const BC_LRI: u8 = 19u8
+priv const BC_RLI: u8 = 20u8
+priv const BC_FSI: u8 = 21u8
+priv const BC_PDI: u8 = 22u8
+
+priv const BIDI_MAX_DEPTH: u8 = 125u8
+priv const BIDI_MAX_BRACKET_STACK: u64 = 63u64
+priv const BIDI_NO_IDX: u64 = std.u64.MAX
+
+// Arabic joining types (UAX #9 / Unicode ArabicShaping.txt).
+priv const AJ_U: u8 = 0u8 // Non-joining
+priv const AJ_R: u8 = 1u8 // Right-joining (joins to preceding/right letter only)
+priv const AJ_D: u8 = 2u8 // Dual-joining (joins on both sides)
+priv const AJ_C: u8 = 3u8 // Join-causing (tatweel, ZWJ)
+priv const AJ_T: u8 = 4u8 // Transparent (nonspacing marks)
+
+/// Resolved UAX #9 state for a single paragraph (one entry per UTF-8 scalar).
+priv struct BidiPara {
+    base_level: u8
+    has_rtl: bool
+    byte_starts: Vec<u32>
+    orig_cls: Vec<u8>
+    levels: Vec<u8>
+}
+
+@derive(Copy)
+priv struct BidiStatus {
+    level: u8
+    override_dir: u8 // 0 = neutral, 1 = L, 2 = R
+    isolate: bool
+}
+
+@derive(Copy)
+priv struct BidiLevelRun {
+    start: u64 // index into `active`
+    end: u64   // exclusive index into `active`
+    level: u8
+}
+
+@derive(Copy)
+priv struct BidiBracketOpen {
+    pos: u64
+    close_cp: u32
+}
+
+@derive(Copy)
+priv struct BidiBracketPair {
+    open_pos: u64
+    close_pos: u64
+}
+
+/// Fast path: returns `false` when `dir != 2` (not forced RTL) and `text` contains no
+/// RTL, Arabic-letter, or explicit bidi-control codepoint (single-branch ASCII skip).
+pub fn bidi_needs_processing(text: str, dir: u32) -> bool {
+    if dir == 2u32 { return true }
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        if text.byte(i) < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        let (cp, len) = tx_utf8_scalar_at(text, i)
+        if (cp >= 0x0590u32 && cp <= 0x08ffu32)
+            || cp == 0x200fu32
+            || (cp >= 0x202au32 && cp <= 0x202eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32)
+            || (cp >= 0xfb1du32 && cp <= 0xfdffu32)
+            || (cp >= 0xfe70u32 && cp <= 0xfefcu32)
+            || (cp >= 0x10800u32 && cp <= 0x10fffu32)
+            || (cp >= 0x1e800u32 && cp <= 0x1eeffu32)
+        {
+            return true
+        }
+        i += if len > 0u64 { len } else { 1u64 }
+    }
+    false
+}
+
+/// Returns true for invisible explicit bidi formatting/mark codepoints that should not
+/// be passed to `fill_text` or contribute advance width.
+@inline
+priv fn bidi_is_format_ctrl(cp: u32) -> bool {
+    cp == 0x061cu32
+        || cp == 0x200eu32
+        || cp == 0x200fu32
+        || (cp >= 0x202au32 && cp <= 0x202eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+}
+
+/// Returns true for non-joining Arabic punctuation that should split out of an `AL`
+/// shaping run so its visual side is placed strictly by L2 without relying on host `direction`.
+@inline
+priv fn bidi_is_arabic_punct(cp: u32) -> bool {
+    cp == 0x060cu32
+        || cp == 0x060du32
+        || cp == 0x061bu32
+        || cp == 0x061eu32
+        || cp == 0x061fu32
+        || cp == 0x066au32
+        || cp == 0x066du32
+        || cp == 0x06d4u32
+}
+
+/// Classifies a Unicode scalar value into its UAX #9 `Bidi_Class`.
+priv fn bidi_class_of(cp: u32) -> u8 {
+    if cp < 0x80u32 {
+        if (cp >= 0x41u32 && cp <= 0x5au32) || (cp >= 0x61u32 && cp <= 0x7au32) { return BC_L }
+        if cp >= 0x30u32 && cp <= 0x39u32 { return BC_EN }
+        if cp == 0x20u32 || cp == 0x0cu32 { return BC_WS }
+        if cp == 0x0au32 || cp == 0x0du32 || (cp >= 0x1cu32 && cp <= 0x1eu32) { return BC_B }
+        if cp == 0x09u32 || cp == 0x0bu32 || cp == 0x1fu32 { return BC_S }
+        if cp <= 0x08u32 || (cp >= 0x0eu32 && cp <= 0x1bu32) || cp == 0x7fu32 { return BC_BN }
+        if cp == 0x2bu32 || cp == 0x2du32 { return BC_ES } // +, -
+        if cp == 0x23u32 || cp == 0x24u32 || cp == 0x25u32 { return BC_ET } // #, $, %
+        if cp == 0x2cu32 || cp == 0x2eu32 || cp == 0x2fu32 || cp == 0x3au32 { return BC_CS } // , . / :
+        return BC_ON
+    }
+    if cp <= 0x00ffu32 {
+        if cp == 0x0085u32 { return BC_B }
+        if cp <= 0x009fu32 || cp == 0x00adu32 { return BC_BN }
+        if cp == 0x00a0u32 { return BC_CS } // NBSP
+        if (cp >= 0x00a2u32 && cp <= 0x00a5u32) || cp == 0x00b0u32 || cp == 0x00b1u32 { return BC_ET }
+        if cp == 0x00b2u32 || cp == 0x00b3u32 || cp == 0x00b9u32 { return BC_EN }
+        if cp == 0x00aau32 || cp == 0x00b5u32 || cp == 0x00bau32 { return BC_L }
+        if cp >= 0x00c0u32 && cp != 0x00d7u32 && cp != 0x00f7u32 { return BC_L }
+        return BC_ON
+    }
+    if cp < 0x0590u32 {
+        if cp >= 0x0300u32 && cp <= 0x036fu32 { return BC_NSM }
+        if cp >= 0x0483u32 && cp <= 0x0489u32 { return BC_NSM }
+        if cp == 0x02b9u32 || cp == 0x02bau32 || (cp >= 0x02c2u32 && cp <= 0x02cfu32) { return BC_ON }
+        if cp == 0x0374u32 || cp == 0x0375u32 || cp == 0x0384u32 || cp == 0x0385u32 || cp == 0x0387u32 { return BC_ON }
+        if cp == 0x058fu32 { return BC_ET }
+        return BC_L
+    }
+    // Hebrew (0590..05FF)
+    if cp <= 0x05ffu32 {
+        if (cp >= 0x0591u32 && cp <= 0x05bdu32)
+            || cp == 0x05bfu32
+            || cp == 0x05c1u32 || cp == 0x05c2u32
+            || cp == 0x05c4u32 || cp == 0x05c5u32
+            || cp == 0x05c7u32
+        {
+            return BC_NSM
+        }
+        return BC_R
+    }
+    // Arabic (0600..06FF)
+    if cp <= 0x06ffu32 {
+        if cp <= 0x0605u32 || cp == 0x06ddu32 { return BC_AN }
+        if cp == 0x0606u32 || cp == 0x0607u32 || cp == 0x060eu32 || cp == 0x060fu32
+            || cp == 0x06deu32 || cp == 0x06e9u32
+        {
+            return BC_ON
+        }
+        if cp == 0x0609u32 || cp == 0x060au32 || cp == 0x066au32 { return BC_ET }
+        if cp == 0x060cu32 { return BC_CS } // Arabic comma
+        if (cp >= 0x0610u32 && cp <= 0x061au32)
+            || (cp >= 0x064bu32 && cp <= 0x065fu32)
+            || cp == 0x0670u32
+            || (cp >= 0x06d6u32 && cp <= 0x06dcu32)
+            || (cp >= 0x06dfu32 && cp <= 0x06e4u32)
+            || cp == 0x06e7u32 || cp == 0x06e8u32
+            || (cp >= 0x06eau32 && cp <= 0x06edu32)
+        {
+            return BC_NSM
+        }
+        if (cp >= 0x0660u32 && cp <= 0x0669u32) || cp == 0x066bu32 || cp == 0x066cu32 { return BC_AN }
+        if cp >= 0x06f0u32 && cp <= 0x06f9u32 { return BC_EN } // Extended Arabic-Indic digits
+        // Includes 0608, 060B, 060D, 061B, 061C (ALM), 061F, 0640, and all Arabic letters.
+        return BC_AL
+    }
+    // Syriac (0700..074F)
+    if cp <= 0x074fu32 {
+        if cp == 0x0711u32 || (cp >= 0x0730u32 && cp <= 0x074au32) { return BC_NSM }
+        return BC_AL
+    }
+    // Arabic Supplement (0750..077F)
+    if cp <= 0x077fu32 { return BC_AL }
+    // Thaana (0780..07BF)
+    if cp <= 0x07bfu32 {
+        if cp >= 0x07a6u32 && cp <= 0x07b0u32 { return BC_NSM }
+        return BC_AL
+    }
+    // NKo (07C0..07FF)
+    if cp <= 0x07ffu32 {
+        if (cp >= 0x07ebu32 && cp <= 0x07f3u32) || cp == 0x07fdu32 { return BC_NSM }
+        if cp >= 0x07f6u32 && cp <= 0x07f9u32 { return BC_ON }
+        return BC_R
+    }
+    // Samaritan (0800..083F)
+    if cp <= 0x083fu32 {
+        if (cp >= 0x0816u32 && cp <= 0x0819u32)
+            || (cp >= 0x081bu32 && cp <= 0x0823u32)
+            || (cp >= 0x0825u32 && cp <= 0x0827u32)
+            || (cp >= 0x0829u32 && cp <= 0x082du32)
+        {
+            return BC_NSM
+        }
+        return BC_R
+    }
+    // Mandaic (0840..085F)
+    if cp <= 0x085fu32 {
+        if cp >= 0x0859u32 && cp <= 0x085bu32 { return BC_NSM }
+        return BC_R
+    }
+    // Syriac Supplement (0860..086F)
+    if cp <= 0x086fu32 { return BC_AL }
+    // Arabic Extended-B (0870..089F) and Extended-A (08A0..08FF)
+    if cp <= 0x08ffu32 {
+        if cp == 0x0890u32 || cp == 0x0891u32 || cp == 0x08e2u32 { return BC_AN }
+        if (cp >= 0x0897u32 && cp <= 0x089fu32)
+            || (cp >= 0x08cau32 && cp <= 0x08e1u32)
+            || (cp >= 0x08e3u32 && cp <= 0x08ffu32)
+        {
+            return BC_NSM
+        }
+        return BC_AL
+    }
+    if cp < 0x2000u32 {
+        if cp == 0x09f2u32 || cp == 0x09f3u32 || cp == 0x09fbu32 || cp == 0x0af1u32
+            || cp == 0x0bf9u32 || cp == 0x0e3fu32 || cp == 0x17dbu32
+        {
+            return BC_ET
+        }
+        if cp == 0x1680u32 { return BC_WS }
+        if cp == 0x0f3au32 || cp == 0x0f3bu32 || cp == 0x0f3cu32 || cp == 0x0f3du32
+            || cp == 0x169bu32 || cp == 0x169cu32
+        {
+            return BC_ON
+        }
+        if (cp >= 0x1ab0u32 && cp <= 0x1affu32) || (cp >= 0x1dc0u32 && cp <= 0x1dffu32) { return BC_NSM }
+        if cp == 0x180eu32 { return BC_BN }
+        return BC_L
+    }
+    // General Punctuation (2000..206F)
+    if cp <= 0x206fu32 {
+        if cp <= 0x200au32 || cp == 0x2028u32 || cp == 0x205fu32 { return BC_WS }
+        if cp <= 0x200du32 { return BC_BN } // ZWSP, ZWNJ, ZWJ
+        if cp == 0x200eu32 { return BC_L }  // LRM
+        if cp == 0x200fu32 { return BC_R }  // RLM
+        if cp == 0x2029u32 { return BC_B }
+        if cp == 0x202au32 { return BC_LRE }
+        if cp == 0x202bu32 { return BC_RLE }
+        if cp == 0x202cu32 { return BC_PDF }
+        if cp == 0x202du32 { return BC_LRO }
+        if cp == 0x202eu32 { return BC_RLO }
+        if cp == 0x202fu32 || cp == 0x2044u32 { return BC_CS }
+        if cp >= 0x2030u32 && cp <= 0x2034u32 { return BC_ET }
+        if (cp >= 0x2060u32 && cp <= 0x2064u32) || (cp >= 0x206au32 && cp <= 0x206fu32) { return BC_BN }
+        if cp == 0x2066u32 { return BC_LRI }
+        if cp == 0x2067u32 { return BC_RLI }
+        if cp == 0x2068u32 { return BC_FSI }
+        if cp == 0x2069u32 { return BC_PDI }
+        return BC_ON
+    }
+    // Superscripts/Subscripts, Currency, Combining Marks for Symbols
+    if cp <= 0x209fu32 {
+        if cp == 0x2070u32 || (cp >= 0x2074u32 && cp <= 0x2079u32) || (cp >= 0x2080u32 && cp <= 0x2089u32) { return BC_EN }
+        if cp == 0x207au32 || cp == 0x207bu32 || cp == 0x208au32 || cp == 0x208bu32 { return BC_ES }
+        if (cp >= 0x207cu32 && cp <= 0x207eu32) || (cp >= 0x208cu32 && cp <= 0x208eu32) { return BC_ON }
+        return BC_L
+    }
+    if cp <= 0x20cfu32 { return BC_ET } // Currency symbols
+    if cp <= 0x20ffu32 { return BC_NSM }
+    if cp >= 0x2190u32 && cp <= 0x2bffu32 {
+        if cp == 0x2212u32 { return BC_ES } // minus sign
+        if cp == 0x2213u32 { return BC_ET } // minus-or-plus
+        if cp >= 0x2336u32 && cp <= 0x237au32 { return BC_L }
+        return BC_ON
+    }
+    if cp >= 0x2e00u32 && cp <= 0x2e7fu32 { return BC_ON }
+    if cp >= 0x3000u32 && cp <= 0x303fu32 {
+        if cp == 0x3000u32 { return BC_WS }
+        if cp >= 0x302au32 && cp <= 0x302du32 { return BC_NSM }
+        if (cp >= 0x3001u32 && cp <= 0x3004u32)
+            || (cp >= 0x3008u32 && cp <= 0x3020u32)
+            || cp == 0x3030u32 || cp == 0x3036u32 || cp == 0x3037u32
+            || (cp >= 0x303du32 && cp <= 0x303fu32)
+        {
+            return BC_ON
+        }
+        return BC_L
+    }
+    if cp == 0x3099u32 || cp == 0x309au32 { return BC_NSM }
+    // Hebrew Presentation Forms (FB1D..FB4F)
+    if cp >= 0xfb1du32 && cp <= 0xfb4fu32 {
+        if cp == 0xfb1eu32 { return BC_NSM }
+        if cp == 0xfb29u32 { return BC_ES }
+        return BC_R
+    }
+    // Arabic Presentation Forms-A (FB50..FDFF)
+    if cp >= 0xfb50u32 && cp <= 0xfdffu32 {
+        if (cp >= 0xfd3eu32 && cp <= 0xfd4fu32) || cp == 0xfdcfu32 || (cp >= 0xfdfdu32 && cp <= 0xfdffu32) {
+            return BC_ON
+        }
+        return BC_AL
+    }
+    if (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xfe20u32 && cp <= 0xfe2fu32) { return BC_NSM }
+    if cp >= 0xfe50u32 && cp <= 0xfe6fu32 {
+        if cp == 0xfe50u32 || cp == 0xfe52u32 || cp == 0xfe55u32 { return BC_CS }
+        if cp == 0xfe5fu32 || cp == 0xfe69u32 || cp == 0xfe6au32 { return BC_ET }
+        if cp == 0xfe62u32 || cp == 0xfe63u32 { return BC_ES }
+        return BC_ON
+    }
+    // Arabic Presentation Forms-B (FE70..FEFC)
+    if cp >= 0xfe70u32 && cp <= 0xfefcu32 { return BC_AL }
+    if cp == 0xfeffu32 { return BC_BN } // BOM / ZWNBSP
+    // Halfwidth and Fullwidth Forms
+    if cp >= 0xff01u32 && cp <= 0xff65u32 {
+        if (cp >= 0xff21u32 && cp <= 0xff3au32) || (cp >= 0xff41u32 && cp <= 0xff5au32) { return BC_L }
+        if cp >= 0xff10u32 && cp <= 0xff19u32 { return BC_EN }
+        if cp >= 0xff03u32 && cp <= 0xff05u32 { return BC_ET }
+        if cp == 0xff0bu32 || cp == 0xff0du32 { return BC_ES }
+        if cp == 0xff0cu32 || cp == 0xff0eu32 || cp == 0xff0fu32 || cp == 0xff1au32 { return BC_CS }
+        return BC_ON
+    }
+    if cp >= 0xffe0u32 && cp <= 0xffe6u32 {
+        if cp == 0xffe0u32 || cp == 0xffe1u32 || cp == 0xffe5u32 || cp == 0xffe6u32 { return BC_ET }
+        return BC_ON
+    }
+    if cp >= 0xfff9u32 && cp <= 0xfffdu32 { return BC_ON }
+    // SMP RTL scripts
+    if cp >= 0x10800u32 && cp <= 0x10fffu32 {
+        if cp >= 0x10e60u32 && cp <= 0x10e7eu32 { return BC_AN } // Rumi numeral symbols
+        return BC_R
+    }
+    if cp >= 0x1e800u32 && cp <= 0x1e95fu32 {
+        if cp >= 0x1e944u32 && cp <= 0x1e94au32 { return BC_NSM } // Adlam diacritics
+        return BC_R
+    }
+    if (cp >= 0x1ec70u32 && cp <= 0x1ecbfu32) || (cp >= 0x1ed00u32 && cp <= 0x1ed3fu32) { return BC_AL }
+    if cp >= 0x1ee00u32 && cp <= 0x1eeffu32 {
+        if cp == 0x1eef0u32 || cp == 0x1eef1u32 { return BC_ON }
+        return BC_AL
+    }
+    // Emoji / Symbols & Pictographs
+    if cp >= 0x1f000u32 && cp <= 0x1faffu32 { return BC_ON }
+    if cp >= 0xe0100u32 && cp <= 0xe01efu32 { return BC_NSM }
+    BC_L
+}
+
+@inline
+priv fn bidi_is_isolate_init(c: u8) -> bool {
+    c == BC_LRI || c == BC_RLI || c == BC_FSI
+}
+
+@inline
+priv fn bidi_is_isolate(c: u8) -> bool {
+    c == BC_LRI || c == BC_RLI || c == BC_FSI || c == BC_PDI
+}
+
+@inline
+priv fn bidi_is_x9_removed(c: u8) -> bool {
+    c == BC_LRE || c == BC_RLE || c == BC_LRO || c == BC_RLO || c == BC_PDF || c == BC_BN
+}
+
+@inline
+priv fn bidi_is_ni(c: u8) -> bool {
+    c == BC_B || c == BC_S || c == BC_WS || c == BC_ON || bidi_is_isolate(c)
+}
+
+@inline
+priv fn bidi_strong_for_neutral(c: u8) -> u8 {
+    if c == BC_L { BC_L }
+    else if c == BC_R || c == BC_EN || c == BC_AN { BC_R }
+    else { 0xffu8 }
+}
+
+/// Paired bracket lookup for N0 (BD16). Returns `(kind, canonical_close_cp)` where
+/// `kind` is `0` = none, `1` = open, `2` = close.
+priv fn bidi_bracket_info(cp: u32) -> (u8, u32) {
+    match cp {
+        0x0028u32 => (1u8, 0x0029u32), 0x0029u32 => (2u8, 0x0029u32), // ( )
+        0x005bu32 => (1u8, 0x005du32), 0x005du32 => (2u8, 0x005du32), // [ ]
+        0x007bu32 => (1u8, 0x007du32), 0x007du32 => (2u8, 0x007du32), // { }
+        0x00abu32 => (1u8, 0x00bbu32), 0x00bbu32 => (2u8, 0x00bbu32), // « »
+        0x0f3au32 => (1u8, 0x0f3bu32), 0x0f3bu32 => (2u8, 0x0f3bu32),
+        0x0f3cu32 => (1u8, 0x0f3du32), 0x0f3du32 => (2u8, 0x0f3du32),
+        0x169bu32 => (1u8, 0x169cu32), 0x169cu32 => (2u8, 0x169cu32),
+        0x2039u32 => (1u8, 0x203au32), 0x203au32 => (2u8, 0x203au32), // ‹ ›
+        0x2045u32 => (1u8, 0x2046u32), 0x2046u32 => (2u8, 0x2046u32),
+        0x207du32 => (1u8, 0x207eu32), 0x207eu32 => (2u8, 0x207eu32),
+        0x208du32 => (1u8, 0x208eu32), 0x208eu32 => (2u8, 0x208eu32),
+        // U+2329/U+232A are canonically equivalent to U+3008/U+3009 (BD16).
+        0x2329u32 => (1u8, 0x3009u32), 0x232au32 => (2u8, 0x3009u32),
+        0x2768u32 => (1u8, 0x2769u32), 0x2769u32 => (2u8, 0x2769u32),
+        0x276au32 => (1u8, 0x276bu32), 0x276bu32 => (2u8, 0x276bu32),
+        0x276cu32 => (1u8, 0x276du32), 0x276du32 => (2u8, 0x276du32),
+        0x276eu32 => (1u8, 0x276fu32), 0x276fu32 => (2u8, 0x276fu32),
+        0x2770u32 => (1u8, 0x2771u32), 0x2771u32 => (2u8, 0x2771u32),
+        0x2772u32 => (1u8, 0x2773u32), 0x2773u32 => (2u8, 0x2773u32),
+        0x2774u32 => (1u8, 0x2775u32), 0x2775u32 => (2u8, 0x2775u32),
+        0x27e6u32 => (1u8, 0x27e7u32), 0x27e7u32 => (2u8, 0x27e7u32), // ⟦ ⟧
+        0x27e8u32 => (1u8, 0x27e9u32), 0x27e9u32 => (2u8, 0x27e9u32), // ⟨ ⟩
+        0x27eau32 => (1u8, 0x27ebu32), 0x27ebu32 => (2u8, 0x27ebu32), // ⟪ ⟫
+        0x27ecu32 => (1u8, 0x27edu32), 0x27edu32 => (2u8, 0x27edu32),
+        0x27eeu32 => (1u8, 0x27efu32), 0x27efu32 => (2u8, 0x27efu32),
+        0x2983u32 => (1u8, 0x2984u32), 0x2984u32 => (2u8, 0x2984u32),
+        0x2985u32 => (1u8, 0x2986u32), 0x2986u32 => (2u8, 0x2986u32),
+        0x2e22u32 => (1u8, 0x2e23u32), 0x2e23u32 => (2u8, 0x2e23u32),
+        0x2e24u32 => (1u8, 0x2e25u32), 0x2e25u32 => (2u8, 0x2e25u32),
+        0x2e26u32 => (1u8, 0x2e27u32), 0x2e27u32 => (2u8, 0x2e27u32),
+        0x2e28u32 => (1u8, 0x2e29u32), 0x2e29u32 => (2u8, 0x2e29u32),
+        0x3008u32 => (1u8, 0x3009u32), 0x3009u32 => (2u8, 0x3009u32),
+        0x300au32 => (1u8, 0x300bu32), 0x300bu32 => (2u8, 0x300bu32),
+        0x300cu32 => (1u8, 0x300du32), 0x300du32 => (2u8, 0x300du32),
+        0x300eu32 => (1u8, 0x300fu32), 0x300fu32 => (2u8, 0x300fu32),
+        0x3010u32 => (1u8, 0x3011u32), 0x3011u32 => (2u8, 0x3011u32),
+        0x3014u32 => (1u8, 0x3015u32), 0x3015u32 => (2u8, 0x3015u32),
+        0x3016u32 => (1u8, 0x3017u32), 0x3017u32 => (2u8, 0x3017u32),
+        0x3018u32 => (1u8, 0x3019u32), 0x3019u32 => (2u8, 0x3019u32),
+        0x301au32 => (1u8, 0x301bu32), 0x301bu32 => (2u8, 0x301bu32),
+        0xfe59u32 => (1u8, 0xfe5au32), 0xfe5au32 => (2u8, 0xfe5au32),
+        0xfe5bu32 => (1u8, 0xfe5cu32), 0xfe5cu32 => (2u8, 0xfe5cu32),
+        0xfe5du32 => (1u8, 0xfe5eu32), 0xfe5eu32 => (2u8, 0xfe5eu32),
+        0xff08u32 => (1u8, 0xff09u32), 0xff09u32 => (2u8, 0xff09u32),
+        0xff3bu32 => (1u8, 0xff3du32), 0xff3du32 => (2u8, 0xff3du32),
+        0xff5bu32 => (1u8, 0xff5du32), 0xff5du32 => (2u8, 0xff5du32),
+        0xff5fu32 => (1u8, 0xff60u32), 0xff60u32 => (2u8, 0xff60u32),
+        0xff62u32 => (1u8, 0xff63u32), 0xff63u32 => (2u8, 0xff63u32),
+        _ => (0u8, 0u32),
+    }
+}
+
+/// L4 mirrored glyph mapping for standalone odd-level neutral characters drawn in an LTR host context.
+/// Returns `cp` unchanged when not mirrored.
+priv fn bidi_mirror_cp(cp: u32) -> u32 {
+    match cp {
+        0x0028u32 => 0x0029u32, 0x0029u32 => 0x0028u32, // ( )
+        0x003cu32 => 0x003eu32, 0x003eu32 => 0x003cu32, // < >
+        0x005bu32 => 0x005du32, 0x005du32 => 0x005bu32, // [ ]
+        0x007bu32 => 0x007du32, 0x007du32 => 0x007bu32, // { }
+        0x00abu32 => 0x00bbu32, 0x00bbu32 => 0x00abu32, // « »
+        0x0f3au32 => 0x0f3bu32, 0x0f3bu32 => 0x0f3au32,
+        0x0f3cu32 => 0x0f3du32, 0x0f3du32 => 0x0f3cu32,
+        0x169bu32 => 0x169cu32, 0x169cu32 => 0x169bu32,
+        0x2039u32 => 0x203au32, 0x203au32 => 0x2039u32, // ‹ ›
+        0x2045u32 => 0x2046u32, 0x2046u32 => 0x2045u32,
+        0x207du32 => 0x207eu32, 0x207eu32 => 0x207du32,
+        0x208du32 => 0x208eu32, 0x208eu32 => 0x208du32,
+        0x2208u32 => 0x220bu32, 0x220bu32 => 0x2208u32, // ∈ ∋
+        0x2209u32 => 0x220cu32, 0x220cu32 => 0x2209u32, // ∉ ∌
+        0x2264u32 => 0x2265u32, 0x2265u32 => 0x2264u32, // ≤ ≥
+        0x226au32 => 0x226bu32, 0x226bu32 => 0x226au32, // ≪ ≫
+        0x2282u32 => 0x2283u32, 0x2283u32 => 0x2282u32, // ⊂ ⊃
+        0x2286u32 => 0x2287u32, 0x2287u32 => 0x2286u32, // ⊆ ⊇
+        0x2329u32 => 0x232au32, 0x232au32 => 0x2329u32,
+        0x2768u32 => 0x2769u32, 0x2769u32 => 0x2768u32,
+        0x276au32 => 0x276bu32, 0x276bu32 => 0x276au32,
+        0x276cu32 => 0x276du32, 0x276du32 => 0x276cu32,
+        0x276eu32 => 0x276fu32, 0x276fu32 => 0x276eu32,
+        0x2770u32 => 0x2771u32, 0x2771u32 => 0x2770u32,
+        0x2772u32 => 0x2773u32, 0x2773u32 => 0x2772u32,
+        0x2774u32 => 0x2775u32, 0x2775u32 => 0x2774u32,
+        0x27e6u32 => 0x27e7u32, 0x27e7u32 => 0x27e6u32,
+        0x27e8u32 => 0x27e9u32, 0x27e9u32 => 0x27e8u32, // ⟨ ⟩
+        0x27eau32 => 0x27ebu32, 0x27ebu32 => 0x27eau32,
+        0x27ecu32 => 0x27edu32, 0x27edu32 => 0x27ecu32,
+        0x27eeu32 => 0x27efu32, 0x27efu32 => 0x27eeu32,
+        0x2983u32 => 0x2984u32, 0x2984u32 => 0x2983u32,
+        0x2985u32 => 0x2986u32, 0x2986u32 => 0x2985u32,
+        0x2e22u32 => 0x2e23u32, 0x2e23u32 => 0x2e22u32,
+        0x2e24u32 => 0x2e25u32, 0x2e25u32 => 0x2e24u32,
+        0x2e26u32 => 0x2e27u32, 0x2e27u32 => 0x2e26u32,
+        0x2e28u32 => 0x2e29u32, 0x2e29u32 => 0x2e28u32,
+        0x3008u32 => 0x3009u32, 0x3009u32 => 0x3008u32,
+        0x300au32 => 0x300bu32, 0x300bu32 => 0x300au32,
+        0x300cu32 => 0x300du32, 0x300du32 => 0x300cu32,
+        0x300eu32 => 0x300fu32, 0x300fu32 => 0x300eu32,
+        0x3010u32 => 0x3011u32, 0x3011u32 => 0x3010u32,
+        0x3014u32 => 0x3015u32, 0x3015u32 => 0x3014u32,
+        0x3016u32 => 0x3017u32, 0x3017u32 => 0x3016u32,
+        0x3018u32 => 0x3019u32, 0x3019u32 => 0x3018u32,
+        0x301au32 => 0x301bu32, 0x301bu32 => 0x301au32,
+        0xfe59u32 => 0xfe5au32, 0xfe5au32 => 0xfe59u32,
+        0xfe5bu32 => 0xfe5cu32, 0xfe5cu32 => 0xfe5bu32,
+        0xfe5du32 => 0xfe5eu32, 0xfe5eu32 => 0xfe5du32,
+        0xff08u32 => 0xff09u32, 0xff09u32 => 0xff08u32,
+        0xff1cu32 => 0xff1eu32, 0xff1eu32 => 0xff1cu32,
+        0xff3bu32 => 0xff3du32, 0xff3du32 => 0xff3bu32,
+        0xff5bu32 => 0xff5du32, 0xff5du32 => 0xff5bu32,
+        0xff5fu32 => 0xff60u32, 0xff60u32 => 0xff5fu32,
+        0xff62u32 => 0xff63u32, 0xff63u32 => 0xff62u32,
+        _ => cp,
+    }
+}
+
+priv fn bidi_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+priv fn bidi_has_mirror(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, len) = tx_utf8_scalar_at(s, i)
+        if bidi_mirror_cp(cp) != cp { return true }
+        i += if len > 0u64 { len } else { 1u64 }
+    }
+    false
+}
+
+/// Returns `s` with each L4-mirrored codepoint replaced by its mirror partner.
+priv fn bidi_mirror_str(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let (cp, len) = tx_utf8_scalar_at(s, i)
+        let step = if len > 0u64 { len } else { 1u64 }
+        let mcp = bidi_mirror_cp(cp)
+        if mcp != cp {
+            bidi_push_utf8(mut out, mcp)
+        } else {
+            out.push_str_range(s, i, step)
+        }
+        i += step
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// UAX #9 P2/P3: returns `1` if the first strong character (skipping isolate interiors)
+/// is `R` or `AL`, else `0`. When `stop_at_pdi` is true (for FSI, X5c), stops at an unmatched `PDI`.
+priv fn bidi_first_strong_level(cls: [u8], start: u64, end: u64, stop_at_pdi: bool) -> u8 {
+    let depth: u32 = 0u32
+    for i in start..end {
+        let c = cls[i]
+        if bidi_is_isolate_init(c) {
+            depth += 1u32
+        } else if c == BC_PDI {
+            if depth > 0u32 {
+                depth -= 1u32
+            } else if stop_at_pdi {
+                break
+            }
+        } else if depth == 0u32 {
+            if c == BC_L { return 0u8 }
+            if c == BC_R || c == BC_AL { return 1u8 }
+        }
+    }
+    0u8
+}
+
+/// Sets a bracket and any immediately following original-`NSM` chars in `seq` to `new_cls` (N0).
+priv fn bidi_set_bracket_type(seq: [u64], orig_cls: [u8], mut cls: Vec<u8>, pos: u64, new_cls: u8) {
+    cls[seq[pos]] = new_cls
+    let m = seq.len()
+    let k = pos + 1u64
+    while k < m && orig_cls[seq[k]] == BC_NSM {
+        cls[seq[k]] = new_cls
+        k += 1u64
+    }
+}
+
+/// Resolves W1–W7, N0, N1–N2, and I1–I2 on one isolating run sequence `seq`.
+priv fn bidi_resolve_irs(
+    seq: [u64],
+    cps: [u32],
+    orig_cls: [u8],
+    seq_level: u8,
+    sos: u8,
+    eos: u8,
+    mut cls: Vec<u8>,
+    mut levels: Vec<u8>,
+) {
+    let m = seq.len()
+    if m == 0u64 { return }
+
+    // W1: nonspacing marks take the preceding character's type (or ON after isolate, sos at start).
+    for j in 0u64..m {
+        let idx = seq[j]
+        if cls[idx] == BC_NSM {
+            if j == 0u64 {
+                cls[idx] = sos
+            } else {
+                let pc = cls[seq[j - 1u64]]
+                cls[idx] = if bidi_is_isolate(pc) { BC_ON } else { pc }
+            }
+        }
+    }
+
+    // W2: EN following AL (as most recent strong R/L/AL) becomes AN.
+    let last_strong = sos
+    for j in 0u64..m {
+        let idx = seq[j]
+        let c = cls[idx]
+        if c == BC_L || c == BC_R || c == BC_AL {
+            last_strong = c
+        } else if c == BC_EN && last_strong == BC_AL {
+            cls[idx] = BC_AN
+        }
+    }
+
+    // W3: change all AL to R.
+    for j in 0u64..m {
+        let idx = seq[j]
+        if cls[idx] == BC_AL { cls[idx] = BC_R }
+    }
+
+    // W4: single ES between two EN -> EN; single CS between two EN -> EN or two AN -> AN.
+    if m >= 3u64 {
+        for j in 1u64..(m - 1u64) {
+            let idx = seq[j]
+            let c = cls[idx]
+            if c == BC_ES {
+                if cls[seq[j - 1u64]] == BC_EN && cls[seq[j + 1u64]] == BC_EN {
+                    cls[idx] = BC_EN
+                }
+            } else if c == BC_CS {
+                let prev = cls[seq[j - 1u64]]
+                let next = cls[seq[j + 1u64]]
+                if prev == BC_EN && next == BC_EN {
+                    cls[idx] = BC_EN
+                } else if prev == BC_AN && next == BC_AN {
+                    cls[idx] = BC_AN
+                }
+            }
+        }
+    }
+
+    // W5: contiguous sequence of ET adjacent to EN becomes EN.
+    let j: u64 = 0u64
+    while j < m {
+        if cls[seq[j]] == BC_ET {
+            let a = j
+            while j < m && cls[seq[j]] == BC_ET { j += 1u64 }
+            let adj_en = (a > 0u64 && cls[seq[a - 1u64]] == BC_EN)
+                || (j < m && cls[seq[j]] == BC_EN)
+            if adj_en {
+                for k in a..j { cls[seq[k]] = BC_EN }
+            }
+        } else {
+            j += 1u64
+        }
+    }
+
+    // W6: remaining ES, ET, CS become ON.
+    for k in 0u64..m {
+        let idx = seq[k]
+        let c = cls[idx]
+        if c == BC_ES || c == BC_ET || c == BC_CS { cls[idx] = BC_ON }
+    }
+
+    // W7: EN following L (as most recent strong L/R) becomes L.
+    last_strong = sos
+    for k in 0u64..m {
+        let idx = seq[k]
+        let c = cls[idx]
+        if c == BC_L || c == BC_R {
+            last_strong = c
+        } else if c == BC_EN && last_strong == BC_L {
+            cls[idx] = BC_L
+        }
+    }
+
+    // N0: paired brackets (BD16, stack capped at 63).
+    let e_dir = if (seq_level & 1u8) == 1u8 { BC_R } else { BC_L }
+    let o_dir = if e_dir == BC_L { BC_R } else { BC_L }
+    let bstack: Vec<BidiBracketOpen> = []
+    let pairs: Vec<BidiBracketPair> = []
+    for k in 0u64..m {
+        let idx = seq[k]
+        if cls[idx] != BC_ON { continue }
+        let (bk, close_cp) = bidi_bracket_info(cps[idx])
+        if bk == 1u8 {
+            if bstack.len() >= BIDI_MAX_BRACKET_STACK { break }
+            bstack.push(BidiBracketOpen { pos: k, close_cp })
+        } else if bk == 2u8 && !bstack.is_empty() {
+            let si = bstack.len()
+            while si > 0u64 {
+                si -= 1u64
+                if bstack[si].close_cp == close_cp {
+                    pairs.push(BidiBracketPair { open_pos: bstack[si].pos, close_pos: k })
+                    bstack.truncate(si)
+                    break
+                }
+            }
+        }
+    }
+    if !pairs.is_empty() {
+        // Sort bracket pairs by opening position ascending (insertion sort).
+        for pi in 1u64..pairs.len() {
+            let key = pairs[pi]
+            let q = pi
+            while q > 0u64 && pairs[q - 1u64].open_pos > key.open_pos {
+                pairs[q] = pairs[q - 1u64]
+                q -= 1u64
+            }
+            pairs[q] = key
+        }
+        for pi in 0u64..pairs.len() {
+            let oj = pairs[pi].open_pos
+            let cj = pairs[pi].close_pos
+            let found_e = false
+            let found_o = false
+            for k in (oj + 1u64)..cj {
+                let st = bidi_strong_for_neutral(cls[seq[k]])
+                if st == e_dir {
+                    found_e = true
+                    break
+                } else if st == o_dir {
+                    found_o = true
+                }
+            }
+            if found_e {
+                bidi_set_bracket_type(seq, orig_cls, mut cls, oj, e_dir)
+                bidi_set_bracket_type(seq, orig_cls, mut cls, cj, e_dir)
+            } else if found_o {
+                let ctx = sos
+                let back = oj
+                while back > 0u64 {
+                    back -= 1u64
+                    let st = bidi_strong_for_neutral(cls[seq[back]])
+                    if st != 0xffu8 {
+                        ctx = st
+                        break
+                    }
+                }
+                let chosen = if ctx == o_dir { o_dir } else { e_dir }
+                bidi_set_bracket_type(seq, orig_cls, mut cls, oj, chosen)
+                bidi_set_bracket_type(seq, orig_cls, mut cls, cj, chosen)
+            }
+        }
+    }
+
+    // N1–N2: remaining neutrals and isolate formatting characters.
+    let ni: u64 = 0u64
+    while ni < m {
+        if bidi_is_ni(cls[seq[ni]]) {
+            let a = ni
+            while ni < m && bidi_is_ni(cls[seq[ni]]) { ni += 1u64 }
+            let left = if a == 0u64 { sos } else { bidi_strong_for_neutral(cls[seq[a - 1u64]]) }
+            let right = if ni == m { eos } else { bidi_strong_for_neutral(cls[seq[ni]]) }
+            let resolved = if left == right && left != 0xffu8 { left } else { e_dir }
+            for k in a..ni { cls[seq[k]] = resolved }
+        } else {
+            ni += 1u64
+        }
+    }
+
+    // I1–I2: resolve implicit embedding levels.
+    for k in 0u64..m {
+        let idx = seq[k]
+        let c = cls[idx]
+        let lvl = levels[idx]
+        if (lvl & 1u8) == 0u8 {
+            if c == BC_R { levels[idx] = lvl + 1u8 }
+            else if c == BC_AN || c == BC_EN { levels[idx] = lvl + 2u8 }
+        } else {
+            if c == BC_L || c == BC_EN || c == BC_AN { levels[idx] = lvl + 1u8 }
+        }
+    }
+}
+
+/// Resolves UAX #9 embedding levels for a single paragraph (no embedded `\r`/`\n`).
+/// `dir`: `0` = Auto (P2/P3), `1` = forced LTR, `2` = forced RTL.
+priv fn bidi_resolve_paragraph(text: str, dir: u32) -> BidiPara {
+    let tlen = text.len()
+    if tlen == 0u64 {
+        let bl: u8 = if dir == 2u32 { 1u8 } else { 0u8 }
+        return BidiPara {
+            base_level: bl,
+            has_rtl: bl == 1u8,
+            byte_starts: [],
+            orig_cls: [],
+            levels: [],
+        }
+    }
+
+    let cps: Vec<u32> = Vec.with_capacity(tlen)
+    let byte_starts: Vec<u32> = Vec.with_capacity(tlen)
+    let orig_cls: Vec<u8> = Vec.with_capacity(tlen)
+    let pos: u64 = 0u64
+    while pos < tlen {
+        let (cp, len) = tx_utf8_scalar_at(text, pos)
+        let step = if len > 0u64 { len } else { 1u64 }
+        cps.push(cp)
+        byte_starts.push(pos.to_u32())
+        orig_cls.push(bidi_class_of(cp))
+        pos += step
+    }
+    let n = cps.len()
+
+    // P2–P3: paragraph embedding level.
+    let base_level: u8 = if dir == 1u32 {
+        0u8
+    } else if dir == 2u32 {
+        1u8
+    } else {
+        bidi_first_strong_level(orig_cls.view_of(), 0u64, n, false)
+    }
+
+    // X1–X8: explicit levels and directions.
+    let cls = orig_cls.clone()
+    let levels: Vec<u8> = Vec.with_capacity(n)
+    let removed: Vec<bool> = Vec.with_capacity(n)
+    for _i in 0u64..n {
+        levels.push(base_level)
+        removed.push(false)
+    }
+
+    let stack: Vec<BidiStatus> = [BidiStatus { level: base_level, override_dir: 0u8, isolate: false }]
+    let ov_isolate: u32 = 0u32
+    let ov_embed: u32 = 0u32
+    let valid_isolate: u32 = 0u32
+
+    for i in 0u64..n {
+        let c = orig_cls[i]
+        let top = stack[stack.len() - 1u64]
+        if c == BC_RLE || c == BC_RLO {
+            levels[i] = top.level
+            let new_lvl = (top.level + 1u8) | 1u8
+            if new_lvl <= BIDI_MAX_DEPTH && ov_isolate == 0u32 && ov_embed == 0u32 {
+                stack.push(BidiStatus { level: new_lvl, override_dir: if c == BC_RLO { 2u8 } else { 0u8 }, isolate: false })
+            } else if ov_isolate == 0u32 {
+                ov_embed += 1u32
+            }
+        } else if c == BC_LRE || c == BC_LRO {
+            levels[i] = top.level
+            let new_lvl = (top.level + 2u8) & 0xfeu8
+            if new_lvl <= BIDI_MAX_DEPTH && ov_isolate == 0u32 && ov_embed == 0u32 {
+                stack.push(BidiStatus { level: new_lvl, override_dir: if c == BC_LRO { 1u8 } else { 0u8 }, isolate: false })
+            } else if ov_isolate == 0u32 {
+                ov_embed += 1u32
+            }
+        } else if c == BC_RLI || c == BC_LRI || c == BC_FSI {
+            let as_rli = if c == BC_FSI {
+                bidi_first_strong_level(orig_cls.view_of(), i + 1u64, n, true) == 1u8
+            } else {
+                c == BC_RLI
+            }
+            levels[i] = top.level
+            if top.override_dir == 1u8 { cls[i] = BC_L }
+            else if top.override_dir == 2u8 { cls[i] = BC_R }
+            let new_lvl = if as_rli { (top.level + 1u8) | 1u8 } else { (top.level + 2u8) & 0xfeu8 }
+            if new_lvl <= BIDI_MAX_DEPTH && ov_isolate == 0u32 && ov_embed == 0u32 {
+                valid_isolate += 1u32
+                stack.push(BidiStatus { level: new_lvl, override_dir: 0u8, isolate: true })
+            } else {
+                ov_isolate += 1u32
+            }
+        } else if c == BC_PDI {
+            if ov_isolate > 0u32 {
+                ov_isolate -= 1u32
+            } else if valid_isolate > 0u32 {
+                ov_embed = 0u32
+                while stack.len() > 1u64 && !stack[stack.len() - 1u64].isolate {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                if stack.len() > 1u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+                valid_isolate -= 1u32
+            }
+            let top2 = stack[stack.len() - 1u64]
+            levels[i] = top2.level
+            if top2.override_dir == 1u8 { cls[i] = BC_L }
+            else if top2.override_dir == 2u8 { cls[i] = BC_R }
+        } else if c == BC_PDF {
+            if ov_isolate == 0u32 {
+                if ov_embed > 0u32 {
+                    ov_embed -= 1u32
+                } else if !top.isolate && stack.len() >= 2u64 {
+                    stack.truncate(stack.len() - 1u64)
+                }
+            }
+            levels[i] = stack[stack.len() - 1u64].level
+        } else if c == BC_B {
+            levels[i] = base_level
+        } else {
+            levels[i] = top.level
+            if c != BC_BN {
+                if top.override_dir == 1u8 { cls[i] = BC_L }
+                else if top.override_dir == 2u8 { cls[i] = BC_R }
+            }
+        }
+        if bidi_is_x9_removed(c) {
+            removed[i] = true
+        }
+    }
+
+    // X9: collect non-removed character indices.
+    let active: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if !removed[i] { active.push(i) }
+    }
+    let na = active.len()
+
+    if na > 0u64 {
+        // X10: partition `active` into level runs and link isolating run sequences (BD9/BD13).
+        let level_runs: Vec<BidiLevelRun> = []
+        let run_of: Vec<u64> = Vec.with_capacity(na)
+        let rs: u64 = 0u64
+        while rs < na {
+            let lvl = levels[active[rs]]
+            let re = rs + 1u64
+            while re < na && levels[active[re]] == lvl { re += 1u64 }
+            let ridx = level_runs.len()
+            level_runs.push(BidiLevelRun { start: rs, end: re, level: lvl })
+            for _k in rs..re { run_of.push(ridx) }
+            rs = re
+        }
+
+        let match_pdi: Vec<u64> = Vec.with_capacity(na)
+        for _k in 0u64..na { match_pdi.push(BIDI_NO_IDX) }
+        let iso_stack: Vec<u64> = []
+        for k in 0u64..na {
+            let oc = orig_cls[active[k]]
+            if bidi_is_isolate_init(oc) {
+                iso_stack.push(k)
+            } else if oc == BC_PDI && !iso_stack.is_empty() {
+                let init_k = iso_stack[iso_stack.len() - 1u64]
+                iso_stack.truncate(iso_stack.len() - 1u64)
+                match_pdi[init_k] = k
+            }
+        }
+
+        let nr = level_runs.len()
+        let next_run: Vec<u64> = Vec.with_capacity(nr)
+        let is_cont: Vec<bool> = Vec.with_capacity(nr)
+        for _r in 0u64..nr {
+            next_run.push(BIDI_NO_IDX)
+            is_cont.push(false)
+        }
+        for r in 0u64..nr {
+            let last_k = level_runs[r].end - 1u64
+            let pdi_k = match_pdi[last_k]
+            if pdi_k != BIDI_NO_IDX {
+                let tr = run_of[pdi_k]
+                if tr > r && level_runs[tr].start == pdi_k && level_runs[tr].level == level_runs[r].level {
+                    next_run[r] = tr
+                    is_cont[tr] = true
+                }
+            }
+        }
+
+        // Snapshot explicit levels before I1–I2 so sos/eos of later sequences see X1–X8 levels.
+        let exp_levels = levels.clone()
+        let seq: Vec<u64> = []
+        for r in 0u64..nr {
+            if is_cont[r] { continue }
+            seq.clear()
+            let cur_r = r
+            let final_r = r
+            loop {
+                let lr = level_runs[cur_r]
+                for k in lr.start..lr.end { seq.push(active[k]) }
+                final_r = cur_r
+                let nr_idx = next_run[cur_r]
+                if nr_idx == BIDI_NO_IDX { break }
+                cur_r = nr_idx
+            }
+            let seq_lvl = level_runs[r].level
+            let first_k = level_runs[r].start
+            let prev_lvl = if first_k > 0u64 { exp_levels[active[first_k - 1u64]] } else { base_level }
+            let sos_lvl = if prev_lvl > seq_lvl { prev_lvl } else { seq_lvl }
+            let sos = if (sos_lvl & 1u8) == 1u8 { BC_R } else { BC_L }
+
+            let last_k = level_runs[final_r].end - 1u64
+            let last_oc = orig_cls[active[last_k]]
+            let next_lvl = if bidi_is_isolate_init(last_oc) {
+                base_level
+            } else if last_k + 1u64 < na {
+                exp_levels[active[last_k + 1u64]]
+            } else {
+                base_level
+            }
+            let eos_lvl = if next_lvl > seq_lvl { next_lvl } else { seq_lvl }
+            let eos = if (eos_lvl & 1u8) == 1u8 { BC_R } else { BC_L }
+
+            bidi_resolve_irs(seq.view_of(), cps.view_of(), orig_cls.view_of(), seq_lvl, sos, eos, mut cls, mut levels)
+        }
+    }
+
+    // Retain X9-removed characters at the preceding character's resolved level (UAX #9 §5.2)
+    // so ZWJ/ZWNJ inside an Arabic word stays at the word's exact embedding level.
+    let has_rtl = base_level == 1u8
+    for i in 0u64..n {
+        if removed[i] {
+            levels[i] = if i > 0u64 { levels[i - 1u64] } else { base_level }
+        }
+        if levels[i] > 0u8 { has_rtl = true }
+    }
+
+    BidiPara {
+        base_level,
+        has_rtl,
+        byte_starts: move byte_starts,
+        orig_cls: move orig_cls,
+        levels: move levels,
+    }
+}
+
+/// Binary-searches `bp.byte_starts` for the scalar index containing `rel_byte`.
+priv fn bidi_char_index_at(bp: BidiPara, rel_byte: u32) -> u64 {
+    let n = bp.byte_starts.len()
+    if n == 0u64 { return 0u64 }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if bp.byte_starts[mid] <= rel_byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { 0u64 } else { lo - 1u64 }
+}
+
+/// UAX #9 L1: resets segment/paragraph separators, whitespace/isolates immediately before
+/// them, and trailing whitespace/isolates at the end of a line back to `base_level`.
+priv fn bidi_apply_l1(mut levels: Vec<u8>, is_ws: [bool], is_seg: [bool], base_level: u8) {
+    let n = levels.len()
+    if n == 0u64 { return }
+    for i in 0u64..n {
+        if is_seg[i] {
+            levels[i] = base_level
+            let k = i
+            while k > 0u64 && is_ws[k - 1u64] {
+                k -= 1u64
+                levels[k] = base_level
+            }
+        }
+    }
+    let t = n
+    while t > 0u64 && is_ws[t - 1u64] {
+        t -= 1u64
+        levels[t] = base_level
+    }
+}
+
+/// UAX #9 L2: returns logical indices `0..levels.len()` reordered into visual left-to-right order.
+priv fn bidi_reorder_levels(levels: [u8]) -> Vec<u32> {
+    let n = levels.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let max_lvl: u8 = 0u8
+    let min_odd: u8 = 0xffu8
+    for i in 0u64..n {
+        order.push(i.to_u32())
+        let lv = levels[i]
+        if lv > max_lvl { max_lvl = lv }
+        if (lv & 1u8) == 1u8 && lv < min_odd { min_odd = lv }
+    }
+    if min_odd == 0xffu8 || n <= 1u64 { return order }
+
+    let lvl = max_lvl
+    loop {
+        let i: u64 = 0u64
+        while i < n {
+            if levels[order[i].to_u64()] >= lvl {
+                let a = i
+                while i < n && levels[order[i].to_u64()] >= lvl { i += 1u64 }
+                let lo = a
+                let hi = i - 1u64
+                while lo < hi {
+                    let tmp = order[lo]
+                    order[lo] = order[hi]
+                    order[hi] = tmp
+                    lo += 1u64
+                    hi -= 1u64
+                }
+            } else {
+                i += 1u64
+            }
+        }
+        if lvl == min_odd { break }
+        lvl -= 1u8
+    }
+    order
+}
+
+/// Returns the Arabic joining type (`AJ_U`, `AJ_R`, `AJ_D`, `AJ_C`, `AJ_T`) for `cp`.
+priv fn bidi_arabic_joining_type(cp: u32) -> u8 {
+    if cp == 0x200du32 || cp == 0x0640u32 { return AJ_C }
+    if cp == 0x200cu32 { return AJ_U }
+    if cp < 0x0600u32 {
+        if cp >= 0x0300u32 && cp <= 0x036fu32 { return AJ_T }
+        return AJ_U
+    }
+    if cp <= 0x06ffu32 {
+        if (cp >= 0x0610u32 && cp <= 0x061au32)
+            || (cp >= 0x064bu32 && cp <= 0x065fu32)
+            || cp == 0x0670u32
+            || (cp >= 0x06d6u32 && cp <= 0x06dcu32)
+            || (cp >= 0x06dfu32 && cp <= 0x06e4u32)
+            || cp == 0x06e7u32 || cp == 0x06e8u32
+            || (cp >= 0x06eau32 && cp <= 0x06edu32)
+        {
+            return AJ_T
+        }
+        if cp == 0x0620u32 || cp == 0x0626u32 || cp == 0x0628u32 { return AJ_D }
+        if (cp >= 0x0622u32 && cp <= 0x0625u32) || cp == 0x0627u32 || cp == 0x0629u32 { return AJ_R }
+        if cp >= 0x062au32 && cp <= 0x062eu32 { return AJ_D }
+        if cp >= 0x062fu32 && cp <= 0x0632u32 { return AJ_R }
+        if cp >= 0x0633u32 && cp <= 0x063fu32 { return AJ_D }
+        if cp >= 0x0641u32 && cp <= 0x0647u32 { return AJ_D }
+        if cp == 0x0648u32 { return AJ_R }
+        if cp == 0x0649u32 || cp == 0x064au32 { return AJ_D }
+        if cp == 0x066eu32 || cp == 0x066fu32 { return AJ_D }
+        if (cp >= 0x0671u32 && cp <= 0x0673u32) || (cp >= 0x0675u32 && cp <= 0x0677u32) { return AJ_R }
+        if cp >= 0x0678u32 && cp <= 0x0687u32 { return AJ_D }
+        if cp >= 0x0688u32 && cp <= 0x0699u32 { return AJ_R }
+        if cp >= 0x069au32 && cp <= 0x06bfu32 { return AJ_D }
+        if cp == 0x06c0u32 || (cp >= 0x06c3u32 && cp <= 0x06cbu32) || cp == 0x06cdu32 || cp == 0x06cfu32 { return AJ_R }
+        if cp == 0x06c1u32 || cp == 0x06c2u32 || cp == 0x06ccu32 || cp == 0x06ceu32 || cp == 0x06d0u32 || cp == 0x06d1u32 { return AJ_D }
+        if cp == 0x06d2u32 || cp == 0x06d3u32 || cp == 0x06d5u32 || cp == 0x06eeu32 || cp == 0x06efu32 { return AJ_R }
+        if (cp >= 0x06fau32 && cp <= 0x06fcu32) || cp == 0x06ffu32 { return AJ_D }
+        return AJ_U
+    }
+    if cp >= 0x0750u32 && cp <= 0x077fu32 {
+        if cp == 0x0759u32 || cp == 0x075au32 || cp == 0x076bu32 || cp == 0x076cu32
+            || cp == 0x0771u32 || cp == 0x0773u32 || cp == 0x0774u32 || cp == 0x0778u32 || cp == 0x0779u32
+        {
+            return AJ_R
+        }
+        return AJ_D
+    }
+    if (cp >= 0x0897u32 && cp <= 0x089fu32) || (cp >= 0x08cau32 && cp <= 0x08e1u32) || (cp >= 0x08e3u32 && cp <= 0x08ffu32) {
+        return AJ_T
+    }
+    if (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xfe20u32 && cp <= 0xfe2fu32) { return AJ_T }
+    AJ_U
+}
+
+/// Checks whether the boundary between `prefix` and `suffix` cursively joins two Arabic
+/// characters (ignoring transparent combining marks), and whether it splits a `lam-alef` ligature.
+priv fn bidi_arabic_joins_across(prefix: str, suffix: str) -> (bool, bool) {
+    let pn = prefix.len()
+    let sn = suffix.len()
+    if pn == 0u64 || sn == 0u64 { return (false, false) }
+
+    // Walk backward from end of `prefix` to find the last non-transparent scalar.
+    let prev_cp: u32 = 0u32
+    let prev_jt: u8 = AJ_U
+    let p = pn
+    while p > 0u64 {
+        p -= 1u64
+        while p > 0u64 && (prefix.byte(p) & 0xc0u8) == 0x80u8 { p -= 1u64 }
+        let (cp, _) = tx_utf8_scalar_at(prefix, p)
+        let jt = bidi_arabic_joining_type(cp)
+        if jt != AJ_T {
+            prev_cp = cp
+            prev_jt = jt
+            break
+        }
+    }
+    if prev_jt != AJ_D && prev_jt != AJ_C { return (false, false) }
+
+    // Walk forward from start of `suffix` to find the first non-transparent scalar.
+    let next_cp: u32 = 0u32
+    let next_jt: u8 = AJ_U
+    let s: u64 = 0u64
+    while s < sn {
+        let (cp, len) = tx_utf8_scalar_at(suffix, s)
+        let jt = bidi_arabic_joining_type(cp)
+        if jt != AJ_T {
+            next_cp = cp
+            next_jt = jt
+            break
+        }
+        s += if len > 0u64 { len } else { 1u64 }
+    }
+    let joins = next_jt == AJ_R || next_jt == AJ_D || next_jt == AJ_C
+    let is_la = prev_cp == 0x0644u32
+        && (next_cp == 0x0622u32 || next_cp == 0x0623u32 || next_cp == 0x0625u32 || next_cp == 0x0627u32)
+    (joins, is_la)
+}
+
+// ============================================================================
+// Inline unit tests
+// ============================================================================
+
+priv fn bidi_test_visual_runs(text: str, dir: u32) -> Vec<str> needs { TextMeasureHost } {
+    let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+    let desc = TxDesc {}
+    desc.t = text.clone()
+    desc.dir = dir
+    desc.base.s = 20.0
+    let layout = tx_layout_text(mut tc.metrics, desc, std.f64.INFINITY, std.f64.INFINITY)
+    let out: Vec<str> = []
+    if layout.lines.is_empty() { return out }
+    let ln = layout.lines[0u64]
+    let pl = tx_place_line(0u32, ln, layout.w, 0.0)
+    if !ln.has_bidi {
+        for i in 0u64..ln.items.len() {
+            let it = ln.items[i]
+            if !it.hanging && !it.is_space && !it.text.is_empty() {
+                out.push(it.text.clone())
+            }
+        }
+        return out
+    }
+    let vis = tx_line_visual_items(ln, pl, false)
+    for vi in 0u64..vis.len() {
+        let it = ln.items[vis[vi].item_idx.to_u64()]
+        if !it.is_space && !it.bidi_ctrl && !it.text.is_empty() {
+            out.push(if it.bidi_mirror { bidi_mirror_str(it.text) } else { it.text.clone() })
+        }
+    }
+    out
+}
+
+test "bidi: fast path, classification, P2/P3, and UAX #9 visual ordering" {
+    // Pure ASCII and non-RTL scripts skip bidi unless forced RTL (dir == 2).
+    assert !bidi_needs_processing("Hello, world! 2026 (test)", 0u32)
+    assert !bidi_needs_processing("Hello, world!", 1u32)
+    assert !bidi_needs_processing("Café — 日本語 🎨", 0u32)
+    assert !bidi_needs_processing("", 0u32)
+    assert bidi_needs_processing("Hello", 2u32)
+    assert bidi_needs_processing("", 2u32)
+    assert bidi_needs_processing("تجربة", 0u32)
+    assert bidi_needs_processing("שלום", 0u32)
+    assert bidi_needs_processing("a\u{200F}b", 0u32)
+    assert bidi_needs_processing("a\u{202B}b\u{202C}", 0u32)
+    assert bidi_needs_processing("a\u{2067}b\u{2069}", 0u32)
+
+    // Key Bidi_Class distinctions.
+    assert bidi_class_of(0x0660u32) == BC_AN // Arabic-Indic 0
+    assert bidi_class_of(0x06f0u32) == BC_EN // Extended Arabic-Indic 0
+    assert bidi_class_of(0x060cu32) == BC_CS // Arabic comma
+    assert bidi_class_of(0x060du32) == BC_AL // Arabic date sep
+    assert bidi_class_of(0x061bu32) == BC_AL // Arabic semicolon
+    assert bidi_class_of(0x061cu32) == BC_AL // ALM
+    assert bidi_class_of(0x061fu32) == BC_AL // Arabic question mark
+    assert bidi_class_of(0x066au32) == BC_ET // Arabic percent
+    assert bidi_class_of(0x066bu32) == BC_AN // Arabic decimal sep
+    assert bidi_class_of(0x066cu32) == BC_AN // Arabic thousands sep
+    assert bidi_class_of(0x064eu32) == BC_NSM // fatha
+    assert bidi_class_of(0x05b4u32) == BC_NSM // Hebrew hiriq
+    assert bidi_class_of(0x200cu32) == BC_BN // ZWNJ
+    assert bidi_class_of(0x200du32) == BC_BN // ZWJ
+    assert bidi_class_of(0x200eu32) == BC_L  // LRM
+    assert bidi_class_of(0x200fu32) == BC_R  // RLM
+
+    provide { TxMockMeasure } {
+        // Pure Arabic (Auto -> RTL): visual LTR is عربي, نص, تجربة.
+        let r1 = bidi_test_visual_runs("تجربة نص عربي", 0u32)
+        assert r1.len() == 3u64
+        assert r1[0u64] == "عربي" && r1[1u64] == "نص" && r1[2u64] == "تجربة"
+
+        // Mixed Arabic + English + Arabic.
+        let r2 = bidi_test_visual_runs("مرحبا Hello عالم", 0u32)
+        assert r2.len() == 3u64
+        assert r2[0u64] == "عالم" && r2[1u64] == "Hello" && r2[2u64] == "مرحبا"
+
+        // Arabic + digits (digits stay LTR on the left).
+        let r3 = bidi_test_visual_runs("تجربة 2026", 0u32)
+        assert r3.len() == 2u64
+        assert r3[0u64] == "2026" && r3[1u64] == "تجربة"
+
+        // Trailing neutral punctuation splits out and moves to the visual left.
+        let r4 = bidi_test_visual_runs("مرحبا!", 0u32)
+        assert r4.len() == 2u64
+        assert r4[0u64] == "!" && r4[1u64] == "مرحبا"
+
+        // Paired brackets (N0) + L4 mirroring: visually "(123) تجربة".
+        let r5 = bidi_test_visual_runs("تجربة (123)", 0u32)
+        assert r5.len() == 4u64
+        assert r5[0u64] == "(" && r5[1u64] == "123" && r5[2u64] == ")" && r5[3u64] == "تجربة"
+
+        // Forced LTR vs forced RTL on "Hello مرحبا" and "مرحبا Hello".
+        let r6_ltr = bidi_test_visual_runs("Hello مرحبا", 1u32)
+        assert r6_ltr.len() == 2u64 && r6_ltr[0u64] == "Hello" && r6_ltr[1u64] == "مرحبا"
+        let r6_rtl = bidi_test_visual_runs("Hello مرحبا", 2u32)
+        assert r6_rtl.len() == 2u64 && r6_rtl[0u64] == "مرحبا" && r6_rtl[1u64] == "Hello"
+        let r7_ltr = bidi_test_visual_runs("مرحبا Hello", 1u32)
+        assert r7_ltr.len() == 2u64 && r7_ltr[0u64] == "مرحبا" && r7_ltr[1u64] == "Hello"
+
+        // Hebrew (Auto -> RTL).
+        let r8 = bidi_test_visual_runs("שלום עולם", 0u32)
+        assert r8.len() == 2u64 && r8[0u64] == "עולם" && r8[1u64] == "שלום"
+
+        // Arabic with harakat (NSM stays attached inside a single intact shaping run).
+        let r9 = bidi_test_visual_runs("تَجْرِبَةٌ نَصٌّ", 0u32)
+        assert r9.len() == 2u64 && r9[0u64] == "نَصٌّ" && r9[1u64] == "تَجْرِبَةٌ"
+
+        // Explicit RLO override reverses ASCII graphemes visually and strips format controls.
+        let r10 = bidi_test_visual_runs("\u{202E}abc\u{202C}", 0u32)
+        assert r10.len() == 3u64 && r10[0u64] == "c" && r10[1u64] == "b" && r10[2u64] == "a"
+
+        // Explicit isolates: P2 skips isolate interior when choosing paragraph base level.
+        let bp_iso = bidi_resolve_paragraph("\u{2067}مرحبا\u{2069} Hello", 0u32)
+        assert bp_iso.base_level == 0u8
+        let r11 = bidi_test_visual_runs("\u{2067}مرحبا\u{2069} Hello", 0u32)
+        assert r11.len() == 2u64 && r11[0u64] == "مرحبا" && r11[1u64] == "Hello"
+
+        // Explicit RLE embedding inside LTR paragraph.
+        let r12 = bidi_test_visual_runs("A \u{202B}مرحبا عالم\u{202C} B", 1u32)
+        assert r12.len() == 4u64
+        assert r12[0u64] == "A" && r12[1u64] == "عالم" && r12[2u64] == "مرحبا" && r12[3u64] == "B"
+
+        // Multiple trailing neutral chars in RTL reverse individually.
+        let r13 = bidi_test_visual_runs("مرحبا؟!", 0u32)
+        assert r13.len() == 3u64 && r13[0u64] == "!" && r13[1u64] == "؟" && r13[2u64] == "مرحبا"
+
+        // Arabic-Indic digits stay LTR on the left of Arabic text.
+        let r14 = bidi_test_visual_runs("العدد ١٢٣", 0u32)
+        assert r14.len() == 2u64 && r14[0u64] == "١٢٣" && r14[1u64] == "العدد"
+    }
+
+    // L1 trailing whitespace and pre-segment-separator whitespace reset.
+    let lvls: Vec<u8> = [1u8, 2u8, 2u8, 2u8]
+    let ws: Vec<bool> = [false, false, true, true]
+    let seg: Vec<bool> = [false, false, false, false]
+    bidi_apply_l1(mut lvls, ws.view_of(), seg.view_of(), 1u8)
+    assert lvls[0u64] == 1u8 && lvls[1u64] == 2u8 && lvls[2u64] == 1u8 && lvls[3u64] == 1u8
+
+    let lvls2: Vec<u8> = [2u8, 2u8, 2u8, 2u8]
+    let ws2: Vec<bool> = [false, true, true, false]
+    let seg2: Vec<bool> = [false, false, true, false]
+    bidi_apply_l1(mut lvls2, ws2.view_of(), seg2.view_of(), 0u8)
+    assert lvls2[0u64] == 2u8 && lvls2[1u64] == 0u8 && lvls2[2u64] == 0u8 && lvls2[3u64] == 2u8
+
+    // Arabic joining classification (incl. transparent harakat and lam-alef).
+    assert bidi_arabic_joins_across("ت", "ج") == (true, false)
+    assert bidi_arabic_joins_across("تَ", "جْ") == (true, false)
+    assert bidi_arabic_joins_across("ر", "ب") == (false, false)
+    assert bidi_arabic_joins_across("ب", "ة") == (true, false)
+    assert bidi_arabic_joins_across("ل", "ا") == (true, true)
+    assert bidi_arabic_joins_across("لَ", "أ") == (true, true)
+    assert bidi_arabic_joins_across("ا", "ل") == (false, false)
+    assert bidi_arabic_joins_across("می\u{200C}", "خواهم") == (false, false)
+}
