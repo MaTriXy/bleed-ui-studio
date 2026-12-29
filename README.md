@@ -19,7 +19,7 @@ People and agents can work on the same file.
 
 <a href="https://bleed.build/app?sample=showcase"><img src="web/public/img/shot-design.webp" alt="The Bleed editor in Design mode, with a six-card grid selected on the canvas and its layout settings in the panel on the right." width="100%"></a>
 
-Bleed is free and needs no account. Your files stay on your computer, in browser storage, a folder, or a `.bleed` file. It is written in [Blood](https://github.com/anomalyco/blood) and compiled to WebAssembly.
+Bleed is free and needs no account. Your files stay on your computer, in browser storage, a folder, or a `.bleed` file. It is written in [Blood](https://github.com/anomalyco/blood) (~88% of the repo, ~285k lines; compiled to WebAssembly for the web and native binaries for desktop).
 
 **Desktop (alpha).** Native builds for [macOS](https://bleed.build/download/macos-arm64) (Apple silicon), [Windows](https://bleed.build/download/windows-x86_64) (x64), and [Linux](https://bleed.build/download/linux-x86_64) (x64), with the `bleed` command included. See [Releases](https://github.com/R44VC0RP/bleed/releases) for signing and install notes.
 
@@ -161,13 +161,7 @@ alias bleed="$PWD/target/blood-design"
 export BLEED_DIST="$PWD/dist"
 ```
 
-`./scripts/build.sh --dev` is quicker to build and slower to run. To make the Mac app, which needs macOS 15 and Xcode's command line tools, run this after a build:
-
-```sh
-./scripts/build-macos-app.sh --adhoc    # writes target/Bleed.app
-```
-
-To build the native desktop app on macOS or Linux, run `./scripts/build-desktop.sh`. It writes `target/desktop/bleed-desktop`. On Windows, use `scripts\build-desktop.ps1`.
+`./scripts/build.sh --dev` is quicker to build and slower to run. To build the native desktop app on macOS or Linux, run `./scripts/build-desktop.sh` (writes `target/desktop/bleed-desktop`; use `./scripts/package-desktop.sh macos --adhoc` or `linux` to package). On Windows, use `scripts\build-desktop.ps1` and `scripts\package-desktop.ps1`.
 
 A source build leaves out the 43 MB cutout model. Background removal still works with the smaller one.
 

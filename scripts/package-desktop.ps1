@@ -62,10 +62,21 @@ try {
         Write-Warning 'No SDK DXC redistributables found. Bleed will use the system shader compiler.'
     }
 
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $name = 'Bleed-windows-x86_64.zip'
     $zip = Join-Path $work $name
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip)
+    # Write forward-slash entry names (PowerShell 5.1 CreateFromDirectory emits backslashes).
+    $prefix = $stage.TrimEnd('\', '/') + '\'
+    $archive = [IO.Compression.ZipFile]::Open($zip, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach ($item in Get-ChildItem -LiteralPath $stage -Recurse -File) {
+            $entry = $item.FullName.Substring($prefix.Length).Replace('\', '/')
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $item.FullName, $entry, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
+        }
+    } finally {
+        $archive.Dispose()
+    }
     Move-Item -LiteralPath $zip -Destination (Join-Path $OutDir $name) -Force
     Write-Host "packaged $OutDir\$name"
 } finally {
