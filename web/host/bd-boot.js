@@ -285,6 +285,10 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       await ensureFonts();
       if (destroyed || !app) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
     }
+    if (cmd.startsWith("render.") || sub.startsWith("render.") || tool.startsWith("render_")) {
+      await waitPendingFonts(6000);
+      if (destroyed || !app) return { ok: false, error: { code: "unavailable", message: "Editor closed" } };
+    }
     const len = app.writeIn(JSON.stringify(env));
     const raw = withWasm(() => callOutStr(
       (p, c) => app.ex.bd_agent_rpc(app.handle, app.inPtr, len, p, c),
@@ -314,6 +318,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const text = createTextShim({
     hostEl: doc.body,
     onFontLoaded: (family, weight, style, ok) => sendExt({ op: "font.loaded", family, weight, style, ok }),
+    onFontOp: trackFontOp,
     onTextEdit: (msg) => sendExt(msg),
   });
   const net = createNetShim({
@@ -499,7 +504,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     },
     "img.ensure": (m) => void img.ensure(m.hash, m.url || ""), "img.decode": (m) => img.decode(m), "img.cancel": (m) => img.cancel(m.reqIds), "img.clear": () => img.clear(),
     "img.rgba": (m) => img.readRgba(m.reqId, m.hash, m.url || "", m.maxDim || 8192),
-    "font.face": (m) => void trackFontOp(text.loadFontFace(m.family, m.url, m.weight, m.style, m.range || "")),
+    "font.face": (m) => void trackFontOp(text.loadFontFace(m.family, m.url, m.weight, m.style, m.range || "").then((ok) => { if (m.reqKey) sendExt({ op: "font.loaded", family: m.family, weight: String(m.weight || "400"), style: String(m.style || "normal"), reqKey: String(m.reqKey), ok: !!ok }); })),
+    "font.warm": (m) => { const key = String(m.key || ""), info = text.ensureFeatureFont(m.family, m.ot || "", "", true, m.va || ""), done = () => { if (key) sendExt({ op: "font.alias", key, loading: false }); }; if (info?.status === "loading" && info.promise) trackFontOp(info.promise).finally(done); else done(); },
     "font.fetch_css": (m) => void trackFontOp(text.fetchText(m.url).then((css) => sendExt({ op: "font.css", reqId: m.reqId, url: m.url, css }))),
     "font.local": () => text.queryLocalFonts().then((fs) => sendExt({ op: "font.local_list", families: [...new Set(fs.map((f) => f.family).filter(Boolean))] })),
     "fonts.ensure": () => void ensureFonts(),
@@ -593,7 +599,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   }
   refreshRefs();
 
-  const want = root.querySelector(".bd-app")?.dataset.backend || "webgpu";
+  const want = wantGl2 ? "webgl2" : (root.querySelector(".bd-app")?.dataset.backend || "webgpu");
   if (want !== "webgl2" && navigator.gpu) {
     const gm = (await gpuModP) || await import("./bd-rhi-webgpu.js").then((m) => ({ m, pre: null })).catch(() => null);
     if (gm) rhi = await gm.m.createWebGpuRhi(canvasEl, { ...rhiOpts, preloaded: gm.pre }).catch(() => null);

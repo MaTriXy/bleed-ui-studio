@@ -87,6 +87,7 @@ priv const HI_MAX_REMOTE_PEERS: u64 = 64u64
 priv const HI_MAX_PENDING_AES: u64 = 512u64
 priv const HI_PENDING_AES_TTL_MS: u64 = 15_000u64
 priv const HI_EXP_IMG_WAIT_MS: u64 = 8_000u64
+priv const HI_EXP_FONT_WAIT_MS: u64 = 6_000u64
 
 @derive(Eq, Show)
 pub struct PendingExport {
@@ -107,6 +108,7 @@ pub struct PendingExport {
     pub doc_gen: u64 = 0u64
     pub pdf_w_pt: f64 = 0.0
     pub pdf_h_pt: f64 = 0.0
+    pub fallback_fonts_json: str = ""
 }
 
 @derive(Eq, Show)
@@ -882,46 +884,8 @@ pub fn hi_housekeep(mut rt: EditorRuntime, now_ms: u64, mut cmds: web.Cmds<Msg>)
         }
     }
 
-    // Retry any agent render waiting on async image-fill decodes / GPU bitmap uploads.
-    if hi_has_waiting_export(rt) {
-        let ready_list: Vec<PendingExport> = []
-        let kept: Vec<PendingExport> = []
-        for ei in 0u64..rt.pending_exports.len() {
-            if rt.pending_exports[ei].kind == HI_EXP_AGENT_WAIT_IMG {
-                ready_list.push(rt.pending_exports[ei].clone())
-            } else {
-                kept.push(rt.pending_exports[ei].clone())
-            }
-        }
-        rt.pending_exports = move kept
-        for ri in 0u64..ready_list.len() {
-            let pe = ready_list[ri].clone()
-            let orig_kind = if pe.wait_kind != 0u32 { pe.wait_kind } else { HI_EXP_AGENT_LOCAL }
-            pe.kind = orig_kind
-            let fb_ws = pe.ws_id
-            let fb_ws_id = pe.ws_req_id_raw.clone()
-            let fb_rid = pe.req_id
-            let fb_reply = pe.reply_json.clone()
-            if !hi_deferred_agent_ok(rt, pe.doc_gen, orig_kind, pe.agent_sid, .Read) {
-                let inner_id = hi_extract_reply_id_prefix(fb_reply, if fb_ws_id.is_empty() { "null" } else { fb_ws_id })
-                hi_send_revoked_reply(mut rt, orig_kind, fb_rid, fb_ws, fb_ws_id, pe.rpc_kind, inner_id, mut cmds)
-                continue
-            }
-            let ok = if pe.deferred_render is .Some(rr) {
-                let rrc = rr.clone()
-                hi_submit_agent_render(mut rt, rrc, move pe, mut cmds)
-            } else {
-                false
-            }
-            if !ok {
-                if orig_kind == HI_EXP_AGENT_WS {
-                    hi_send_agent_ws_reply(mut rt, mut cmds, fb_ws, fb_ws_id, fb_reply)
-                } else if orig_kind == HI_EXP_AGENT_LOCAL {
-                    hi_emit_local_rpc_reply(mut cmds, fb_rid, fb_reply)
-                }
-            }
-        }
-    }
+    // Retry any agent render waiting on async image decodes or in-flight font loads.
+    hi_retry_waiting_exports(mut rt, mut cmds)
 
     // Flush any .bleed export whose asset/thumbnail readback stalled past 10 s.
     if !rt.pending_bleed.is_empty() {
@@ -5920,6 +5884,13 @@ priv fn hi_run_agent_envelope_ex(
         pixel_preview: rt.app.pixel_preview,
         show_checker: rt.app.show_checker,
         snap_enabled: rt.app.snap_enabled,
+        has_font_face_state: true,
+    }
+    if env_json.contains("fonts.missing") || env_json.contains("fonts_missing") {
+        let (fl_ok, fl_ing, fl_bad) = hi_collect_face_state(rt)
+        ctx.loaded_font_faces = move fl_ok
+        ctx.loading_font_faces = move fl_ing
+        ctx.failed_font_faces = move fl_bad
     }
 
     let prev_doc_id = rt.app.d.id.clone()
@@ -6193,7 +6164,7 @@ priv fn hi_format_shader_errs_json(errs: [(str, str)]) -> str {
     std.bytes.Bytes.into_str_lossy(move b)
 }
 
-priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32, h: u32, mime: str, shader_errs_json: str) -> str {
+priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32, h: u32, mime: str, shader_errs_json: str, fallback_fonts_json: str = "") -> str {
     let .Ok(jd) = (try std.json.Doc.parse(reply_json)) else { return reply_json.clone() }
     let root = jd.root()
     if !root.is_object() { return reply_json.clone() }
@@ -6240,6 +6211,11 @@ priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32,
         if !shader_errs_json.is_empty() {
             mb.push_str(",\"shader_errors\":")
             mb.push_str(shader_errs_json)
+        }
+        if !fallback_fonts_json.is_empty() {
+            mb.push_str(",\"fallback_fonts\":")
+            mb.push_str(fallback_fonts_json)
+            hi_push_kv_str(mut mb, true, "font_warning", "Some text rendered with a fallback font because the requested face was missing, failed to load, or still loading.")
         }
         mb.push_byte('}')
         let txt_summary = std.bytes.Bytes.into_str_lossy(move mb)
@@ -6296,6 +6272,11 @@ priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32,
             if !shader_errs_json.is_empty() {
                 out.push_str(",\"shader_errors\":")
                 out.push_str(shader_errs_json)
+            }
+            if !fallback_fonts_json.is_empty() {
+                out.push_str(",\"fallback_fonts\":")
+                out.push_str(fallback_fonts_json)
+                hi_push_kv_str(mut out, true, "font_warning", "Some text rendered with a fallback font because the requested face was missing, failed to load, or still loading.")
             }
             hi_push_kv_str(mut out, true, "png_base64", b64)
             out.push_byte('}')
@@ -6701,6 +6682,25 @@ priv fn hi_submit_gpu_export_ex(
 ) -> bool needs { BdHost } {
     if !rt.gpu_ready { return false }
     let pid = if page_id.is_some() && (rt.app.d.idx_of(page_id) is .Some(_)) { page_id } else { rt.app.page_id }
+    let font_root = if node_id.is_some() && node_id != pid { node_id } else { pid }
+    let is_agent_exp = pe.kind == HI_EXP_AGENT_WS || pe.kind == HI_EXP_AGENT_LOCAL
+    if is_agent_exp {
+        let (fonts_waiting, fb_json) = hi_prewarm_export_fonts(mut rt, font_root, mut cmds)
+        if fonts_waiting && (pe.deferred_render is .Some(_)) {
+            let now = if rt.app.now_ms > 0u64 { rt.app.now_ms } else { hi_now_u64() }
+            let font_timed_out = (pe.created_ms > 0u64 && now >= pe.created_ms + HI_EXP_FONT_WAIT_MS) || pe.retry_count >= 240u32
+            if !font_timed_out {
+                pe.wait_kind = pe.kind
+                pe.kind = HI_EXP_AGENT_WAIT_IMG
+                pe.retry_count += 1u32
+                rt.pending_exports.push(move pe)
+                hi_emit_frame(mut cmds, false)
+                hi_sync_timer(mut rt, mut cmds)
+                return true
+            }
+        }
+        pe.fallback_fonts_json = fb_json
+    }
     if rt.app.d.layout_rev != rt.app.last_layout_rev {
         let _ = hi_remeasure_text_nodes(mut rt, "", pid)
         layout.layout_page(mut rt.app.d, pid)
@@ -6912,6 +6912,206 @@ priv fn hi_splice_result_json(reply_json: str, rpc_kind: str, new_result_json: s
     out.push_str(new_result_json)
     out.push_byte('}')
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hi_is_builtin_font_lo(lo: str) -> bool {
+    lo.is_empty() || lo == "inter" || lo == "inter variable" || lo == "jetbrains mono"
+        || lo == "system-ui" || lo == "sans-serif" || lo == "serif" || lo == "monospace"
+}
+
+priv fn hi_face_key(lo: str, wt: u16, italic: bool) -> str {
+    let cw = if wt == 0u16 { 400u16 } else { wt }
+    "$lo|$cw|${if italic { 1u32 } else { 0u32 }}"
+}
+
+/// 0 = loaded/builtin, 1 = loading/in-flight, 2 = failed, 3 = unloaded (in catalog), 4 = missing.
+priv fn hi_face_status(rt: EditorRuntime, family: str, weight: u16, italic: bool) -> u8 {
+    let fam = family.trim()
+    let lo = ascii_lower(fam)
+    if hi_is_builtin_font_lo(lo) { return 0u8 }
+    let it_s = if italic { "1" } else { "0" }
+    let fk = hi_face_key(lo, weight, italic)
+    if rt.font_face_state.lookup_str(fk) == .Some(2u8) { return 0u8 }
+    if rt.font_face_state.lookup_str("$lo|*|$it_s") == .Some(2u8) { return 0u8 }
+    if rt.font_face_state.lookup_str(fk) == .Some(3u8) { return 2u8 }
+    if rt.font_face_state.lookup_str(fk) == .Some(1u8) { return 1u8 }
+    if !rt.catalog_loaded { return 1u8 }
+    if rt.app.fonts.find_by_name(fam) is .Some(ci) {
+        let e = rt.app.fonts.entries[ci]
+        if e.source is .Local { return 0u8 }
+        return 3u8
+    }
+    4u8
+}
+
+priv fn hi_retry_waiting_exports(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    if !hi_has_waiting_export(rt) { return }
+    let ready_list: Vec<PendingExport> = []
+    let kept: Vec<PendingExport> = []
+    for ei in 0u64..rt.pending_exports.len() {
+        if rt.pending_exports[ei].kind == HI_EXP_AGENT_WAIT_IMG {
+            ready_list.push(rt.pending_exports[ei].clone())
+        } else {
+            kept.push(rt.pending_exports[ei].clone())
+        }
+    }
+    rt.pending_exports = move kept
+    for ri in 0u64..ready_list.len() {
+        let pe = ready_list[ri].clone()
+        let orig_kind = if pe.wait_kind != 0u32 { pe.wait_kind } else { HI_EXP_AGENT_LOCAL }
+        pe.kind = orig_kind
+        let fb_ws = pe.ws_id
+        let fb_ws_id = pe.ws_req_id_raw.clone()
+        let fb_rid = pe.req_id
+        let fb_reply = pe.reply_json.clone()
+        if !hi_deferred_agent_ok(rt, pe.doc_gen, orig_kind, pe.agent_sid, .Read) {
+            let inner_id = hi_extract_reply_id_prefix(fb_reply, if fb_ws_id.is_empty() { "null" } else { fb_ws_id })
+            hi_send_revoked_reply(mut rt, orig_kind, fb_rid, fb_ws, fb_ws_id, pe.rpc_kind, inner_id, mut cmds)
+            continue
+        }
+        let ok = if pe.deferred_render is .Some(rr) {
+            let rrc = rr.clone()
+            hi_submit_agent_render(mut rt, rrc, move pe, mut cmds)
+        } else {
+            false
+        }
+        if !ok {
+            if orig_kind == HI_EXP_AGENT_WS {
+                hi_send_agent_ws_reply(mut rt, mut cmds, fb_ws, fb_ws_id, fb_reply)
+            } else if orig_kind == HI_EXP_AGENT_LOCAL {
+                hi_emit_local_rpc_reply(mut cmds, fb_rid, fb_reply)
+            }
+        }
+    }
+}
+
+priv fn hi_check_export_face(
+    mut rt: EditorRuntime,
+    family: str,
+    weight: u16,
+    italic: bool,
+    ot: str,
+    va: str,
+    sub_mask: u32,
+    mut seen: Set<str>,
+    mut fallbacks: Vec<(str, u16, bool, str)>,
+    mut waiting: bool,
+    mut cmds: web.Cmds<Msg>,
+) {
+    let fam = family.trim()
+    let lo = ascii_lower(fam)
+    let wt = if weight == 0u16 { 400u16 } else { weight }
+    let ot_t = ot.trim()
+    let va_t = va.trim()
+    let st: u8 = if hi_is_builtin_font_lo(lo) {
+        0u8
+    } else {
+        let fk = hi_face_key(lo, wt, italic)
+        if !seen.contains(fk) {
+            let _ = seen.insert(fk)
+            if !rt.catalog_loaded && !rt.fonts_ensure_sent {
+                rt.fonts_ensure_sent = true
+                cmds.ext(0u32, "{\"op\":\"fonts.ensure\"}")
+            }
+            hi_request_font(mut rt, fam, wt, italic, false, mut cmds)
+            if sub_mask != 0u32 {
+                hi_request_font_subsets(mut rt, fam, wt, italic, sub_mask, mut cmds)
+            }
+            let s = hi_face_status(rt, fam, wt, italic)
+            if s == 1u8 {
+                waiting = true
+                fallbacks.push((fam.clone(), wt, italic, "loading"))
+            } else if s == 2u8 {
+                fallbacks.push((fam.clone(), wt, italic, "failed"))
+            } else if s == 3u8 {
+                fallbacks.push((fam.clone(), wt, italic, "unloaded"))
+            } else if s == 4u8 {
+                fallbacks.push((fam.clone(), wt, italic, "missing"))
+            }
+            s
+        } else {
+            hi_face_status(rt, fam, wt, italic)
+        }
+    }
+    if st == 0u8 && !rt.is_desktop && (!ot_t.is_empty() || !va_t.is_empty()) && !fam.is_empty() {
+        let akey = "$lo|$wt|${if italic { 1u32 } else { 0u32 }}|$ot_t|$va_t"
+        if !rt.warmed_font_aliases.contains(akey) {
+            let _ = rt.warmed_font_aliases.insert(akey.clone())
+            let _ = rt.inflight_font_aliases.insert(akey.clone())
+            let b = std.bytes.Bytes.with_capacity(128u64 + akey.len())
+            b.push_str("{\"op\":\"font.warm\"")
+            hi_push_kv_str(mut b, true, "key", akey)
+            hi_push_kv_str(mut b, true, "family", if lo == "inter" { "Inter Variable" } else { fam })
+            if !ot_t.is_empty() { hi_push_kv_str(mut b, true, "ot", ot_t) }
+            if !va_t.is_empty() { hi_push_kv_str(mut b, true, "va", va_t) }
+            b.push_byte('}')
+            cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+            waiting = true
+        }
+    }
+}
+
+/// Queues loads for all visible text faces (and OpenType/variable-axis aliases) under `root`.
+/// Returns `(waiting, fallback_fonts_json)`.
+priv fn hi_prewarm_export_fonts(mut rt: EditorRuntime, root: geom.NodeId, mut cmds: web.Cmds<Msg>) -> (bool, str) {
+    if root.is_none() { return (false, "") }
+    let stack: Vec<geom.NodeId> = [root]
+    let visited: u64 = 0u64
+    let seen: Set<str> = Set.new<str>()
+    let fallbacks: Vec<(str, u16, bool, str)> = []
+    let waiting = !rt.inflight_font_aliases.is_empty()
+    while !stack.is_empty() {
+        let .Ok(cid) = try stack.pop() else { break }
+        if visited >= 100_000u64 { break }
+        visited += 1u64
+        let .Some(ni) = rt.app.d.idx_of(cid) else { continue }
+        if rt.app.d.nodes[ni].deleted || !rt.app.d.nodes[ni].visible { continue }
+        for k in 0u64..rt.app.d.nodes[ni].children.len() {
+            stack.push(rt.app.d.nodes[ni].children[k])
+        }
+        if !(rt.app.d.nodes[ni].kind is .Text) { continue }
+        let .Some(td) = rt.app.d.nodes[ni].text.clone() else { continue }
+        if td.content.is_empty() { continue }
+        let mask = fonts.subset_mask_for_text(td.content)
+        hi_check_export_face(mut rt, td.style.font_family, td.style.font_weight, td.style.italic,
+            td.style.open_type, td.style.var_axes, mask, mut seen, mut fallbacks, mut waiting, mut cmds)
+        for si in 0u64..td.spans.len() {
+            let sp = td.spans[si].style
+            let sf = if sp.font_family.trim().is_empty() { td.style.font_family } else { sp.font_family }
+            let sw = if sp.font_weight == 0u16 { td.style.font_weight } else { sp.font_weight }
+            let sot = if sp.open_type.trim().is_empty() { td.style.open_type } else { sp.open_type }
+            let sva = if sp.var_axes.trim().is_empty() { td.style.var_axes } else { sp.var_axes }
+            hi_check_export_face(mut rt, sf, sw, sp.italic, sot, sva, mask, mut seen, mut fallbacks, mut waiting, mut cmds)
+        }
+    }
+    if fallbacks.is_empty() { return (waiting, "") }
+    let b = std.bytes.Bytes.with_capacity(64u64 + fallbacks.len() * 64u64)
+    b.push_byte('[')
+    for i in 0u64..fallbacks.len() {
+        if i > 0u64 { b.push_byte(',') }
+        let (f, w, it, reason) = fallbacks[i]
+        b.push_str("{\"family\":"); doc.push_json_str(mut b, f)
+        b.push_str(",\"weight\":"); b.push_u64(w.to_u64())
+        b.push_str(",\"italic\":"); b.push_str(if it { "true" } else { "false" })
+        b.push_str(",\"reason\":"); doc.push_json_str(mut b, reason)
+        b.push_byte('}')
+    }
+    b.push_byte(']')
+    (waiting, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn hi_collect_face_state(rt: EditorRuntime) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let loaded: Vec<str> = []
+    let loading: Vec<str> = []
+    let failed: Vec<str> = []
+    let ks = rt.font_face_state.keys_view()
+    let vs = rt.font_face_state.values_view()
+    for i in 0u64..ks.len() {
+        if vs[i] == 2u8 { loaded.push(ks[i].clone()) }
+        else if vs[i] == 1u8 { loading.push(ks[i].clone()) }
+        else if vs[i] == 3u8 { failed.push(ks[i].clone()) }
+    }
+    (loaded, loading, failed)
 }
 
 priv fn hi_has_waiting_export(rt: EditorRuntime) -> bool {
@@ -7851,13 +8051,19 @@ priv fn hi_request_font(mut rt: EditorRuntime, family: str, weight: u16, italic:
     let .Some(idx) = rt.app.fonts.find_by_name(fam) else {
         if !rt.catalog_loaded {
             rt.deferred_fonts.push((fam, wt, italic))
+            if !rt.fonts_ensure_sent {
+                rt.fonts_ensure_sent = true
+                cmds.ext(0u32, "{\"op\":\"fonts.ensure\"}")
+            }
         }
         return
     }
     let _ = rt.requested_fonts.insert(key)
+    let fk = hi_face_key(lo, wt, italic)
     let urls = rt.app.fonts.resolve_urls(idx, wt, italic)
     let style_s = if italic { "italic" } else { "normal" }
     if !preview && !urls.woff2_url.is_empty() {
+        if rt.font_face_state.lookup_str(fk) != .Some(2u8) { rt.font_face_state.insert(fk, 1u8) }
         let b = std.bytes.Bytes.with_capacity(128u64 + urls.woff2_url.len())
         b.push_str("{\"op\":\"font.face\"")
         hi_push_kv_str(mut b, true, "family", fam)
@@ -7876,6 +8082,7 @@ priv fn hi_request_font(mut rt: EditorRuntime, family: str, weight: u16, italic:
         urls.fallback_url
     }
     if !css_url.is_empty() {
+        if !preview && rt.font_face_state.lookup_str(fk) != .Some(2u8) { rt.font_face_state.insert(fk, 1u8) }
         let rid = hi_next_req(mut rt)
         rt.pending_font_css.insert(rid, (fam, wt, italic))
         let b = std.bytes.Bytes.with_capacity(64u64 + css_url.len())
@@ -9160,7 +9367,32 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
         }
         "font.loaded" => {
             let fam = hi_j_str(root, "family")
+            let wt_s = hi_j_str(root, "weight").trim()
+            let st_s = ascii_lower(hi_j_str(root, "style").trim())
+            let req_key = hi_j_str(root, "reqKey").trim()
             let ok = hi_j_bool(root, "ok", false)
+            let is_it = st_s == "italic" || st_s == "oblique"
+            let it_s = if is_it { "1" } else { "0" }
+            let lo = ascii_lower(fam.trim())
+            if !lo.is_empty() && !hi_is_builtin_font_lo(lo) {
+                let fk = if wt_s.contains(" ") {
+                    "$lo|*|$it_s"
+                } else {
+                    let wnum = (std.num.parse_u64(wt_s) catch { _ => 400u64 }).to_u16()
+                    hi_face_key(lo, wnum, is_it)
+                }
+                if ok {
+                    rt.font_face_state.insert(fk, 2u8)
+                    if !req_key.is_empty() { rt.font_face_state.insert(req_key, 2u8) }
+                } else {
+                    if rt.font_face_state.lookup_str(fk) != .Some(2u8) {
+                        rt.font_face_state.insert(fk, 3u8)
+                    }
+                    if !req_key.is_empty() && rt.font_face_state.lookup_str(req_key) != .Some(2u8) {
+                        rt.font_face_state.insert(req_key, 3u8)
+                    }
+                }
+            }
             if ok && !fam.is_empty() {
                 rt.app.fonts.mark_loaded(fam)
                 let tmp = render.RhiBuf.new()
@@ -9180,21 +9412,38 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                 }
                 hi_emit_frame(mut cmds, remeasured)
             }
+            hi_retry_waiting_exports(mut rt, mut cmds)
+        }
+        "font.alias" => {
+            let key = hi_j_str(root, "key")
+            let loading = hi_j_bool(root, "loading", false)
+            if !key.is_empty() {
+                if loading {
+                    let _ = rt.inflight_font_aliases.insert(key)
+                } else {
+                    let _ = rt.inflight_font_aliases.remove(key)
+                    hi_retry_waiting_exports(mut rt, mut cmds)
+                }
+            }
         }
         "font.css" => {
             let rid = hi_j_u64(root, "reqId", 0u64).to_u32()
             let url = hi_j_str(root, "url")
             let css = hi_j_str(root, "css")
-            let req_fam = match rt.pending_font_css.remove(rid) {
-                .Some((f, _, _)) => f,
-                .None => "",
+            let (req_fam, req_wt, req_it) = match rt.pending_font_css.remove(rid) {
+                .Some(t) => t,
+                .None => ("", 400u16, false),
             }
+            let cand_fk = if !req_fam.is_empty() { hi_face_key(ascii_lower(req_fam.trim()), req_wt, req_it) } else { "" }
+            let req_fk = if !cand_fk.is_empty() && rt.font_face_state.lookup_str(cand_fk) == .Some(1u8) { cand_fk } else { "" }
+            let emitted: u32 = 0u32
             if !css.is_empty() {
                 let rules = render.parse_font_face_css(css, url)
                 for i in 0u64..rules.len() {
                     let r = rules[i]
                     if r.url.is_empty() { continue }
-                    let b = std.bytes.Bytes.with_capacity(160u64 + r.url.len())
+                    emitted += 1u32
+                    let b = std.bytes.Bytes.with_capacity(192u64 + r.url.len())
                     b.push_str("{\"op\":\"font.face\"")
                     hi_push_kv_str(mut b, true, "family", if !req_fam.is_empty() { req_fam } else { r.family })
                     hi_push_kv_str(mut b, true, "url", r.url)
@@ -9203,9 +9452,18 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                     if !r.unicode_range.is_empty() {
                         hi_push_kv_str(mut b, true, "range", r.unicode_range)
                     }
+                    if !req_fk.is_empty() {
+                        hi_push_kv_str(mut b, true, "reqKey", req_fk)
+                    }
                     b.push_byte('}')
                     cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
                 }
+            }
+            if emitted == 0u32 && !req_fk.is_empty() {
+                if rt.font_face_state.lookup_str(req_fk) != .Some(2u8) {
+                    rt.font_face_state.insert(req_fk, 3u8)
+                }
+                hi_retry_waiting_exports(mut rt, mut cmds)
             }
         }
         "font.local_list" => {
@@ -9659,7 +9917,12 @@ pub fn handle_host_ext(mut rt: EditorRuntime, json: str, mut cmds: web.Cmds<Msg>
                     }
                     b.push_str("],\"estimated\":")
                     b.push_u64(est)
-                    b.push_byte('}')
+                    let (fl_ok, _, fl_bad) = hi_collect_face_state(rt)
+                    b.push_str(",\"loaded_faces\":[")
+                    for fi in 0u64..fl_ok.len() { if fi > 0u64 { b.push_byte(',') }; doc.push_json_str(mut b, fl_ok[fi]) }
+                    b.push_str("],\"failed_faces\":[")
+                    for fi in 0u64..fl_bad.len() { if fi > 0u64 { b.push_byte(',') }; doc.push_json_str(mut b, fl_bad[fi]) }
+                    b.push_str("]}")
                     cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
                 }
             }
@@ -10380,7 +10643,7 @@ pub fn handle_host_bin(mut rt: EditorRuntime, data: [u8], mut cmds: web.Cmds<Msg
                 let b64 = std.enc.base64_str(bytes, .Standard)
                 let serrs = rt.gpu.custom_shader_errors()
                 let serrs_json = hi_format_shader_errs_json(serrs)
-                let spliced = hi_splice_render_reply(pe.reply_json, pe.rpc_kind, b64, w, h, mime, serrs_json)
+                let spliced = hi_splice_render_reply(pe.reply_json, pe.rpc_kind, b64, w, h, mime, serrs_json, pe.fallback_fonts_json)
                 hi_send_deferred_reply(mut rt, pe.kind, rid, pe.ws_id, pe.ws_req_id_raw, spliced, mut cmds)
             }
         }
@@ -10569,6 +10832,11 @@ test "hi_splice_render_reply preserves MCP render metadata and strips __bd_rende
     let raw2 = r#"{"jsonrpc":"2.0","id":8,"result":{"content":[{"type":"text","text":"{\"specimens\":[{\"family\":\"Inter\",\"loaded\":true}],\"__bd_render\":{\"kind\":\"specimen\"}}"}]}}"#
     let out2 = hi_splice_render_reply(raw2, "mcp", "BBBB", 1200u32, 160u32, "image/png", "")
     assert !out2.contains("__bd_render") && out2.contains("specimens") && out2.contains("1200")
+    let out3 = hi_splice_render_reply(raw, "mcp", "CCCC", 100u32, 50u32, "image/png", "", r#"[{"family":"Fraunces","weight":600,"italic":false,"reason":"failed"}]"#)
+    assert out3.contains("fallback_fonts") && out3.contains("font_warning") && out3.contains("Fraunces")
+    assert up_upsert_var_axis("SOFT=0,opsz=72", "SOFT", "100") == "SOFT=100,opsz=72"
+    assert up_upsert_var_axis("\"SOFT\" 100", "opsz", "72") == "\"SOFT\" 100,opsz=72"
+    assert up_upsert_var_axis("", "WONK", "1") == "WONK=1"
 
     // Wave 2 security: hi_parse_opt_turn_id and doc-scoped hi_auth_envelope (kept free of EditorRuntime so pkg/render stays depth-0).
     let .Ok(td_neg) = (try std.json.Doc.parse(r#"{"turn_id":-1}"#)) else { assert false; return }

@@ -46,6 +46,10 @@ pub struct AgentCtx {
     pub disconnect_requested: bool = false
     pub pending_render: Option<RenderReq> = .None
     pub pending_font_loads: Vec<(str, u16, bool)> = []
+    pub has_font_face_state: bool = false
+    pub loaded_font_faces: Vec<str> = []
+    pub loading_font_faces: Vec<str> = []
+    pub failed_font_faces: Vec<str> = []
     pub is_headless: bool = false
     pub now_ms: u64 = 0u64
     pub agent_peer: u64 = 0u64
@@ -329,7 +333,7 @@ pub fn command_catalog() -> Vec<CmdSpec> {
 
     // text (3)
     v.push(spec("text.set", .Edit, "Set text content (and optional style) on a text node.", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"font_family":{"type":"string"},"font_size":{"type":"number"},"font_weight":{"type":"integer"},"color":{}},"required":["id","text"]}"#))
-    v.push(spec("text.style", .Edit, "Update typography properties on a text node or a character range [start, end).", r#"{"type":"object","properties":{"id":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"font_family":{"type":"string"},"font_weight":{"type":"integer"},"italic":{"type":"boolean"},"font_size":{"type":"number"},"line_height":{},"letter_spacing":{"type":"number"},"align_h":{"type":"string"},"align_v":{"type":"string"},"dir":{"type":"string","enum":["auto","ltr","rtl"]},"direction":{"type":"string","enum":["auto","ltr","rtl"]},"auto_resize":{"type":"string"},"decor":{"type":"string"},"text_case":{"type":"string"},"color":{},"color_token":{"type":"string"},"color_var_id":{"type":"string"},"max_lines":{"type":"integer"}},"required":["id"]}"#))
+    v.push(spec("text.style", .Edit, "Update typography properties on a text node or a character range [start, end).", r#"{"type":"object","properties":{"id":{"type":"string"},"start":{"type":"integer"},"end":{"type":"integer"},"font_family":{"type":"string"},"font_weight":{"type":"integer"},"italic":{"type":"boolean"},"font_size":{"type":"number"},"line_height":{},"letter_spacing":{"type":"number"},"align_h":{"type":"string"},"align_v":{"type":"string"},"dir":{"type":"string","enum":["auto","ltr","rtl"]},"direction":{"type":"string","enum":["auto","ltr","rtl"]},"auto_resize":{"type":"string"},"decor":{"type":"string"},"text_case":{"type":"string"},"var_axes":{"type":"string"},"color":{},"color_token":{"type":"string"},"color_var_id":{"type":"string"},"max_lines":{"type":"integer"}},"required":["id"]}"#))
     v.push(spec("text.replace", .Edit, "Find and replace text across a node, page, or entire document.", r#"{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"},"id":{"type":"string"},"page_id":{"type":"string"},"all_pages":{"type":"boolean"}},"required":["find","replace"]}"#))
 
     // vector (4)
@@ -437,7 +441,7 @@ pub fn command_catalog() -> Vec<CmdSpec> {
 
     // fonts (3)
     v.push(spec("fonts.search", .Read, "Search the free/local font catalog by query, category, source, or variable flag.", r#"{"type":"object","properties":{"query":{"type":"string"},"category":{"type":"string"},"source":{"type":"string"},"variable_only":{"type":"boolean"},"local_only":{"type":"boolean"},"used_only":{"type":"boolean"},"limit":{"type":"integer"}}}"#))
-    v.push(spec("fonts.missing", .Read, "List fonts used in the document that are missing from the catalog, with suggestions.", empty))
+    v.push(spec("fonts.missing", .Read, "List fonts used in the document that are missing from the catalog (with suggestions), plus catalog faces not yet loaded or failed (unloaded, unloaded_count, failed_count).", empty))
     v.push(spec("fonts.used", .Read, "List all font families referenced in the document.", empty))
 
     // selection (2)
@@ -1657,7 +1661,7 @@ priv fn apply_text_style_fields(mut st: doc.TextStyle, p: std.json.DocNode, mut 
     }
     if j_str(p, "href") is .Some(h) { st.href = h }
     if j_str(p, "open_type") is .Some(ot) { st.open_type = ot }
-    if j_str(p, "var_axes") is .Some(va) { st.var_axes = va }
+    if j_str(p, "var_axes") is .Some(va) { st.var_axes = va; font_touched = true }
     if p.get("color") is .Some(cn) {
         if parse_color_node(cn) is .Some(c) {
             st.color = c
@@ -1721,6 +1725,47 @@ priv fn rpc_utf8_char_offsets(s: str) -> Vec<u64> {
     }
     offs.push(n)
     offs
+}
+
+priv fn rpc_check_unloaded_face(
+    ctx: AgentCtx,
+    catalog: fonts.FontCatalog,
+    fam_raw: str,
+    weight_raw: u16,
+    italic: bool,
+    mut seen: Set<str>,
+    mut out: Vec<(str, u16, bool, str)>,
+    mut failed_n: u64,
+) {
+    let fam = fam_raw.trim()
+    if fam.is_empty() { return }
+    let lo = std.text.ascii_lower_str(fam)
+    if lo == "inter" || lo == "inter variable" || lo == "jetbrains mono"
+        || lo == "system-ui" || lo == "sans-serif" || lo == "serif" || lo == "monospace"
+    {
+        return
+    }
+    let wt = if weight_raw == 0u16 { 400u16 } else { weight_raw }
+    let it_s = if italic { "1" } else { "0" }
+    let fk = "$lo|$wt|$it_s"
+    if seen.contains(fk) { return }
+    let _ = seen.insert(fk.clone())
+    // Catalog-missing families are already listed under `missing`.
+    let .Some(ci) = catalog.find_by_name(fam) else { return }
+    if catalog.entries[ci].source is .Local { return }
+    if ctx.has_font_face_state {
+        if ctx.loaded_font_faces.contains(fk) || ctx.loaded_font_faces.contains("$lo|*|$it_s") { return }
+        if ctx.failed_font_faces.contains(fk) {
+            failed_n += 1u64
+            out.push((fam.clone(), wt, italic, "failed"))
+        } else if ctx.loading_font_faces.contains(fk) {
+            out.push((fam.clone(), wt, italic, "loading"))
+        } else {
+            out.push((fam.clone(), wt, italic, "unloaded"))
+        }
+    } else if !catalog.entries[ci].loaded {
+        out.push((fam.clone(), wt, italic, "unloaded"))
+    }
 }
 
 priv fn text_metrics_estimated(td: doc.TextData) -> bool {
@@ -7160,7 +7205,21 @@ priv fn handle_io_tools(
         "fonts.missing" => {
             let used = d.used_fonts()
             let miss = catalog.missing_fonts(used.view_of())
-            let out = std.bytes.Bytes.with_capacity(256u64)
+            let unloaded: Vec<(str, u16, bool, str)> = []
+            let seen_f: Set<str> = Set.new<str>()
+            let failed_n: u64 = 0u64
+            for i in 0u64..d.nodes.len() {
+                if d.nodes[i].deleted || !(d.nodes[i].kind is .Text) { continue }
+                let .Some(td) = d.nodes[i].text else { continue }
+                rpc_check_unloaded_face(ctx, catalog, td.style.font_family, td.style.font_weight, td.style.italic, mut seen_f, mut unloaded, mut failed_n)
+                for si in 0u64..td.spans.len() {
+                    let sp = td.spans[si].style
+                    let sf = if sp.font_family.trim().is_empty() { td.style.font_family } else { sp.font_family }
+                    let sw = if sp.font_weight == 0u16 { td.style.font_weight } else { sp.font_weight }
+                    rpc_check_unloaded_face(ctx, catalog, sf, sw, sp.italic, mut seen_f, mut unloaded, mut failed_n)
+                }
+            }
+            let out = std.bytes.Bytes.with_capacity(256u64 + unloaded.len() * 64u64)
             out.push_str("{\"count\":")
             out.push_u64(miss.len())
             out.push_str(",\"missing\":[")
@@ -7170,6 +7229,20 @@ priv fn handle_io_tools(
                 doc.push_json_str(mut out, miss[i])
                 out.push_str(",\"suggested\":")
                 doc.push_json_str(mut out, catalog.suggest_replacement(miss[i]))
+                out.push_byte('}')
+            }
+            out.push_str("],\"unloaded_count\":")
+            out.push_u64(unloaded.len())
+            out.push_str(",\"failed_count\":")
+            out.push_u64(failed_n)
+            out.push_str(",\"unloaded\":[")
+            for i in 0u64..unloaded.len() {
+                if i > 0u64 { out.push_byte(',') }
+                let (uf, uw, ui, ust) = unloaded[i]
+                out.push_str("{\"family\":"); doc.push_json_str(mut out, uf)
+                out.push_str(",\"weight\":"); out.push_u64(uw.to_u64())
+                out.push_str(",\"italic\":"); out.push_str(if ui { "true" } else { "false" })
+                out.push_str(",\"status\":"); doc.push_json_str(mut out, ust)
                 out.push_byte('}')
             }
             out.push_str("]}")
