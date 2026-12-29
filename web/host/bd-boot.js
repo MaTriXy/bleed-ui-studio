@@ -573,7 +573,30 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   };
   const focusCanvasPtr = () => { canvasEl.dataset.ptrFocus = "1"; canvasEl.focus({ preventScroll: true, focusVisible: false }); };
   on(canvasEl, "blur", () => { delete canvasEl.dataset.ptrFocus; });
-  on(canvasEl, "pointerdown", (e) => { try { canvasEl.setPointerCapture(e.pointerId); } catch {} focusCanvasPtr(); sendPtr(1, e); });
+  // Two-finger touch pan & pinch-zoom (routes through bd_wheel; cancels any 1-finger drag cleanly).
+  const touches = new Map();
+  let pinching = false, prevPinch = null, primaryTouch = null;
+  const pinchState = () => {
+    const [a, b] = touches.values();
+    return { mx: (a.x + b.x) * 0.5, my: (a.y + b.y) * 0.5, dist: Math.hypot(b.x - a.x, b.y - a.y) };
+  };
+  const sendWheel = (x, y, dx, dy, mods, e) => {
+    if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, x, y, dx, dy, 0, mods) >>> 0), e);
+  };
+  on(canvasEl, "pointerdown", (e) => {
+    try { canvasEl.setPointerCapture(e.pointerId); } catch {}
+    if (e.pointerType === "touch") {
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size >= 2) {
+        if (!pinching && primaryTouch) sendPtr(4, primaryTouch);
+        pinching = true; primaryTouch = null; prevPinch = pinchState();
+        return;
+      }
+      if (pinching) return;
+      primaryTouch = e;
+    }
+    focusCanvasPtr(); sendPtr(1, e);
+  });
   on(root, "pointerdown", (e) => {
     const rc = e.target?.closest?.('.bd-ruler[data-axis="x"] > canvas, .bd-ruler[data-axis="y"] > canvas');
     if (!rc || !canvasEl || e.button !== 0) return;
@@ -588,8 +611,41 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       win.addEventListener("pointermove", mv); win.addEventListener("pointerup", up); win.addEventListener("pointercancel", up);
     }
   });
-  on(canvasEl, "pointerup", (e) => { try { canvasEl.releasePointerCapture(e.pointerId); } catch {} sendPtr(3, e); });
-  for (const [ev, k] of [["pointermove", 2], ["pointercancel", 4], ["pointerleave", 5], ["dblclick", 6]]) on(canvasEl, ev, (e) => sendPtr(k, e));
+  const endTouch = (e, kind) => {
+    if (e.pointerType !== "touch") { sendPtr(kind, e); return; }
+    touches.delete(e.pointerId);
+    if (pinching) {
+      prevPinch = touches.size >= 2 ? pinchState() : null;
+      if (touches.size === 0) pinching = false;
+      return;
+    }
+    if (primaryTouch?.pointerId === e.pointerId) primaryTouch = null;
+    sendPtr(kind, e);
+  };
+  on(canvasEl, "pointerup", (e) => { try { canvasEl.releasePointerCapture(e.pointerId); } catch {} endTouch(e, 3); });
+  on(canvasEl, "pointercancel", (e) => endTouch(e, 4));
+  on(canvasEl, "pointermove", (e) => {
+    if (e.pointerType === "touch") {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinching) {
+        if (touches.size >= 2) {
+          const cur = pinchState();
+          if (prevPinch) {
+            const dx = prevPinch.mx - cur.mx, dy = prevPinch.my - cur.my;
+            if (dx || dy) sendWheel(cur.mx, cur.my, dx, dy, 0, e);
+            if (prevPinch.dist > 4 && cur.dist > 4 && cur.dist !== prevPinch.dist) {
+              // Matches handle_wheel: factor = exp(-dy * 0.006).
+              sendWheel(cur.mx, cur.my, 0, -Math.log(cur.dist / prevPinch.dist) / 0.006, 2, e);
+            }
+          }
+          prevPinch = cur;
+        }
+        return;
+      }
+    }
+    sendPtr(2, e);
+  });
+  for (const [ev, k] of [["pointerleave", 5], ["dblclick", 6]]) on(canvasEl, ev, (e) => { if (!pinching) sendPtr(k, e); });
   on(canvasEl, "contextmenu", (e) => { e.preventDefault(); sendPtr(7, e); });
   on(canvasEl, "wheel", (e) => {
     if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
@@ -597,6 +653,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
 
   if (typeof ResizeObserver === "function") { ro = new ResizeObserver(() => syncResize(false)); ro.observe(root); if (stageEl) ro.observe(stageEl); }
   const onTip = (open) => (e) => {
+    if (open && (e.pointerType === "touch" || (e.type === "focusin" && win.matchMedia?.("(hover: none)").matches))) return;
     const el = e.target?.closest?.("[data-tip]");
     if (!el || (!open && el.contains(e.relatedTarget))) return;
     const r = open ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
