@@ -1,5 +1,5 @@
 // bd-text-shim.js — thin Web-API syscall trampoline for pkg/render/text.blood.
-// Zero wrapping, CSS parsing, URL resolution, UTF-16 mapping, or LRU caching.
+// Blood owns layout and painting. The textarea mirrors the source for native input and IME.
 // Also registers FontFace aliases with `featureSettings` so OpenType features (e.g. `tnum`)
 // work on Canvas2D / OffscreenCanvas in browsers lacking `ctx.fontFeatureSettings`.
 
@@ -16,20 +16,18 @@ const BUNDLED_FONT_SOURCES = new Map([
   ]],
 ]);
 
-/// Normalizes an `open_type` tag list (e.g. `"tnum"`, `"liga,tnum"`, `'"tnum" 1, -liga'`)
-/// into `{ css: '"liga" 1, "tnum" 1', slug: 'liga1_tnum1' }`, or `null` when empty/invalid.
-export function normalizeFeatureSettings(raw) {
+function featurePairs(raw, allowSlug = false) {
   const txt = String(raw || "").trim();
-  if (!txt) return null;
+  if (!txt) return [];
   const items = [];
-  for (const seg of txt.split(/[,_]/)) {
+  for (const seg of txt.split(allowSlug ? /[,_]/ : ",")) {
     const s = seg.trim();
     if (!s) continue;
     const m = /^["']?([a-zA-Z0-9]{4})["']?\s+(on|off|\d+)$/i.exec(s);
     if (m) items.push(`${m[1]}=${m[2]}`);
     else for (const p of s.split(/\s+/)) if (p) items.push(p);
   }
-  const map = new Map();
+  const pairs = [];
   for (const part of items) {
     let on = true, tok = part.replace(/["']/g, "");
     if (tok.startsWith("-")) { on = false; tok = tok.slice(1); }
@@ -43,8 +41,15 @@ export function normalizeFeatureSettings(raw) {
     }
     const tag = tok.toLowerCase();
     if (!/^[a-z0-9]{4}$/.test(tag)) continue;
-    map.set(tag, val);
+    pairs.push([tag, val]);
   }
+  return pairs;
+}
+
+/// Normalizes an `open_type` tag list (e.g. `"tnum"`, `"liga,tnum"`, `'"tnum" 1, -liga'`)
+/// into `{ css: '"liga" 1, "tnum" 1', slug: 'liga_tnum' }`, or `null` when empty/invalid.
+export function normalizeFeatureSettings(raw) {
+  const map = new Map(featurePairs(raw, true));
   if (!map.size) return null;
   const entries = [...map.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   return {
@@ -53,9 +58,43 @@ export function normalizeFeatureSettings(raw) {
   };
 }
 
+// Canvas2D opcode 56 applies these properties even when featureSettings needs a FontFace alias.
+const numericVariants = {
+  tnum: "tabular-nums", pnum: "proportional-nums", lnum: "lining-nums", onum: "oldstyle-nums",
+  frac: "diagonal-fractions", afrc: "stacked-fractions", ordn: "ordinal", zero: "slashed-zero",
+};
+const ligatureVariants = {
+  liga: "common-ligatures", clig: "common-ligatures", dlig: "discretionary-ligatures",
+  hlig: "historical-ligatures", calt: "contextual",
+};
+
+function setMeasureFeatures(ctx, raw) {
+  const pairs = featurePairs(raw), num = [], lig = [];
+  let caps = "", kern = "auto", smcp = false, c2sc = false, pcap = false, c2pc = false;
+  for (const [tag, on] of pairs) {
+    if (numericVariants[tag] && on) num.push(numericVariants[tag]);
+    else if (ligatureVariants[tag]) lig.push((on ? "" : "no-") + ligatureVariants[tag]);
+    else if (tag === "kern") kern = on ? "normal" : "none";
+    else if (tag === "smcp" && on) smcp = true;
+    else if (tag === "c2sc" && on) c2sc = true;
+    else if (tag === "pcap" && on) pcap = true;
+    else if (tag === "c2pc" && on) c2pc = true;
+    else if (tag === "unic" && on) caps = "unicase";
+    else if (tag === "titl" && on) caps = "titling-caps";
+  }
+  if (smcp) caps = c2sc ? "all-small-caps" : "small-caps";
+  else if (pcap) caps = c2pc ? "all-petite-caps" : "petite-caps";
+  if ("fontKerning" in ctx) ctx.fontKerning = kern;
+  if ("fontVariantCaps" in ctx && (!raw || caps)) ctx.fontVariantCaps = caps || "normal";
+  if ("fontVariantNumeric" in ctx) ctx.fontVariantNumeric = num.join(" ") || "normal";
+  if ("fontVariantLigatures" in ctx) ctx.fontVariantLigatures = lig.join(" ") || "normal";
+  if ("fontFeatureSettings" in ctx) ctx.fontFeatureSettings = pairs.map(([k, v]) => `"${k}" ${v}`).join(", ") || "normal";
+}
+
 function splitFontCss(fontCss) {
   const s = String(fontCss || "");
-  const m = /^(.+?\b\d+(?:\.\d+)?px(?:\s*\/\s*[^\s]+)?\s+)(.+)$/i.exec(s);
+  // Reading ctx.font can drop the default weight and start directly with the size.
+  const m = /^(.*?\b\d+(?:\.\d+)?px(?:\s*\/\s*[^\s]+)?\s+)(.+)$/i.exec(s);
   if (!m) return null;
   const prefix = m[1], list = m[2];
   let first = "", rest = "";
@@ -88,16 +127,12 @@ function makeMeasureCanvas() {
   return null;
 }
 
-export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
+export function createTextShim({ onFontLoaded, onTextEdit, hostEl = globalThis.document?.body } = {}) {
   let mcanvas = makeMeasureCanvas();
   let mctx = mcanvas ? mcanvas.getContext("2d") : null;
   const hasLs = Boolean(mctx && "letterSpacing" in mctx);
   const hasCtxFeat = Boolean(mctx && "fontFeatureSettings" in mctx);
   let lastFont = "", lastLs = NaN, lastFeat = "";
-  let mspan = null, mbase = null, mbaseProbe = null;
-  let lastBaseKey = "", lastBaseVal = NaN, lastFmFont = "", lastFm = null;
-  let ta = null, open = false, composing = false, armed = false, armTimer = 0;
-  let inlineState = null, lastInlineStyle = null;
   const addedFaces = new WeakSet();
   const fontSources = new Map(); // lower(family) -> Array<{ src, weight, style, unicodeRange }>
   const aliasState = new Map();    // aliasFamily -> "loading" | "loaded" | "failed"
@@ -160,16 +195,11 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
   const resetMeasureFont = () => {
     if (mctx) {
       mctx.font = "10px sans-serif";
-      if (hasCtxFeat) mctx.fontFeatureSettings = "normal";
+      setMeasureFeatures(mctx, "");
     }
     lastFont = "";
     lastLs = NaN;
     lastFeat = "";
-    lastBaseKey = "";
-    lastBaseVal = NaN;
-    lastFmFont = "";
-    lastFm = null;
-    if (open && ta && lastInlineStyle) updateInlineEditor(lastInlineStyle);
   };
 
   const notifyBaseLoaded = (baseFam, weight, style) => {
@@ -228,6 +258,7 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
         }
       } else if (left === 0 && aliasState.get(alias) !== "loaded") {
         aliasState.set(alias, "failed");
+        resetMeasureFont();
       }
     });
     return { alias, status: aliasState.get(alias) || "loading", css: norm.css };
@@ -245,25 +276,6 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     const info = ensureFeatureFont(baseFam, rawFeatures);
     if (!info.alias || info.status === "failed") return `${parsed.prefix}${baseList}`;
     return `${parsed.prefix}${JSON.stringify(info.alias)}, ${baseList}`;
-  }
-
-  function measureSpanWidth(baseFontCss, featCss, text, ls) {
-    if (typeof document === "undefined" || !document.body || !document.createElement) return NaN;
-    if (!mspan) {
-      mspan = document.createElement("span");
-      mspan.setAttribute("aria-hidden", "true");
-      Object.assign(mspan.style, {
-        position: "fixed", left: "-100000px", top: "-100000px", visibility: "hidden",
-        pointerEvents: "none", whiteSpace: "pre", margin: "0", padding: "0", border: "0",
-      });
-      document.body.appendChild(mspan);
-    }
-    mspan.style.font = baseFontCss;
-    mspan.style.fontFeatureSettings = featCss || "normal";
-    mspan.style.letterSpacing = `${ls}px`;
-    mspan.textContent = text || "";
-    const w = mspan.getBoundingClientRect().width;
-    return Number.isFinite(w) ? w : NaN;
   }
 
   const onFontsDone = (ev) => {
@@ -295,53 +307,33 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
       if (outF32) outF32[0] = outF32[1] = outF32[2] = 0;
       return { width: 0, ascent: 0, descent: 0 };
     }
-    let effFont = fontCss;
-    let baseFont = fontCss;
-    let featCss = "";
-    let needSpanFallback = false;
-
-    const hasMark = typeof fontCss === "string" && fontCss.includes(OT_ALIAS_MARK);
-    if (hasMark || features) {
-      const parsed = splitFontCss(fontCss);
-      if (parsed && parsed.first) {
-        const mi = parsed.first.indexOf(OT_ALIAS_MARK);
-        const baseFam = mi >= 0 ? parsed.first.slice(0, mi) : parsed.first;
-        const rawFeat = features || (mi >= 0 ? parsed.first.slice(mi + OT_ALIAS_MARK.length) : "");
-        const explicitAlias = mi >= 0 && !features ? parsed.first : "";
-        const baseList = mi >= 0 ? (parsed.rest || JSON.stringify(baseFam)) : parsed.list;
-        baseFont = `${parsed.prefix}${baseList}`;
-        const norm = normalizeFeatureSettings(rawFeat);
-        if (norm) {
-          featCss = norm.css;
-          if (hasCtxFeat) {
-            effFont = baseFont;
-          } else {
-            const info = ensureFeatureFont(baseFam, rawFeat, explicitAlias);
-            if (info.status === "loaded" && info.alias) {
-              effFont = `${parsed.prefix}${JSON.stringify(info.alias)}, ${baseList}`;
-            } else {
-              effFont = baseFont;
-              needSpanFallback = true;
-            }
-          }
-        }
+    const fontChanged = fontCss !== lastFont || features !== lastFeat;
+    let raw = features;
+    if (fontChanged) {
+      // The WASM measurement ABI embeds the feature list in the first family.
+      if (!raw && fontCss.includes(OT_ALIAS_MARK)) {
+        const first = splitFontCss(fontCss)?.first || "";
+        const mark = first.indexOf(OT_ALIAS_MARK);
+        if (mark >= 0) raw = first.slice(mark + OT_ALIAS_MARK.length).replace(/\\(["\\])/g, "$1").trim();
       }
+      // Reset before setting the shorthand so its own small-caps survives.
+      if (!raw && (lastFeat || lastFont.includes(OT_ALIAS_MARK))) setMeasureFeatures(mctx, "");
+      mctx.font = fontCss;
+      lastFont = fontCss;
+      lastFeat = features;
     }
-
-    const fontChanged = effFont !== lastFont;
-    if (fontChanged) { mctx.font = effFont; lastFont = effFont; }
     const ls = Number.isFinite(lsPx) ? lsPx : 0;
     if (hasLs && (fontChanged || ls !== lastLs)) { mctx.letterSpacing = `${ls}px`; lastLs = ls; }
-    if (hasCtxFeat && (fontChanged || featCss !== lastFeat)) {
-      mctx.fontFeatureSettings = featCss || "normal";
-      lastFeat = featCss;
+    if (fontChanged && raw) {
+      setMeasureFeatures(mctx, raw);
+      if (!hasCtxFeat) {
+        // Use the painter's alias and fallback list even while the face is loading.
+        const effFont = resolveFeatureFont(mctx.font, raw);
+        if (effFont && effFont !== mctx.font) mctx.font = effFont;
+      }
     }
     const m = mctx.measureText(text || "");
-    let width = Number.isFinite(m.width) ? m.width : 0;
-    if (needSpanFallback && featCss && text) {
-      const sw = measureSpanWidth(baseFont, featCss, text, ls);
-      if (Number.isFinite(sw) && sw > 0) width = sw;
-    }
+    const width = Number.isFinite(m.width) ? m.width : 0;
     const ascent = Number.isFinite(m.fontBoundingBoxAscent) ? m.fontBoundingBoxAscent : (m.actualBoundingBoxAscent || 0);
     const descent = Number.isFinite(m.fontBoundingBoxDescent) ? m.fontBoundingBoxDescent : (m.actualBoundingBoxDescent || 0);
     if (outF32) { outF32[0] = width; outF32[1] = ascent; outF32[2] = descent; }
@@ -398,421 +390,353 @@ export function createTextShim({ onFontLoaded, onTextEdit } = {}) {
     try { return document.fonts.check(fontCss); } catch { return false; }
   }
 
-  // Mirrors `blood-canvas2d.js` opcode 56 so DOM OpenType settings match Canvas2D text runs.
-  function applyOpenTypeStyle(st, rawOt, baseCaps) {
-    const raw = String(rawOt || "").trim();
-    const num = [], lig = [];
-    let caps = "", kern = "auto", hasSmcp = false, hasC2sc = false, hasPcap = false, hasC2pc = false;
-    if (raw) {
-      const items = [];
-      for (const seg of raw.split(",")) {
-        const s = seg.trim();
-        if (!s) continue;
-        const m = /^["']?([a-zA-Z0-9]{4})["']?\s+(on|off|\d+)$/i.exec(s);
-        if (m) items.push(`${m[1]}=${m[2]}`);
-        else for (const p of s.split(/\s+/)) if (p) items.push(p);
-      }
-      for (const part of items) {
-        let on = true, tok = part.replace(/["']/g, "");
-        if (tok.startsWith("-")) { on = false; tok = tok.slice(1); }
-        else if (tok.startsWith("+")) { tok = tok.slice(1); }
-        const eq = tok.indexOf("=");
-        if (eq > 0) {
-          const rhs = tok.slice(eq + 1).toLowerCase();
-          tok = tok.slice(0, eq);
-          const val = rhs === "off" || rhs === "0" ? 0 : (Number.parseInt(rhs, 10) || 1);
-          on = val !== 0;
-        }
-        const tag = tok.toLowerCase();
-        if (!/^[a-z0-9]{4}$/.test(tag)) continue;
-        if (tag === "tnum" && on) num.push("tabular-nums");
-        else if (tag === "pnum" && on) num.push("proportional-nums");
-        else if (tag === "lnum" && on) num.push("lining-nums");
-        else if (tag === "onum" && on) num.push("oldstyle-nums");
-        else if (tag === "frac" && on) num.push("diagonal-fractions");
-        else if (tag === "afrc" && on) num.push("stacked-fractions");
-        else if (tag === "ordn" && on) num.push("ordinal");
-        else if (tag === "zero" && on) num.push("slashed-zero");
-        else if (tag === "smcp" && on) hasSmcp = true;
-        else if (tag === "c2sc" && on) hasC2sc = true;
-        else if (tag === "pcap" && on) hasPcap = true;
-        else if (tag === "c2pc" && on) hasC2pc = true;
-        else if (tag === "unic" && on) caps = "unicase";
-        else if (tag === "titl" && on) caps = "titling-caps";
-        else if (tag === "liga" || tag === "clig") lig.push(on ? "common-ligatures" : "no-common-ligatures");
-        else if (tag === "dlig") lig.push(on ? "discretionary-ligatures" : "no-discretionary-ligatures");
-        else if (tag === "hlig") lig.push(on ? "historical-ligatures" : "no-historical-ligatures");
-        else if (tag === "calt") lig.push(on ? "contextual" : "no-contextual");
-        else if (tag === "kern") kern = on ? "normal" : "none";
-      }
-      if (hasSmcp && hasC2sc) caps = "all-small-caps";
-      else if (hasSmcp) caps = "small-caps";
-      else if (hasPcap && hasC2pc) caps = "all-petite-caps";
-      else if (hasPcap) caps = "petite-caps";
+  // Outside the patched app root: the browser owns this input, Blood owns its contents.
+  const doc = hostEl?.ownerDocument || globalThis.document;
+  const nav = doc?.defaultView?.navigator || globalThis.navigator;
+  const isMac = /Mac|iPhone|iPad|iPod/i.test(nav?.platform || nav?.userAgent || "");
+  let ta = null, open = false, sid = "", rev = 0;
+  let lastText = "", lastStart = 0, lastEnd = 0, lastDir = "none", prevStart = 0, prevEnd = 0;
+  let composing = false, compBaseText = "", compMirrorText = "", compStart = 0, compEnd = 0;
+  let pendingCompEnd = null, lastCompCommittedText = null, pendingSync = null, suppressSelect = false;
+  let wakeTimer = 0, wakeGen = 0;
+
+  const emit = (kind, payload) => { if (open) onTextEdit?.({ op: `text_edit.${kind}`, sid, ...payload }); };
+  const normalize = (s) => (s || "").replace(/\r\n?/g, "\n");
+  const isTextEditFocused = () => open && doc.activeElement === ta;
+  const resetScroll = () => { ta.scrollTop = ta.scrollLeft = 0; };
+
+  function readMirror() {
+    const raw = ta.value, text = normalize(raw);
+    let start = ta.selectionStart, end = ta.selectionEnd;
+    if (raw.length !== text.length) {
+      start = normalize(raw.slice(0, start)).length;
+      end = normalize(raw.slice(0, end)).length;
     }
-    const norm = raw ? normalizeFeatureSettings(raw) : null;
-    st.fontKerning = kern;
-    st.fontVariantCaps = caps || baseCaps || "normal";
-    st.fontVariantNumeric = num.length ? num.join(" ") : "normal";
-    st.fontVariantLigatures = lig.length ? lig.join(" ") : "normal";
-    st.fontFeatureSettings = norm ? norm.css : "normal";
+    return { text, start, end, dir: ta.selectionDirection || "none" };
   }
 
-  function getInlineFontMetrics(fontCss, fsz) {
-    if (fontCss && fontCss === lastFmFont && lastFm) return lastFm;
-    const rm = fontCss ? measureRun(fontCss, "Hgqp", 0) : { ascent: 0, descent: 0 };
-    const hasAsc = rm.ascent > 0;
-    const asc = hasAsc ? rm.ascent : fsz * 0.88;
-    const desc = hasAsc && rm.descent >= 0 ? rm.descent : fsz * 0.24;
-    const sum = asc + desc;
-    const autoLh = hasAsc && sum > 0 ? sum : fsz * 1.2;
-    const capH = Math.min(asc, fsz * 0.72);
-    const fm = { asc, desc, autoLh, capH };
-    if (fontCss) { lastFmFont = fontCss; lastFm = fm; }
-    return fm;
+  function remember({ text, start, end, dir }) {
+    lastText = text;
+    prevStart = lastStart = start;
+    prevEnd = lastEnd = end;
+    lastDir = dir;
   }
 
-  // Measures the browser's actual CSS inline-box first-line baseline so we can cancel
-  // integer half-leading rounding differences against Canvas2D's float `baseline_offset`.
-  function measureDomBaseline(fontCss, fsz, lh, rawOt, baseCaps) {
-    if (typeof document === "undefined" || !document.body || !document.createElement) return NaN;
-    const key = `${fontCss}|${fsz}|${lh}|${rawOt}|${baseCaps}`;
-    if (key === lastBaseKey) return lastBaseVal;
-    if (!mbase) {
-      mbase = document.createElement("div");
-      mbase.setAttribute("aria-hidden", "true");
-      Object.assign(mbase.style, {
-        position: "fixed", left: "-100000px", top: "-100000px", visibility: "hidden",
-        pointerEvents: "none", whiteSpace: "pre", margin: "0", padding: "0", border: "0",
-        boxSizing: "content-box",
-      });
-      mbaseProbe = document.createElement("span");
-      Object.assign(mbaseProbe.style, {
-        display: "inline-block", width: "0", height: "0", margin: "0", padding: "0",
-        border: "0", verticalAlign: "baseline",
-      });
-      mbase.appendChild(document.createTextNode("H"));
-      mbase.appendChild(mbaseProbe);
-      document.body.appendChild(mbase);
-    }
-    const ms = mbase.style;
-    if (fontCss) ms.font = fontCss;
-    ms.fontSize = `${fsz}px`;
-    ms.lineHeight = `${lh}px`;
-    ms.fontOpticalSizing = "auto";
-    ms.fontVariationSettings = "normal";
-    ms.fontSynthesis = "weight style small-caps";
-    applyOpenTypeStyle(ms, rawOt, baseCaps);
-    const br = mbase.getBoundingClientRect();
-    const pr = mbaseProbe.getBoundingClientRect();
-    const val = br.height > 0 ? (pr.top - br.top) : NaN;
-    lastBaseKey = key;
-    lastBaseVal = Number.isFinite(val) ? val : NaN;
-    return lastBaseVal;
+  function applyMirror(m) {
+    suppressSelect = true;
+    try {
+      rev = m.rev ?? rev;
+      if (m.hasText) {
+        const text = normalize(m.text);
+        if (ta.value !== text) ta.value = text;
+      }
+      const start = m.start ?? 0, end = m.end ?? start, dir = m.dir || "none";
+      if (ta.selectionStart !== start || ta.selectionEnd !== end || ta.selectionDirection !== dir) {
+        ta.setSelectionRange(start, end, dir);
+      }
+      // Some engines coerce "none" to "forward". Remember the actual direction
+      // so even a later, asynchronous selectionchange doesn't echo the sync.
+      remember(readMirror());
+      resetScroll();
+    } finally { suppressSelect = false; }
   }
 
-  function layoutInlineEditor() {
-    const cur = inlineState;
-    if (!ta || !cur || ta.style.display === "none") return;
-    const st = ta.style;
-    st.padding = "0px";
-    let effW, boxW;
-    if (cur.isAutoWH) {
-      st.width = "1px";
-      const contentW = ta.value ? ta.scrollWidth : 0;
-      effW = Math.max(1, cur.rawW > 0 ? cur.rawW : Math.max(8, contentW));
-      // Keep exact node width when scrollWidth only differs by integer ceiling so center/right stay put.
-      boxW = contentW > effW + 1 ? contentW : effW;
+  function applyCaretRect(rect) {
+    if (!rect) return;
+    const x = Number(rect.x) || 0, y = Number(rect.y) || 0, angle = Number(rect.angle) || 0;
+    const fontSize = Math.max(16, Math.min(64, Number(rect.fontSize) || 16));
+    ta.style.fontSize = `${fontSize}px`;
+    ta.style.height = `${Math.max(16, Math.min(256, Number(rect.h) || fontSize))}px`;
+    ta.style.transform = `translate(${x}px, ${y}px) rotate(${angle}rad)`;
+    resetScroll();
+  }
+
+  function focusTextEdit() {
+    if (!open || isTextEditFocused()) return;
+    ta.focus({ preventScroll: true });
+    resetScroll();
+  }
+
+  function moveTextCaret(m) {
+    if (open && m.sid === sid) applyCaretRect(m.rect);
+  }
+
+  function syncTextEdit(m) {
+    if (!open || m.sid !== sid || m.rev < rev || (pendingSync && m.rev < pendingSync.rev)) return;
+    if (composing || pendingCompEnd) {
+      // A subsequent selection-only sync must retain an earlier deferred replacement.
+      pendingSync = !m.hasText && pendingSync?.hasText ? { ...m, hasText: true, text: pendingSync.text } : m;
     } else {
-      effW = Math.max(1, cur.rawW > 0 ? cur.rawW : Math.max(8, cur.fsz));
-      boxW = effW;
+      pendingSync = null;
+      applyMirror(m);
     }
-    st.width = `${boxW}px`;
-    st.height = "0px";
-    const rawScrollH = ta.scrollHeight;
-    const lineCount = Math.max(1, Math.round(rawScrollH / cur.lh));
-    const rawContentH = lineCount * cur.lh;
-
-    const topTrim = cur.trimCap ? Math.max(0, cur.canvasBaseline - cur.capH) : 0;
-    const botTrim = cur.trimCap ? Math.max(0, cur.lh - cur.canvasBaseline) : 0;
-    const layoutH = cur.trimCap ? Math.max(1, rawContentH - topTrim - botTrim) : rawContentH;
-    const effH = Math.max(1, cur.rawH > 0 ? cur.rawH : layoutH);
-    const offsetY = cur.alignV === "middle"
-      ? (effH - layoutH) * 0.5
-      : (cur.alignV === "bottom" ? (effH - layoutH) : 0);
-    const shiftY = offsetY - topTrim + cur.baselineDelta;
-
-    const extraW = Math.max(0, boxW - effW);
-    const shiftX = extraW > 0
-      ? (cur.align === "center" ? -extraW * 0.5 : (cur.align === "right" ? -extraW : 0))
-      : 0;
-
-    // `<textarea>` always clips to its padding box (`overflow: visible` computes to `auto`),
-    // so non-truncated nodes add transparent overhang padding offset in node-local space.
-    const caretSlack = Math.max(4, Math.ceil(2 / Math.max(0.1, cur.z)));
-    let padLeft = 0, padRight = 0, padTop = 0, padBottom = 0, localDx = shiftX, localDy = 0, boxH = effH;
-    if (cur.isTrunc) {
-      if (shiftY >= 0) {
-        const intShift = Math.floor(shiftY);
-        padTop = intShift;
-        localDy = shiftY - intShift;
-        boxH = Math.max(1, effH - intShift);
-      } else {
-        localDy = shiftY;
-        boxH = Math.max(1, effH);
-      }
-    } else {
-      const tightLead = Math.max(0, (cur.asc + cur.desc - cur.lh) * 0.5);
-      const padX = Math.ceil(Math.max(4, cur.fsz * 0.25, Math.abs(cur.ls) + 2));
-      const padY = Math.ceil(Math.max(4, cur.fsz * 0.35, tightLead + 4));
-      padLeft = padX;
-      padRight = padX + (cur.isAutoWH ? caretSlack : 2);
-      padBottom = padY;
-      localDx = shiftX - padLeft;
-      if (shiftY >= 0) {
-        // Keep padding-top integral and carry the fractional sub-pixel shift in the matrix transform.
-        const intShift = Math.floor(shiftY);
-        padTop = padY + intShift;
-        localDy = -padY + (shiftY - intShift);
-        boxH = Math.max(rawContentH, effH - intShift);
-      } else {
-        padTop = padY;
-        localDy = shiftY - padY;
-        boxH = Math.max(rawContentH, effH - shiftY);
-      }
-    }
-
-    st.padding = `${padTop}px ${padRight}px ${padBottom}px ${padLeft}px`;
-    st.height = `${boxH}px`;
-    const ex = cur.sx0 + cur.ma * localDx + cur.mc * localDy;
-    const ey = cur.sy0 + cur.mb * localDx + cur.md * localDy;
-    st.left = "0px";
-    st.top = "0px";
-    st.transform = `matrix(${cur.ma}, ${cur.mb}, ${cur.mc}, ${cur.md}, ${ex}, ${ey})`;
-    if (ta.scrollTop !== 0) ta.scrollTop = 0;
-    if (ta.scrollLeft !== 0) ta.scrollLeft = 0;
-
-    cur.hitX0 = Math.min(0, shiftX);
-    cur.hitX1 = Math.max(effW, shiftX + boxW);
-    cur.hitY0 = Math.min(0, shiftY);
-    cur.hitY1 = cur.isTrunc ? effH : Math.max(effH, shiftY + rawContentH);
+    applyCaretRect(m.rect);
+    if (m.focus) focusTextEdit();
   }
 
-  const isInsideInlineBox = (e) => {
-    const cur = inlineState;
-    const parent = ta?.parentElement;
-    if (!cur || !parent) return true;
-    const det = cur.ma * cur.md - cur.mb * cur.mc;
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return true;
-    const pr = parent.getBoundingClientRect();
-    const dx = e.clientX - pr.left - cur.sx0;
-    const dy = e.clientY - pr.top - cur.sy0;
-    const lx = (cur.md * dx - cur.mc * dy) / det;
-    const ly = (-cur.mb * dx + cur.ma * dy) / det;
-    const tol = 2 / Math.max(0.1, cur.z);
-    return lx >= cur.hitX0 - tol && lx <= cur.hitX1 + tol && ly >= cur.hitY0 - tol && ly <= cur.hitY1 + tol;
+  function wakeTextEdit(m) {
+    if (!open || m.sid !== sid) return;
+    if (wakeTimer) clearTimeout(wakeTimer);
+    wakeTimer = 0;
+    wakeGen = m.gen;
+    if (m.delayMs > 0) wakeTimer = setTimeout(() => {
+      wakeTimer = 0;
+      if (open && sid === m.sid && wakeGen === m.gen) emit("wake", { gen: wakeGen });
+    }, m.delayMs);
+  }
+
+  function emitCommand(e, cmd) {
+    emit("cmd", { cmd, shift: !!e.shiftKey, alt: !!e.altKey, ctrl: !!e.ctrlKey, meta: !!e.metaKey });
+  }
+
+  function onKeyDown(e) {
+    if (!open) return;
+    if (!composing && e.key === "Enter" && (pendingCompEnd || lastCompCommittedText !== null)) {
+      e.stopPropagation(); e.preventDefault(); return;
+    }
+    if (composing || e.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
+
+    const key = e.key.toLowerCase();
+    const meta = isMac && e.metaKey, word = isMac ? e.altKey : e.ctrlKey;
+    let cmd;
+    if (isMac && e.ctrlKey && !e.metaKey && !e.altKey) {
+      cmd = { a: "line_start", e: "line_end", k: "del_line_right" }[key];
+    }
+    if (!cmd && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      if (["s", "k", "/", "\\", "=", "+", "-", "0"].includes(key) ||
+          ["Backslash", "Equal", "Minus", "Digit0"].includes(e.code)) return;
+      if (key === "z") cmd = e.shiftKey ? "redo" : "undo";
+      else if (key === "y" && !isMac) cmd = "redo";
+      else if (key === "x" && e.shiftKey) cmd = "strike";
+      else cmd = { a: "select_all", b: "bold", i: "italic", u: "underline" }[key];
+    }
+    if (!cmd) {
+      switch (e.key) {
+        case "ArrowLeft": cmd = meta ? "line_start" : word ? "word_left" : "left"; break;
+        case "ArrowRight": cmd = meta ? "line_end" : word ? "word_right" : "right"; break;
+        case "ArrowUp": cmd = meta ? "doc_start" : "up"; break;
+        case "ArrowDown": cmd = meta ? "doc_end" : "down"; break;
+        case "Home": cmd = e.ctrlKey || meta ? "doc_start" : isMac ? "home" : "line_start"; break;
+        case "End": cmd = e.ctrlKey || meta ? "doc_end" : isMac ? "end" : "line_end"; break;
+        case "PageUp": cmd = "page_up"; break;
+        case "PageDown": cmd = "page_down"; break;
+        case "Backspace": cmd = meta ? "del_line_left" : word ? "del_word_left" : "backspace"; break;
+        case "Delete": cmd = meta ? "del_line_right" : word ? "del_word_right" : "delete"; break;
+        case "Enter": cmd = (e.metaKey || e.ctrlKey) ? "escape" : "enter"; break;
+        case "Tab": cmd = "tab"; break;
+        case "Escape": cmd = "escape"; break;
+      }
+    }
+    // Printable keys, dead keys and native clipboard shortcuts keep browser defaults.
+    e.stopPropagation();
+    if (cmd) { e.preventDefault(); emitCommand(e, cmd); }
+  }
+
+  const inputCommands = {
+    historyUndo: "undo", historyRedo: "redo", formatBold: "bold", formatItalic: "italic",
+    formatUnderline: "underline", formatStrikeThrough: "strike",
   };
-
-  const emit = (kind) => {
-    if (ta) onTextEdit?.({ kind, text: ta.value, composing, selStart: ta.selectionStart ?? 0, selEnd: ta.selectionEnd ?? 0 });
-  };
-  const commitAndClose = () => { if (open) { emit("commit"); closeInlineEditor(); } };
-  const onOutsideDown = (e) => {
-    if (!open || !armed || !ta) return;
-    if (e.target !== ta && !ta.contains(e.target)) commitAndClose();
-    else if (!isInsideInlineBox(e)) commitAndClose();
-  };
-
-  function ensureTextarea() {
-    if (ta || typeof document === "undefined") return ta;
-    ta = document.createElement("textarea");
-    ta.className = "bd-inline-text-editor";
-    for (const [k, v] of [["rows", "1"], ["spellcheck", "false"], ["autocapitalize", "off"], ["autocomplete", "off"], ["autocorrect", "off"], ["aria-label", "Edit text"]]) {
-      ta.setAttribute(k, v);
+  function beforeInput(e) {
+    if (!open || composing || pendingCompEnd || e.isComposing) return;
+    const cmd = inputCommands[e.inputType];
+    if (cmd) {
+      e.preventDefault();
+      // A noncancelable edit must first be reverted in the subsequent input handler.
+      if (e.cancelable !== false) emitCommand(e, cmd);
+      return;
     }
-    Object.assign(ta.style, {
-      position: "absolute", left: "0px", top: "0px", margin: "0", padding: "0", border: "0", outline: "none",
-      background: "transparent", resize: "none", overflow: "hidden", boxSizing: "content-box",
-      transformOrigin: "0 0", caretColor: "var(--bd-cv-select, #e12631)", userSelect: "text",
-      pointerEvents: "auto", zIndex: "25", display: "none", whiteSpace: "pre-wrap", overflowWrap: "break-word",
-    });
-    const stop = (e) => { if (open) e.stopPropagation(); };
-    const stopSel = (e) => { if (open) { e.stopPropagation(); emit("select"); } };
-    ta.addEventListener("compositionstart", () => { composing = true; });
-    ta.addEventListener("compositionend", () => { composing = false; if (open) { layoutInlineEditor(); emit("change"); } });
-    ta.addEventListener("input", () => { if (open) { layoutInlineEditor(); emit("change"); } });
-    ta.addEventListener("keydown", (e) => {
-      if (!open) return;
-      e.stopPropagation();
-      if (composing || e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape" || (e.key === "Enter" && (e.metaKey || e.ctrlKey))) { e.preventDefault(); commitAndClose(); }
-    });
-    for (const ev of ["keypress", "pointerdown", "pointermove", "mousedown", "dblclick"]) ta.addEventListener(ev, stop);
-    ta.addEventListener("keyup", stopSel);
-    ta.addEventListener("pointerup", stopSel);
-    ta.addEventListener("select", () => { if (open) emit("select"); });
-    ta.addEventListener("wheel", (e) => { if (!e.ctrlKey && !e.metaKey) e.stopPropagation(); }, { passive: true });
-    return ta;
+    const current = readMirror();
+    prevStart = current.start;
+    prevEnd = current.end;
   }
 
-  function updateInlineEditor(s) {
-    if (!ta || !s) return;
-    lastInlineStyle = s;
-    const st = ta.style;
-    const num = (v, fb) => (typeof v === "number" && Number.isFinite(v) ? v : fb);
+  function emitInput(current, inputType, beforeStart, beforeEnd) {
+    remember(current);
+    resetScroll();
+    emit("input", { baseRev: rev, inputType, ...current, prevStart: beforeStart, prevEnd: beforeEnd });
+  }
 
-    // Lay out in document space and scale with the exact world-to-screen affine matrix so
-    // variable-font `opsz`, kerning, tracking, and line-wrap breaks match Canvas2D at every zoom.
-    const docFsz = s.doc_font_size_px ?? s.docFontSizePx;
-    const zoomIn = s.zoom;
-    const docMode = typeof docFsz === "number" && Number.isFinite(docFsz) && docFsz > 0
-      && typeof zoomIn === "number" && Number.isFinite(zoomIn) && zoomIn > 0;
-    const z = docMode ? zoomIn : 1;
+  function emitComposition(phase, { text, start, end }, data) {
+    const cursor = Math.max(0, Math.min(data.length, end - compStart));
+    emit("comp", { phase, text, start, end, compStart, compEnd, data, cursor });
+  }
 
-    const sx0 = num(s.left, inlineState?.sx0 ?? 0);
-    const sy0 = num(s.top, inlineState?.sy0 ?? 0);
-    const rawW = docMode ? num(s.doc_width ?? s.docWidth, 0) : num(s.width, 0);
-    const rawH = docMode ? num(s.doc_height ?? s.docHeight, 0) : num(s.height, 0);
+  function beginComposition(current) {
+    if (pendingCompEnd) finishComposition(current, pendingCompEnd.data);
+    if (!open || composing) return;
+    composing = true;
+    lastCompCommittedText = null;
+    compMirrorText = compBaseText = lastText;
+    compStart = current.start;
+    compEnd = current.end;
+    emitComposition("start", current, "");
+  }
 
-    const xa = s.xf_a ?? s.xfA, xb = s.xf_b ?? s.xfB, xc = s.xf_c ?? s.xfC, xd = s.xf_d ?? s.xfD;
-    let ma, mb, mc, md;
-    if ([xa, xb, xc, xd].every((v) => typeof v === "number" && Number.isFinite(v))) {
-      ma = xa * z; mb = xb * z; mc = xc * z; md = xd * z;
+  function compositionData(text) {
+    const suffixLen = compBaseText.length - compEnd;
+    return text.slice(compStart, Math.max(compStart, text.length - suffixLen));
+  }
+
+  function updateComposition(current, eventData) {
+    // compositionupdate can precede the DOM mutation. Only use its data when the
+    // value hasn't changed yet; on input the mirror always has the new preedit.
+    const data = current.text === compMirrorText && eventData != null ? normalize(eventData) : compositionData(current.text);
+    compMirrorText = current.text;
+    emitComposition("update", current, data);
+  }
+
+  function finishComposition(current, data) {
+    if (pendingCompEnd) clearTimeout(pendingCompEnd.timer);
+    pendingCompEnd = null;
+    lastCompCommittedText = current.text;
+    queueMicrotask(() => { lastCompCommittedText = null; });
+    if (current.text === compBaseText && (!data || compStart === compEnd)) {
+      remember(current);
+      emitComposition("end", current, "");
     } else {
-      const rad = num(s.rot_deg ?? s.rotDeg, 0) * (Math.PI / 180);
-      const cs = Math.cos(rad), sn = Math.sin(rad);
-      ma = cs * z; mb = sn * z; mc = -sn * z; md = cs * z;
+      emitInput(current, "insertFromComposition", compStart, compEnd);
     }
+    compMirrorText = compBaseText = "";
+    // A synchronous reply to the commit already superseded the deferred sync.
+    if (pendingSync) { applyMirror(pendingSync); pendingSync = null; }
+  }
 
-    const font = (docMode ? (s.doc_font_css ?? s.docFontCss) : null) || s.font_css || s.fontCss || "";
-    const fsz = Math.max(0.5, docMode ? docFsz : num(s.font_size_px ?? s.fontSizePx, 14));
-    const fm = getInlineFontMetrics(font, fsz);
-    const lhAuto = Boolean(s.line_height_auto ?? s.lineHeightAuto);
-    const lhRaw = docMode ? (s.doc_line_height_px ?? s.docLineHeightPx) : (s.line_height_px ?? s.lineHeightPx);
-    const lh = Math.max(1, lhAuto ? fm.autoLh : num(lhRaw, fm.autoLh));
-    const ls = docMode
-      ? num(s.doc_letter_spacing_px ?? s.docLetterSpacingPx, 0)
-      : num(s.letter_spacing_px ?? s.letterSpacingPx, 0);
-    const pi = Math.max(0, docMode
-      ? num(s.doc_text_indent_px ?? s.docTextIndentPx, 0)
-      : num(s.text_indent_px ?? s.textIndentPx, 0));
-    const ot = String(s.open_type ?? s.openType ?? s.fontFeatureSettings ?? "").trim();
-    const textTransform = s.text_transform ?? s.textTransform ?? "none";
-    const baseCaps = s.font_variant_caps ?? s.fontVariantCaps ?? "normal";
-    const textDecor = s.text_decoration ?? s.textDecoration ?? "none";
-    const col = s.color_css ?? s.colorCss ?? "#FFFFFF";
-    const opacity = Math.max(0, Math.min(1, num(s.opacity, 1)));
-    const align = s.align || "left";
-    const alignV = s.align_v ?? s.alignV ?? "top";
-    const autoResize = s.auto_resize ?? s.autoResize ?? "fixed";
-    const trimCap = Boolean(s.trim_cap ?? s.trimCap);
-    const isAutoWH = autoResize === "width-and-height";
-    const isTrunc = autoResize === "truncate";
+  function endComposition(e) {
+    if (!open || !composing) return;
+    composing = false;
+    const current = readMirror(), data = normalize(e.data);
+    // A microtask can run between native compositionend and input. If the
+    // mirror still shows preedit, give input the rest of this task to reconcile.
+    if (data && compositionData(current.text) !== data) {
+      pendingCompEnd = { data, timer: setTimeout(() => finishComposition(readMirror(), data), 0) };
+    } else finishComposition(current, data);
+  }
 
-    // Always set `font` shorthand first, then explicitly write and reset every sub-property
-    // so nothing leaks from `body` defaults or a previously edited text node.
-    if (font) st.font = font;
-    st.fontSize = `${fsz}px`;
-    st.lineHeight = `${lh}px`;
-    st.fontOpticalSizing = "auto";
-    st.fontVariationSettings = "normal";
-    st.fontSynthesis = "weight style small-caps";
-    applyOpenTypeStyle(st, ot, baseCaps);
-    st.letterSpacing = `${ls}px`;
-    st.textTransform = textTransform;
-    st.textDecoration = textDecor;
-    if (textDecor && textDecor !== "none") {
-      const dpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
-      const invScale = 1 / Math.max(1, z * dpr);
-      st.textDecorationSkipInk = "none";
-      st.textDecorationThickness = `${Math.max(invScale, fsz * 0.065)}px`;
-      st.textUnderlineOffset = `${Math.max(1.2, fsz * 0.12)}px`;
-    } else {
-      st.textDecorationSkipInk = "auto";
-      st.textDecorationThickness = "auto";
-      st.textUnderlineOffset = "auto";
+  function onInput(e) {
+    if (!open) return;
+    const current = readMirror(), type = e.inputType || "insertText";
+    if (pendingCompEnd) {
+      if (type !== "deleteCompositionText") finishComposition(current, pendingCompEnd.data);
+      return;
     }
-    st.textIndent = pi > 0 ? `${pi}px` : "0px";
-    if (pi > 0) st.textIndent = `${pi}px each-line`;
-    st.color = col;
-    st.setProperty("--bd-edit-color", col);
-    st.opacity = String(opacity);
-    st.textAlign = align;
-    st.whiteSpace = isAutoWH ? "pre" : "pre-wrap";
-    st.overflowWrap = isAutoWH ? "normal" : "break-word";
-    st.wordBreak = "normal";
-    st.overflow = "hidden";
-    st.boxSizing = "content-box";
-    st.transformOrigin = "0 0";
+    if (composing) {
+      if (type !== "insertFromComposition") updateComposition(current);
+      return;
+    }
+    if (current.text === lastCompCommittedText) return;
+    const cmd = inputCommands[type];
+    if (cmd) {
+      applyMirror({ hasText: true, text: lastText, start: lastStart, end: lastEnd, dir: lastDir });
+      emitCommand(e, cmd);
+      return;
+    }
+    if (current.text === lastText && (type.includes("Composition") || (current.start === lastStart && current.end === lastEnd))) return;
+    if (lastCompCommittedText === null && type !== "insertFromComposition" && (e.isComposing || type.includes("Composition"))) {
+      beginComposition({ text: lastText, start: prevStart, end: prevEnd });
+      updateComposition(current);
+      return;
+    }
+    emitInput(current, type, prevStart, prevEnd);
+  }
 
-    const canvasBaseline = (lh - (fm.asc + fm.desc)) * 0.5 + fm.asc;
-    const domBaseline = measureDomBaseline(font, fsz, lh, ot, baseCaps);
-    const rawDelta = Number.isFinite(domBaseline) ? (canvasBaseline - domBaseline) : 0;
-    const baselineDelta = Math.abs(rawDelta) <= fsz ? rawDelta : 0;
+  function onSelect() {
+    if (!open || composing || pendingCompEnd || suppressSelect) return;
+    const current = readMirror();
+    const { text, start, end, dir } = current;
+    if (text !== lastText || (start === lastStart && end === lastEnd && dir === lastDir)) return;
+    remember(current);
+    emit("select", { start, end, dir });
+  }
 
-    inlineState = {
-      sx0, sy0, ma, mb, mc, md, z,
-      rawW, rawH, fsz, lh, ls,
-      asc: fm.asc, desc: fm.desc, capH: fm.capH,
-      canvasBaseline, baselineDelta,
-      align, alignV, isAutoWH, isTrunc, trimCap,
-      hitX0: 0, hitX1: Math.max(1, rawW), hitY0: 0, hitY1: Math.max(1, rawH),
+  function onBlur(e) {
+    if (!open) return;
+    const session = sid;
+    const report = (el) => {
+      if (!open || sid !== session || (!e.relatedTarget && isTextEditFocused())) return;
+      const inspector = /^(INPUT|TEXTAREA|SELECT)$/.test(el?.tagName) && el.closest?.('.bd-dock[data-side="right"], .bd-popover');
+      emit("focus", { owner: inspector ? "inspector" : "none" });
     };
-    layoutInlineEditor();
+    if (e.relatedTarget) report(e.relatedTarget);
+    else queueMicrotask(() => report(doc.activeElement));
   }
 
-  function openInlineEditor(container, styleObj, text = "") {
-    if (open) commitAndClose();
-    const el = ensureTextarea();
-    if (!el || !container) return false;
-    if (el.parentNode !== container) container.appendChild(el);
-    composing = armed = false;
-    el.value = text ?? "";
-    el.style.display = "block";
-    updateInlineEditor(styleObj);
-    open = true;
-    el.focus({ preventScroll: true });
-    el.select();
-    if (typeof window !== "undefined") {
-      window.addEventListener("pointerdown", onOutsideDown, true);
-      armTimer = window.setTimeout(() => { armed = true; }, 0);
+  const onSelectionChange = () => { if (isTextEditFocused()) onSelect(); };
+  const onVisibilityChange = () => {
+    const hidden = doc.hidden || doc.visibilityState === "hidden";
+    if (open && (hidden || isTextEditFocused())) emit("focus", { owner: hidden ? "none" : "canvas" });
+  };
+  const handlers = {
+    keydown: onKeyDown, beforeinput: beforeInput, input: onInput, select: onSelect,
+    compositionstart: () => { if (open) beginComposition(readMirror()); },
+    compositionupdate: (e) => { if (open && composing) updateComposition(readMirror(), e.data); },
+    compositionend: endComposition,
+    focus: () => emit("focus", { owner: "canvas" }), blur: onBlur,
+  };
+
+  function openTextEdit(m) {
+    if (!hostEl || !m.sid) return false;
+    if (open && m.sid !== sid) closeTextEdit();
+    if (!ta) {
+      ta = doc.createElement("textarea");
+      ta.className = "bd-canvas-input";
+      ta.setAttribute("aria-label", "Canvas text editor");
+      ta.setAttribute("aria-multiline", "true");
+      for (const name of ["autocapitalize", "autocomplete", "autocorrect"]) ta.setAttribute(name, "off");
+      ta.spellcheck = false;
+      ta.rows = 1;
+      ta.wrap = "off";
+      ta.tabIndex = -1;
+      for (const [ev, fn] of Object.entries(handlers)) ta.addEventListener(ev, fn);
+      doc.addEventListener("selectionchange", onSelectionChange);
+      doc.addEventListener("visibilitychange", onVisibilityChange);
+      hostEl.appendChild(ta);
     }
+    open = true;
+    sid = m.sid;
+    ta.style.display = "block";
+    syncTextEdit({ ...m, hasText: true });
     return true;
   }
 
-  function closeInlineEditor() {
-    open = composing = armed = false;
-    inlineState = null;
-    lastInlineStyle = null;
-    if (typeof window !== "undefined") {
-      if (armTimer) { window.clearTimeout(armTimer); armTimer = 0; }
-      window.removeEventListener("pointerdown", onOutsideDown, true);
+  function closeTextEdit(m) {
+    if (m?.sid && sid && m.sid !== sid) return false;
+    const wasFocused = isTextEditFocused();
+    if (wakeTimer) clearTimeout(wakeTimer);
+    if (pendingCompEnd) clearTimeout(pendingCompEnd.timer);
+    wakeTimer = wakeGen = 0;
+    open = composing = false;
+    sid = compMirrorText = compBaseText = lastText = "";
+    rev = lastStart = lastEnd = prevStart = prevEnd = compStart = compEnd = 0;
+    lastDir = "none";
+    pendingSync = pendingCompEnd = lastCompCommittedText = null;
+    if (ta) {
+      if (wasFocused) ta.blur();
+      ta.style.display = "none";
+      ta.value = "";
     }
-    if (ta) ta.style.display = "none";
+    return wasFocused;
   }
 
   function destroy() {
-    closeInlineEditor();
+    closeTextEdit();
+    if (ta) {
+      for (const [ev, fn] of Object.entries(handlers)) ta.removeEventListener(ev, fn);
+      doc.removeEventListener("selectionchange", onSelectionChange);
+      doc.removeEventListener("visibilitychange", onVisibilityChange);
+      ta.parentNode?.removeChild(ta);
+    }
     fontSet?.removeEventListener?.("loadingdone", onFontsDone);
     if (typeof window !== "undefined" && window.__bw_caps?.featureFont === resolveFeatureFont) {
       delete window.__bw_caps.featureFont;
     }
-    mspan?.parentNode?.removeChild(mspan);
-    mbase?.parentNode?.removeChild(mbase);
-    ta?.parentNode?.removeChild(ta);
-    mspan = mbase = mbaseProbe = ta = mctx = mcanvas = null;
-    lastFont = "";
-    lastLs = NaN;
-    lastFeat = "";
-    lastBaseKey = "";
-    lastBaseVal = NaN;
-    lastFmFont = "";
-    lastFm = null;
+    ta = mctx = mcanvas = null;
   }
 
   return {
     measureRun, loadFontFace, ensureFeatureFont, resolveFeatureFont,
     fetchText, queryLocalFonts, isFontLoaded,
-    openInlineEditor, updateInlineEditor, closeInlineEditor, destroy,
+    openTextEdit, syncTextEdit, moveTextCaret, wakeTextEdit, closeTextEdit,
+    isTextEditOpen: () => open, isTextEditFocused, focusTextEdit, getTextEditEl: () => ta,
+    destroy,
   };
 }

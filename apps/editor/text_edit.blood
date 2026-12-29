@@ -1,0 +1,2198 @@
+/// Canvas-native inline text editing session, span-preserving splice & range styling,
+/// pointer selection/hover routing, contrast-aware caret/selection colors, 122k-node
+/// `ActiveTextEdit` fast path, and `text_edit.*` host protocol (shared by web and desktop).
+namespace editor
+
+priv const TE_BLINK_MS: u64 = 530u64
+priv const TE_PREF_X_UNSET: f64 = -1.0e12
+priv const TE_HASH_SEED: u64 = 0x7465_6469_7431_0001u64
+priv const TE_BROADCAST_SMALL_NODES: u64 = 2000u64
+
+@derive(Copy, Eq, Show)
+pub enum TextEditFocus {
+    Canvas
+    Inspector
+    Suspended
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextSelGran {
+    Caret
+    Word
+    Para
+    All
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextRunKind {
+    None
+    Insert
+    DeleteBack
+    DeleteFwd
+}
+
+/// Range-applicable inline text style mutation.
+@derive(Eq, Show)
+pub enum TextStyleOp {
+    ToggleBold
+    ToggleItalic
+    ToggleUnderline
+    ToggleStrike
+    SetWeight(u16)
+    SetFontSize(f64)
+    SetLetterSpacing(f64, bool) // (val, clear_pct)
+    SetCase(doc.TextCase)
+    SetFont(str, u16, bool)     // (family, weight, allow_italic)
+}
+
+/// Single source of truth for an active on-canvas text editing session.
+/// Committed text lives solely in `App.d` (sharing one unified undo stack);
+/// uncommitted IME preedit lives solely here and never touches `App.d`, undo, or CRDT.
+pub struct TextEditSession {
+    pub sid: u64 = 0u64
+    pub doc_gen: u64 = 0u64
+    pub node_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub page_id: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    pub rev: u64 = 1u64
+    pub last_node_rev: u64 = 0u64
+    pub last_content_hash: u64 = 0u64
+    pub anchor: render.TextPos = render.TextPos {}
+    pub focus: render.TextPos = render.TextPos {}
+    pub sel_gran: TextSelGran = .Caret
+    pub drag_anchor_lo: u32 = 0u32
+    pub drag_anchor_hi: u32 = 0u32
+    pub preferred_x: f64 = -1.0e12
+
+    // Transient IME composition (UTF-8 byte offsets into committed `td.content`).
+    pub preedit_active: bool = false
+    pub preedit_start: u32 = 0u32
+    pub preedit_end: u32 = 0u32
+    pub preedit_text: str = ""
+    pub preedit_cursor: u32 = 0u32
+
+    // Pending style applied to the next inserted characters at a collapsed caret.
+    pub typing_style: Option<doc.TextStyle> = .None
+
+    // Undo coalescing & creation lifecycle.
+    pub run_kind: TextRunKind = .None
+    pub run_seq: u64 = 0u64
+    pub created_unrecorded: bool = false
+    pub create_run_seq: u64 = 0u64
+    pub ever_edited: bool = false
+    pub override_recorded: bool = false
+    pub fast_path_dirty: bool = false
+    pub fast_path_resized: bool = false
+    pub broadcast_pending: bool = false
+    pub last_type_ms: u64 = 0u64
+
+    // Focus, edit chrome, and 530 ms one-shot caret blink.
+    pub focus_owner: TextEditFocus = .Canvas
+    pub hide_handles: bool = false
+    pub caret_visible: bool = true
+    pub blink_epoch_ms: u64 = 0u64
+    pub wake_gen: u64 = 0u64
+
+    // Cached positioned layout (in node-local space, matching `tx_emit_bwc2`).
+    pub layout: render.PositionedText = render.PositionedText.empty()
+    pub layout_valid: bool = false
+    pub layout_key: u64 = 0u64
+    pub layout_font_gen: u64 = 0u64
+    pub layout_desc: str = ""
+    pub layout_desc_hash: u64 = 0u64
+    pub layout_box_w: f64 = 0.0
+    pub layout_box_h: f64 = 0.0
+    pub layout_fill_col: geom.Color = geom.Color.white()
+    pub edit_gen: u64 = 1u64
+    pub last_xf: geom.Affine = geom.Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 }
+    pub last_caret_json: str = ""
+    pub last_sel_abgr: u32 = 0u32
+    pub sel_in_mask: bool = false
+    pub bg_valid: bool = false
+    pub bg_doc_rev: u64 = 0u64
+    pub bg_col: geom.Color = geom.Color.white()
+    pub bg_non_solid: bool = false
+
+    // Deferred host sync flags (flushed before leaving `bd_pointer` / `bd_frame` / `mn_commit_or_cmds`).
+    pub need_host_sync: bool = false
+    pub need_host_text: bool = false
+    pub need_host_focus: bool = false
+    pub need_wake_arm: bool = false
+}
+
+// ============================================================================
+// Shared wrap-constraint & resize-mode helpers
+// ============================================================================
+
+/// Single resolved wrap width shared by measurement, layout, painting, and editing.
+/// Returns `0.0` when unconstrained, or `> 0.0` to wrap at `n.w`.
+pub fn te_resolved_wrap_w(n: doc.Node, td: doc.TextData) -> f64 {
+    let fill_w = n.layout.sizing_w is .Fill
+    if (td.auto_resize is .WidthAndHeight) && !fill_w {
+        0.0
+    } else if std.f64.is_finite(n.w) && n.w > 0.0 {
+        n.w
+    } else {
+        0.0
+    }
+}
+
+/// Applies the canonical text `auto_resize` and `layout.sizing_*` transition for
+/// a manual canvas handle drag or inspector W/H edit.
+pub fn te_apply_text_resize_mode(mut n: doc.Node, changed_w: bool, changed_h: bool) {
+    if !(n.kind is .Text) { return }
+    let .Some(td) = n.text.clone() else { return }
+    let nt = td
+    if changed_h {
+        if !(nt.auto_resize is .Truncate) {
+            nt.auto_resize = .Fixed
+        }
+        n.layout.sizing_h = .Fixed
+        if changed_w { n.layout.sizing_w = .Fixed }
+    } else if changed_w {
+        if nt.auto_resize is .WidthAndHeight {
+            nt.auto_resize = .Height
+        }
+        n.layout.sizing_w = .Fixed
+    }
+    if changed_w || changed_h {
+        nt.invalidate_metrics()
+    }
+    n.text = .Some(move nt)
+}
+
+/// Returns the owning `.Instance` ancestor of `id` when `id` is a linked descendant (for undo snapshots).
+priv fn te_owning_instance(d: doc.Doc, id: geom.NodeId) -> geom.NodeId {
+    let .Some(ni) = d.idx_of(id) else { return geom.NodeId.none() }
+    if d.nodes[ni].kind is .Instance { return geom.NodeId.none() }
+    if d.nodes[ni].source_node_id.is_none() { return geom.NodeId.none() }
+    let cur = d.nodes[ni].parent
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 128u32 {
+        let .Some(pi) = d.idx_of(cur) else { break }
+        if d.nodes[pi].kind is .Instance { return cur }
+        if d.nodes[pi].kind is .Page { break }
+        cur = d.nodes[pi].parent
+        steps += 1u32
+    }
+    geom.NodeId.none()
+}
+
+priv fn te_snapshot_for_edit(d: doc.Doc, id: geom.NodeId) -> Vec<doc.Node> {
+    let inst = te_owning_instance(d, id)
+    if inst.is_some() {
+        snapshot_nodes(d, [id, inst])
+    } else {
+        snapshot_nodes(d, [id])
+    }
+}
+
+priv fn te_has_auto_layout_parent(d: doc.Doc, id: geom.NodeId) -> bool {
+    let .Some(ni) = d.idx_of(id) else { return false }
+    let pid = d.nodes[ni].parent
+    let .Some(pi) = d.idx_of(pid) else { return false }
+    !(d.nodes[pi].layout.mode is .Free)
+}
+
+priv fn te_is_inside_master_component(d: doc.Doc, id: geom.NodeId) -> bool {
+    let cur = id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 128u32 {
+        let .Some(ci) = d.idx_of(cur) else { break }
+        if d.nodes[ci].kind is .Component || d.nodes[ci].kind is .ComponentSet { return true }
+        if d.nodes[ci].kind is .Page { break }
+        cur = d.nodes[ci].parent
+        steps += 1u32
+    }
+    false
+}
+
+priv fn te_node_has_own_layer(n: doc.Node) -> bool {
+    if !(n.blend is .Normal) && !(n.blend is .PassThrough) { return true }
+    if n.blend_if.is_active() { return true }
+    for i in 0u64..n.effects.len() {
+        if n.effects[i].visible { return true }
+    }
+    for i in 0u64..n.adjustments.len() {
+        if n.adjustments[i].visible && n.adjustments[i].opacity > 0.001f32 { return true }
+    }
+    if n.pixel is .Some(px) && px.mask_enabled && px.mask_surface_id != 0u64 { return true }
+    false
+}
+
+/// Returns true if `id` or any ancestor up to the page allocates an isolated offscreen layer
+/// whose encoded scissor bounds must be rebuilt when the edited text grows.
+priv fn te_has_isolating_layer(d: doc.Doc, id: geom.NodeId) -> bool {
+    let cur = id
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 64u32 {
+        let .Some(ci) = d.idx_of(cur) else { break }
+        let n = d.nodes[ci]
+        if n.kind is .Page { break }
+        if te_node_has_own_layer(n) { return true }
+        if cur != id && (n.kind.is_container() || n.kind is .Code) && n.opacity < 0.999f32 { return true }
+        cur = n.parent
+        steps += 1u32
+    }
+    false
+}
+
+/// Maps a UTF-8 byte offset in `raw` (which may contain `\r\n` or bare `\r`) to a UTF-16
+/// code-unit offset in `text_normalize_newlines(raw)` (matching the browser's LF textarea mirror).
+priv fn te_raw_to_lf_utf16(raw: str, byte: u32) -> u32 {
+    if !raw.contains("\r") { return render.text_utf8_to_utf16(raw, byte) }
+    let n = raw.len()
+    let lim = if byte.to_u64() <= n { byte.to_u64() } else { n }
+    let i: u64 = 0u64
+    let u16_c: u32 = 0u32
+    while i < lim {
+        let b = raw.byte(i)
+        if b == '\r' {
+            u16_c += 1u32
+            if i + 1u64 < n && raw.byte(i + 1u64) == '\n' { i += 2u64 } else { i += 1u64 }
+        } else if b < 0x80u8 {
+            u16_c += 1u32; i += 1u64
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            u16_c += 1u32; i += 2u64
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            u16_c += 1u32; i += 3u64
+        } else {
+            u16_c += 2u32; i += 4u64
+        }
+    }
+    u16_c
+}
+
+/// Inverse of `te_raw_to_lf_utf16`: maps a UTF-16 offset in LF-normalized `raw` back to a raw UTF-8 byte offset.
+priv fn te_lf_utf16_to_raw(raw: str, u16_off: u32) -> u32 {
+    if !raw.contains("\r") { return render.text_utf16_to_utf8(raw, u16_off) }
+    let n = raw.len()
+    let i: u64 = 0u64
+    let u16_c: u32 = 0u32
+    while i < n && u16_c < u16_off {
+        let b = raw.byte(i)
+        if b == '\r' {
+            u16_c += 1u32
+            if i + 1u64 < n && raw.byte(i + 1u64) == '\n' { i += 2u64 } else { i += 1u64 }
+        } else if b < 0x80u8 {
+            u16_c += 1u32; i += 1u64
+        } else if (b & 0xe0u8) == 0xc0u8 {
+            u16_c += 1u32; i += 2u64
+        } else if (b & 0xf0u8) == 0xe0u8 {
+            u16_c += 1u32; i += 3u64
+        } else {
+            if u16_c + 2u32 > u16_off { break }
+            u16_c += 2u32; i += 4u64
+        }
+    }
+    if i > n { n.to_u32() } else { i.to_u32() }
+}
+
+priv fn te_sel_ordered(te: TextEditSession) -> (u32, u32) {
+    if te.anchor.byte <= te.focus.byte {
+        (te.anchor.byte, te.focus.byte)
+    } else {
+        (te.focus.byte, te.anchor.byte)
+    }
+}
+
+priv fn te_sel_dir(te: TextEditSession) -> str {
+    if te.anchor.byte < te.focus.byte { "forward" }
+    else if te.anchor.byte > te.focus.byte { "backward" }
+    else { "none" }
+}
+
+priv fn te_break_run(mut te: TextEditSession) {
+    if !(te.run_kind is .None) {
+        te.run_kind = .None
+        te.run_seq = te.run_seq.wrapping_add(1u64)
+    }
+}
+
+priv fn te_reset_blink(mut te: TextEditSession, now_ms: u64) {
+    te.caret_visible = true
+    te.blink_epoch_ms = now_ms
+    te.need_wake_arm = true
+}
+
+priv fn te_should_blink(a: App, te: TextEditSession) -> bool {
+    if a.reduced_motion { return false }
+    if !(te.focus_owner is .Canvas) { return false }
+    if te.preedit_active { return false }
+    if te.anchor.byte != te.focus.byte { return false }
+    if a.is_canvas_dragging { return false }
+    true
+}
+
+priv fn te_content_hash(s: str) -> u64 {
+    std.hash.wyhash(s, TE_HASH_SEED)
+}
+
+@overflow(wrap)
+priv fn te_mix_u64(h: u64, v: u64) -> u64 {
+    let x = h ^ (v.wrapping_mul(0x9e37_79b9_7f4a_7c15u64))
+    (x ^ (x >> 30u64)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+}
+
+priv fn te_affine_eq(a: geom.Affine, b: geom.Affine) -> bool {
+    std.f64.to_bits(a.a) == std.f64.to_bits(b.a)
+        && std.f64.to_bits(a.b) == std.f64.to_bits(b.b)
+        && std.f64.to_bits(a.c) == std.f64.to_bits(b.c)
+        && std.f64.to_bits(a.d) == std.f64.to_bits(b.d)
+        && std.f64.to_bits(a.tx) == std.f64.to_bits(b.tx)
+        && std.f64.to_bits(a.ty) == std.f64.to_bits(b.ty)
+}
+
+// ============================================================================
+// Span-preserving interval replacement & range styling
+// ============================================================================
+
+priv fn te_style_at(td: doc.TextData, byte: u32) -> doc.TextStyle {
+    for i in 0u64..td.spans.len() {
+        let sp = td.spans[i]
+        if byte >= sp.start && byte < sp.end {
+            return sp.style.clone()
+        }
+    }
+    td.style.clone()
+}
+
+priv fn te_push_merged_span(mut out: Vec<doc.TextSpan>, start: u32, end: u32, style: doc.TextStyle, base: doc.TextStyle) {
+    if end <= start { return }
+    if style == base { return }
+    if !out.is_empty() {
+        let last = out.len() - 1u64
+        if out[last].end == start && out[last].style == style {
+            out[last].end = end
+            return
+        }
+    }
+    out.push(doc.TextSpan { start, end, style: style.clone() })
+}
+
+/// Replaces UTF-8 byte range `[a, b)` with `ins_len` bytes while preserving, splitting,
+/// shifting, inheriting, and merging `TextSpan`s.
+priv fn te_splice_spans(
+    spans: [doc.TextSpan],
+    base: doc.TextStyle,
+    a: u32,
+    b: u32,
+    ins_len: u32,
+    typing_style: Option<doc.TextStyle>,
+) -> Vec<doc.TextSpan> {
+    let lo = if a <= b { a } else { b }
+    let hi = if a <= b { b } else { a }
+    let ins_style: Option<doc.TextStyle> = if ins_len == 0u32 {
+        .None
+    } else if typing_style is .Some(ts) {
+        .Some(ts.clone())
+    } else {
+        let found: Option<doc.TextStyle> = .None
+        if lo > 0u32 {
+            let probe = lo - 1u32
+            for i in 0u64..spans.len() {
+                if probe >= spans[i].start && probe < spans[i].end {
+                    found = .Some(spans[i].style.clone())
+                }
+            }
+        } else if hi > 0u32 {
+            for i in 0u64..spans.len() {
+                if spans[i].start == 0u32 && spans[i].end > 0u32 {
+                    found = .Some(spans[i].style.clone())
+                    break
+                }
+            }
+        }
+        found
+    }
+
+    let delta: i64 = ins_len.to_i64() - (hi - lo).to_i64()
+    let before_list: Vec<doc.TextSpan> = []
+    let after_list: Vec<doc.TextSpan> = []
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.end <= sp.start { continue }
+        if sp.end <= lo {
+            before_list.push(doc.TextSpan { start: sp.start, end: sp.end, style: sp.style.clone() })
+        } else if sp.start >= hi {
+            let ns = sp.start.to_i64() + delta
+            let ne = sp.end.to_i64() + delta
+            if ns >= 0i64 && ne > ns {
+                after_list.push(doc.TextSpan { start: ns.to_u32(), end: ne.to_u32(), style: sp.style.clone() })
+            }
+        } else {
+            if sp.start < lo {
+                before_list.push(doc.TextSpan { start: sp.start, end: lo, style: sp.style.clone() })
+            }
+            if sp.end > hi {
+                let ns = lo.to_i64() + ins_len.to_i64()
+                let ne = sp.end.to_i64() + delta
+                if ns >= 0i64 && ne > ns {
+                    after_list.push(doc.TextSpan { start: ns.to_u32(), end: ne.to_u32(), style: sp.style.clone() })
+                }
+            }
+        }
+    }
+
+    let out: Vec<doc.TextSpan> = Vec.with_capacity(before_list.len() + after_list.len() + 1u64)
+    for i in 0u64..before_list.len() {
+        te_push_merged_span(mut out, before_list[i].start, before_list[i].end, before_list[i].style, base)
+    }
+    if ins_len > 0u32 {
+        if ins_style is .Some(is) {
+            te_push_merged_span(mut out, lo, lo + ins_len, is, base)
+        }
+    }
+    for i in 0u64..after_list.len() {
+        te_push_merged_span(mut out, after_list[i].start, after_list[i].end, after_list[i].style, base)
+    }
+    out
+}
+
+priv fn te_mutate_style(mut st: doc.TextStyle, op: TextStyleOp, toggle_on: bool) {
+    match op {
+        .ToggleBold => { st.font_weight = if toggle_on { 700u16 } else { 400u16 } }
+        .ToggleItalic => { st.italic = toggle_on }
+        .ToggleUnderline => {
+            let struck = st.decor is .Strikethrough || st.decor is .Both
+            st.decor = if toggle_on {
+                if struck { .Both } else { .Underline }
+            } else {
+                if struck { .Strikethrough } else { .None }
+            }
+        }
+        .ToggleStrike => {
+            let under = st.decor is .Underline || st.decor is .Both
+            st.decor = if toggle_on {
+                if under { .Both } else { .Strikethrough }
+            } else {
+                if under { .Underline } else { .None }
+            }
+        }
+        .SetWeight(w) => { st.font_weight = w }
+        .SetFontSize(sz) => { st.font_size = geom.clamp_f64(sz, 1.0, 1024.0) }
+        .SetLetterSpacing(ls, clear_pct) => {
+            if clear_pct { st.letter_spacing_pct = false }
+            st.letter_spacing = ls
+        }
+        .SetCase(tc) => { st.text_case = tc }
+        .SetFont(fam, w, allow_it) => {
+            st.font_family = fam.clone()
+            st.font_weight = w
+            if !allow_it { st.italic = false }
+        }
+    }
+}
+
+priv fn te_style_has_flag(st: doc.TextStyle, op: TextStyleOp) -> bool {
+    match op {
+        .ToggleBold => st.font_weight >= 600u16,
+        .ToggleItalic => st.italic,
+        .ToggleUnderline => st.decor is .Underline || st.decor is .Both,
+        .ToggleStrike => st.decor is .Strikethrough || st.decor is .Both,
+        _ => false,
+    }
+}
+
+/// Applies `op` to the whole `TextData` (base style AND every existing span so spanned text updates too),
+/// or to `[lo, hi)` when `partial` is true.
+pub fn te_apply_style_to_text(mut td: doc.TextData, op: TextStyleOp, lo: u32, hi: u32, partial: bool) {
+    let n = td.content.len().to_u32()
+    if !partial || (lo == 0u32 && hi >= n) || n == 0u32 {
+        let on = !te_style_has_flag(td.style, op)
+        let bs = td.style.clone()
+        te_mutate_style(mut bs, op, on)
+        td.style = bs.clone()
+        let out: Vec<doc.TextSpan> = Vec.with_capacity(td.spans.len())
+        for i in 0u64..td.spans.len() {
+            let sp = td.spans[i]
+            let ss = sp.style.clone()
+            te_mutate_style(mut ss, op, on)
+            te_push_merged_span(mut out, sp.start, sp.end, ss, bs)
+        }
+        td.spans = move out
+        td.invalidate_metrics()
+        return
+    }
+    let a = render.text_snap_grapheme(td.content, if lo < n { lo } else { n })
+    let b = render.text_snap_grapheme(td.content, if hi < n { hi } else { n })
+    if b <= a { return }
+
+    // Collect sorted split boundaries across `[a, b)` to preserve orthogonal span attributes.
+    let cuts: Vec<u32> = [a, b]
+    for i in 0u64..td.spans.len() {
+        let sp = td.spans[i]
+        if sp.start > a && sp.start < b { cuts.push(sp.start) }
+        if sp.end > a && sp.end < b { cuts.push(sp.end) }
+    }
+    // Small insertion sort + dedup.
+    let ci: u64 = 1u64
+    while ci < cuts.len() {
+        let v = cuts[ci]
+        let j = ci
+        while j > 0u64 && cuts[j - 1u64] > v {
+            cuts[j] = cuts[j - 1u64]
+            j -= 1u64
+        }
+        cuts[j] = v
+        ci += 1u64
+    }
+    let uniq: Vec<u32> = Vec.with_capacity(cuts.len())
+    for i in 0u64..cuts.len() {
+        if uniq.is_empty() || uniq[uniq.len() - 1u64] != cuts[i] {
+            uniq.push(cuts[i])
+        }
+    }
+
+    // For toggles, turn ON unless every sub-segment inside `[a, b)` already has the flag.
+    let all_on = true
+    for i in 0u64..(uniq.len() - 1u64) {
+        let seg_st = te_style_at(td, uniq[i])
+        if !te_style_has_flag(seg_st, op) { all_on = false; break }
+    }
+    let toggle_on = !all_on
+
+    let base = td.style.clone()
+    let out: Vec<doc.TextSpan> = []
+    for i in 0u64..td.spans.len() {
+        let sp = td.spans[i]
+        if sp.start < a {
+            let e = if sp.end < a { sp.end } else { a }
+            te_push_merged_span(mut out, sp.start, e, sp.style, base)
+        }
+    }
+    for i in 0u64..(uniq.len() - 1u64) {
+        let s0 = uniq[i]
+        let s1 = uniq[i + 1u64]
+        let st = te_style_at(td, s0)
+        te_mutate_style(mut st, op, toggle_on)
+        te_push_merged_span(mut out, s0, s1, st, base)
+    }
+    for i in 0u64..td.spans.len() {
+        let sp = td.spans[i]
+        if sp.end > b {
+            let s = if sp.start > b { sp.start } else { b }
+            te_push_merged_span(mut out, s, sp.end, sp.style, base)
+        }
+    }
+    td.spans = move out
+    td.invalidate_metrics()
+}
+
+/// Returns `(lo, hi, is_partial)` if `id` is actively edited with a non-empty partial selection.
+pub fn te_partial_range(a: App, id: geom.NodeId, content_len: u32) -> (u32, u32, bool) {
+    if a.text_edit is .Some(te) && te.node_id == id {
+        let (lo, hi) = te_sel_ordered(te)
+        if lo < hi && (lo > 0u32 || hi < content_len) {
+            return (lo, hi, true)
+        }
+    }
+    (0u32, content_len, false)
+}
+
+/// Returns the effective `TextData` with transient IME preedit spliced in (never mutates `App.d`).
+priv fn te_display_text_data(td: doc.TextData, te: TextEditSession) -> doc.TextData {
+    if !te.preedit_active { return td.clone() }
+    let src = td.content
+    let n = src.len().to_u32()
+    let a = render.text_snap_grapheme(src, if te.preedit_start <= n { te.preedit_start } else { n })
+    let b = render.text_snap_grapheme(src, if te.preedit_end >= a && te.preedit_end <= n { te.preedit_end } else { a })
+    let out = std.bytes.Bytes.with_capacity(src.len() + te.preedit_text.len())
+    if a > 0u32 { out.push_str(src[0u64..a.to_u64()]) }
+    out.push_str(te.preedit_text)
+    if b < n { out.push_str(src[b.to_u64()..n.to_u64()]) }
+    let nt = td.clone()
+    nt.content = std.bytes.Bytes.into_str_lossy(move out)
+    nt.spans = te_splice_spans(td.spans.view_of(), td.style, a, b, te.preedit_text.len().to_u32(), te.typing_style.clone())
+    nt
+}
+
+/// Returns the currently displayed caret position in the (possibly preedit-spliced) layout.
+priv fn te_display_focus(te: TextEditSession) -> render.TextPos {
+    if te.preedit_active {
+        let cur = if te.preedit_cursor <= te.preedit_text.len().to_u32() { te.preedit_cursor } else { te.preedit_text.len().to_u32() }
+        render.TextPos { byte: te.preedit_start + cur, affinity: .Downstream }
+    } else {
+        te.focus
+    }
+}
+
+/// Computes `(replace_start, replace_end, inserted_str)` in UTF-8 bytes from a host `text_edit.input`.
+priv fn te_diff_input(old_s: str, new_s: str, prev_a_u32: u32, prev_b_u32: u32) -> (u32, u32, str) {
+    let on = old_s.len()
+    let nn = new_s.len()
+    let pa = if prev_a_u32.to_u64() <= on { prev_a_u32.to_u64() } else { on }
+    let pb = if prev_b_u32.to_u64() >= pa && prev_b_u32.to_u64() <= on { prev_b_u32.to_u64() } else { pa }
+    let suf_len = on - pb
+    // Fast exact disambiguation using the pre-edit selection (handles repeated chars like "aaa").
+    if nn >= pa + suf_len {
+        let pref_ok = true
+        let i: u64 = 0u64
+        while i < pa {
+            if old_s.byte(i) != new_s.byte(i) { pref_ok = false; break }
+            i += 1u64
+        }
+        let suf_ok = pref_ok
+        let j: u64 = 0u64
+        while suf_ok && j < suf_len {
+            if old_s.byte(pb + j) != new_s.byte(nn - suf_len + j) { suf_ok = false; break }
+            j += 1u64
+        }
+        if suf_ok {
+            let ins_end = nn - suf_len
+            let g_ok = std.text.is_char_boundary(new_s, pa)
+                && std.text.is_char_boundary(new_s, ins_end)
+                && render.text_snap_grapheme(old_s, pa.to_u32()).to_u64() == pa
+                && render.text_snap_grapheme(old_s, pb.to_u32()).to_u64() == pb
+                && render.text_snap_grapheme(new_s, pa.to_u32()).to_u64() == pa
+                && render.text_snap_grapheme(new_s, ins_end.to_u32()).to_u64() == ins_end
+            if g_ok {
+                return (pa.to_u32(), pb.to_u32(), new_s[pa..ins_end].clone())
+            }
+        }
+    }
+    // Fallback: longest common prefix & suffix, snapped outward to valid grapheme boundaries on BOTH strings.
+    let min_n = if on < nn { on } else { nn }
+    let p: u64 = 0u64
+    while p < min_n && old_s.byte(p) == new_s.byte(p) { p += 1u64 }
+    while p > 0u64 && (!std.text.is_char_boundary(old_s, p) || !std.text.is_char_boundary(new_s, p)
+        || render.text_snap_grapheme(old_s, p.to_u32()).to_u64() != p
+        || render.text_snap_grapheme(new_s, p.to_u32()).to_u64() != p)
+    {
+        p -= 1u64
+    }
+    let s: u64 = 0u64
+    while s < (on - p) && s < (nn - p) && old_s.byte(on - 1u64 - s) == new_s.byte(nn - 1u64 - s) { s += 1u64 }
+    while s > 0u64 && (!std.text.is_char_boundary(old_s, on - s) || !std.text.is_char_boundary(new_s, nn - s)
+        || render.text_snap_grapheme(old_s, (on - s).to_u32()).to_u64() != (on - s)
+        || render.text_snap_grapheme(new_s, (nn - s).to_u32()).to_u64() != (nn - s))
+    {
+        s -= 1u64
+    }
+    let oe = on - s
+    let ne = nn - s
+    (p.to_u32(), oe.to_u32(), new_s[p..ne].clone())
+}
+
+// ============================================================================
+// Contrast-aware caret & selection colors
+// ============================================================================
+
+priv fn te_contrast_ratio(a: geom.Color, b: geom.Color) -> f64 {
+    let la = a.luminance()
+    let lb = b.luminance()
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Returns `(nearest_solid_bg, has_non_solid_backdrop)`.
+priv fn te_backdrop_info(d: doc.Doc, page_id: geom.NodeId, id: geom.NodeId) -> (geom.Color, bool) {
+    let non_solid = false
+    let .Some(ni) = d.idx_of(id) else { return (geom.Color.white(), true) }
+    let child_id = id
+    let cur = d.nodes[ni].parent
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 64u32 {
+        let .Some(pi) = d.idx_of(cur) else { break }
+        let pn = d.nodes[pi]
+        // Check earlier (behind) visible siblings from topmost downward (bounded for huge pages).
+        let twb = d.nodes[ni].world_bounds
+        let tcenter = twb.center()
+        let clen = pn.children.len()
+        let self_pos: u64 = 0u64
+        let found_self = false
+        if clen <= 4096u64 {
+            for k in 0u64..clen {
+                if pn.children[k] == child_id { self_pos = k; found_self = true; break }
+            }
+        } else {
+            // Scan from the end first (newly added nodes sit near the top) with a bounded budget.
+            let scan = 0u64
+            while scan < 512u64 {
+                let idx = clen - 1u64 - scan
+                if pn.children[idx] == child_id { self_pos = idx; found_self = true; break }
+                scan += 1u64
+            }
+        }
+        if found_self && self_pos > 0u64 {
+            let stop = if self_pos > 256u64 { self_pos - 256u64 } else { 0u64 }
+            let k = self_pos
+            while k > stop {
+                k -= 1u64
+                let sid = pn.children[k]
+                if d.idx_of(sid) is .Some(si) {
+                    let sn = d.nodes[si]
+                    if sn.deleted || !sn.visible || sn.opacity <= 0.05f32 { continue }
+                    if !sn.world_bounds.intersects(twb) { continue }
+                    if sn.kind is .Shader || sn.kind is .Pixel || sn.has_image_fill() {
+                        non_solid = true
+                    } else if sn.kind is .Rect || sn.kind is .Ellipse || sn.kind.is_frame_like() {
+                        let covers = sn.world_bounds.contains(tcenter)
+                        let sfn = sn.fills.len()
+                        let sr: u64 = 0u64
+                        while sr < sfn {
+                            let f = sn.fills[sfn - 1u64 - sr]
+                            sr += 1u64
+                            if !f.visible || f.opacity <= 0.05f32 { continue }
+                            if !(f.kind is .Solid) {
+                                if f.opacity > 0.2f32 { non_solid = true }
+                            } else if covers {
+                                let c = d.resolve_paint_color(f, sid)
+                                if c.a * f.opacity * sn.opacity >= 0.6f32 {
+                                    return (c.with_alpha(1.0f32), non_solid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pn.kind is .Page {
+            let bg = if pn.page_bg_visible { pn.page_bg.over_srgb(geom.Color.white()) } else { geom.Color.white() }
+            return (bg, non_solid)
+        }
+        let fi_n = pn.fills.len()
+        let r: u64 = 0u64
+        while r < fi_n {
+            let f = pn.fills[fi_n - 1u64 - r]
+            r += 1u64
+            if !f.visible || f.opacity <= 0.05f32 { continue }
+            if !(f.kind is .Solid) {
+                non_solid = true
+            } else {
+                let c = d.resolve_paint_color(f, cur)
+                let ea = c.a * f.opacity
+                if ea >= 0.6f32 {
+                    return (c.with_alpha(1.0f32), non_solid)
+                }
+            }
+        }
+        child_id = cur
+        cur = pn.parent
+        steps += 1u32
+    }
+    if d.idx_of(page_id) is .Some(pi) && d.nodes[pi].page_bg_visible {
+        (d.nodes[pi].page_bg.over_srgb(geom.Color.white()), non_solid)
+    } else {
+        (geom.Color.white(), non_solid)
+    }
+}
+
+/// Returns `(sel_abgr, caret_fg_abgr, caret_halo_abgr)` as straight-alpha ABGR.
+priv fn te_compute_colors_bg(a: App, id: geom.NodeId, caret_byte: u32, focus_owner: TextEditFocus, bg: geom.Color, non_solid_bg: bool) -> (u32, u32, u32) {
+    let brand = if a.dark { geom.Color.rgb_u32(0xe12631u32) } else { geom.Color.rgb_u32(0xd31b29u32) }
+    let sel_alpha: f32 = if focus_owner is .Canvas { 0.30f32 } else { 0.18f32 }
+    let .Some(ni) = a.d.idx_of(id) else {
+        return (brand.with_alpha(sel_alpha).to_abgr_u32(), 0xffffffffu32, 0xc0000000u32)
+    }
+    let n = a.d.nodes[ni]
+
+    let has_solid_text = false
+    let text_col = geom.Color.white()
+    let has_complex_fill = false
+    if n.fills.len() > 0u64 {
+        for i in 0u64..n.fills.len() {
+            let f = n.fills[i]
+            if !f.visible || f.opacity <= 0.05f32 { continue }
+            if f.kind is .Solid {
+                if !has_solid_text {
+                    let c = a.d.resolve_paint_color(f, id)
+                    if c.a * f.opacity >= 0.4f32 {
+                        text_col = c.with_alpha(1.0f32)
+                        has_solid_text = true
+                    }
+                }
+            } else {
+                has_complex_fill = true
+            }
+        }
+    }
+    if n.text is .Some(td) {
+        let probe = if caret_byte > 0u32 { caret_byte - 1u32 } else { 0u32 }
+        let st = te_style_at(td, probe)
+        if st.has_color && st.color.a >= 0.4f32 && !has_complex_fill {
+            text_col = st.color.with_alpha(1.0f32)
+            has_solid_text = true
+        } else if !has_solid_text && !has_complex_fill && td.style.has_color && td.style.color.a >= 0.4f32 {
+            text_col = td.style.color.with_alpha(1.0f32)
+            has_solid_text = true
+        }
+    }
+
+    // Selection tint: brand red by default; switch to text color (or opposing B/W) on red-like solid backdrops.
+    let dr = (bg.r - brand.r).to_f64()
+    let dg = (bg.g - brand.g).to_f64()
+    let db = (bg.b - brand.b).to_f64()
+    let dist = std.f64.sqrt(dr * dr + dg * dg + db * db)
+    let sel_base = if !non_solid_bg && dist < 0.38 {
+        if has_solid_text && te_contrast_ratio(text_col, bg) >= 2.0 {
+            text_col
+        } else if bg.luminance() < 0.4 {
+            geom.Color.white()
+        } else {
+            geom.Color.black()
+        }
+    } else {
+        brand
+    }
+    let sel_abgr = sel_base.with_alpha(sel_alpha).to_abgr_u32()
+
+    // Caret: text's own color when solid; crisp opposing halo over photos/shaders/gradients/low contrast.
+    if has_solid_text && !has_complex_fill {
+        let fg = text_col.to_abgr_u32()
+        let need_halo = non_solid_bg || te_contrast_ratio(text_col, bg) < 3.0
+        let halo = if !need_halo {
+            0u32
+        } else if text_col.luminance() > 0.45 {
+            0x99000000u32
+        } else {
+            0xb3ffffffu32
+        }
+        (sel_abgr, fg, halo)
+    } else {
+        (sel_abgr, 0xffffffffu32, 0xc0000000u32)
+    }
+}
+
+// ============================================================================
+// Layout cache, host JSON commands, and GPU/overlay builders
+// ============================================================================
+
+priv fn te_caret_rect_json(a: App, id: geom.NodeId, te: TextEditSession) -> str {
+    let .Some(ni) = a.d.idx_of(id) else {
+        return "{\"x\":0,\"y\":0,\"h\":16,\"angle\":0,\"fontSize\":16}"
+    }
+    let n = a.d.nodes[ni]
+    let cg = te.layout.caret_geom(te_display_focus(te))
+    let w0 = n.world_xf.apply(geom.Pt.new(cg.x, cg.y0))
+    let w1 = n.world_xf.apply(geom.Pt.new(cg.x, cg.y1))
+    let s0 = a.cam.world_to_screen(w0.x, w0.y)
+    let s1 = a.cam.world_to_screen(w1.x, w1.y)
+    let h = geom.clamp_f64(std.f64.hypot(s1.x - s0.x, s1.y - s0.y), 12.0, 256.0)
+    let ang = std.f64.atan2(n.world_xf.b, n.world_xf.a)
+    let sc = geom.max_f64(n.world_xf.scale_y(), 0.01)
+    let fs = geom.clamp_f64(cg.font_size * sc * a.cam.zoom, 16.0, 64.0)
+    let b = std.bytes.Bytes.with_capacity(96u64)
+    b.push_byte('{')
+    hi_push_kv_f64(mut b, false, "x", geom.finite_or(s0.x, 0.0))
+    hi_push_kv_f64(mut b, true, "y", geom.finite_or(s0.y, 0.0))
+    hi_push_kv_f64(mut b, true, "h", geom.finite_or(h, 16.0))
+    hi_push_kv_f64(mut b, true, "angle", geom.finite_or(ang, 0.0))
+    hi_push_kv_f64(mut b, true, "fontSize", geom.finite_or(fs, 16.0))
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn te_emit_wake(a: App, mut te: TextEditSession, mut cmds: web.Cmds<Msg>) {
+    te.need_wake_arm = false
+    te.wake_gen = te.wake_gen.wrapping_add(1u64)
+    let delay: u64 = if te_should_blink(a, te) { TE_BLINK_MS } else { 0u64 }
+    let b = std.bytes.Bytes.with_capacity(80u64)
+    b.push_str("{\"op\":\"text_edit.wake\"")
+    hi_push_kv_str(mut b, true, "sid", "${te.sid}")
+    hi_push_kv_u64(mut b, true, "gen", te.wake_gen)
+    hi_push_kv_u64(mut b, true, "delayMs", delay)
+    b.push_byte('}')
+    cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn te_emit_open(a: App, mut te: TextEditSession, content: str, mut cmds: web.Cmds<Msg>) {
+    let (lo, hi) = te_sel_ordered(te)
+    let s16 = te_raw_to_lf_utf16(content, lo)
+    let e16 = te_raw_to_lf_utf16(content, hi)
+    let norm = render.text_normalize_newlines(content)
+    let rj = te_caret_rect_json(a, te.node_id, te)
+    te.last_caret_json = rj.clone()
+    te.need_host_sync = false
+    te.need_host_text = false
+    te.need_host_focus = false
+    let b = std.bytes.Bytes.with_capacity(160u64 + norm.len() + rj.len())
+    b.push_str("{\"op\":\"text_edit.open\"")
+    hi_push_kv_str(mut b, true, "sid", "${te.sid}")
+    hi_push_kv_u64(mut b, true, "rev", te.rev)
+    hi_push_kv_str(mut b, true, "text", norm)
+    hi_push_kv_u64(mut b, true, "start", s16.to_u64())
+    hi_push_kv_u64(mut b, true, "end", e16.to_u64())
+    hi_push_kv_str(mut b, true, "dir", te_sel_dir(te))
+    b.push_str(",\"rect\":")
+    b.push_str(rj)
+    hi_push_kv_bool(mut b, true, "focus", true)
+    b.push_byte('}')
+    cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+    te_emit_wake(a, mut te, mut cmds)
+}
+
+priv fn te_emit_sync(a: App, mut te: TextEditSession, content: str, has_text: bool, focus: bool, mut cmds: web.Cmds<Msg>) {
+    let (lo, hi) = te_sel_ordered(te)
+    let s16 = te_raw_to_lf_utf16(content, lo)
+    let e16 = te_raw_to_lf_utf16(content, hi)
+    let norm = if has_text { render.text_normalize_newlines(content) } else { "" }
+    let rj = te_caret_rect_json(a, te.node_id, te)
+    te.last_caret_json = rj.clone()
+    te.need_host_sync = false
+    te.need_host_text = false
+    te.need_host_focus = false
+    let cap = 160u64 + rj.len() + (if has_text { norm.len() } else { 0u64 })
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_str("{\"op\":\"text_edit.sync\"")
+    hi_push_kv_str(mut b, true, "sid", "${te.sid}")
+    hi_push_kv_u64(mut b, true, "rev", te.rev)
+    hi_push_kv_bool(mut b, true, "hasText", has_text)
+    if has_text { hi_push_kv_str(mut b, true, "text", norm) }
+    hi_push_kv_u64(mut b, true, "start", s16.to_u64())
+    hi_push_kv_u64(mut b, true, "end", e16.to_u64())
+    hi_push_kv_str(mut b, true, "dir", te_sel_dir(te))
+    b.push_str(",\"rect\":")
+    b.push_str(rj)
+    hi_push_kv_bool(mut b, true, "focus", focus)
+    b.push_byte('}')
+    cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+}
+
+priv fn te_emit_close_cmd(sid: u64, mut cmds: web.Cmds<Msg>) {
+    if sid == 0u64 {
+        cmds.ext(0u32, "{\"op\":\"text_edit.close\"}")
+    } else {
+        cmds.ext(0u32, "{\"op\":\"text_edit.close\",\"sid\":\"$sid\"}")
+    }
+}
+
+/// Ensures `te.layout` matches the current node + transient preedit + font generation.
+priv fn te_ensure_layout_inner(mut rt: EditorRuntime, mut te: TextEditSession) -> bool needs { BdHost } {
+    let .Some(ni) = rt.app.d.idx_of(te.node_id) else { return false }
+    let n = rt.app.d.nodes[ni]
+    if n.deleted || !(n.kind is .Text) { return false }
+    let .Some(td) = n.text else { return false }
+    let dtd = te_display_text_data(td, te)
+    let (desc, fill_col) = match scene.encode_node_text_desc(rt.app.d, n, dtd, true) {
+        .Some(pair) => pair,
+        .None => (doc.encode_text_desc(dtd, geom.Color.white()), geom.Color.white()),
+    }
+    let desc_hash = std.hash.wyhash(desc, scene.TEXT_DESC_HASH_SEED)
+    let bw = geom.max_f64(0.0, if n.w > 0.0 { n.w } else { td.measured_w })
+    let bh = geom.max_f64(0.0, if n.h > 0.0 { n.h } else { td.measured_h })
+    let wrap_w = te_resolved_wrap_w(n, td)
+    let fgen = rt.text.font_gen()
+    let key = te_mix_u64(desc_hash, std.f32.to_bits(bw.to_f32()).to_u64())
+    key = te_mix_u64(key, std.f32.to_bits(bh.to_f32()).to_u64())
+    key = te_mix_u64(key, std.f32.to_bits(wrap_w.to_f32()).to_u64())
+    let xf = n.world_xf
+    if te.layout_valid && te.layout_key == key && te.layout_font_gen == fgen && te.layout_desc == desc {
+        if !te_affine_eq(te.last_xf, xf) {
+            te.last_xf = xf
+            te.edit_gen = te.edit_gen.wrapping_add(1u64)
+        }
+        return false
+    }
+    let pos_lay = provide { WasmTextMeasure } {
+        rt.text.build_positioned(desc, bw, bh, wrap_w, true)
+    }
+    te.layout = move pos_lay
+    te.layout_valid = true
+    te.layout_key = key
+    te.layout_font_gen = fgen
+    te.layout_desc = move desc
+    te.layout_desc_hash = desc_hash
+    te.layout_box_w = bw
+    te.layout_box_h = bh
+    te.layout_fill_col = fill_col
+    te.last_xf = xf
+    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+    true
+}
+
+/// Invalidates the cached positioned layout (e.g. when a font finishes loading).
+pub fn te_invalidate_layout(mut a: App) {
+    let opt = std.mem.replace(mut a.text_edit, .None)
+    if opt is .Some(te) {
+        te.layout_valid = false
+        te.edit_gen = te.edit_gen.wrapping_add(1u64)
+        a.text_edit = .Some(move te)
+        a.overlay_dirty = true
+    }
+}
+
+/// Reconciles an open session against external mutations (remote CRDT, undo/redo, delete,
+/// page/doc/screen/mode switch, or inspector typography change).
+pub fn te_reconcile_external(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    let opt = std.mem.replace(mut rt.app.text_edit, .None)
+    let .Some(te) = opt else {
+        if rt.app.editing_text.is_some() {
+            rt.app.editing_text = geom.NodeId.none()
+        }
+        return
+    }
+    let valid = te.doc_gen == rt.app.doc_gen
+        && te.page_id == rt.app.page_id
+        && (rt.app.screen is .Editor)
+        && !(rt.app.mode is .Dev)
+    if valid {
+        if rt.app.d.idx_of(te.node_id) is .Some(ni) {
+            let n = rt.app.d.nodes[ni]
+            if n.deleted || !(n.kind is .Text) || n.text is .None || n.locked || rt.app.d.page_of(te.node_id) != rt.app.page_id {
+                valid = false
+            }
+        } else {
+            valid = false
+        }
+    }
+    if !valid {
+        te_finalize_session(mut rt, move te, mut cmds)
+        return
+    }
+    // Check if the node changed outside `te_replace_range` (undo/redo, peer edit, inspector, resize).
+    let .Some(ni) = rt.app.d.idx_of(te.node_id) else { return }
+    let nrev = rt.app.d.nodes[ni].rev
+    let content = match rt.app.d.nodes[ni].text { .Some(td) => td.content.clone(), .None => "" }
+    let chash = te_content_hash(content)
+    if nrev != te.last_node_rev || chash != te.last_content_hash {
+        let content_changed = chash != te.last_content_hash
+        te.last_node_rev = nrev
+        te.last_content_hash = chash
+        te.layout_valid = false
+        te.edit_gen = te.edit_gen.wrapping_add(1u64)
+        te_break_run(mut te)
+        if content_changed {
+            te.preedit_active = false
+            te.preedit_text = ""
+            te.preedit_cursor = 0u32
+            let len = content.len().to_u32()
+            let ab = render.text_snap_grapheme(content, if te.anchor.byte <= len { te.anchor.byte } else { len })
+            let fb = render.text_snap_grapheme(content, if te.focus.byte <= len { te.focus.byte } else { len })
+            te.anchor = render.TextPos { byte: ab, affinity: .Downstream }
+            te.focus = render.TextPos { byte: fb, affinity: .Downstream }
+            te.preferred_x = TE_PREF_X_UNSET
+            te.rev = te.rev.wrapping_add(1u64)
+            te.need_host_sync = true
+            te.need_host_text = true
+            te_reset_blink(mut te, rt.app.now_ms)
+        }
+        rt.app.overlay_dirty = true
+    }
+    rt.app.editing_text = te.node_id
+    rt.app.text_edit = .Some(move te)
+}
+
+/// Opens (or switches to) a canvas-native text editing session on `id`.
+pub fn te_open(
+    mut rt: EditorRuntime,
+    id: geom.NodeId,
+    at_world_pt: Option<geom.Pt>,
+    created_new: bool,
+    mut cmds: web.Cmds<Msg>,
+) -> bool needs { BdHost } {
+    if rt.app.mode is .Dev || !(rt.app.screen is .Editor) { return false }
+    if rt.app.text_edit is .Some(cur) {
+        if cur.node_id == id && cur.doc_gen == rt.app.doc_gen && at_world_pt is .None && !created_new {
+            return true
+        }
+        te_close(mut rt, mut cmds)
+    }
+    let .Some(ni) = rt.app.d.idx_of(id) else { return false }
+    if rt.app.d.nodes[ni].deleted || !(rt.app.d.nodes[ni].kind is .Text) || rt.app.d.nodes[ni].locked {
+        return false
+    }
+    let .Some(td) = rt.app.d.nodes[ni].text.clone() else { return false }
+    // Ensure fresh real measurement for newly created empty nodes so box height matches the font.
+    // Never mutate an existing node's box on entry so enter/exit is strictly 0/255 glyph diff.
+    if created_new {
+        let _ = hi_remeasure_single_text_ex(mut rt, id, true)
+        rt.app.d.recompute_subtree_transforms(id)
+    }
+    let .Some(ni2) = rt.app.d.idx_of(id) else { return false }
+    let content = match rt.app.d.nodes[ni2].text { .Some(t2) => t2.content.clone(), .None => "" }
+    let nrev = rt.app.d.nodes[ni2].rev
+    let xf = rt.app.d.nodes[ni2].world_xf
+
+    rt.app.next_text_edit_sid = rt.app.next_text_edit_sid.wrapping_add(1u64)
+    if rt.app.next_text_edit_sid == 0u64 { rt.app.next_text_edit_sid = 1u64 }
+    let sid = rt.app.next_text_edit_sid
+    let te = TextEditSession {
+        sid,
+        doc_gen: rt.app.doc_gen,
+        node_id: id,
+        page_id: rt.app.page_id,
+        rev: 1u64,
+        last_node_rev: nrev,
+        last_content_hash: te_content_hash(content),
+        created_unrecorded: created_new,
+        focus_owner: .Canvas,
+        hide_handles: false,
+        caret_visible: true,
+        blink_epoch_ms: rt.app.now_ms,
+        edit_gen: sid.wrapping_mul(1_000_003u64).wrapping_add(1u64),
+        last_xf: xf,
+    }
+    let _ = te_ensure_layout_inner(mut rt, mut te)
+    if at_world_pt is .Some(wp) {
+        if xf.invert() is .Some(inv) {
+            let lp = inv.apply(wp)
+            let pos = te.layout.hit_test(lp.x, lp.y)
+            te.anchor = pos
+            te.focus = pos
+        }
+    } else if created_new {
+        te.anchor = render.TextPos { byte: 0u32, affinity: .Downstream }
+        te.focus = render.TextPos { byte: 0u32, affinity: .Downstream }
+    } else {
+        let len = content.len().to_u32()
+        te.anchor = render.TextPos { byte: 0u32, affinity: .Downstream }
+        te.focus = render.TextPos { byte: len, affinity: .Downstream }
+    }
+    rt.app.selection = [id]
+    rt.app.editing_text = id
+    rt.app.hovered = geom.NodeId.none()
+    rt.app.scene_dirty = true
+    rt.app.overlay_dirty = true
+    rt.app.chrome_dirty = true
+    te_emit_open(rt.app, mut te, content, mut cmds)
+    rt.app.text_edit = .Some(move te)
+    hi_emit_frame(mut cmds, false)
+    true
+}
+
+/// Closes and commits the active text editing session. Deletes the node if left empty
+/// (with zero undo entry when a freshly created T-tool node was never edited).
+pub fn te_close(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    let opt = std.mem.replace(mut rt.app.text_edit, .None)
+    let .Some(te) = opt else {
+        rt.app.editing_text = geom.NodeId.none()
+        rt.gpu.clear_active_text_edit()
+        te_emit_close_cmd(0u64, mut cmds)
+        return
+    }
+    te_finalize_session(mut rt, move te, mut cmds)
+}
+
+priv fn te_finalize_session(mut rt: EditorRuntime, move te: TextEditSession, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    rt.app.editing_text = geom.NodeId.none()
+    rt.gpu.clear_active_text_edit()
+    te_emit_close_cmd(te.sid, mut cmds)
+    if te.doc_gen != rt.app.doc_gen {
+        rt.app.overlay_dirty = true
+        return
+    }
+    let id = te.node_id
+    let deleted_empty = false
+    if rt.app.d.idx_of(id) is .Some(ni) && !rt.app.d.nodes[ni].deleted && rt.app.d.nodes[ni].kind is .Text {
+        let is_empty = match rt.app.d.nodes[ni].text { .Some(td) => td.content.is_empty(), .None => true }
+        let is_inst_child = rt.app.d.nodes[ni].source_node_id.is_some()
+        if is_empty && !is_inst_child {
+            if te.created_unrecorded {
+                // Fresh empty T-tool layer exited without typing: discard cleanly with no undo entry.
+                let _ = rt.app.d.delete_node(id)
+                deleted_empty = true
+            } else {
+                let before = te_snapshot_for_edit(rt.app.d, id)
+                if rt.app.d.delete_node(id) {
+                    // Fold the delete into the immediately preceding emptying edit from this session
+                    // so a single Cmd+Z restores the node with its text instead of an invisible empty box.
+                    let folded = false
+                    let ulen = rt.app.history.undo_stack.len()
+                    if te.ever_edited && ulen > 0u64 {
+                        let top_i = ulen - 1u64
+                        let lbl_ok = rt.app.history.undo_stack[top_i].label == "Edit text"
+                            || rt.app.history.undo_stack[top_i].label == "Create text"
+                        if lbl_ok {
+                            let dlen = rt.app.history.undo_stack[top_i].deltas.len()
+                            let fold_idx: Option<u64> = .None
+                            let drop_whole = false
+                            for di in 0u64..dlen {
+                                if rt.app.history.undo_stack[top_i].deltas[di].id == id {
+                                    let after_empty = match rt.app.history.undo_stack[top_i].deltas[di].after {
+                                        .Some(an) => match an.text { .Some(atd) => atd.content.is_empty(), .None => true },
+                                        .None => false,
+                                    }
+                                    let before_none = rt.app.history.undo_stack[top_i].deltas[di].before is .None
+                                    if after_empty {
+                                        fold_idx = .Some(di)
+                                        drop_whole = before_none && dlen == 1u64
+                                        break
+                                    }
+                                }
+                            }
+                            if fold_idx is .Some(fdi) {
+                                if drop_whole {
+                                    let _ = try rt.app.history.undo_stack.pop()
+                                } else {
+                                    rt.app.history.undo_stack[top_i].deltas[fdi].after = .None
+                                    rt.app.history.undo_stack[top_i].label = "Delete text"
+                                }
+                                folded = true
+                            }
+                        }
+                    }
+                    if !folded {
+                        record_doc_undo(mut rt.app, "Delete empty text", before)
+                    }
+                    rt.app.mark_doc_changed()
+                    deleted_empty = true
+                }
+            }
+            if deleted_empty {
+                rt.app.selection.retain({ sid => sid != id })
+                rt.app.rebuild_flat_layers()
+            }
+        } else if te.ever_edited {
+            let _ = hi_remeasure_single_text(mut rt, id)
+            let synced = rt.app.d.sync_all_instances()
+            if (te.fast_path_resized || synced) && rt.app.d.contains(te.page_id) {
+                layout.layout_page(mut rt.app.d, te.page_id)
+                rt.app.last_layout_rev = rt.app.d.layout_rev
+            }
+            rt.app.dirty_save = true
+            rt.app.last_edit_ms = rt.app.now_ms
+        }
+    }
+    rt.app.scene_dirty = true
+    rt.app.overlay_dirty = true
+    rt.app.chrome_dirty = true
+    if (te.ever_edited || te.broadcast_pending || deleted_empty) && !te.created_unrecorded {
+        hi_maybe_broadcast_doc(mut rt, mut cmds)
+    }
+    hi_emit_frame(mut cmds, false)
+}
+
+/// Flushes pending `text_edit.sync`, `text_edit.caret`, and `text_edit.wake` commands.
+pub fn te_flush_host_cmds(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs { BdHost } {
+    let opt = std.mem.replace(mut rt.app.text_edit, .None)
+    let .Some(te) = opt else { return }
+    let .Some(ni) = rt.app.d.idx_of(te.node_id) else {
+        rt.app.text_edit = .Some(move te)
+        return
+    }
+    if !te.layout_valid {
+        let _ = te_ensure_layout_inner(mut rt, mut te)
+    }
+    let content = match rt.app.d.nodes[ni].text { .Some(td) => td.content.clone(), .None => "" }
+    if te.need_host_sync {
+        let ht = te.need_host_text
+        let hf = te.need_host_focus
+        te_emit_sync(rt.app, mut te, content, ht, hf, mut cmds)
+    } else {
+        let rj = te_caret_rect_json(rt.app, te.node_id, te)
+        if rj != te.last_caret_json {
+            te.last_caret_json = rj.clone()
+            let b = std.bytes.Bytes.with_capacity(64u64 + rj.len())
+            b.push_str("{\"op\":\"text_edit.caret\"")
+            hi_push_kv_str(mut b, true, "sid", "${te.sid}")
+            b.push_str(",\"rect\":")
+            b.push_str(rj)
+            b.push_byte('}')
+            cmds.ext(0u32, std.bytes.Bytes.into_str_lossy(move b))
+        }
+    }
+    if te.need_wake_arm {
+        te_emit_wake(rt.app, mut te, mut cmds)
+    }
+    rt.app.text_edit = .Some(move te)
+}
+
+/// Updates `GpuRenderer`'s `ActiveTextEdit` before `render_frame` (and refreshes cached layout).
+/// Does NOT bump `edit_gen` on caret-blink-only frames so GPU submission stays at 0.
+pub fn te_sync_gpu(mut rt: EditorRuntime) needs { BdHost } {
+    let opt = std.mem.replace(mut rt.app.text_edit, .None)
+    let .Some(te) = opt else {
+        rt.gpu.clear_active_text_edit()
+        return
+    }
+    let _ = te_ensure_layout_inner(mut rt, mut te)
+    if !te.bg_valid || te.bg_doc_rev != rt.app.d.rev {
+        let (bc, bns) = te_backdrop_info(rt.app.d, rt.app.page_id, te.node_id)
+        te.bg_col = bc
+        te.bg_non_solid = bns
+        te.bg_doc_rev = rt.app.d.rev
+        te.bg_valid = true
+    }
+    let (sel_abgr, _, _) = te_compute_colors_bg(rt.app, te.node_id, te.focus.byte, te.focus_owner, te.bg_col, te.bg_non_solid)
+    if sel_abgr != te.last_sel_abgr {
+        te.last_sel_abgr = sel_abgr
+        te.edit_gen = te.edit_gen.wrapping_add(1u64)
+    }
+    let (lo, hi) = te_sel_ordered(te)
+    let sel_rects: Vec<geom.Rect> = if !te.preedit_active && lo < hi && te.layout_valid {
+        te.layout.selection_rects(lo, hi)
+    } else {
+        []
+    }
+    let use_desc = te.preedit_active || te.fast_path_dirty
+    let xf = match rt.app.d.idx_of(te.node_id) {
+        .Some(ni) => rt.app.d.nodes[ni].world_xf,
+        .None => te.last_xf,
+    }
+    let edit = render.ActiveTextEdit {
+        active: true,
+        node_hash: te.node_id.hash64(),
+        edit_gen: te.edit_gen,
+        has_desc: use_desc && te.layout_valid,
+        desc_json: if use_desc && te.layout_valid { te.layout_desc.clone() } else { "" },
+        desc_hash: if use_desc && te.layout_valid { te.layout_desc_hash } else { 0u64 },
+        box_w: te.layout_box_w.to_f32(),
+        box_h: te.layout_box_h.to_f32(),
+        world_xf: xf,
+        sel_rects: move sel_rects,
+        sel_abgr,
+    }
+    rt.gpu.set_active_text_edit(move edit)
+    rt.app.text_edit = .Some(move te)
+}
+
+/// Populates the text-editing fields of `scene.OverlayInput` in `f64`-transformed screen space.
+pub fn te_populate_overlay(a: App, mut inp: scene.OverlayInput) {
+    let .Some(te) = a.text_edit else { return }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { return }
+    let n = a.d.nodes[ni]
+    if n.deleted { return }
+    inp.editing_text = te.node_id
+    inp.editing_text_hide_handles = te.hide_handles
+    if !te.layout_valid { return }
+    inp.editing_text_bounds = .Some(te.layout.content_bounds())
+
+    let (bg_c, bg_ns) = if te.bg_valid && te.bg_doc_rev == a.d.rev {
+        (te.bg_col, te.bg_non_solid)
+    } else {
+        te_backdrop_info(a.d, a.page_id, te.node_id)
+    }
+    let (sel_abgr, fg_abgr, halo_abgr) = te_compute_colors_bg(a, te.node_id, te.focus.byte, te.focus_owner, bg_c, bg_ns)
+    let (lo, hi) = te_sel_ordered(te)
+
+    // Fallback overlay selection ONLY when the edited text sits inside a mask-head scope.
+    if te.sel_in_mask && !te.preedit_active && lo < hi {
+        let rects = te.layout.selection_rects(lo, hi)
+        let quads: Vec<([geom.Pt; 4], u32)> = Vec.with_capacity(rects.len())
+        for i in 0u64..rects.len() {
+            let r = rects[i]
+            let w0 = n.world_xf.apply(geom.Pt.new(r.x, r.y))
+            let w1 = n.world_xf.apply(geom.Pt.new(r.x + r.w, r.y))
+            let w2 = n.world_xf.apply(geom.Pt.new(r.x + r.w, r.y + r.h))
+            let w3 = n.world_xf.apply(geom.Pt.new(r.x, r.y + r.h))
+            quads.push(([
+                a.cam.world_to_screen(w0.x, w0.y),
+                a.cam.world_to_screen(w1.x, w1.y),
+                a.cam.world_to_screen(w2.x, w2.y),
+                a.cam.world_to_screen(w3.x, w3.y),
+            ], sel_abgr))
+        }
+        inp.text_sel_quads = move quads
+    }
+
+    // IME preedit underline.
+    if te.preedit_active && !te.preedit_text.is_empty() {
+        let p0 = te.preedit_start
+        let p1 = p0 + te.preedit_text.len().to_u32()
+        let segs = te.layout.underline_segs(p0, p1)
+        let uls: Vec<(geom.Pt, geom.Pt, u32, f32)> = Vec.with_capacity(segs.len())
+        for i in 0u64..segs.len() {
+            let sg = segs[i]
+            let wa = n.world_xf.apply(geom.Pt.new(sg.x0, sg.y))
+            let wb = n.world_xf.apply(geom.Pt.new(sg.x1, sg.y))
+            uls.push((a.cam.world_to_screen(wa.x, wa.y), a.cam.world_to_screen(wb.x, wb.y), fg_abgr, 1.5f32))
+        }
+        inp.text_underlines = move uls
+    }
+
+    // Blinking caret (only when canvas owns focus and selection is collapsed or composing).
+    let show_caret = (te.focus_owner is .Canvas)
+        && (te.preedit_active || lo == hi)
+        && (te.caret_visible || te.preedit_active || a.reduced_motion)
+    if show_caret {
+        let cg = te.layout.caret_geom(te_display_focus(te))
+        let w0 = n.world_xf.apply(geom.Pt.new(cg.x, cg.y0))
+        let w1 = n.world_xf.apply(geom.Pt.new(cg.x, cg.y1))
+        inp.text_caret = .Some((
+            a.cam.world_to_screen(w0.x, w0.y),
+            a.cam.world_to_screen(w1.x, w1.y),
+            fg_abgr,
+            halo_abgr,
+        ))
+    }
+}
+
+/// Records `gpu.active_text_sel_in_mask()` after `render_frame`; returns true if overlay must rebuild.
+pub fn te_note_mask_flag(mut a: App, in_mask: bool) -> bool {
+    let opt = std.mem.replace(mut a.text_edit, .None)
+    let .Some(te) = opt else { return false }
+    let changed = te.sel_in_mask != in_mask
+    te.sel_in_mask = in_mask
+    a.text_edit = .Some(move te)
+    changed
+}
+
+// ============================================================================
+// Core text mutation & commands
+// ============================================================================
+
+priv fn te_replace_range(
+    mut rt: EditorRuntime,
+    mut te: TextEditSession,
+    a_in: u32,
+    b_in: u32,
+    ins_raw: str,
+    new_anchor_opt: Option<u32>,
+    new_focus_opt: Option<u32>,
+    run_kind: TextRunKind,
+    sync_host_text: bool,
+    mut cmds: web.Cmds<Msg>,
+) -> bool needs { BdHost } {
+    let id = te.node_id
+    let .Some(ni) = rt.app.d.idx_of(id) else { return false }
+    if rt.app.d.nodes[ni].deleted { return false }
+    let .Some(td) = rt.app.d.nodes[ni].text.clone() else { return false }
+    let ins = render.text_normalize_newlines(ins_raw)
+    let old = td.content
+    let on = old.len().to_u32()
+    let a = render.text_snap_grapheme(old, if a_in <= on { a_in } else { on })
+    let b = render.text_snap_grapheme(old, if b_in >= a && b_in <= on { b_in } else { a })
+    let was_preedit = te.preedit_active
+    te.preedit_active = false
+    te.preedit_text = ""
+    te.preedit_cursor = 0u32
+    if a == b && ins.is_empty() {
+        if was_preedit {
+            te.layout_valid = false
+            te.edit_gen = te.edit_gen.wrapping_add(1u64)
+            rt.app.overlay_dirty = true
+            hi_emit_frame(mut cmds, false)
+        }
+        return false
+    }
+
+    let first_create = te.created_unrecorded
+    let before = if first_create { [] } else { te_snapshot_for_edit(rt.app.d, id) }
+    let old_w = rt.app.d.nodes[ni].w
+    let old_h = rt.app.d.nodes[ni].h
+    let old_mh = td.measured_h
+    let prev_doc_rev = rt.app.d.rev
+    let was_scene_clean = !rt.app.scene_dirty && rt.app.last_encoded_rev == prev_doc_rev && rt.app.last_editing_text == id
+
+    let out = std.bytes.Bytes.with_capacity(old.len() - (b - a).to_u64() + ins.len())
+    if a > 0u32 { out.push_str(old[0u64..a.to_u64()]) }
+    out.push_str(ins)
+    if b < on { out.push_str(old[b.to_u64()..on.to_u64()]) }
+    let next_s = std.bytes.Bytes.into_str_lossy(move out)
+    let next_len = next_s.len().to_u32()
+
+    let nt = td.clone()
+    nt.spans = te_splice_spans(td.spans.view_of(), td.style, a, b, ins.len().to_u32(), te.typing_style.clone())
+    nt.content = next_s.clone()
+    nt.invalidate_metrics()
+    rt.app.d.nodes[ni].text = .Some(move nt)
+    rt.app.d.nodes[ni].rev += 1u64
+
+    // Record instance override on the first edit (and keep value fresh) so mid-edit sync never reverts typing.
+    up_record_instance_override(mut rt.app.d, id, "text", next_s)
+    te.override_recorded = true
+
+    // Measure with real TextCache (even on fallback font while loading so box tracks typing immediately).
+    let _ = hi_remeasure_single_text_ex(mut rt, id, true)
+    let .Some(ni2) = rt.app.d.idx_of(id) else { return false }
+    let new_w = rt.app.d.nodes[ni2].w
+    let new_h = rt.app.d.nodes[ni2].h
+    let new_mh = match rt.app.d.nodes[ni2].text { .Some(t2) => t2.measured_h, .None => new_h }
+    let size_changed = std.f64.abs(new_w - old_w) > 0.01 || std.f64.abs(new_h - old_h) > 0.01
+    let overflow_grew = new_mh > old_mh + 0.5
+    let has_al_parent = te_has_auto_layout_parent(rt.app.d, id)
+    let in_master = te_is_inside_master_component(rt.app.d, id)
+    let has_iso_layer = te_has_isolating_layer(rt.app.d, id)
+
+    // Undo coalescing on the single unified document history stack.
+    let can_coalesce = !(run_kind is .None) && !first_create && run_kind == te.run_kind
+    if !can_coalesce {
+        te.run_seq = te.run_seq.wrapping_add(1u64)
+        te.run_kind = run_kind
+    }
+    let ckey = if run_kind is .None { "" } else { "te:${te.sid}:${te.run_seq}" }
+    if first_create {
+        te.created_unrecorded = false
+        te.create_run_seq = te.run_seq
+        let empty_b: Vec<doc.Node> = []
+        up_record_undo_full(mut rt.app, "Create text", move empty_b, [id], ckey)
+    } else {
+        let lbl = if te.create_run_seq != 0u64 && te.run_seq == te.create_run_seq && !ckey.is_empty() { "Create text" } else { "Edit text" }
+        up_record_undo_full(mut rt.app, lbl, move before, [], ckey)
+    }
+
+    // Decide between the O(1) `ActiveTextEdit` fast path and a canonical layout/scene rebuild.
+    let need_full_layout = size_changed && (has_al_parent || in_master)
+    let need_full_scene = need_full_layout || in_master || (has_iso_layer && (size_changed || overflow_grew)) || !was_scene_clean
+    if size_changed {
+        rt.app.d.recompute_subtree_transforms(id)
+        te.fast_path_resized = true
+    }
+    if need_full_layout {
+        let _ = rt.app.d.sync_all_instances()
+        layout.layout_page(mut rt.app.d, rt.app.page_id)
+        rt.app.last_layout_rev = rt.app.d.layout_rev
+        let _ = hi_remeasure_single_text_ex(mut rt, id, true)
+        if rt.app.d.rev == prev_doc_rev { rt.app.d.bump() }
+        rt.app.scene_dirty = true
+        te.fast_path_dirty = false
+    } else if in_master {
+        let _ = rt.app.d.sync_all_instances()
+        rt.app.d.bump()
+        rt.app.scene_dirty = true
+        te.fast_path_dirty = false
+    } else {
+        rt.app.d.bump()
+        if !need_full_scene {
+            rt.app.last_encoded_rev = rt.app.d.rev
+            te.fast_path_dirty = true
+        } else {
+            rt.app.scene_dirty = true
+            te.fast_path_dirty = false
+        }
+    }
+    // Keep layer tree clean without scanning 100k+ nodes when only text content changed.
+    if !rt.app.flat_layers_dirty && rt.app.flat_layers_rev == prev_doc_rev {
+        rt.app.flat_layers_rev = rt.app.d.rev
+    }
+    rt.app.dirty_save = true
+    rt.app.last_edit_ms = rt.app.now_ms
+    rt.app.overlay_dirty = true
+    rt.stats_cache_valid = false
+    // Only rebuild inspector chrome when box dimensions changed (updates W/H fields).
+    let chrome_changed = size_changed || first_create
+    if chrome_changed { rt.app.chrome_dirty = true }
+
+    let def_pos = a + ins.len().to_u32()
+    let na = render.text_snap_grapheme(next_s, match new_anchor_opt { .Some(v) => if v <= next_len { v } else { next_len }, .None => def_pos })
+    let nf = render.text_snap_grapheme(next_s, match new_focus_opt { .Some(v) => if v <= next_len { v } else { next_len }, .None => def_pos })
+    te.anchor = render.TextPos { byte: na, affinity: .Downstream }
+    te.focus = render.TextPos { byte: nf, affinity: .Downstream }
+    te.preferred_x = TE_PREF_X_UNSET
+    te.typing_style = .None
+    te.ever_edited = true
+    te.hide_handles = true
+    te.last_node_rev = rt.app.d.nodes[ni2].rev
+    te.last_content_hash = te_content_hash(next_s)
+    te.rev = te.rev.wrapping_add(1u64)
+    te.layout_valid = false
+    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+    te.last_type_ms = rt.app.now_ms
+    te.broadcast_pending = true
+    te_reset_blink(mut te, rt.app.now_ms)
+
+    let _ = te_ensure_layout_inner(mut rt, mut te)
+    te_emit_sync(rt.app, mut te, next_s, sync_host_text, false, mut cmds)
+    te_emit_wake(rt.app, mut te, mut cmds)
+
+    if rt.app.room_state == "connected" && rt.app.d.nodes.len() <= TE_BROADCAST_SMALL_NODES && (run_kind is .None) {
+        te.broadcast_pending = false
+        hi_maybe_broadcast_doc(mut rt, mut cmds)
+    }
+    hi_emit_frame(mut cmds, false)
+    chrome_changed
+}
+
+priv fn te_set_selection(mut rt: EditorRuntime, mut te: TextEditSession, anchor: render.TextPos, focus: render.TextPos, keep_pref_x: bool, sync_host: bool, focus_host: bool) {
+    let changed = te.anchor != anchor || te.focus != focus
+    te.anchor = anchor
+    te.focus = focus
+    if !keep_pref_x { te.preferred_x = TE_PREF_X_UNSET }
+    te.typing_style = .None
+    te_break_run(mut te)
+    if changed {
+        te.edit_gen = te.edit_gen.wrapping_add(1u64)
+        rt.app.overlay_dirty = true
+    }
+    te_reset_blink(mut te, rt.app.now_ms)
+    if sync_host {
+        te.need_host_sync = true
+        if focus_host { te.need_host_focus = true }
+    }
+}
+
+priv fn te_toggle_inline_cmd(mut rt: EditorRuntime, mut te: TextEditSession, op: TextStyleOp, mut cmds: web.Cmds<Msg>) -> bool needs { BdHost } {
+    let id = te.node_id
+    let .Some(ni) = rt.app.d.idx_of(id) else { return false }
+    let .Some(td) = rt.app.d.nodes[ni].text.clone() else { return false }
+    let (lo, hi) = te_sel_ordered(te)
+    if lo == hi && !td.content.is_empty() {
+        // Collapsed caret: update pending typing style without mutating existing characters.
+        let base = match te.typing_style {
+            .Some(ts) => ts.clone(),
+            .None => te_style_at(td, if lo > 0u32 { lo - 1u32 } else { 0u32 }),
+        }
+        let on = !te_style_has_flag(base, op)
+        te_mutate_style(mut base, op, on)
+        hi_request_font(mut rt, base.font_family, base.font_weight, base.italic, false, mut cmds)
+        te.typing_style = .Some(move base)
+        te_break_run(mut te)
+        return true
+    }
+    let before = te_snapshot_for_edit(rt.app.d, id)
+    let nt = td
+    let partial = lo < hi && (lo > 0u32 || hi < nt.content.len().to_u32())
+    te_apply_style_to_text(mut nt, op, lo, hi, partial)
+    hi_request_font(mut rt, nt.style.font_family, nt.style.font_weight, nt.style.italic, false, mut cmds)
+    for i in 0u64..nt.spans.len() {
+        let ss = nt.spans[i].style
+        hi_request_font(mut rt, ss.font_family, ss.font_weight, ss.italic, false, mut cmds)
+    }
+    rt.app.d.nodes[ni].text = .Some(move nt)
+    rt.app.d.nodes[ni].rev += 1u64
+    up_record_instance_override(mut rt.app.d, id, "text_style", "1")
+    let _ = hi_remeasure_single_text_ex(mut rt, id, true)
+    let prev_rev = rt.app.d.rev
+    let _ = rt.app.d.sync_all_instances()
+    layout.layout_page(mut rt.app.d, rt.app.page_id)
+    rt.app.last_layout_rev = rt.app.d.layout_rev
+    let _ = hi_remeasure_single_text_ex(mut rt, id, true)
+    if rt.app.d.rev == prev_rev { rt.app.d.bump() }
+    record_doc_undo(mut rt.app, "Text style", before)
+    te_break_run(mut te)
+    te.ever_edited = true
+    te.fast_path_dirty = false
+    te.last_node_rev = rt.app.d.nodes[ni].rev
+    te.layout_valid = false
+    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+    rt.app.mark_doc_changed()
+    hi_emit_frame(mut cmds, false)
+    true
+}
+
+/// Handles all `text_edit.*` `HOST_EXT` messages from web or desktop. Returns `true` if chrome is dirty.
+pub fn te_handle_host_ext(mut rt: EditorRuntime, op: str, root: std.json.DocNode, mut cmds: web.Cmds<Msg>) -> bool needs { BdHost } {
+    te_reconcile_external(mut rt, mut cmds)
+    let opt = std.mem.replace(mut rt.app.text_edit, .None)
+    let .Some(te) = opt else { return false }
+    let sid_s = hi_j_str(root, "sid")
+    if !sid_s.is_empty() && sid_s != "${te.sid}" {
+        rt.app.text_edit = .Some(move te)
+        return false
+    }
+    let .Some(ni) = rt.app.d.idx_of(te.node_id) else {
+        rt.app.text_edit = .Some(move te)
+        return false
+    }
+    let content = match rt.app.d.nodes[ni].text { .Some(td) => td.content.clone(), .None => "" }
+    let dirty = false
+
+    match op {
+        "text_edit.wake" => {
+            let gen = hi_j_u64(root, "gen", 0u64)
+            if gen == te.wake_gen && te_should_blink(rt.app, te) {
+                te.caret_visible = !te.caret_visible
+                rt.app.overlay_dirty = true
+                te_emit_wake(rt.app, mut te, mut cmds)
+                hi_emit_frame(mut cmds, false)
+            }
+            // Flush throttled small-doc collab broadcast once typing pauses.
+            if te.broadcast_pending && rt.app.now_ms >= te.last_type_ms + UP_COALESCE_MS && rt.app.d.nodes.len() <= TE_BROADCAST_SMALL_NODES {
+                te.broadcast_pending = false
+                hi_maybe_broadcast_doc(mut rt, mut cmds)
+            }
+        }
+        "text_edit.focus" => {
+            let owner_s = hi_j_str(root, "owner")
+            let next: TextEditFocus = if owner_s == "canvas" { .Canvas }
+                else if owner_s == "inspector" { .Inspector }
+                else { .Suspended }
+            if next != te.focus_owner {
+                te.focus_owner = next
+                te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                te_reset_blink(mut te, rt.app.now_ms)
+                te_emit_wake(rt.app, mut te, mut cmds)
+                rt.app.overlay_dirty = true
+                hi_emit_frame(mut cmds, false)
+            }
+        }
+        "text_edit.select" => {
+            if !te.preedit_active {
+                let s16 = hi_j_u64(root, "start", 0u64).to_u32()
+                let e16 = hi_j_u64(root, "end", 0u64).to_u32()
+                let dir = hi_j_str(root, "dir")
+                let sb = render.text_snap_grapheme(content, te_lf_utf16_to_raw(content, s16))
+                let eb = render.text_snap_grapheme(content, te_lf_utf16_to_raw(content, e16))
+                let (ab, fb) = if dir == "backward" { (eb, sb) } else { (sb, eb) }
+                if ab != te.anchor.byte || fb != te.focus.byte {
+                    te_set_selection(
+                        mut rt, mut te,
+                        render.TextPos { byte: ab, affinity: .Downstream },
+                        render.TextPos { byte: fb, affinity: .Downstream },
+                        false, false, false,
+                    )
+                    te_emit_wake(rt.app, mut te, mut cmds)
+                    hi_emit_frame(mut cmds, false)
+                }
+            }
+        }
+        "text_edit.comp" => {
+            let phase = hi_j_str(root, "phase")
+            if phase == "end" {
+                if te.preedit_active {
+                    te.preedit_active = false
+                    te.preedit_text = ""
+                    te.preedit_cursor = 0u32
+                    te.layout_valid = false
+                    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                    te_reset_blink(mut te, rt.app.now_ms)
+                    te_emit_wake(rt.app, mut te, mut cmds)
+                    rt.app.overlay_dirty = true
+                    hi_emit_frame(mut cmds, false)
+                }
+            } else {
+                let cs16 = hi_j_u64(root, "compStart", 0u64).to_u32()
+                let ce16 = hi_j_u64(root, "compEnd", cs16.to_u64()).to_u32()
+                let data = render.text_normalize_newlines(hi_j_str(root, "data"))
+                let cur16 = hi_j_u64(root, "cursor", data.len()).to_u32()
+                let cs = render.text_snap_grapheme(content, te_lf_utf16_to_raw(content, cs16))
+                let ce = render.text_snap_grapheme(content, te_lf_utf16_to_raw(content, ce16))
+                let cur8 = render.text_utf16_to_utf8(data, cur16)
+                te.preedit_active = true
+                te.preedit_start = if cs <= ce { cs } else { ce }
+                te.preedit_end = if cs <= ce { ce } else { cs }
+                te.preedit_text = move data
+                te.preedit_cursor = cur8
+                te.hide_handles = true
+                te.layout_valid = false
+                te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                te_break_run(mut te)
+                te_emit_wake(rt.app, mut te, mut cmds)
+                rt.app.overlay_dirty = true
+                hi_emit_frame(mut cmds, false)
+            }
+        }
+        "text_edit.preedit" => {
+            // Native desktop UTF-8 preedit.
+            let data = render.text_normalize_newlines(hi_j_str(root, "text"))
+            if data.is_empty() {
+                if te.preedit_active {
+                    te.preedit_active = false
+                    te.preedit_text = ""
+                    te.preedit_cursor = 0u32
+                    te.layout_valid = false
+                    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                    te_reset_blink(mut te, rt.app.now_ms)
+                    te_emit_wake(rt.app, mut te, mut cmds)
+                    rt.app.overlay_dirty = true
+                    hi_emit_frame(mut cmds, false)
+                }
+            } else {
+                if !te.preedit_active {
+                    let (lo, hi) = te_sel_ordered(te)
+                    te.preedit_start = lo
+                    te.preedit_end = hi
+                }
+                let cur = hi_j_u64(root, "cursor", data.len()).to_u32()
+                te.preedit_active = true
+                te.preedit_cursor = render.text_snap_grapheme(data, if cur <= data.len().to_u32() { cur } else { data.len().to_u32() })
+                te.preedit_text = move data
+                te.hide_handles = true
+                te.layout_valid = false
+                te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                te_break_run(mut te)
+                te_emit_wake(rt.app, mut te, mut cmds)
+                rt.app.overlay_dirty = true
+                hi_emit_frame(mut cmds, false)
+            }
+        }
+        "text_edit.insert" => {
+            // Native desktop direct UTF-8 insertion (EV_TEXT / EV_COMMIT / paste).
+            let ins = hi_j_str(root, "text")
+            let is_commit = hi_j_bool(root, "commit", false)
+            let (lo, hi) = if te.preedit_active { (te.preedit_start, te.preedit_end) } else { te_sel_ordered(te) }
+            let rk: TextRunKind = if !is_commit && lo == hi && !ins.contains("\n") && ins.len() <= 8u64 { .Insert } else { .None }
+            dirty = te_replace_range(mut rt, mut te, lo, hi, ins, .None, .None, rk, true, mut cmds)
+        }
+        "text_edit.input" => {
+            // Reject stale full-text host mirrors (e.g. a peer edit or undo landed mid-composition)
+            // so we never overwrite newer document content; resync the host to canonical text.
+            if root.get("baseRev") is .Some(_) && hi_j_u64(root, "baseRev", te.rev) != te.rev {
+                te.preedit_active = false
+                te.preedit_text = ""
+                te.preedit_cursor = 0u32
+                te.layout_valid = false
+                te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                te.rev = te.rev.wrapping_add(1u64)
+                te_emit_sync(rt.app, mut te, content, true, false, mut cmds)
+                te_emit_wake(rt.app, mut te, mut cmds)
+                rt.app.overlay_dirty = true
+                hi_emit_frame(mut cmds, false)
+                rt.app.text_edit = .Some(move te)
+                return false
+            }
+            let new_s = render.text_normalize_newlines(hi_j_str(root, "text"))
+            let itype = hi_j_str(root, "inputType")
+            let s16 = hi_j_u64(root, "start", 0u64).to_u32()
+            let e16 = hi_j_u64(root, "end", s16.to_u64()).to_u32()
+            let dir = hi_j_str(root, "dir")
+            let (cur_lo, cur_hi) = if te.preedit_active { (te.preedit_start, te.preedit_end) } else { te_sel_ordered(te) }
+            let (ra, rb, ins, ns, ne) = if content.contains("\r") {
+                // Diff in LF-normalized space so untouched CRLF/CR breaks and their inline spans stay intact.
+                let norm_old = render.text_normalize_newlines(content)
+                let pa16 = if root.get("prevStart") is .Some(_) {
+                    hi_j_u64(root, "prevStart", 0u64).to_u32()
+                } else { te_raw_to_lf_utf16(content, cur_lo) }
+                let pb16 = if root.get("prevEnd") is .Some(_) {
+                    hi_j_u64(root, "prevEnd", 0u64).to_u32()
+                } else { te_raw_to_lf_utf16(content, cur_hi) }
+                let pa_lf = render.text_utf16_to_utf8(norm_old, pa16)
+                let pb_lf = render.text_utf16_to_utf8(norm_old, pb16)
+                let (nra, nrb, d_ins) = te_diff_input(norm_old, new_s, pa_lf, pb_lf)
+                let r_a = te_lf_utf16_to_raw(content, render.text_utf8_to_utf16(norm_old, nra))
+                let r_b = te_lf_utf16_to_raw(content, render.text_utf8_to_utf16(norm_old, nrb))
+                // Avoid fusing a preceding bare CR with a newly inserted leading LF into one CRLF break.
+                if r_a > 0u32 && content.byte(r_a.to_u64() - 1u64) == '\r' && !d_ins.is_empty() && d_ins.byte(0u64) == '\n' {
+                    r_a -= 1u32
+                    d_ins = "\n$d_ins"
+                }
+                let nb = std.bytes.Bytes.with_capacity(content.len() - (r_b - r_a).to_u64() + d_ins.len())
+                if r_a > 0u32 { nb.push_str(content[0u64..r_a.to_u64()]) }
+                nb.push_str(d_ins)
+                if r_b.to_u64() < content.len() { nb.push_str(content[r_b.to_u64()..content.len()]) }
+                let next_raw = std.bytes.Bytes.into_str_lossy(move nb)
+                let r_ns = te_lf_utf16_to_raw(next_raw, s16)
+                let r_ne = te_lf_utf16_to_raw(next_raw, e16)
+                (r_a, r_b, move d_ins, r_ns, r_ne)
+            } else {
+                let pa = if root.get("prevStart") is .Some(_) {
+                    render.text_utf16_to_utf8(content, hi_j_u64(root, "prevStart", 0u64).to_u32())
+                } else { cur_lo }
+                let pb = if root.get("prevEnd") is .Some(_) {
+                    render.text_utf16_to_utf8(content, hi_j_u64(root, "prevEnd", 0u64).to_u32())
+                } else { cur_hi }
+                let (r_a, r_b, d_ins) = te_diff_input(content, new_s, pa, pb)
+                let r_ns = render.text_utf16_to_utf8(new_s, s16)
+                let r_ne = render.text_utf16_to_utf8(new_s, e16)
+                (r_a, r_b, move d_ins, r_ns, r_ne)
+            }
+            let (na, nf) = if dir == "backward" { (ne, ns) } else { (ns, ne) }
+            let rk: TextRunKind = if itype == "insertText" && ra == rb && !ins.contains("\n") {
+                .Insert
+            } else if itype == "deleteContentBackward" && ins.is_empty() {
+                .DeleteBack
+            } else if itype == "deleteContentForward" && ins.is_empty() {
+                .DeleteFwd
+            } else {
+                .None
+            }
+            // Host already has `new_s` in its mirrored textarea; sync back `rev` + caret rect without clobbering `value`.
+            dirty = te_replace_range(mut rt, mut te, ra, rb, ins, .Some(na), .Some(nf), rk, false, mut cmds)
+        }
+        "text_edit.cmd" => {
+            let cmd = hi_j_str(root, "cmd")
+            let shift = hi_j_bool(root, "shift", false)
+            let is_commit_enter = cmd == "enter" && (hi_j_bool(root, "meta", false) || hi_j_bool(root, "ctrl", false))
+            if cmd == "escape" || cmd == "commit" || is_commit_enter {
+                if !(rt.app.modal is .None) || !(rt.app.menu is .None) || !(rt.app.popover is .None) || rt.app.font_studio_open {
+                    rt.app.text_edit = .Some(move te)
+                    let reqs: Vec<SideReq> = []
+                    let ch = handle_msg(mut rt.app, mut rt.ts, .CloseOverlays, web.Event.empty(), mut cmds, mut reqs)
+                    flush_side_reqs(mut rt, mut reqs, mut cmds)
+                    return ch
+                }
+                if te.preedit_active {
+                    te.preedit_active = false
+                    te.preedit_text = ""
+                    te.preedit_cursor = 0u32
+                    te.layout_valid = false
+                    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                    rt.app.overlay_dirty = true
+                    rt.app.text_edit = .Some(move te)
+                    hi_emit_frame(mut cmds, false)
+                    return false
+                }
+                rt.app.text_edit = .Some(move te)
+                te_close(mut rt, mut cmds)
+                return true
+            }
+            if cmd == "undo" || cmd == "redo" {
+                te_break_run(mut te)
+                rt.app.text_edit = .Some(move te)
+                let reqs: Vec<SideReq> = []
+                let m: Msg = if cmd == "undo" { .Undo } else { .Redo }
+                let ch = handle_msg(mut rt.app, mut rt.ts, m, web.Event.empty(), mut cmds, mut reqs)
+                flush_side_reqs(mut rt, mut reqs, mut cmds)
+                te_reconcile_external(mut rt, mut cmds)
+                te_flush_host_cmds(mut rt, mut cmds)
+                return ch
+            }
+            if !te.layout_valid { let _ = te_ensure_layout_inner(mut rt, mut te) }
+            let len = content.len().to_u32()
+            let (lo, hi) = te_sel_ordered(te)
+            match cmd {
+                "left" => {
+                    let np = if !shift && lo < hi {
+                        render.TextPos { byte: lo, affinity: .Downstream }
+                    } else {
+                        render.TextPos { byte: render.text_prev_grapheme(content, te.focus.byte), affinity: .Downstream }
+                    }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "right" => {
+                    let np = if !shift && lo < hi {
+                        render.TextPos { byte: hi, affinity: .Downstream }
+                    } else {
+                        render.TextPos { byte: render.text_next_grapheme(content, te.focus.byte), affinity: .Downstream }
+                    }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "word_left" => {
+                    let nb = render.text_move_word(content, te.focus.byte, -1i32)
+                    let np = render.TextPos { byte: nb, affinity: .Downstream }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "word_right" => {
+                    let nb = render.text_move_word(content, te.focus.byte, 1i32)
+                    let np = render.TextPos { byte: nb, affinity: .Downstream }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "line_start" | "home" => {
+                    let np = te.layout.move_line_edge(te.focus, false)
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "line_end" | "end" => {
+                    let np = te.layout.move_line_edge(te.focus, true)
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "doc_start" => {
+                    let np = render.TextPos { byte: 0u32, affinity: .Downstream }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "doc_end" => {
+                    let np = render.TextPos { byte: len, affinity: .Downstream }
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, false, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "up" | "down" | "page_up" | "page_down" => {
+                    let step = if cmd == "up" { -1i32 } else if cmd == "down" { 1i32 } else if cmd == "page_up" { -8i32 } else { 8i32 }
+                    let base_pos = if !shift && lo < hi {
+                        if step < 0i32 { render.TextPos { byte: lo, affinity: .Downstream } } else { render.TextPos { byte: hi, affinity: .Downstream } }
+                    } else { te.focus }
+                    let (np, px) = te.layout.move_vert(base_pos, step, te.preferred_x)
+                    te.preferred_x = px
+                    let na = if shift { te.anchor } else { np }
+                    te_set_selection(mut rt, mut te, na, np, true, true, false)
+                    hi_emit_frame(mut cmds, false)
+                }
+                "select_all" => {
+                    te_set_selection(
+                        mut rt, mut te,
+                        render.TextPos { byte: 0u32, affinity: .Downstream },
+                        render.TextPos { byte: len, affinity: .Downstream },
+                        false, true, false,
+                    )
+                    hi_emit_frame(mut cmds, false)
+                }
+                "backspace" => {
+                    let (da, db) = if lo < hi { (lo, hi) } else { (render.text_prev_grapheme(content, lo), lo) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, if lo < hi { .None } else { .DeleteBack }, true, mut cmds)
+                }
+                "delete" => {
+                    let (da, db) = if lo < hi { (lo, hi) } else { (lo, render.text_next_grapheme(content, lo)) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, if lo < hi { .None } else { .DeleteFwd }, true, mut cmds)
+                }
+                "del_word_left" => {
+                    let (da, db) = if lo < hi { (lo, hi) } else { (render.text_move_word(content, lo, -1i32), lo) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, .None, true, mut cmds)
+                }
+                "del_word_right" => {
+                    let (da, db) = if lo < hi { (lo, hi) } else { (lo, render.text_move_word(content, lo, 1i32)) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, .None, true, mut cmds)
+                }
+                "del_line_left" => {
+                    let ls = te.layout.move_line_edge(te.focus, false).byte
+                    let (da, db) = if lo < hi { (lo, hi) } else { (if ls < lo { ls } else { lo }, lo) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, .None, true, mut cmds)
+                }
+                "del_line_right" => {
+                    let le = te.layout.move_line_edge(te.focus, true).byte
+                    let (da, db) = if lo < hi { (lo, hi) } else if le > lo { (lo, le) } else { (lo, render.text_next_grapheme(content, lo)) }
+                    dirty = te_replace_range(mut rt, mut te, da, db, "", .None, .None, .None, true, mut cmds)
+                }
+                "enter" => {
+                    dirty = te_replace_range(mut rt, mut te, lo, hi, "\n", .None, .None, .None, true, mut cmds)
+                }
+                "tab" => {
+                    dirty = te_replace_range(mut rt, mut te, lo, hi, "    ", .None, .None, .None, true, mut cmds)
+                }
+                "bold" => { dirty = te_toggle_inline_cmd(mut rt, mut te, .ToggleBold, mut cmds) }
+                "italic" => { dirty = te_toggle_inline_cmd(mut rt, mut te, .ToggleItalic, mut cmds) }
+                "underline" => { dirty = te_toggle_inline_cmd(mut rt, mut te, .ToggleUnderline, mut cmds) }
+                "strike" => { dirty = te_toggle_inline_cmd(mut rt, mut te, .ToggleStrike, mut cmds) }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+
+    rt.app.text_edit = .Some(move te)
+    te_flush_host_cmds(mut rt, mut cmds)
+    dirty
+}
+
+// ============================================================================
+// Pointer helpers called from `tools.blood` (uses cached `PositionedText`)
+// ============================================================================
+
+/// Returns true if `wp` is over a rendered text line (including overflow) of the edited node.
+pub fn te_over_text_line(a: App, wp: geom.Pt) -> bool {
+    let .Some(te) = a.text_edit else { return false }
+    if !te.layout_valid { return false }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { return false }
+    let .Some(inv) = a.d.nodes[ni].world_xf.invert() else { return false }
+    let lp = inv.apply(wp)
+    te.layout.hit_any_line(lp.x, lp.y, 0.0, 0.0)
+}
+
+/// Returns true if `wp` is inside the edited node's nominal frame OR any rendered overflowing line.
+pub fn te_hit_interior(a: App, wp: geom.Pt) -> bool {
+    let .Some(te) = a.text_edit else { return false }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { return false }
+    let n = a.d.nodes[ni]
+    let .Some(inv) = n.world_xf.invert() else { return false }
+    let lp = inv.apply(wp)
+    let in_box = lp.x >= 0.0 && lp.x <= geom.max_f64(0.0, n.w) && lp.y >= 0.0 && lp.y <= geom.max_f64(0.0, n.h)
+    if in_box { return true }
+    te.layout_valid && te.layout.hit_any_line(lp.x, lp.y, 0.0, 0.0)
+}
+
+/// Reveals handles again when the pointer moves over the canvas after typing.
+pub fn te_on_pointer_move_reveal(mut a: App) -> bool {
+    let opt = std.mem.replace(mut a.text_edit, .None)
+    let .Some(te) = opt else { return false }
+    let changed = te.hide_handles
+    te.hide_handles = false
+    a.text_edit = .Some(move te)
+    if changed { a.overlay_dirty = true }
+    changed
+}
+
+/// Handles a primary pointer-down inside the actively edited text node (1/2/3/4-click + Shift).
+pub fn te_pointer_select_down(mut a: App, wp: geom.Pt, shift: bool, click_count: u32) {
+    let opt = std.mem.replace(mut a.text_edit, .None)
+    let .Some(te) = opt else { return }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { a.text_edit = .Some(move te); return }
+    let n = a.d.nodes[ni]
+    let content = match n.text { .Some(td) => td.content.clone(), .None => "" }
+    let .Some(inv) = n.world_xf.invert() else { a.text_edit = .Some(move te); return }
+    let lp = inv.apply(wp)
+    let pos = if te.layout_valid { te.layout.hit_test(lp.x, lp.y) } else { render.TextPos {} }
+    let len = content.len().to_u32()
+
+    te.preedit_active = false
+    te.preedit_text = ""
+    te.preedit_cursor = 0u32
+    te.focus_owner = .Canvas
+    te.hide_handles = false
+    te.typing_style = .None
+    te.preferred_x = TE_PREF_X_UNSET
+    te_break_run(mut te)
+
+    if click_count >= 4u32 {
+        te.sel_gran = .All
+        te.drag_anchor_lo = 0u32
+        te.drag_anchor_hi = len
+        te.anchor = render.TextPos { byte: 0u32, affinity: .Downstream }
+        te.focus = render.TextPos { byte: len, affinity: .Downstream }
+    } else if click_count == 3u32 {
+        let (pl, ph) = render.text_para_range(content, pos.byte)
+        te.sel_gran = .Para
+        te.drag_anchor_lo = pl
+        te.drag_anchor_hi = ph
+        te.anchor = render.TextPos { byte: pl, affinity: .Downstream }
+        te.focus = render.TextPos { byte: ph, affinity: .Downstream }
+    } else if click_count == 2u32 {
+        let (wl, wh) = render.text_word_range(content, pos.byte)
+        te.sel_gran = .Word
+        te.drag_anchor_lo = wl
+        te.drag_anchor_hi = wh
+        te.anchor = render.TextPos { byte: wl, affinity: .Downstream }
+        te.focus = render.TextPos { byte: wh, affinity: .Downstream }
+    } else {
+        te.sel_gran = .Caret
+        if !shift { te.anchor = pos }
+        te.focus = pos
+        te.drag_anchor_lo = te.anchor.byte
+        te.drag_anchor_hi = te.anchor.byte
+    }
+    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+    te.need_host_sync = true
+    te.need_host_focus = true
+    te_reset_blink(mut te, a.now_ms)
+    a.overlay_dirty = true
+    a.text_edit = .Some(move te)
+}
+
+/// Extends an active pointer-drag text selection (by caret, word, or paragraph).
+pub fn te_pointer_select_drag(mut a: App, wp: geom.Pt) -> bool {
+    let opt = std.mem.replace(mut a.text_edit, .None)
+    let .Some(te) = opt else { return false }
+    if !te.layout_valid || te.sel_gran is .All {
+        a.text_edit = .Some(move te)
+        return false
+    }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { a.text_edit = .Some(move te); return false }
+    let n = a.d.nodes[ni]
+    let content = match n.text { .Some(td) => td.content.clone(), .None => "" }
+    let .Some(inv) = n.world_xf.invert() else { a.text_edit = .Some(move te); return false }
+    let lp = inv.apply(wp)
+    let pos = te.layout.hit_test(lp.x, lp.y)
+    let prev_a = te.anchor
+    let prev_f = te.focus
+    match te.sel_gran {
+        .Caret => {
+            te.focus = pos
+        }
+        .Word => {
+            let (wl, wh) = render.text_word_range(content, pos.byte)
+            if pos.byte < te.drag_anchor_lo {
+                te.anchor = render.TextPos { byte: te.drag_anchor_hi, affinity: .Downstream }
+                te.focus = render.TextPos { byte: wl, affinity: .Downstream }
+            } else {
+                te.anchor = render.TextPos { byte: te.drag_anchor_lo, affinity: .Downstream }
+                te.focus = render.TextPos { byte: if wh > te.drag_anchor_hi { wh } else { te.drag_anchor_hi }, affinity: .Downstream }
+            }
+        }
+        .Para => {
+            let (pl, ph) = render.text_para_range(content, pos.byte)
+            if pos.byte < te.drag_anchor_lo {
+                te.anchor = render.TextPos { byte: te.drag_anchor_hi, affinity: .Downstream }
+                te.focus = render.TextPos { byte: pl, affinity: .Downstream }
+            } else {
+                te.anchor = render.TextPos { byte: te.drag_anchor_lo, affinity: .Downstream }
+                te.focus = render.TextPos { byte: if ph > te.drag_anchor_hi { ph } else { te.drag_anchor_hi }, affinity: .Downstream }
+            }
+        }
+        .All => {}
+    }
+    let changed = te.anchor != prev_a || te.focus != prev_f
+    if changed {
+        te.edit_gen = te.edit_gen.wrapping_add(1u64)
+        te.need_host_sync = true
+        te_reset_blink(mut te, a.now_ms)
+        a.overlay_dirty = true
+    }
+    a.text_edit = .Some(move te)
+    changed
+}
+
+/// Returns the currently selected plain UTF-8 text (for native desktop copy/cut).
+pub fn te_selected_text(a: App) -> str {
+    let .Some(te) = a.text_edit else { return "" }
+    let (lo, hi) = te_sel_ordered(te)
+    if hi <= lo { return "" }
+    let .Some(ni) = a.d.idx_of(te.node_id) else { return "" }
+    let .Some(td) = a.d.nodes[ni].text else { return "" }
+    let n = td.content.len()
+    let s = if lo.to_u64() <= n { lo.to_u64() } else { n }
+    let e = if hi.to_u64() <= n { hi.to_u64() } else { n }
+    if e <= s || !std.text.is_char_boundary(td.content, s) || !std.text.is_char_boundary(td.content, e) { return "" }
+    td.content[s..e].clone()
+}

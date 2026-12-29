@@ -28,7 +28,6 @@ priv const TX_INTERACTIVE_MAX_BYTES: u64 = 8_388_608u64
 priv const TX_COLD_MAX_RASTERS: u32 = 512u32
 priv const TX_COLD_MAX_BYTES: u64 = 33_554_432u64
 priv const TX_MAX_LOGICAL_SIDE: f64 = 1_000_000.0
-priv const TX_LOG_1_5: f64 = 0.4054651081081644
 priv const TX_SANS_FALLBACK: str = "\"Inter Variable\", Inter, \"Inter Fallback\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"
 priv const TX_MONO_FALLBACK: str = "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, Consolas, monospace"
 priv const TX_ELLIPSIS: str = "…"
@@ -73,39 +72,6 @@ pub struct FontFaceRule {
     pub unicode_range: str
 }
 
-/// CSS styling for the inline on-canvas `<textarea>` editor (screen-space and document-space).
-@derive(Eq, Show)
-pub struct InlineTextStyle {
-    pub left: f64
-    pub top: f64
-    pub width: f64
-    pub height: f64
-    pub rot_deg: f64
-    pub zoom: f64
-    pub doc_width: f64
-    pub doc_height: f64
-    pub font_css: str
-    pub doc_font_css: str
-    pub font_size_px: f64
-    pub doc_font_size_px: f64
-    pub line_height_px: f64
-    pub doc_line_height_px: f64
-    pub line_height_auto: bool
-    pub letter_spacing_px: f64
-    pub doc_letter_spacing_px: f64
-    pub text_indent_px: f64
-    pub doc_text_indent_px: f64
-    pub open_type: str
-    pub text_transform: str
-    pub font_variant_caps: str
-    pub text_decoration: str
-    pub color_css: str
-    pub align: str
-    pub align_v: str
-    pub auto_resize: str
-    pub trim_cap: bool
-}
-
 /// Host measurement service: WASM provides a layer calling the 1-line `bd_measure_run` import;
 /// native tests and headless callers provide `TextMeasureEstimate` or a custom mock layer.
 pub service TextMeasureHost {
@@ -136,6 +102,50 @@ priv fn tx_floor_char_boundary(s: str, pos: u64) -> u64 {
         p -= 1u64
     }
     p
+}
+
+/// Floors `pos` to the start of the extended grapheme cluster (UAX #29) containing it,
+/// clamping to `[0, s.len()]`. Never splits multi-byte scalars, CRLF, combining marks,
+/// ZWJ sequences, skin-tone modifiers, or regional-indicator flag pairs.
+priv fn tx_floor_grapheme_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos == 0u64 || n == 0u64 { return 0u64 }
+    if pos >= n { return n }
+    let p = tx_floor_char_boundary(s, pos)
+    if p == 0u64 { return 0u64 }
+    let prev_b = s.byte(p - 1u64)
+    let cur_b = s.byte(p)
+    if prev_b < 0x80u8 && cur_b < 0x80u8 {
+        return if prev_b == '\r' && cur_b == '\n' { p - 1u64 } else { p }
+    }
+    let g = std.text.prev_grapheme(s, p)
+    while g < p {
+        let nxt = std.text.next_grapheme(s, g)
+        if nxt <= g { break }
+        if nxt > p { return g }
+        g = nxt
+    }
+    p
+}
+
+/// Returns true for Unicode whitespace that allows a soft line break (excludes NBSP,
+/// figure space, and narrow no-break space).
+@inline
+priv fn tx_is_breakable_space(c: std.text.Char) -> bool {
+    let cp: u32 = c
+    if cp == 0x00a0u32 || cp == 0x2007u32 || cp == 0x202fu32 { return false }
+    std.text.is_whitespace(c)
+}
+
+/// Normalizes a box dimension to the exact `f32` value carried by `OP_TEXT` (clamped to
+/// `[0, TX_MAX_LOGICAL_SIDE]`) plus its canonical `u32` bit pattern (`0.0` -> `0u32`).
+@inline
+priv fn tx_norm_box_dim(v: f64) -> (f64, u32) {
+    if !std.f64.is_finite(v) || v <= 0.0 { return (0.0, 0u32) }
+    let clamped = geom.min_f64(v, TX_MAX_LOGICAL_SIDE)
+    let f = clamped.to_f32()
+    if !std.f32.is_finite(f) || f <= 0.0f32 { return (0.0, 0u32) }
+    (f.to_f64(), std.f32.to_bits(f))
 }
 
 @inline
@@ -299,14 +309,26 @@ pub fn is_valid_font_magic(bytes: [u8]) -> bool {
         || tag == 0x7474_6366u32
 }
 
-/// Quantizes `zoom * dpr` to a power-of-1.5 bucket (matching `bd-text.js`), clamped to `[0.25, 8.0]`.
+/// Quantizes `zoom * dpr` to crisp exact buckets
+/// `[0.25, 0.375, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]`.
+/// Returns the smallest bucket `>= raw_scale - 1e-9`; non-finite or `<= 0` returns `1.0`.
 pub fn quantize_text_scale(raw_scale: f64) -> f64 {
-    let s = if std.f64.is_finite(raw_scale) && raw_scale > 0.0 { raw_scale } else { 1.0 }
-    if s <= 0.25 { return 0.25 }
-    if s >= 8.0 { return 8.0 }
-    let exp = std.f64.ceil(std.f64.ln(s) / TX_LOG_1_5 - 1.0e-9)
-    let q = std.f64.pow(1.5, exp)
-    geom.clamp_f64(q, 0.25, 8.0)
+    if !std.f64.is_finite(raw_scale) || raw_scale <= 0.0 { return 1.0 }
+    if raw_scale <= 0.25 { return 0.25 }
+    if raw_scale >= 8.0 { return 8.0 }
+    let t = raw_scale - 1.0e-9
+    if t <= 0.25 { return 0.25 }
+    if t <= 0.375 { return 0.375 }
+    if t <= 0.5 { return 0.5 }
+    if t <= 0.75 { return 0.75 }
+    if t <= 1.0 { return 1.0 }
+    if t <= 1.25 { return 1.25 }
+    if t <= 1.5 { return 1.5 }
+    if t <= 2.0 { return 2.0 }
+    if t <= 3.0 { return 3.0 }
+    if t <= 4.0 { return 4.0 }
+    if t <= 6.0 { return 6.0 }
+    8.0
 }
 
 /// Parses the `<size>px` token from a CSS font shorthand string (defaults to `14.0`).
@@ -442,38 +464,98 @@ priv fn tx_lower_cp(cp: u32) -> u32 {
     cp
 }
 
-/// Applies `TextCase` (`0=orig, 1=upper, 2=lower, 3=title, 4=smallcaps`) safely over UTF-8.
-/// `4` (smallcaps) preserves characters because it is rendered via CSS `small-caps` font-variant.
-pub fn apply_text_case(text: str, text_case: u32) -> str {
-    if text.is_empty() || text_case == 0u32 || text_case >= 4u32 {
+/// Returns true for combining marks, variation selectors, and joiners that attach to a
+/// preceding base character and must not break Title-case `in_word` state or words.
+@inline
+priv fn tx_is_combining_mark_cp(cp: u32) -> bool {
+    if cp < 0x0300u32 { return false }
+    if cp <= 0x036fu32 { return true }
+    if cp >= 0x0483u32 && cp <= 0x0489u32 { return true }
+    if cp >= 0x0591u32 && cp <= 0x05bdu32 { return true }
+    if cp == 0x05bfu32 || cp == 0x05c1u32 || cp == 0x05c2u32 || cp == 0x05c4u32 || cp == 0x05c5u32 || cp == 0x05c7u32 { return true }
+    if (cp >= 0x0610u32 && cp <= 0x061au32) || (cp >= 0x064bu32 && cp <= 0x065fu32) || cp == 0x0670u32 { return true }
+    if (cp >= 0x06d6u32 && cp <= 0x06dcu32) || (cp >= 0x06dfu32 && cp <= 0x06e4u32) || cp == 0x06e7u32 || cp == 0x06e8u32 || (cp >= 0x06eau32 && cp <= 0x06edu32) { return true }
+    if cp >= 0x1ab0u32 && cp <= 0x1affu32 { return true }
+    if cp >= 0x1dc0u32 && cp <= 0x1dffu32 { return true }
+    if cp == 0x200cu32 || cp == 0x200du32 { return true }
+    if cp >= 0x20d0u32 && cp <= 0x20ffu32 { return true }
+    if (cp >= 0x302au32 && cp <= 0x302fu32) || cp == 0x3099u32 || cp == 0x309au32 { return true }
+    if (cp >= 0xfe00u32 && cp <= 0xfe0fu32) || (cp >= 0xfe20u32 && cp <= 0xfe2fu32) { return true }
+    if cp >= 0xe0100u32 && cp <= 0xe01efu32 { return true }
+    false
+}
+
+/// Stateful `TextCase` transform carrying `in_word` across adjacent styled span segments.
+/// Strictly preserves UTF-8 byte length (1:1 ASCII and Latin-1 mapping; any mapping that
+/// would alter byte length is skipped so layout byte offsets match `desc.t` directly).
+priv fn tx_apply_text_case_state(text: str, text_case: u32, track_word: bool, mut in_word: bool) -> str {
+    let n = text.len()
+    if n == 0u64 { return "" }
+    if text_case == 0u32 || text_case >= 4u32 {
+        if track_word {
+            let i: u64 = 0u64
+            while i < n {
+                let (cp, len) = tx_utf8_scalar_at(text, i)
+                if tx_is_letter_cp(cp) {
+                    in_word = true
+                } else if !tx_is_combining_mark_cp(cp) {
+                    in_word = false
+                }
+                i += len
+            }
+        }
         return text.clone()
     }
-    let n = text.len()
     let out = std.bytes.Bytes.with_capacity(n)
-    let in_word = false
     let i: u64 = 0u64
     while i < n {
         let (cp, len) = tx_utf8_scalar_at(text, i)
         let mapped = if text_case == 1u32 {
+            if track_word {
+                if tx_is_letter_cp(cp) { in_word = true }
+                else if !tx_is_combining_mark_cp(cp) { in_word = false }
+            }
             tx_upper_cp(cp)
         } else if text_case == 2u32 {
+            if track_word {
+                if tx_is_letter_cp(cp) { in_word = true }
+                else if !tx_is_combining_mark_cp(cp) { in_word = false }
+            }
             tx_lower_cp(cp)
         } else if tx_is_letter_cp(cp) {
             let res = if !in_word { tx_upper_cp(cp) } else { tx_lower_cp(cp) }
             in_word = true
             res
+        } else if tx_is_combining_mark_cp(cp) {
+            cp
         } else {
             in_word = false
             cp
         }
-        if mapped != cp && mapped <= 0x00ffu32 {
+        let mapped_len: u64 = if mapped < 0x80u32 { 1u64 } else { 2u64 }
+        if mapped != cp && mapped <= 0x00ffu32 && mapped_len == len {
             tx_push_latin1_or_ascii(mut out, mapped)
         } else {
             out.push_str_range(text, i, len)
         }
         i += len
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+    let res = std.bytes.Bytes.into_str_lossy(move out)
+    if res.len() != n { return text.clone() }
+    res
+}
+
+/// Applies `TextCase` (`0=orig, 1=upper, 2=lower, 3=title, 4=smallcaps`) safely over UTF-8,
+/// strictly preserving UTF-8 byte length (1:1 ASCII and Latin-1 mapping).
+/// `4` (smallcaps) preserves characters because it is rendered via CSS `small-caps` font-variant.
+pub fn apply_text_case(text: str, text_case: u32) -> str {
+    if text.is_empty() || text_case == 0u32 || text_case >= 4u32 {
+        return text.clone()
+    }
+    let in_word = false
+    let res = tx_apply_text_case_state(text, text_case, text_case == 3u32, mut in_word)
+    assert res.len() == text.len()
+    res
 }
 
 // ============================================================================
@@ -1363,6 +1445,16 @@ priv struct TxEnriched {
 priv struct TxRun {
     text: str
     style_idx: u32
+    src_start: u32
+    src_end: u32
+}
+
+priv struct TxPara {
+    runs: Vec<TxRun>
+    src_start: u32
+    src_end: u32
+    break_end: u32
+    has_hard_break: bool
 }
 
 priv struct TxPiece {
@@ -1370,6 +1462,9 @@ priv struct TxPiece {
     style_idx: u32
     width: f64
     is_space: bool
+    hanging: bool = false
+    src_start: u32 = 0u32
+    src_end: u32 = 0u32
 }
 
 priv struct TxToken {
@@ -1396,10 +1491,25 @@ priv struct TxLine {
     space_count: u32
     max_font_size: f64
     is_para_end: bool
+    has_hard_break: bool
     truncated: bool
     para_gap: f64
     y: f64
     prefix: Option<TxPrefix>
+    src_start: u32
+    visible_end: u32
+    src_end: u32
+    break_end: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct TxLinePlacement {
+    start_x: f64
+    prefix_x: f64
+    justify_extra: f64
+    y0: f64
+    y1: f64
+    baseline_y: f64
 }
 
 priv struct TxLayout {
@@ -1585,6 +1695,7 @@ priv fn tx_split_word_by_grapheme(
 
     for pi in 0u64..pieces.len() {
         let sidx = pieces[pi].style_idx
+        let p_src = pieces[pi].src_start
         let info = styles[sidx.to_u64()]
         let ptext = pieces[pi].text.clone()
         let pn = ptext.len()
@@ -1598,11 +1709,17 @@ priv fn tx_split_word_by_grapheme(
             let gw = tx_measure_width(mut ms, info.css_font, g, info.ls_px)
             if cur_w + buf_w + gw > limit && (!cur.is_empty() || pos > buf_start) {
                 if pos > buf_start {
+                    let sub = tx_slice(ptext, buf_start, pos)
+                    // Measure the full combined substring so kerning/ligatures match fillText.
+                    let sub_w = tx_measure_width(mut ms, info.css_font, sub, info.ls_px)
                     cur.push(TxPiece {
-                        text: tx_slice(ptext, buf_start, pos),
+                        text: sub,
                         style_idx: sidx,
-                        width: buf_w,
+                        width: sub_w,
                         is_space: false,
+                        hanging: false,
+                        src_start: p_src + buf_start.to_u32(),
+                        src_end: p_src + pos.to_u32(),
                     })
                     buf_start = pos
                     buf_w = 0.0
@@ -1615,13 +1732,18 @@ priv fn tx_split_word_by_grapheme(
             pos = end_pos
         }
         if pn > buf_start {
+            let sub = tx_slice(ptext, buf_start, pn)
+            let sub_w = tx_measure_width(mut ms, info.css_font, sub, info.ls_px)
             cur.push(TxPiece {
-                text: tx_slice(ptext, buf_start, pn),
+                text: sub,
                 style_idx: sidx,
-                width: buf_w,
+                width: sub_w,
                 is_space: false,
+                hanging: false,
+                src_start: p_src + buf_start.to_u32(),
+                src_end: p_src + pn.to_u32(),
             })
-            cur_w += buf_w
+            cur_w += sub_w
         }
     }
     if !cur.is_empty() {
@@ -1636,6 +1758,7 @@ priv fn tx_finalize_line(
     fallback_idx: u32,
     indent: f64,
     is_para_end: bool,
+    empty_src_pos: u32,
 ) -> TxLine {
     let orig_len = items.len()
     let end = orig_len
@@ -1675,16 +1798,22 @@ priv fn tx_finalize_line(
         max_font_size = fb.size
     }
 
-    let trimmed = move items
-    if end < orig_len {
-        trimmed.truncate(end)
+    // Retain trailing breakable spaces as `hanging` so they do not inflate `line.width`
+    // for alignment/justify/overflow or receive decorations, yet still produce caret stops.
+    let kept = move items
+    for i in end..orig_len {
+        kept[i].hanging = true
     }
+
+    let src_start = if orig_len > 0u64 { kept[0u64].src_start } else { empty_src_pos }
+    let src_end = if orig_len > 0u64 { kept[orig_len - 1u64].src_end } else { empty_src_pos }
+    let visible_end = if end > 0u64 { kept[end - 1u64].src_end } else { src_start }
 
     let half_leading = (height - (ascent + descent)) * 0.5
     let baseline_offset = half_leading + ascent
 
     TxLine {
-        items: move trimmed,
+        items: move kept,
         width,
         indent,
         ascent,
@@ -1695,10 +1824,15 @@ priv fn tx_finalize_line(
         space_count,
         max_font_size,
         is_para_end,
+        has_hard_break: false,
         truncated: false,
         para_gap: 0.0,
         y: 0.0,
         prefix: .None,
+        src_start,
+        visible_end,
+        src_end,
+        break_end: src_end,
     }
 }
 
@@ -1710,7 +1844,7 @@ priv fn tx_trim_end_ws(s: str) -> str {
         let dec = std.text.decode_char(s, pos)
         let step = if dec.len > 0u64 { dec.len } else { 1u64 }
         let next = pos + step
-        if !std.text.is_whitespace(dec.c) {
+        if !tx_is_breakable_space(dec.c) {
             last_non_ws = next
         }
         pos = next
@@ -1725,6 +1859,9 @@ priv fn tx_truncate_line_ellipsis(
     max_w: f64,
     fallback_idx: u32,
 ) needs { TextMeasureHost } {
+    while !line.items.is_empty() && line.items[line.items.len() - 1u64].hanging {
+        line.items.truncate(line.items.len() - 1u64)
+    }
     let avail = geom.max_f64(0.0, max_w - line.indent)
     let last_idx = if !line.items.is_empty() {
         line.items[line.items.len() - 1u64].style_idx
@@ -1750,6 +1887,7 @@ priv fn tx_truncate_line_ellipsis(
         }
         let ltext = line.items[li].text.clone()
         let lsidx = line.items[li].style_idx
+        let lsrc = line.items[li].src_start
         let linfo = styles[lsidx.to_u64()]
         let gends: Vec<u64> = []
         let pos: u64 = 0u64
@@ -1777,7 +1915,16 @@ priv fn tx_truncate_line_ellipsis(
             let sub = tx_trim_end_ws(tx_slice(ltext, 0u64, gends[lo - 1u64]))
             if !sub.is_empty() {
                 let sw = tx_measure_width(mut ms, linfo.css_font, sub, linfo.ls_px)
-                line.items[li] = TxPiece { text: sub, style_idx: lsidx, width: sw, is_space: false }
+                let sub_end = lsrc + sub.len().to_u32()
+                line.items[li] = TxPiece {
+                    text: sub,
+                    style_idx: lsidx,
+                    width: sw,
+                    is_space: false,
+                    hanging: false,
+                    src_start: lsrc,
+                    src_end: sub_end,
+                }
                 total_w = base_w + sw
             } else {
                 line.items.truncate(li)
@@ -1796,6 +1943,11 @@ priv fn tx_truncate_line_ellipsis(
         line.items.truncate(li)
     }
 
+    let end_src = if !line.items.is_empty() {
+        line.items[line.items.len() - 1u64].src_end
+    } else {
+        line.src_start
+    }
     let use_idx = if !line.items.is_empty() {
         line.items[line.items.len() - 1u64].style_idx
     } else {
@@ -1808,8 +1960,15 @@ priv fn tx_truncate_line_ellipsis(
         style_idx: use_idx,
         width: final_ell_w,
         is_space: false,
+        hanging: false,
+        src_start: end_src,
+        src_end: end_src,
     })
     line.width = geom.max_f64(0.0, total_w) + final_ell_w
+    line.visible_end = end_src
+    line.src_end = end_src
+    line.break_end = end_src
+    line.has_hard_break = false
     line.truncated = true
     line.is_para_end = true
 }
@@ -1828,15 +1987,17 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
     let styles: Vec<TxEnriched> = []
     styles.push(tx_enrich_style(mut ms, desc.base))
 
-    // Build normalized UTF-8 span ranges and sorted atomic boundaries.
+    // Build grapheme-aligned UTF-8 span ranges and sorted atomic boundaries.
     let text = desc.t
     let tlen = text.len()
     let span_ranges: Vec<(u64, u64, u64)> = []
     let bounds: Vec<u64> = [0u64, tlen]
+    let any_title = desc.base.c == 3u32
     if !desc.sp.is_empty() && tlen > 0u64 {
         for i in 0u64..desc.sp.len() {
-            let a = tx_floor_char_boundary(text, desc.sp[i].a)
-            let b = tx_floor_char_boundary(text, desc.sp[i].b)
+            if desc.sp[i].has_c && desc.sp[i].c == 3u32 { any_title = true }
+            let a = tx_floor_grapheme_boundary(text, desc.sp[i].a)
+            let b = tx_floor_grapheme_boundary(text, desc.sp[i].b)
             if b > a {
                 span_ranges.push((a, b, i))
                 bounds.push(a)
@@ -1846,7 +2007,14 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
     }
     std.Vec.sort_u64(mut bounds)
 
-    let paragraphs: Vec<Vec<TxRun>> = [[]]
+    let paragraphs: Vec<TxPara> = [TxPara {
+        runs: [],
+        src_start: 0u32,
+        src_end: 0u32,
+        break_end: 0u32,
+        has_hard_break: false,
+    }]
+    let in_word = false
     let prev: u64 = 0u64
     for bi in 1u64..bounds.len() {
         let cur = bounds[bi]
@@ -1867,25 +2035,45 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
             styles.push(tx_enrich_style(mut ms, st))
         }
 
-        // Split `text[prev..cur]` on `\n`, stripping trailing `\r`.
+        // Split `text[prev..cur]` on `\r\n`, `\n`, and bare `\r` while tracking exact source byte offsets.
+        // Because span boundaries are grapheme-aligned, `cur` never splits a `\r\n` pair.
         let seg_start = prev
         let p = prev
         while p <= cur {
-            let at_nl = p < cur && text.byte(p) == '\n'
-            if at_nl || p == cur {
+            let b = if p < cur { text.byte(p) } else { 0u8 }
+            let is_cr = p < cur && b == '\r'
+            let is_lf = p < cur && b == '\n'
+            if is_cr || is_lf || p == cur {
                 let seg_end = p
-                if seg_end > seg_start && text.byte(seg_end - 1u64) == '\r' {
-                    seg_end -= 1u64
-                }
+                let last_p = paragraphs.len() - 1u64
                 if seg_end > seg_start {
                     let raw_seg = tx_slice(text, seg_start, seg_end)
-                    let transformed = apply_text_case(raw_seg, st.c)
-                    let last_p = paragraphs.len() - 1u64
-                    paragraphs[last_p].push(TxRun { text: transformed, style_idx })
+                    let transformed = tx_apply_text_case_state(raw_seg, st.c, any_title, mut in_word)
+                    paragraphs[last_p].runs.push(TxRun {
+                        text: transformed,
+                        style_idx,
+                        src_start: seg_start.to_u32(),
+                        src_end: seg_end.to_u32(),
+                    })
                 }
-                if at_nl {
-                    paragraphs.push([])
-                    seg_start = p + 1u64
+                paragraphs[last_p].src_end = seg_end.to_u32()
+                paragraphs[last_p].break_end = seg_end.to_u32()
+                if is_cr || is_lf {
+                    let step = if is_cr && p + 1u64 < cur && text.byte(p + 1u64) == '\n' { 2u64 } else { 1u64 }
+                    let next_start = p + step
+                    paragraphs[last_p].has_hard_break = true
+                    paragraphs[last_p].break_end = next_start.to_u32()
+                    paragraphs.push(TxPara {
+                        runs: [],
+                        src_start: next_start.to_u32(),
+                        src_end: next_start.to_u32(),
+                        break_end: next_start.to_u32(),
+                        has_hard_break: false,
+                    })
+                    in_word = false
+                    seg_start = next_start
+                    p = next_start
+                    continue
                 }
             }
             p += 1u64
@@ -1900,7 +2088,11 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
     let styles_view = styles.view_of()
 
     for p_idx in 0u64..paragraphs.len() {
-        let runs = paragraphs[p_idx].view_of()
+        let para_src_start = paragraphs[p_idx].src_start
+        let para_src_end = paragraphs[p_idx].src_end
+        let para_break_end = paragraphs[p_idx].break_end
+        let para_hard_break = paragraphs[p_idx].has_hard_break
+        let runs = paragraphs[p_idx].runs.view_of()
         let para_sidx = if !runs.is_empty() { runs[0u64].style_idx } else { 0u32 }
         let para_info = styles_view[para_sidx.to_u64()]
         let list_kind = if para_info.list != 0u32 { para_info.list } else { desc.base.li }
@@ -1925,10 +2117,12 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
         let first_indent = geom.max_f64(0.0, desc.pi) + hang_indent
         let cont_indent = hang_indent
 
-        // Tokenize runs into words (merged across span boundaries) and whitespace tokens.
+        // Tokenize runs into words (merged across span boundaries; NBSP stays inside words)
+        // and breakable whitespace tokens, always staying on grapheme boundaries.
         let tokens: Vec<TxToken> = []
         for ri in 0u64..runs.len() {
             let r_sidx = runs[ri].style_idx
+            let r_src = runs[ri].src_start
             let r_info = styles_view[r_sidx.to_u64()]
             if r_info.size > max_font_size { max_font_size = r_info.size }
             let rtext = runs[ri].text.clone()
@@ -1936,16 +2130,31 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
             let pos: u64 = 0u64
             while pos < rn {
                 let d0 = std.text.decode_char(rtext, pos)
-                let is_sp = std.text.is_whitespace(d0.c)
-                let end_pos = pos + (if d0.len > 0u64 { d0.len } else { 1u64 })
+                let d0_len = if d0.len > 0u64 { d0.len } else { 1u64 }
+                let g0 = std.text.next_grapheme(rtext, pos)
+                let g0_end = if g0 > pos { g0 } else { pos + 1u64 }
+                let is_sp = g0_end == pos + d0_len && tx_is_breakable_space(d0.c)
+                let end_pos = g0_end
                 while end_pos < rn {
                     let dn = std.text.decode_char(rtext, end_pos)
-                    if std.text.is_whitespace(dn.c) != is_sp { break }
-                    end_pos += if dn.len > 0u64 { dn.len } else { 1u64 }
+                    let dn_len = if dn.len > 0u64 { dn.len } else { 1u64 }
+                    let gn = std.text.next_grapheme(rtext, end_pos)
+                    let gn_end = if gn > end_pos { gn } else { end_pos + 1u64 }
+                    let n_sp = gn_end == end_pos + dn_len && tx_is_breakable_space(dn.c)
+                    if n_sp != is_sp { break }
+                    end_pos = gn_end
                 }
                 let part = tx_slice(rtext, pos, end_pos)
                 let pw = tx_measure_width(mut ms, r_info.css_font, part, r_info.ls_px)
-                let piece = TxPiece { text: part, style_idx: r_sidx, width: pw, is_space: is_sp }
+                let piece = TxPiece {
+                    text: part,
+                    style_idx: r_sidx,
+                    width: pw,
+                    is_space: is_sp,
+                    hanging: false,
+                    src_start: r_src + pos.to_u32(),
+                    src_end: r_src + end_pos.to_u32(),
+                }
                 if !is_sp && !tokens.is_empty() && !tokens[tokens.len() - 1u64].is_space {
                     let last_t = tokens.len() - 1u64
                     tokens[last_t].pieces.push(move piece)
@@ -1959,7 +2168,7 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
 
         let para_start_line = lines.len()
         if tokens.is_empty() {
-            let ln = tx_finalize_line(styles_view, [], para_sidx, first_indent, true)
+            let ln = tx_finalize_line(styles_view, [], para_sidx, first_indent, true, para_src_start)
             ln.prefix = prefix.clone()
             lines.push(move ln)
         } else {
@@ -1971,11 +2180,22 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
                 let tok_space = tokens[ti].is_space
                 let tok_w = tokens[ti].width
                 if tok_space {
-                    if !cur_items.is_empty() || !has_wrap {
+                    // Preserve leading spaces at the start of a paragraph (`is_first`), and keep
+                    // break whitespace after a soft-wrap hanging on the previous line.
+                    if !cur_items.is_empty() || is_first || !has_wrap {
                         for k in 0u64..tokens[ti].pieces.len() {
                             cur_items.push(tokens[ti].pieces[k].clone())
                         }
                         cur_w += tok_w
+                    } else if lines.len() > para_start_line {
+                        let prev_li = lines.len() - 1u64
+                        for k in 0u64..tokens[ti].pieces.len() {
+                            let hp = tokens[ti].pieces[k].clone()
+                            hp.hanging = true
+                            lines[prev_li].src_end = hp.src_end
+                            lines[prev_li].break_end = hp.src_end
+                            lines[prev_li].items.push(move hp)
+                        }
                     }
                     continue
                 }
@@ -1988,7 +2208,7 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
                     }
                     cur_w += tok_w
                 } else if !cur_items.is_empty() {
-                    let ln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cur_ind, false)
+                    let ln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cur_ind, false, para_src_start)
                     if is_first { ln.prefix = prefix.clone() }
                     lines.push(move ln)
                     cur_w = 0.0
@@ -2006,7 +2226,7 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
                             cur_items = std.mem.replace(mut chunks[ci], [])
                             cur_w = tx_sum_pieces_w(cur_items.view_of())
                             if ci + 1u64 < chunks.len() {
-                                let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cont_indent, false)
+                                let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, cont_indent, false, para_src_start)
                                 lines.push(move cln)
                                 cur_w = 0.0
                             }
@@ -2020,7 +2240,7 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
                         cur_w = tx_sum_pieces_w(cur_items.view_of())
                         if ci + 1u64 < chunks.len() {
                             let ind = if is_first { first_indent } else { cont_indent }
-                            let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, ind, false)
+                            let cln = tx_finalize_line(styles_view, std.mem.replace(mut cur_items, []), para_sidx, ind, false, para_src_start)
                             if is_first { cln.prefix = prefix.clone() }
                             lines.push(move cln)
                             cur_w = 0.0
@@ -2030,19 +2250,23 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
                 }
             }
             let end_ind = if is_first { first_indent } else { cont_indent }
-            let fln = tx_finalize_line(styles_view, move cur_items, para_sidx, end_ind, true)
+            let fln = tx_finalize_line(styles_view, move cur_items, para_sidx, end_ind, true, para_src_end)
             if is_first { fln.prefix = prefix.clone() }
             lines.push(move fln)
         }
 
-        if p_idx + 1u64 < paragraphs.len() && lines.len() > para_start_line {
+        if lines.len() > para_start_line {
             let last_l = lines.len() - 1u64
-            lines[last_l].para_gap = desc.ps
+            lines[last_l].has_hard_break = para_hard_break
+            lines[last_l].break_end = para_break_end
+            if p_idx + 1u64 < paragraphs.len() {
+                lines[last_l].para_gap = desc.ps
+            }
         }
     }
 
     if lines.is_empty() {
-        lines.push(tx_finalize_line(styles_view, [], 0u32, 0.0, true))
+        lines.push(tx_finalize_line(styles_view, [], 0u32, 0.0, true, 0u32))
     }
 
     // Apply `max_lines` and `ar == 3` (Truncate) ellipsis.
@@ -2073,6 +2297,9 @@ priv fn tx_layout_text(mut ms: TxMetricStore, desc: TxDesc, wrap_w: f64, max_h: 
         lines.truncate(keep_count)
         let last_i = lines.len() - 1u64
         lines[last_i].para_gap = 0.0
+        lines[last_i].is_para_end = true
+        lines[last_i].has_hard_break = false
+        lines[last_i].break_end = lines[last_i].src_end
     }
     if truncated && has_wrap {
         let last_i = lines.len() - 1u64
@@ -2140,126 +2367,42 @@ pub fn measure_text_desc(desc_json: str, max_w: f64) -> TextMeasure needs { Text
     }
 }
 
-/// Computes screen-space and document-space CSS styling for the inline on-canvas `<textarea>` editor.
-pub fn compute_inline_editor_style(
-    cam: scene.Camera,
-    x: f64,
-    y: f64,
-    w: f64,
-    h: f64,
-    rot_deg: f64,
-    td: doc.TextData,
-    color: geom.Color,
-) -> InlineTextStyle {
-    let lo = geom.max_f64(1.0e-4, geom.finite_or(cam.min_zoom, 0.01))
-    let hi = geom.max_f64(lo, geom.finite_or(cam.max_zoom, 256.0))
-    let z = geom.clamp_f64(geom.finite_or(cam.zoom, 1.0), lo, hi)
-    let pt = cam.world_to_screen(geom.finite_or(x, 0.0), geom.finite_or(y, 0.0))
+/// Resolves the wrap width for `desc.ar` and normalized `bw` (shared by rasterization and `build_positioned`).
+@inline
+priv fn tx_resolve_wrap_w(ar: u32, bw: f64) -> f64 {
+    if ar == 0u32 { std.f64.INFINITY } else if bw > 0.0 { bw } else { std.f64.INFINITY }
+}
 
-    let st = td.style
-    let raw_sz = if std.f64.is_finite(st.font_size) && st.font_size > 0.0 { st.font_size } else { 14.0 }
-    let base_sz = geom.max_f64(0.5, raw_sz)
-    let lh_auto = st.line_height_auto || !(st.line_height > 0.0) || !std.f64.is_finite(st.line_height)
-    let base_lh = if lh_auto {
-        base_sz * 1.2
-    } else if st.line_height_pct {
-        geom.max_f64(1.0, (st.line_height * 0.01) * base_sz)
-    } else {
-        geom.max_f64(1.0, st.line_height)
+/// Computes exact node-local horizontal and vertical placement for one laid-out line,
+/// including `align_h`, `justify_extra` (per non-hanging space piece), `align_v` (`offset_y`
+/// from `tx_compute_geom`), and `trim_cap` (already baked into `ln.y`). Never includes `pad_css`.
+/// Shared by `tx_emit_bwc2` and `TextCache.build_positioned` so paint and caret never drift.
+@inline
+priv fn tx_place_line(align_h: u32, ln: TxLine, eff_w: f64, offset_y: f64) -> TxLinePlacement {
+    let y0 = offset_y + ln.y
+    let y1 = y0 + ln.height
+    let baseline_y = y0 + ln.baseline_offset
+    let avail_w = geom.max_f64(0.0, eff_w - ln.indent)
+    let start_x = ln.indent
+    let justify_extra: f64 = 0.0
+    if align_h == 1u32 {
+        start_x = ln.indent + (avail_w - ln.width) * 0.5
+    } else if align_h == 2u32 {
+        start_x = ln.indent + (avail_w - ln.width)
+    } else if align_h == 3u32 && !ln.is_para_end && !ln.truncated && ln.space_count > 0u32 && avail_w > ln.width {
+        justify_extra = (avail_w - ln.width) / ln.space_count.to_f64()
     }
-    let base_ls = tx_letter_spacing_px(TxStyle { s: raw_sz, ls: st.letter_spacing, lsp: st.letter_spacing_pct })
-    let base_pi = geom.max_f64(0.0, geom.finite_or(st.para_indent, 0.0))
-    let ot = tx_trim_ascii(st.open_type)
-    let is_small_caps = st.text_case is .SmallCaps
+    let prefix_x = match ln.prefix {
+        .Some(pf) => start_x - pf.width,
+        .None => start_x,
+    }
+    TxLinePlacement { start_x, prefix_x, justify_extra, y0, y1, baseline_y }
+}
 
-    let font_size_px = geom.max_f64(0.5, base_sz * z)
-    let line_height_px = geom.max_f64(1.0, base_lh * z)
-    let doc_width = if std.f64.is_finite(w) && w > 0.0 { w } else { 0.0 }
-    let doc_height = if std.f64.is_finite(h) && h > 0.0 { h } else { 0.0 }
-    let world_w = geom.max_f64(8.0, if doc_width > 0.0 { doc_width } else { base_sz })
-    let world_h = geom.max_f64(base_lh, if doc_height > 0.0 { doc_height } else { base_lh })
-    let width = geom.max_f64(8.0, world_w * z)
-    let height = geom.max_f64(line_height_px, world_h * z)
-
-    let font_css = tx_build_font_css_ex(
-        st.font_family,
-        st.font_weight,
-        st.italic,
-        is_small_caps,
-        font_size_px,
-        ot,
-    )
-    let doc_font_css = tx_build_font_css_ex(
-        st.font_family,
-        st.font_weight,
-        st.italic,
-        is_small_caps,
-        base_sz,
-        ot,
-    )
-    let text_transform = match st.text_case {
-        .Original => "none",
-        .Upper => "uppercase",
-        .Lower => "lowercase",
-        .Title => "capitalize",
-        .SmallCaps => "none",
-    }
-    let font_variant_caps = if is_small_caps { "small-caps" } else { "normal" }
-    let text_decoration = match st.decor {
-        .None => "none",
-        .Underline => "underline",
-        .Strikethrough => "line-through",
-        .Both => "underline line-through",
-    }
-    let use_col = if st.has_color { st.color } else { color }
-    let align = match td.align_h {
-        .Left => "left",
-        .Center => "center",
-        .Right => "right",
-        .Justify => "justify",
-    }
-    let align_v = match td.align_v {
-        .Top => "top",
-        .Middle => "middle",
-        .Bottom => "bottom",
-    }
-    let auto_resize = match td.auto_resize {
-        .WidthAndHeight => "width-and-height",
-        .Height => "height",
-        .Fixed => "fixed",
-        .Truncate => "truncate",
-    }
-
-    InlineTextStyle {
-        left: pt.x,
-        top: pt.y,
-        width,
-        height,
-        rot_deg: geom.finite_or(rot_deg, 0.0),
-        zoom: z,
-        doc_width,
-        doc_height,
-        font_css,
-        doc_font_css,
-        font_size_px,
-        doc_font_size_px: base_sz,
-        line_height_px,
-        doc_line_height_px: base_lh,
-        line_height_auto: lh_auto,
-        letter_spacing_px: base_ls * z,
-        doc_letter_spacing_px: base_ls,
-        text_indent_px: base_pi * z,
-        doc_text_indent_px: base_pi,
-        open_type: ot,
-        text_transform,
-        font_variant_caps,
-        text_decoration,
-        color_css: use_col.to_css(),
-        align,
-        align_v,
-        auto_resize,
-        trim_cap: td.trim_cap,
-    }
+/// Horizontal advance of a single `TxPiece`, adding `justify_extra` only to non-hanging spaces.
+@inline
+priv fn tx_piece_advance(it: TxPiece, justify_extra: f64) -> f64 {
+    it.width + (if it.is_space && !it.hanging { justify_extra } else { 0.0 })
 }
 
 // ============================================================================
@@ -2490,18 +2633,8 @@ priv fn tx_emit_glyph_pass(
 
     for li in 0u64..layout.lines.len() {
         let ln = layout.lines[li]
-        let baseline_y = offset_y + ln.y + ln.baseline_offset
-        let avail_w = geom.max_f64(0.0, eff_w - ln.indent)
-        let start_x = ln.indent
-        let extra_space: f64 = 0.0
-
-        if desc.ah == 1u32 {
-            start_x = ln.indent + (avail_w - ln.width) * 0.5
-        } else if desc.ah == 2u32 {
-            start_x = ln.indent + (avail_w - ln.width)
-        } else if desc.ah == 3u32 && !ln.is_para_end && !ln.truncated && ln.space_count > 0u32 && avail_w > ln.width {
-            extra_space = (avail_w - ln.width) / ln.space_count.to_f64()
-        }
+        let pl = tx_place_line(desc.ah, ln, eff_w, offset_y)
+        let baseline_y = pl.baseline_y
 
         if ln.prefix is .Some(pf) {
             let pinfo = layout.styles[pf.style_idx.to_u64()]
@@ -2509,16 +2642,17 @@ priv fn tx_emit_glyph_pass(
                 tx_sync_fill_style(mut c2d, desc, fill_idx, pinfo.col, eff_w, eff_h, mut last_col, mut last_was_paint)
             }
             tx_sync_font_state(mut c2d, pf.style_idx, pinfo, mut last_font_idx, mut last_ls, mut last_ot)
-            let px = (start_x - pf.width).to_f32()
+            let px = pl.prefix_x.to_f32()
             let py = baseline_y.to_f32()
             if mode == 1u32 { c2d.stroke_text(pf.text, px, py) } else { c2d.fill_text(pf.text, px, py) }
         }
 
-        let x = start_x
+        let x = pl.start_x
         for ii in 0u64..ln.items.len() {
             let it = ln.items[ii]
+            if it.hanging { continue }
             let info = layout.styles[it.style_idx.to_u64()]
-            let adv = it.width + (if it.is_space { extra_space } else { 0.0 })
+            let adv = tx_piece_advance(it, pl.justify_extra)
 
             if !it.is_space && !it.text.is_empty() {
                 if mode == 0u32 {
@@ -2562,8 +2696,8 @@ priv struct TxMeasureRec {
 @derive(Copy, Eq, Hash, Show)
 priv struct TxBoundsKey {
     desc_hash: u64
-    bw_q: i32
-    bh_q: i32
+    bw_q: u32
+    bh_q: u32
 }
 
 priv struct TxBoundsRec {
@@ -2582,16 +2716,16 @@ priv struct TxBoundsRec {
 @derive(Copy, Eq, Hash, Show)
 priv struct TxContentKey {
     desc_hash: u64
-    bw_q: i32
-    bh_q: i32
+    bw_q: u32
+    bh_q: u32
     col_abgr: u32
 }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct TxEntryKey {
     desc_hash: u64
-    bw_q: i32
-    bh_q: i32
+    bw_q: u32
+    bh_q: u32
     scale_q: u32
     col_abgr: u32
 }
@@ -2951,8 +3085,8 @@ pub fn TextCache.evict_to_budget(mut tc: TextCache, mut rhi: RhiBuf) {
 
 /// Measures a `TextDraw` JSON descriptor using the cache's run-width and layout caches.
 pub fn TextCache.measure(mut tc: TextCache, desc_json: str, max_w: f64) -> TextMeasure needs { TextMeasureHost } {
-    let mw_arg = if std.f64.is_finite(max_w) && max_w > 0.0 { max_w } else { 0.0 }
-    let mw_bits = if mw_arg == 0.0 { 0u64 } else { std.f64.to_bits(mw_arg) }
+    let (mw_arg, mw_q) = tx_norm_box_dim(max_w)
+    let mw_bits = mw_q.to_u64()
     let key = "$mw_bits|$desc_json"
     if tc.measure_cache.get_view_str(key) is .Some(hit) {
         return hit.res
@@ -3102,10 +3236,8 @@ priv fn tx_get_or_raster_impl(
     let z = if std.f64.is_finite(zoom) && zoom > 0.0 { zoom } else { 1.0 }
     let dp = if std.f64.is_finite(dpr) && dpr > 0.0 { dpr } else { 1.0 }
     let bucket_scale = quantize_text_scale(z * dp)
-    let bw = if std.f64.is_finite(box_w) && box_w > 0.0 { geom.min_f64(box_w, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
-    let bh = if std.f64.is_finite(box_h) && box_h > 0.0 { geom.min_f64(box_h, TX_MAX_LOGICAL_SIDE) } else { 0.0 }
-    let bw_q = std.f64.round(bw * 10.0).to_i32()
-    let bh_q = std.f64.round(bh * 10.0).to_i32()
+    let (bw, bw_q) = tx_norm_box_dim(box_w)
+    let (bh, bh_q) = tx_norm_box_dim(box_h)
     let desc_hash = if desc_hash_in != 0u64 {
         desc_hash_in
     } else {
@@ -3179,7 +3311,7 @@ priv fn tx_get_or_raster_impl(
             })
             return .None
         }
-        let wrap_w = if desc.ar == 0u32 { std.f64.INFINITY } else if bw > 0.0 { bw } else { std.f64.INFINITY }
+        let wrap_w = tx_resolve_wrap_w(desc.ar, bw)
         let max_h = if desc.ar == 3u32 && bh > 0.0 { bh } else { std.f64.INFINITY }
         let layout = tx_layout_text(mut tc.metrics, desc, wrap_w, max_h)
         tx_record_font_requests(mut tc, layout.faces.view_of())
@@ -3364,7 +3496,7 @@ priv fn tx_get_or_raster_impl(
         if desc.t.is_empty() && desc.base.li == 0u32 {
             return .None
         }
-        let wrap_w = if desc.ar == 0u32 { std.f64.INFINITY } else if bw > 0.0 { bw } else { std.f64.INFINITY }
+        let wrap_w = tx_resolve_wrap_w(desc.ar, bw)
         let max_h = if desc.ar == 3u32 && bh > 0.0 { bh } else { std.f64.INFINITY }
         let layout = tx_layout_text(mut tc.metrics, desc, wrap_w, max_h)
         tx_record_font_requests(mut tc, layout.faces.view_of())
@@ -3769,16 +3901,37 @@ test "text: apply_text_case, quantize_text_scale, and build_font_css" {
     assert apply_text_case("hELLO, cAFÉ—wORLD! 日本語", 3u32) == "Hello, Café—World! 日本語"
     assert apply_text_case("Small Caps", 4u32) == "Small Caps"
 
+    // Combining mark does not reset Title-case word state, and byte length is preserved.
+    let comb_in = "cA\u{0301}FE\u{0301} wORLD"
+    let comb_out = apply_text_case(comb_in, 3u32)
+    assert comb_out == "Ca\u{0301}fe\u{0301} World"
+    assert comb_out.len() == comb_in.len()
+
     assert quantize_text_scale(0.0) == 1.0
+    assert quantize_text_scale(-2.0) == 1.0
     assert quantize_text_scale(std.f64.NAN) == 1.0
+    assert quantize_text_scale(std.f64.INFINITY) == 1.0
+    assert quantize_text_scale(std.f64.NEG_INFINITY) == 1.0
     assert quantize_text_scale(0.05) == 0.25
     assert quantize_text_scale(0.20) == 0.25
     assert quantize_text_scale(0.25) == 0.25
-    assert quantize_text_scale(0.26) > 0.25
+    assert quantize_text_scale(0.26) == 0.375
+    assert quantize_text_scale(0.375) == 0.375
+    assert quantize_text_scale(0.5) == 0.5
+    assert quantize_text_scale(0.75) == 0.75
     assert quantize_text_scale(1.0) == 1.0
-    assert quantize_text_scale(1.2) == 1.5
+    assert quantize_text_scale(1.0 + 5.0e-10) == 1.0
+    assert quantize_text_scale(1.2) == 1.25
+    assert quantize_text_scale(1.25) == 1.25
     assert quantize_text_scale(1.5) == 1.5
-    assert quantize_text_scale(2.0) == 2.25
+    assert quantize_text_scale(1.51) == 2.0
+    assert quantize_text_scale(2.0) == 2.0
+    assert quantize_text_scale(2.0 + 5.0e-10) == 2.0
+    assert quantize_text_scale(2.01) == 3.0
+    assert quantize_text_scale(3.0) == 3.0
+    assert quantize_text_scale(4.0) == 4.0
+    assert quantize_text_scale(6.0) == 6.0
+    assert quantize_text_scale(6.01) == 8.0
     assert quantize_text_scale(8.0) == 8.0
     assert quantize_text_scale(32.0) == 8.0
 
@@ -4051,99 +4204,6 @@ test "text: TextCache hit, miss, LRU eviction, invalidate_family, context loss, 
         assert freed_bump.len() == 1u64 && freed_bump[0u64] == ed.tex_id
         assert tc.entry_count() == 0u32 && tc.cache_bytes() == 0u64
 
-        // Inline editor style maps world coords and scales size/line-height by zoom.
-        let cam = scene.Camera { x: 0.0, y: 0.0, zoom: 2.0, stage_w: 1000.0, stage_h: 600.0 }
-        let td = doc.TextData {
-            content: "Edit",
-            style: doc.TextStyle { font_family: "Inter", font_weight: 600u16, font_size: 20.0, line_height: 150.0, line_height_auto: false, line_height_pct: true },
-            align_h: .Center,
-        }
-        let ist = compute_inline_editor_style(cam, 10.0, -20.0, 100.0, 40.0, 15.0, td, geom.Color.white())
-        assert geom.approx_eq(ist.left, 520.0, 0.01)
-        assert geom.approx_eq(ist.top, 260.0, 0.01)
-        assert geom.approx_eq(ist.width, 200.0, 0.01)
-        assert geom.approx_eq(ist.height, 80.0, 0.01)
-        assert geom.approx_eq(ist.font_size_px, 40.0, 0.01)
-        assert geom.approx_eq(ist.line_height_px, 60.0, 0.01)
-        assert ist.rot_deg == 15.0 && ist.align == "center"
-        assert geom.approx_eq(ist.zoom, 2.0, 0.001)
-        assert geom.approx_eq(ist.doc_width, 100.0, 0.01) && geom.approx_eq(ist.doc_height, 40.0, 0.01)
-        assert geom.approx_eq(ist.doc_font_size_px, 20.0, 0.01) && geom.approx_eq(ist.doc_line_height_px, 30.0, 0.01)
-        assert !ist.line_height_auto && ist.doc_letter_spacing_px == 0.0 && ist.letter_spacing_px == 0.0
-        assert ist.text_transform == "none" && ist.font_variant_caps == "normal" && ist.text_decoration == "none"
-        assert ist.open_type == "" && ist.align_v == "top" && ist.auto_resize == "width-and-height" && !ist.trim_cap
-
-        // Inline editor style preserves tracking (px & %), case, decor, OpenType, indent, align_v, auto_resize, and trim_cap.
-        let td_rich = doc.TextData {
-            content: "Signal",
-            style: doc.TextStyle {
-                font_family: "Inter",
-                font_weight: 700u16,
-                font_size: 104.0,
-                line_height: 102.0,
-                line_height_auto: false,
-                letter_spacing: -3.5,
-                letter_spacing_pct: false,
-                para_indent: 18.0,
-                text_case: .Upper,
-                decor: .Both,
-                open_type: " tnum ",
-            },
-            align_h: .Right,
-            align_v: .Middle,
-            auto_resize: .Fixed,
-            trim_cap: true,
-        }
-        let ist_r = compute_inline_editor_style(cam, 0.0, 0.0, 560.0, 80.0, 0.0, td_rich, geom.Color.white())
-        assert geom.approx_eq(ist_r.doc_letter_spacing_px, -3.5, 0.001)
-        assert geom.approx_eq(ist_r.letter_spacing_px, -7.0, 0.001)
-        assert geom.approx_eq(ist_r.doc_text_indent_px, 18.0, 0.001)
-        assert geom.approx_eq(ist_r.text_indent_px, 36.0, 0.001)
-        assert geom.approx_eq(ist_r.doc_height, 80.0, 0.01) // unclamped for align_v when h < line_height
-        assert ist_r.text_transform == "uppercase" && ist_r.font_variant_caps == "normal"
-        assert ist_r.text_decoration == "underline line-through"
-        assert ist_r.open_type == "tnum"
-        assert std.text.contains(ist_r.doc_font_css, "Inter Variable__bd_ot_tnum")
-        assert std.text.contains(ist_r.doc_font_css, "104px")
-        assert ist_r.align == "right" && ist_r.align_v == "middle" && ist_r.auto_resize == "fixed" && ist_r.trim_cap
-
-        let td_pct = doc.TextData {
-            content: "Kicker",
-            style: doc.TextStyle {
-                font_family: "Inter",
-                font_weight: 600u16,
-                font_size: 20.0,
-                line_height_auto: true,
-                letter_spacing: 10.0,
-                letter_spacing_pct: true,
-                para_indent: -5.0,
-                text_case: .SmallCaps,
-                decor: .Underline,
-            },
-            align_v: .Bottom,
-            auto_resize: .Truncate,
-        }
-        let ist_p = compute_inline_editor_style(cam, 0.0, 0.0, 120.0, 40.0, 0.0, td_pct, geom.Color.white())
-        assert ist_p.line_height_auto
-        assert geom.approx_eq(ist_p.doc_letter_spacing_px, 2.0, 0.001)
-        assert geom.approx_eq(ist_p.letter_spacing_px, 4.0, 0.001)
-        assert ist_p.doc_text_indent_px == 0.0
-        assert ist_p.text_transform == "none" && ist_p.font_variant_caps == "small-caps"
-        assert std.text.contains(ist_p.doc_font_css, "small-caps ")
-        assert ist_p.text_decoration == "underline"
-        assert ist_p.align_v == "bottom" && ist_p.auto_resize == "truncate"
-
-        let td_more = doc.TextData {
-            content: "Ab",
-            style: doc.TextStyle { text_case: .Title, decor: .Strikethrough },
-            auto_resize: .Height,
-        }
-        let ist_m = compute_inline_editor_style(cam, 0.0, 0.0, 0.0, 0.0, 0.0, td_more, geom.Color.white())
-        assert ist_m.text_transform == "capitalize" && ist_m.text_decoration == "line-through" && ist_m.auto_resize == "height"
-        assert ist_m.doc_width == 0.0 && ist_m.doc_height == 0.0
-        let td_lo = doc.TextData { content: "AB", style: doc.TextStyle { text_case: .Lower } }
-        assert compute_inline_editor_style(cam, 0.0, 0.0, 50.0, 20.0, 0.0, td_lo, geom.Color.white()).text_transform == "lowercase"
-
         // T201: linear/radial gradient fill + outside stroke emit BWC2 gradient & stroke_text ops and expand pad.
         let tc2 = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
         rhi.reset()
@@ -4360,6 +4420,27 @@ test "text: pre-raster culling, same-frame eviction guard, 4096 clamp, defer fal
             assert res is .Some(_)
         }
         assert !tc_def.has_deferred() && tc_def.frame_rasters() == 120u32
+
+        // enforce_budget=false also bypasses the cold byte budget (32 MiB) when a huge raster already ran.
+        let tc_cold = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        tc_cold.set_allow_defer(true)
+        tc_cold.begin_frame()
+        let .Some(_) = tc_cold.get_or_raster_visible(1u64, j_small, 3000.0, 3000.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi) else { assert false; return }
+        assert tc_cold.frame_raster_bytes() > TX_COLD_MAX_BYTES
+        let cold_blocked = tc_cold.get_or_raster_visible(2u64, "{\"t\":\"Cold\",\"s\":16,\"ar\":2}", 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, true, mut nid, mut rhi)
+        assert cold_blocked is .None && tc_cold.has_deferred()
+        let cold_prio = tc_cold.get_or_raster_visible(3u64, "{\"t\":\"Prio\",\"s\":16,\"ar\":2}", 80.0, 24.0, 1.0, 1.0, "#FFF", 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0, false, mut nid, mut rhi)
+        assert cold_prio is .Some(_)
+
+        // Exact f32-bit cache keys: widths within 0.04px across a wrap threshold never alias.
+        let tc_key = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let j_edge = "{\"t\":\"one two\",\"s\":20,\"ar\":1}" // 70px wide; wrap threshold is 69.99 (avail + 0.01)
+        let .Some(ek_lo) = tc_key.get_or_raster(1u64, j_edge, 69.98, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let .Some(ek_hi) = tc_key.get_or_raster(2u64, j_edge, 70.02, 20.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert ek_lo.tex_id != ek_hi.tex_id && ek_lo.logical_h > ek_hi.logical_h
+        let .Some(ek_z0) = tc_key.get_or_raster(3u64, j_edge, 0.0, 0.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        let .Some(ek_zn) = tc_key.get_or_raster(4u64, j_edge, -0.0, -0.0, 1.0, 1.0, "#FFF", mut nid, mut rhi) else { assert false; return }
+        assert ek_z0.tex_id == ek_zn.tex_id
 
         // Empty text returns .None and keeps shared content-keyed zoom buckets alive for other nodes.
         let tc_emp = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)

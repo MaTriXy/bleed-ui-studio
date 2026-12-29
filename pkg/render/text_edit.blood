@@ -1,0 +1,1315 @@
+/// Canvas-native positioned text layout, caret/selection/IME-underline geometry, hit-testing,
+/// cursor navigation, and pure UTF-8/grapheme/word/UTF-16 editing helpers (`caps: []`).
+///
+/// Shares the exact parser (`tx_parse_desc`), line breaker (`tx_layout_text`), box geometry
+/// (`tx_compute_geom`), and per-line placement (`tx_place_line`, `tx_piece_advance`) with
+/// `tx_emit_bwc2` in `text.blood` so painted glyphs and editing geometry never drift.
+namespace render
+
+priv const TE_CACHE_MAX_PIECE_GRAPHEMES: u64 = 64u64
+priv const TE_CACHE_MAX_PIECE_BYTES: u64 = 256u64
+priv const TE_MAX_SUFFIX_HOST_CALLS: u64 = 4096u64
+priv const TE_MAX_SUFFIX_BYTES: u64 = 4_194_304u64
+
+priv const TE_CLS_WS: u8 = 0u8
+priv const TE_CLS_NL: u8 = 1u8
+priv const TE_CLS_WORD: u8 = 2u8
+priv const TE_CLS_CJK: u8 = 3u8
+priv const TE_CLS_PUNCT: u8 = 4u8
+
+/// Disambiguates which visual line a caret sits on at a soft-wrap byte boundary.
+@derive(Copy, Eq, Show)
+pub enum CaretAffinity { Upstream, Downstream }
+
+/// A UTF-8 byte offset into the raw source text paired with its soft-wrap line affinity.
+@derive(Copy, Eq, Show)
+pub struct TextPos {
+    pub byte: u32 = 0u32
+    pub affinity: CaretAffinity = .Downstream
+}
+
+/// Node-local caret geometry (includes `align_v` offset and `trim_cap`; never `pad_css`).
+@derive(Copy, Eq, Show)
+pub struct CaretGeom {
+    pub x: f64
+    pub y0: f64
+    pub y1: f64
+    pub baseline: f64
+    pub line: u32
+    pub font_size: f64
+}
+
+/// Node-local horizontal underline segment (used for active IME preedit composition).
+@derive(Copy, Eq, Show)
+pub struct UnderlineSeg {
+    pub x0: f64
+    pub x1: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq, Show)
+priv struct PtStop {
+    byte: u32
+    line: u32
+    affinity: CaretAffinity
+    x: f64
+    ascent: f64
+    descent: f64
+    font_size: f64
+}
+
+@derive(Eq, Show)
+priv struct PtLine {
+    src_start: u32
+    visible_end: u32
+    src_end: u32
+    break_end: u32
+    is_para_end: bool
+    has_hard_break: bool
+    start_x: f64
+    prefix_x: f64
+    end_x: f64
+    y0: f64
+    y1: f64
+    sel_y0: f64
+    sel_y1: f64
+    baseline: f64
+    ascent: f64
+    descent: f64
+    max_font_size: f64
+    stop_start: u32
+    stop_end: u32
+}
+
+/// Precomputed node-local positioned text layout with kerning-aware grapheme caret stops.
+/// All fields are owned and `std.Storable`.
+pub struct PositionedText {
+    pub w: f64
+    pub h: f64
+    pub baseline: f64
+    priv lines: Vec<PtLine>
+    priv stops: Vec<PtStop>
+}
+
+@inline
+priv fn te_is_all_ascii_space(s: str) -> bool {
+    let n = s.len()
+    for i in 0u64..n {
+        if s.byte(i) != ' ' { return false }
+    }
+    true
+}
+
+/// Measures a piece suffix width, optionally reusing `ms.runs` for small pieces so huge
+/// unbroken strings never pollute the run cache with quadratic suffixes. Returns `.None`
+/// once the per-build suffix host-call or byte budget is exhausted (caller interpolates).
+priv fn te_measure_suffix_width(
+    mut ms: TxMetricStore,
+    css_font: str,
+    suf: str,
+    ls_px: f64,
+    allow_cache: bool,
+    mut host_calls: u64,
+    mut host_bytes: u64,
+) -> Option<f64> needs { TextMeasureHost } {
+    let slen = suf.len()
+    if slen == 0u64 { return .Some(0.0) }
+    let ls_f = if std.f64.is_finite(ls_px) { ls_px.to_f32() } else { 0.0 }
+    if allow_cache {
+        let key = tx_run_key(css_font, ls_f, suf)
+        if ms.runs.index_of_str_opt(key) is .Some(idx) {
+            let hit = ms.runs.values_view()[idx].rm
+            ms.tick = ms.tick.wrapping_add(1u64)
+            let t = ms.tick
+            ms.runs.with_value_mut(idx, { r => r.last_use = t })
+            return .Some(geom.max_f64(0.0, hit.width.to_f64()))
+        }
+        if host_calls >= TE_MAX_SUFFIX_HOST_CALLS || host_bytes >= TE_MAX_SUFFIX_BYTES {
+            return .None
+        }
+        host_calls += 1u64
+        host_bytes = if std.u64.MAX - host_bytes >= slen { host_bytes + slen } else { std.u64.MAX }
+        let rm = TextMeasureHost.measure_run(css_font, suf, ls_f)
+        let clean = RunMetrics {
+            width: if std.f32.is_finite(rm.width) && rm.width > 0.0 { rm.width } else { 0.0 },
+            ascent: if std.f32.is_finite(rm.ascent) { rm.ascent } else { 0.0 },
+            descent: if std.f32.is_finite(rm.descent) { rm.descent } else { 0.0 },
+        }
+        if ms.runs.len() >= TX_MAX_RUN_CACHE {
+            tx_evict_half_runs(mut ms)
+        }
+        ms.tick = ms.tick.wrapping_add(1u64)
+        ms.runs.insert(move key, TxRunRec { rm: clean, last_use: ms.tick })
+        return .Some(geom.max_f64(0.0, clean.width.to_f64()))
+    }
+    if host_calls >= TE_MAX_SUFFIX_HOST_CALLS || host_bytes >= TE_MAX_SUFFIX_BYTES {
+        return .None
+    }
+    host_calls += 1u64
+    host_bytes = if std.u64.MAX - host_bytes >= slen { host_bytes + slen } else { std.u64.MAX }
+    let rm = TextMeasureHost.measure_run(css_font, suf, ls_f)
+    let w = if std.f32.is_finite(rm.width) && rm.width > 0.0 { rm.width.to_f64() } else { 0.0 }
+    .Some(w)
+}
+
+/// Builds a positioned layout using the exact same parser, line breaker, alignment, justify,
+/// `trim_cap`, and vertical offset (`tx_compute_geom`) as `tx_emit_bwc2`, reusing `tc.metrics`.
+/// `editing = true` temporarily reveals full text (ignores `max_lines` and `.Truncate` `max_h`).
+/// `wrap_w_override`: `< 0.0` = derive from `desc.ar` and `box_w`; `0.0` = unconstrained; `> 0.0` = wrap at that width.
+/// Empty text `""` produces 1 line with base font metrics and 1 caret stop at byte 0.
+pub fn TextCache.build_positioned(
+    mut tc: TextCache,
+    desc_json: str,
+    box_w: f64,
+    box_h: f64,
+    wrap_w_override: f64,
+    editing: bool,
+) -> PositionedText needs { TextMeasureHost } {
+    let (bw, _) = tx_norm_box_dim(box_w)
+    let (bh, _) = tx_norm_box_dim(box_h)
+    let desc = tx_parse_desc(desc_json, "#FFFFFF")
+    if editing {
+        desc.ml = 0u32
+        if desc.ar == 3u32 {
+            desc.ar = 2u32
+        }
+    }
+    let wrap_w = if std.f64.is_nan(wrap_w_override) || wrap_w_override < 0.0 {
+        tx_resolve_wrap_w(desc.ar, bw)
+    } else if wrap_w_override == 0.0 || !std.f64.is_finite(wrap_w_override) {
+        std.f64.INFINITY
+    } else {
+        let (ww, _) = tx_norm_box_dim(wrap_w_override)
+        if ww > 0.0 { ww } else { std.f64.INFINITY }
+    }
+    let max_h = if !editing && desc.ar == 3u32 && bh > 0.0 { bh } else { std.f64.INFINITY }
+    let layout = tx_layout_text(mut tc.metrics, desc, wrap_w, max_h)
+    tx_record_font_requests(mut tc, layout.faces.view_of())
+    let gb = tx_compute_geom(desc, layout, bw, bh)
+
+    let nlines = layout.lines.len()
+    let pt_lines: Vec<PtLine> = Vec.with_capacity(nlines)
+    let stops: Vec<PtStop> = Vec.with_capacity(desc.t.len() + nlines + 1u64)
+    let g_ends: Vec<u64> = []
+    let suffix_calls: u64 = 0u64
+    let suffix_bytes: u64 = 0u64
+
+    for li in 0u64..nlines {
+        let ln = layout.lines[li]
+        let pl = tx_place_line(desc.ah, ln, gb.eff_w, gb.offset_y)
+        let li_u32 = li.to_u32()
+        let stop_start = stops.len().to_u32()
+        let x = pl.start_x
+
+        if ln.items.is_empty() {
+            stops.push(PtStop {
+                byte: ln.src_start,
+                line: li_u32,
+                affinity: .Downstream,
+                x: pl.start_x,
+                ascent: ln.ascent,
+                descent: ln.descent,
+                font_size: ln.max_font_size,
+            })
+        } else {
+            let first_info = layout.styles[ln.items[0u64].style_idx.to_u64()]
+            stops.push(PtStop {
+                byte: ln.src_start,
+                line: li_u32,
+                affinity: .Downstream,
+                x: pl.start_x,
+                ascent: first_info.ascent,
+                descent: first_info.descent,
+                font_size: first_info.size,
+            })
+
+            for ii in 0u64..ln.items.len() {
+                let it = ln.items[ii]
+                let info = layout.styles[it.style_idx.to_u64()]
+                let is_just_sp = it.is_space && !it.hanging && pl.justify_extra > 0.0
+                let adv = tx_piece_advance(it, pl.justify_extra)
+
+                // Synthetic pieces (such as a truncation ellipsis) carry no source bytes.
+                if it.src_end <= it.src_start {
+                    x += adv
+                    continue
+                }
+
+                let ptext = it.text
+                let pn = ptext.len()
+                g_ends.clear()
+                let pos: u64 = 0u64
+                while pos < pn {
+                    let nxt = std.text.next_grapheme(ptext, pos)
+                    let ep = if nxt > pos { nxt } else { pos + 1u64 }
+                    g_ends.push(ep)
+                    pos = ep
+                }
+                let m = g_ends.len()
+                if m == 0u64 {
+                    x += adv
+                    continue
+                }
+
+                let allow_cache = m <= TE_CACHE_MAX_PIECE_GRAPHEMES && pn <= TE_CACHE_MAX_PIECE_BYTES
+                let uniform_just_sp = is_just_sp && te_is_all_ascii_space(ptext)
+                let prev_dx: f64 = 0.0
+                let prev_base_dx: f64 = 0.0
+                let m_f = m.to_f64()
+
+                for gi in 0u64..m {
+                    let gk = g_ends[gi]
+                    let is_last = gi + 1u64 == m
+                    let dx: f64 = if is_last {
+                        adv
+                    } else if uniform_just_sp {
+                        geom.clamp_f64(adv * ((gi + 1u64).to_f64() / m_f), prev_dx, adv)
+                    } else {
+                        let rem = (m - gi).to_f64()
+                        let suf = ptext[gk..pn]
+                        let base_dx = match te_measure_suffix_width(
+                            mut tc.metrics, info.css_font, suf, info.ls_px,
+                            allow_cache, mut suffix_calls, mut suffix_bytes,
+                        ) {
+                            .Some(sw) => geom.clamp_f64(it.width - sw, prev_base_dx, it.width),
+                            .None => prev_base_dx + (it.width - prev_base_dx) / rem,
+                        }
+                        prev_base_dx = base_dx
+                        if is_just_sp {
+                            let frac = if it.width > 0.0 { base_dx / it.width } else { (gi + 1u64).to_f64() / m_f }
+                            geom.clamp_f64(base_dx + pl.justify_extra * frac, prev_dx, adv)
+                        } else {
+                            geom.clamp_f64(base_dx, prev_dx, it.width)
+                        }
+                    }
+                    prev_dx = dx
+                    let src_b = if is_last {
+                        it.src_end
+                    } else {
+                        let cand = it.src_start.to_u64() + gk
+                        if cand > it.src_end.to_u64() { it.src_end } else { cand.to_u32() }
+                    }
+                    stops.push(PtStop {
+                        byte: src_b,
+                        line: li_u32,
+                        affinity: .Downstream,
+                        x: x + dx,
+                        ascent: info.ascent,
+                        descent: info.descent,
+                        font_size: info.size,
+                    })
+                }
+                x += adv
+            }
+
+            if !ln.is_para_end && stops.len() > stop_start.to_u64() + 1u64 {
+                let last_si = stops.len() - 1u64
+                stops[last_si].affinity = .Upstream
+            }
+        }
+
+        let stop_end = stops.len().to_u32()
+        pt_lines.push(PtLine {
+            src_start: ln.src_start,
+            visible_end: ln.visible_end,
+            src_end: ln.src_end,
+            break_end: ln.break_end,
+            is_para_end: ln.is_para_end,
+            has_hard_break: ln.has_hard_break,
+            start_x: pl.start_x,
+            prefix_x: pl.prefix_x,
+            end_x: x,
+            y0: pl.y0,
+            y1: pl.y1,
+            sel_y0: pl.y0,
+            sel_y1: pl.y1,
+            baseline: pl.baseline_y,
+            ascent: ln.ascent,
+            descent: ln.descent,
+            max_font_size: ln.max_font_size,
+            stop_start,
+            stop_end,
+        })
+    }
+
+    // When trim_cap is enabled, clamp the outer selection and caret extents to the trimmed
+    // cap-height-to-baseline box [offset_y, offset_y + layout.h] so they do not poke outside the frame.
+    if desc.tc && !pt_lines.is_empty() && layout.h > 0.0 {
+        let top_lim = gb.offset_y
+        let bot_lim = gb.offset_y + layout.h
+        let last_i = pt_lines.len() - 1u64
+        if pt_lines[0u64].sel_y0 < top_lim {
+            pt_lines[0u64].sel_y0 = top_lim
+            if pt_lines[0u64].sel_y1 < top_lim { pt_lines[0u64].sel_y1 = top_lim }
+        }
+        let bl0 = pt_lines[0u64].baseline
+        let max_asc = geom.max_f64(1.0, bl0 - top_lim)
+        for si in pt_lines[0u64].stop_start.to_u64()..pt_lines[0u64].stop_end.to_u64() {
+            if stops[si].ascent > max_asc { stops[si].ascent = max_asc }
+        }
+        if pt_lines[last_i].sel_y1 > bot_lim {
+            pt_lines[last_i].sel_y1 = bot_lim
+            if pt_lines[last_i].sel_y0 > bot_lim { pt_lines[last_i].sel_y0 = bot_lim }
+        }
+        let bln = pt_lines[last_i].baseline
+        let max_desc = geom.max_f64(0.0, bot_lim - bln)
+        for si in pt_lines[last_i].stop_start.to_u64()..pt_lines[last_i].stop_end.to_u64() {
+            if stops[si].descent > max_desc { stops[si].descent = max_desc }
+        }
+    }
+
+    // Split any overlapping adjacent logical line cells (e.g. negative para_spacing) at their
+    // midpoint so selection rectangles never overlap or double-darken.
+    for i in 1u64..pt_lines.len() {
+        let prev_y1 = pt_lines[i - 1u64].sel_y1
+        let cur_y0 = pt_lines[i].sel_y0
+        if prev_y1 > cur_y0 {
+            let mid = 0.5 * (prev_y1 + cur_y0)
+            let split = geom.max_f64(pt_lines[i - 1u64].sel_y0, mid)
+            pt_lines[i - 1u64].sel_y1 = split
+            pt_lines[i].sel_y0 = split
+            if pt_lines[i].sel_y1 < split {
+                pt_lines[i].sel_y1 = split
+            }
+        }
+    }
+
+    PositionedText {
+        w: layout.w,
+        h: layout.h,
+        baseline: layout.baseline,
+        lines: move pt_lines,
+        stops: move stops,
+    }
+}
+
+/// Returns an empty `PositionedText` with zero lines (placeholder before first measurement).
+pub fn PositionedText.empty() -> PositionedText {
+    PositionedText { w: 0.0, h: 0.0, baseline: 0.0, lines: [], stops: [] }
+}
+
+/// Returns the number of positioned visual lines.
+pub fn PositionedText.line_count(pt: PositionedText) -> u32 {
+    pt.lines.len().to_u32()
+}
+
+/// Returns `(w, h, first_baseline)` matching `tx_layout_text`.
+pub fn PositionedText.measured_size(pt: PositionedText) -> (f64, f64, f64) {
+    (pt.w, pt.h, pt.baseline)
+}
+
+/// Returns the union of all positioned line boxes in node-local coordinates, including
+/// overflowing lines, list prefixes, hanging spaces, negative alignment, and glyph overhang.
+pub fn PositionedText.content_bounds(pt: PositionedText) -> geom.Rect {
+    if pt.lines.is_empty() { return geom.Rect.zero() }
+    let min_x = std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    for i in 0u64..pt.lines.len() {
+        let ln = pt.lines[i]
+        let lx0 = geom.min_f64(ln.start_x, ln.prefix_x)
+        let lx1 = geom.max_f64(ln.end_x, ln.start_x)
+        let ly0 = geom.min_f64(ln.y0, ln.baseline - ln.ascent)
+        let ly1 = geom.max_f64(ln.y1, ln.baseline + ln.descent)
+        if lx0 < min_x { min_x = lx0 }
+        if lx1 > max_x { max_x = lx1 }
+        if ly0 < min_y { min_y = ly0 }
+        if ly1 > max_y { max_y = ly1 }
+    }
+    geom.Rect.new(min_x, min_y, geom.max_f64(0.0, max_x - min_x), geom.max_f64(0.0, max_y - min_y))
+}
+
+/// Finds `(line_idx, stop_idx)` matching `(pos.byte, pos.affinity)` first, falling back to any
+/// stop with `byte == pos.byte`, and otherwise snapping to the nearest stop by byte distance.
+priv fn te_find_stop(pt: PositionedText, pos: TextPos) -> (u64, u64) {
+    let n = pt.stops.len()
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pt.stops[mid].byte < pos.byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < n && pt.stops[lo].byte == pos.byte {
+        let j = lo
+        while j < n && pt.stops[j].byte == pos.byte {
+            if pt.stops[j].affinity == pos.affinity {
+                return (pt.stops[j].line.to_u64(), j)
+            }
+            j += 1u64
+        }
+        return (pt.stops[lo].line.to_u64(), lo)
+    }
+    if lo == 0u64 {
+        return (pt.stops[0u64].line.to_u64(), 0u64)
+    }
+    if lo >= n {
+        let last = n - 1u64
+        return (pt.stops[last].line.to_u64(), last)
+    }
+    let prev = lo - 1u64
+    let d_prev = pos.byte - pt.stops[prev].byte
+    let d_next = pt.stops[lo].byte - pos.byte
+    let pick = if d_prev <= d_next { prev } else { lo }
+    (pt.stops[pick].line.to_u64(), pick)
+}
+
+/// Finds the stop index on `ln` closest to `byte` (clamped to `[ln.src_start, ln.src_end]`).
+priv fn te_line_stop_for_byte(pt: PositionedText, ln: PtLine, byte: u32) -> u64 {
+    let s0 = ln.stop_start.to_u64()
+    let s1 = ln.stop_end.to_u64()
+    if byte <= ln.src_start || s1 <= s0 + 1u64 { return s0 }
+    if byte >= ln.src_end { return s1 - 1u64 }
+    let lo = s0
+    let hi = s1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pt.stops[mid].byte < byte {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo <= s0 { return s0 }
+    if lo >= s1 { return s1 - 1u64 }
+    if pt.stops[lo].byte == byte { return lo }
+    let prev = lo - 1u64
+    if byte - pt.stops[prev].byte <= pt.stops[lo].byte - byte { prev } else { lo }
+}
+
+/// Picks the nearest caret stop on `ln` by midpoint in `x`.
+priv fn te_hit_line_x(pt: PositionedText, ln: PtLine, lx: f64) -> TextPos {
+    let s0 = ln.stop_start.to_u64()
+    let s1 = ln.stop_end.to_u64()
+    if s1 <= s0 + 1u64 || std.f64.is_nan(lx) || lx <= pt.stops[s0].x {
+        let st = pt.stops[s0]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let last = s1 - 1u64
+    if lx >= pt.stops[last].x {
+        let st = pt.stops[last]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let lo = s0
+    let hi = s1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pt.stops[mid].x < lx {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo <= s0 {
+        let st = pt.stops[s0]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    if lo >= s1 {
+        let st = pt.stops[last]
+        return TextPos { byte: st.byte, affinity: st.affinity }
+    }
+    let prev = lo - 1u64
+    let mid_x = 0.5 * (pt.stops[prev].x + pt.stops[lo].x)
+    let pick = if lx < mid_x { prev } else { lo }
+    let st = pt.stops[pick]
+    TextPos { byte: st.byte, affinity: st.affinity }
+}
+
+/// Returns node-local caret geometry for `pos`.
+pub fn PositionedText.caret_geom(pt: PositionedText, pos: TextPos) -> CaretGeom {
+    if pt.lines.is_empty() || pt.stops.is_empty() {
+        return CaretGeom { x: 0.0, y0: 0.0, y1: 0.0, baseline: 0.0, line: 0u32, font_size: 0.0 }
+    }
+    let (li, si) = te_find_stop(pt, pos)
+    let ln = pt.lines[li]
+    let st = pt.stops[si]
+    CaretGeom {
+        x: st.x,
+        y0: ln.baseline - st.ascent,
+        y1: ln.baseline + st.descent,
+        baseline: ln.baseline,
+        line: li.to_u32(),
+        font_size: st.font_size,
+    }
+}
+
+/// Returns non-overlapping node-local selection rectangles covering `[min(a, b), max(a, b))`
+/// using logical line cells `[y0, y1)`. Selected hard newlines extend `x1` by
+/// `max(4.0, 0.35 * line.max_font_size)` so empty lines and trailing newlines are visible.
+pub fn PositionedText.selection_rects(pt: PositionedText, a_byte: u32, b_byte: u32) -> Vec<geom.Rect> {
+    let lo = if a_byte <= b_byte { a_byte } else { b_byte }
+    let hi = if a_byte <= b_byte { b_byte } else { a_byte }
+    if lo == hi || pt.lines.is_empty() || pt.stops.is_empty() { return [] }
+    let out: Vec<geom.Rect> = []
+    for i in 0u64..pt.lines.len() {
+        let ln = pt.lines[i]
+        if hi < ln.src_start { break }
+        if hi == ln.src_start {
+            // Show a narrow strip on a final empty line after a selected trailing newline ("abc\n").
+            if i > 0u64 && i + 1u64 == pt.lines.len() && ln.src_start == ln.src_end
+                && !ln.has_hard_break && pt.lines[i - 1u64].has_hard_break && lo < ln.src_start
+            {
+                let eh = ln.sel_y1 - ln.sel_y0
+                if eh > 0.0 {
+                    let ex0 = pt.stops[te_line_stop_for_byte(pt, ln, ln.src_start)].x
+                    out.push(geom.Rect.new(ex0, ln.sel_y0, geom.max_f64(4.0, 0.35 * ln.max_font_size), eh))
+                }
+            }
+            break
+        }
+        let line_hi = if ln.has_hard_break { ln.break_end } else { ln.src_end }
+        if lo >= line_hi { continue }
+        let h = ln.sel_y1 - ln.sel_y0
+        if h <= 0.0 { continue }
+        let seg_lo = if lo > ln.src_start { lo } else { ln.src_start }
+        let seg_hi = if hi < ln.src_end { hi } else { ln.src_end }
+        let x0 = pt.stops[te_line_stop_for_byte(pt, ln, seg_lo)].x
+        let x1 = pt.stops[te_line_stop_for_byte(pt, ln, seg_hi)].x
+        if ln.has_hard_break && hi > ln.src_end && lo < ln.break_end {
+            x1 += geom.max_f64(4.0, 0.35 * ln.max_font_size)
+        }
+        if x1 > x0 {
+            out.push(geom.Rect.new(x0, ln.sel_y0, x1 - x0, h))
+        }
+    }
+    out
+}
+
+/// Returns node-local underline segments covering `[min(a, b), max(a, b))` for IME preedit.
+pub fn PositionedText.underline_segs(pt: PositionedText, a_byte: u32, b_byte: u32) -> Vec<UnderlineSeg> {
+    let lo = if a_byte <= b_byte { a_byte } else { b_byte }
+    let hi = if a_byte <= b_byte { b_byte } else { a_byte }
+    if lo == hi || pt.lines.is_empty() || pt.stops.is_empty() { return [] }
+    let out: Vec<UnderlineSeg> = []
+    for i in 0u64..pt.lines.len() {
+        let ln = pt.lines[i]
+        if hi <= ln.src_start { break }
+        if lo >= ln.src_end { continue }
+        let seg_lo = if lo > ln.src_start { lo } else { ln.src_start }
+        let seg_hi = if hi < ln.src_end { hi } else { ln.src_end }
+        let si0 = te_line_stop_for_byte(pt, ln, seg_lo)
+        let si1 = te_line_stop_for_byte(pt, ln, seg_hi)
+        let x0 = pt.stops[si0].x
+        let x1 = pt.stops[si1].x
+        if x1 > x0 {
+            let fs: f64 = 0.0
+            for k in (si0 + 1u64)..(si1 + 1u64) {
+                if pt.stops[k].font_size > fs { fs = pt.stops[k].font_size }
+            }
+            if fs <= 0.0 { fs = ln.max_font_size }
+            let y = ln.baseline + geom.max_f64(1.5, fs * 0.06)
+            out.push(UnderlineSeg { x0, x1, y })
+        }
+    }
+    out
+}
+
+/// Maps a node-local point `(lx, ly)` to the nearest caret position and soft-wrap affinity.
+pub fn PositionedText.hit_test(pt: PositionedText, lx: f64, ly: f64) -> TextPos {
+    let n = pt.lines.len()
+    if n == 0u64 || pt.stops.is_empty() { return TextPos {} }
+    let chosen: u64 = 0u64
+    if std.f64.is_nan(ly) || ly <= pt.lines[0u64].sel_y0 {
+        chosen = 0u64
+    } else if ly >= pt.lines[n - 1u64].sel_y1 {
+        chosen = n - 1u64
+    } else {
+        chosen = n - 1u64
+        for i in 0u64..n {
+            let y0 = pt.lines[i].sel_y0
+            let y1 = pt.lines[i].sel_y1
+            if ly >= y0 && ly < y1 {
+                chosen = i
+                break
+            }
+            if i + 1u64 < n {
+                let ny0 = pt.lines[i + 1u64].sel_y0
+                if ly >= y1 && ly < ny0 {
+                    chosen = if ly - y1 <= ny0 - ly { i } else { i + 1u64 }
+                    break
+                }
+            }
+        }
+    }
+    te_hit_line_x(pt, pt.lines[chosen], lx)
+}
+
+/// Returns true if `(lx, ly)` falls inside any positioned line's padded box (including
+/// overflowing lines and list prefixes).
+pub fn PositionedText.hit_any_line(pt: PositionedText, lx: f64, ly: f64, pad_x: f64, pad_y: f64) -> bool {
+    if !std.f64.is_finite(lx) || !std.f64.is_finite(ly) { return false }
+    let px = if std.f64.is_finite(pad_x) { pad_x } else { 0.0 }
+    let py = if std.f64.is_finite(pad_y) { pad_y } else { 0.0 }
+    for i in 0u64..pt.lines.len() {
+        let ln = pt.lines[i]
+        let x0 = geom.min_f64(ln.start_x, ln.prefix_x) - px
+        let x1 = geom.max_f64(ln.end_x, ln.start_x + 4.0) + px
+        let y0 = ln.y0 - py
+        let y1 = ln.y1 + py
+        if lx >= x0 && lx <= x1 && ly >= y0 && ly <= y1 {
+            return true
+        }
+    }
+    false
+}
+
+/// Moves `pos` to the start (`to_end = false`) or end (`to_end = true`) of its visual line.
+pub fn PositionedText.move_line_edge(pt: PositionedText, pos: TextPos, to_end: bool) -> TextPos {
+    if pt.lines.is_empty() || pt.stops.is_empty() { return TextPos {} }
+    let (li, _) = te_find_stop(pt, pos)
+    let ln = pt.lines[li]
+    let si = if to_end { ln.stop_end.to_u64() - 1u64 } else { ln.stop_start.to_u64() }
+    let st = pt.stops[si]
+    TextPos { byte: st.byte, affinity: st.affinity }
+}
+
+/// Moves `pos` vertically by `dir` visual lines (`< 0` up, `> 0` down), preserving `preferred_x`.
+/// Pass `preferred_x < -1e8` or `NaN` to seed it from the current caret's `x`.
+pub fn PositionedText.move_vert(pt: PositionedText, pos: TextPos, dir: i32, preferred_x: f64) -> (TextPos, f64) {
+    let n = pt.lines.len()
+    if n == 0u64 || pt.stops.is_empty() { return (TextPos {}, 0.0) }
+    let (li, si) = te_find_stop(pt, pos)
+    let cur_st = pt.stops[si]
+    let pref = if std.f64.is_finite(preferred_x) && preferred_x >= -1.0e8 { preferred_x } else { cur_st.x }
+    if dir == 0 {
+        return (TextPos { byte: cur_st.byte, affinity: cur_st.affinity }, pref)
+    }
+    if dir < 0 {
+        if li == 0u64 {
+            let st = pt.stops[pt.lines[0u64].stop_start.to_u64()]
+            return (TextPos { byte: st.byte, affinity: st.affinity }, pref)
+        }
+        let step = (-dir.to_i64()).to_u64()
+        let target = if step >= li { 0u64 } else { li - step }
+        return (te_hit_line_x(pt, pt.lines[target], pref), pref)
+    }
+    let last = n - 1u64
+    if li >= last {
+        let st = pt.stops[pt.lines[last].stop_end.to_u64() - 1u64]
+        return (TextPos { byte: st.byte, affinity: st.affinity }, pref)
+    }
+    let step = dir.to_u64()
+    let target = if step >= last - li { last } else { li + step }
+    (te_hit_line_x(pt, pt.lines[target], pref), pref)
+}
+
+// ============================================================================
+// Pure UTF-8 / grapheme / word / paragraph / UTF-16 helpers
+// ============================================================================
+
+/// Snaps `byte` down to the start of its containing extended grapheme cluster (UAX #29),
+/// clamped to `[0, src.len()]`.
+pub fn text_snap_grapheme(src: str, byte: u32) -> u32 {
+    tx_floor_grapheme_boundary(src, byte.to_u64()).to_u32()
+}
+
+/// Returns the extended grapheme boundary strictly before `byte` (or `0` at start).
+/// If `byte` falls inside a grapheme cluster, returns that cluster's start.
+pub fn text_prev_grapheme(src: str, byte: u32) -> u32 {
+    let n = src.len()
+    let b = if byte.to_u64() > n { n } else { byte.to_u64() }
+    if b == 0u64 { return 0u32 }
+    let snapped = tx_floor_grapheme_boundary(src, b)
+    if snapped < b { return snapped.to_u32() }
+    std.text.prev_grapheme(src, snapped).to_u32()
+}
+
+/// Returns the extended grapheme boundary strictly after `byte` (or `src.len()` at end).
+/// If `byte` falls inside a grapheme cluster, returns that cluster's end.
+pub fn text_next_grapheme(src: str, byte: u32) -> u32 {
+    let n = src.len()
+    let b = byte.to_u64()
+    if b >= n { return n.to_u32() }
+    let snapped = tx_floor_grapheme_boundary(src, b)
+    let nxt = std.text.next_grapheme(src, snapped)
+    (if nxt > snapped { nxt } else { n }).to_u32()
+}
+
+@inline
+priv fn te_is_cjk_cp(cp: u32) -> bool {
+    if cp < 0x1100u32 { return false }
+    if cp <= 0x11ffu32 { return true }
+    if cp >= 0x2e80u32 && cp <= 0x2fdfu32 { return true }
+    if cp >= 0x3005u32 && cp <= 0x3007u32 { return true }
+    if cp >= 0x3040u32 && cp <= 0x30ffu32 { return cp != 0x30a0u32 && cp != 0x30fbu32 }
+    if cp >= 0x3100u32 && cp <= 0x312fu32 { return true }
+    if cp >= 0x3130u32 && cp <= 0x318fu32 { return true }
+    if cp >= 0x31f0u32 && cp <= 0x31ffu32 { return true }
+    if cp >= 0x3400u32 && cp <= 0x4dbfu32 { return true }
+    if cp >= 0x4e00u32 && cp <= 0x9fffu32 { return true }
+    if cp >= 0xac00u32 && cp <= 0xd7afu32 { return true }
+    if cp >= 0xf900u32 && cp <= 0xfaffu32 { return true }
+    if cp >= 0xff66u32 && cp <= 0xff9fu32 { return true }
+    if cp >= 0x20000u32 && cp <= 0x323afu32 { return true }
+    false
+}
+
+@inline
+priv fn te_grapheme_class(src: str, at: u64) -> u8 {
+    let dec = std.text.decode_char(src, at)
+    let cp: u32 = dec.c
+    if cp == 0x0au32 || cp == 0x0du32 { return TE_CLS_NL }
+    if std.text.is_whitespace(dec.c) { return TE_CLS_WS }
+    if cp == 0x5fu32 { return TE_CLS_WORD } // '_'
+    if te_is_cjk_cp(cp) { return TE_CLS_CJK }
+    if std.text.is_alphanumeric(dec.c) || tx_is_combining_mark_cp(cp) { return TE_CLS_WORD }
+    TE_CLS_PUNCT
+}
+
+@inline
+priv fn te_is_ws_class(cls: u8) -> bool {
+    cls == TE_CLS_WS || cls == TE_CLS_NL
+}
+
+/// Moves `byte` by one editor word (`dir < 0` left, `dir > 0` right), skipping whitespace
+/// and then consuming one contiguous run of word (incl. `_` and combining marks), CJK, or
+/// punctuation graphemes.
+pub fn text_move_word(src: str, byte: u32, dir: i32) -> u32 {
+    let n = src.len()
+    let p = tx_floor_grapheme_boundary(src, byte.to_u64())
+    if dir == 0 || n == 0u64 { return p.to_u32() }
+    if dir > 0 {
+        while p < n && te_is_ws_class(te_grapheme_class(src, p)) {
+            let nxt = std.text.next_grapheme(src, p)
+            p = if nxt > p { nxt } else { n }
+        }
+        if p >= n { return n.to_u32() }
+        let cls = te_grapheme_class(src, p)
+        while p < n && te_grapheme_class(src, p) == cls {
+            let nxt = std.text.next_grapheme(src, p)
+            p = if nxt > p { nxt } else { n }
+        }
+        return p.to_u32()
+    }
+    while p > 0u64 {
+        let prev = std.text.prev_grapheme(src, p)
+        if !te_is_ws_class(te_grapheme_class(src, prev)) { break }
+        p = prev
+    }
+    if p == 0u64 { return 0u32 }
+    let first = std.text.prev_grapheme(src, p)
+    let cls = te_grapheme_class(src, first)
+    p = first
+    while p > 0u64 {
+        let prev = std.text.prev_grapheme(src, p)
+        if te_grapheme_class(src, prev) != cls { break }
+        p = prev
+    }
+    p.to_u32()
+}
+
+/// Returns the `[start, end)` UTF-8 byte range of the word/run at `byte` (for double-click).
+/// At EOF or right before a line break, selects the preceding run on the same line if any.
+pub fn text_word_range(src: str, byte: u32) -> (u32, u32) {
+    let n = src.len()
+    if n == 0u64 { return (0u32, 0u32) }
+    let p = tx_floor_grapheme_boundary(src, byte.to_u64())
+    let anchor = p
+    if anchor >= n || te_grapheme_class(src, anchor) == TE_CLS_NL {
+        if anchor == 0u64 { return (0u32, 0u32) }
+        let prev = std.text.prev_grapheme(src, anchor)
+        if te_grapheme_class(src, prev) == TE_CLS_NL {
+            return (anchor.to_u32(), anchor.to_u32())
+        }
+        anchor = prev
+    }
+    let cls = te_grapheme_class(src, anchor)
+    let lo = anchor
+    while lo > 0u64 {
+        let prev = std.text.prev_grapheme(src, lo)
+        if te_grapheme_class(src, prev) != cls { break }
+        lo = prev
+    }
+    let hi = std.text.next_grapheme(src, anchor)
+    if hi <= anchor { hi = n }
+    while hi < n && te_grapheme_class(src, hi) == cls {
+        let nxt = std.text.next_grapheme(src, hi)
+        hi = if nxt > hi { nxt } else { n }
+    }
+    (lo.to_u32(), hi.to_u32())
+}
+
+/// Returns the `[para_start, para_end)` UTF-8 byte range containing `byte`, excluding
+/// any trailing `\n`, `\r\n`, or `\r`.
+pub fn text_para_range(src: str, byte: u32) -> (u32, u32) {
+    let n = src.len()
+    if n == 0u64 { return (0u32, 0u32) }
+    let p = tx_floor_grapheme_boundary(src, byte.to_u64())
+    let lo = p
+    while lo > 0u64 {
+        let b = src.byte(lo - 1u64)
+        if b == '\n' || b == '\r' { break }
+        lo -= 1u64
+    }
+    let hi = p
+    while hi < n {
+        let b = src.byte(hi)
+        if b == '\n' || b == '\r' { break }
+        hi += 1u64
+    }
+    (lo.to_u32(), hi.to_u32())
+}
+
+/// Converts a UTF-8 byte offset in `src` (floored to a scalar boundary and clamped to `src.len()`)
+/// to its UTF-16 code-unit offset (scalars `>= U+10000` count as 2 units).
+pub fn text_utf8_to_utf16(src: str, byte: u32) -> u32 {
+    let target = tx_floor_char_boundary(src, byte.to_u64())
+    let i: u64 = 0u64
+    let u16_cnt: u64 = 0u64
+    while i < target {
+        if src.byte(i) < 0x80u8 {
+            i += 1u64
+            u16_cnt += 1u64
+        } else {
+            let (cp, len) = tx_utf8_scalar_at(src, i)
+            u16_cnt += if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+            i += if len > 0u64 { len } else { 1u64 }
+        }
+    }
+    u16_cnt.to_u32()
+}
+
+/// Converts a UTF-16 code-unit offset in `src` to a UTF-8 byte offset, snapping safely down
+/// to the scalar boundary if `u16_off` lands inside a surrogate pair, clamped to `src.len()`.
+pub fn text_utf16_to_utf8(src: str, u16_off: u32) -> u32 {
+    let n = src.len()
+    let target = u16_off.to_u64()
+    let i: u64 = 0u64
+    let u16_cnt: u64 = 0u64
+    while i < n && u16_cnt < target {
+        if src.byte(i) < 0x80u8 {
+            i += 1u64
+            u16_cnt += 1u64
+        } else {
+            let (cp, len) = tx_utf8_scalar_at(src, i)
+            let units: u64 = if cp >= 0x10000u32 { 2u64 } else { 1u64 }
+            if u16_cnt + units > target { break }
+            u16_cnt += units
+            i += if len > 0u64 { len } else { 1u64 }
+        }
+    }
+    i.to_u32()
+}
+
+/// Normalizes `\r\n` and bare `\r` line endings to `\n`.
+pub fn text_normalize_newlines(src: str) -> str {
+    let n = src.len()
+    let has_cr = for i in 0u64..n {
+        if src.byte(i) == '\r' { break true }
+    } else { false }
+    if !has_cr { return src.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < n && src.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// ============================================================================
+// Inline unit tests
+// ============================================================================
+
+/// Mock measure host with a `-0.2 * size` kern on every `AV` and `VA` pair.
+priv layer TeKernMockMeasure: TextMeasureHost {
+    fn measure_run(font_css: str, text: str, letter_spacing: f32) -> RunMetrics {
+        let sz = tx_parse_font_css_size(font_css)
+        let n = text.len()
+        let count: u64 = 0u64
+        let kerns: u64 = 0u64
+        let pos: u64 = 0u64
+        let prev_b: u8 = 0u8
+        while pos < n {
+            let nxt = std.text.next_grapheme(text, pos)
+            let ep = if nxt > pos { nxt } else { pos + 1u64 }
+            let cur_b = if ep == pos + 1u64 { text.byte(pos) } else { 0u8 }
+            if (prev_b == 'A' && cur_b == 'V') || (prev_b == 'V' && cur_b == 'A') {
+                kerns += 1u64
+            }
+            prev_b = cur_b
+            count += 1u64
+            pos = ep
+        }
+        let raw = count.to_f64() * (sz * 0.5 + letter_spacing.to_f64()) - kerns.to_f64() * (sz * 0.2)
+        RunMetrics {
+            width: geom.max_f64(0.0, raw).to_f32(),
+            ascent: (sz * 0.8).to_f32(),
+            descent: (sz * 0.2).to_f32(),
+        }
+    }
+}
+
+test "text_edit: empty, trailing newline, CRLF, spaces, NBSP, and soft-wrap affinity" {
+    tx_require_storable<PositionedText>()
+    let z = PositionedText.empty()
+    assert z.line_count() == 0u32
+    assert z.selection_rects(0u32, 5u32).is_empty()
+    assert z.underline_segs(0u32, 5u32).is_empty()
+    assert !z.hit_any_line(0.0, 0.0, 10.0, 10.0)
+    assert z.caret_geom(TextPos {}).font_size == 0.0
+
+    provide { TxMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+
+        // Empty text produces 1 line with base metrics, alignment, and 1 stop at byte 0.
+        let emp = tc.build_positioned("{\"t\":\"\",\"s\":20,\"ah\":1,\"av\":1,\"ar\":2}", 100.0, 60.0, -1.0, true)
+        assert emp.line_count() == 1u32
+        let ec = emp.caret_geom(TextPos { byte: 0u32, affinity: .Downstream })
+        assert ec.line == 0u32 && geom.approx_eq(ec.x, 50.0, 0.001)
+        assert geom.approx_eq(ec.y0, 20.0, 0.001) && geom.approx_eq(ec.y1, 40.0, 0.001)
+        assert geom.approx_eq(ec.baseline, 36.0, 0.001) && geom.approx_eq(ec.font_size, 20.0, 0.001)
+
+        // Empty bullet list text preserves list prefix indent ("• " = 20px).
+        let emp_li = tc.build_positioned("{\"t\":\"\",\"s\":20,\"li\":1,\"ar\":2}", 100.0, 40.0, -1.0, true)
+        assert emp_li.line_count() == 1u32
+        assert geom.approx_eq(emp_li.caret_geom(TextPos {}).x, 20.0, 0.001)
+        assert emp_li.hit_any_line(5.0, 10.0, 0.0, 0.0) // hits bullet prefix [0, 20)
+
+        // Trailing newline produces a 2nd empty line with a caret stop at byte 4.
+        let tnl = tc.build_positioned("{\"t\":\"abc\\n\",\"s\":20,\"ar\":1}", 200.0, 60.0, -1.0, true)
+        assert tnl.line_count() == 2u32
+        let c3 = tnl.caret_geom(TextPos { byte: 3u32, affinity: .Downstream })
+        let c4 = tnl.caret_geom(TextPos { byte: 4u32, affinity: .Downstream })
+        assert c3.line == 0u32 && geom.approx_eq(c3.x, 30.0, 0.001)
+        assert c4.line == 1u32 && geom.approx_eq(c4.x, 0.0, 0.001) && geom.approx_eq(c4.y0, 20.0, 0.001)
+        // Selecting trailing newline extends line 0 by max(4, 0.35 * 20) = 7px and marks the trailing empty line.
+        let sr_nl = tnl.selection_rects(0u32, 4u32)
+        assert sr_nl.len() == 2u64 && geom.approx_eq(sr_nl[0u64].w, 37.0, 0.001)
+        assert geom.approx_eq(sr_nl[1u64].y, 20.0, 0.001) && geom.approx_eq(sr_nl[1u64].w, 7.0, 0.001)
+
+        // CRLF and bare CR preserve exact UTF-8 byte offsets.
+        let crlf = tc.build_positioned("{\"t\":\"ab\\r\\ncd\\ref\",\"s\":20,\"ar\":1}", 200.0, 100.0, -1.0, true)
+        assert crlf.line_count() == 3u32
+        assert crlf.caret_geom(TextPos { byte: 2u32 }).line == 0u32
+        assert geom.approx_eq(crlf.caret_geom(TextPos { byte: 2u32 }).x, 20.0, 0.001)
+        assert crlf.caret_geom(TextPos { byte: 4u32 }).line == 1u32
+        assert geom.approx_eq(crlf.caret_geom(TextPos { byte: 4u32 }).x, 0.0, 0.001)
+        assert crlf.caret_geom(TextPos { byte: 7u32 }).line == 2u32
+        assert geom.approx_eq(crlf.caret_geom(TextPos { byte: 9u32 }).x, 20.0, 0.001)
+
+        // Leading spaces preserved at paragraph start even when wrapping is active.
+        let lead = tc.build_positioned("{\"t\":\"  hi\",\"s\":20,\"ar\":1}", 100.0, 40.0, -1.0, true)
+        assert lead.line_count() == 1u32
+        assert geom.approx_eq(lead.caret_geom(TextPos { byte: 0u32 }).x, 0.0, 0.001)
+        assert geom.approx_eq(lead.caret_geom(TextPos { byte: 2u32 }).x, 20.0, 0.001)
+        assert geom.approx_eq(lead.caret_geom(TextPos { byte: 4u32 }).x, 40.0, 0.001)
+
+        // Trailing spaces hang: do NOT shift center alignment or wrap, DO advance caret stops.
+        let trail = tc.build_positioned("{\"t\":\"hi   \",\"s\":20,\"ah\":1,\"ar\":1}", 100.0, 40.0, -1.0, true)
+        assert trail.line_count() == 1u32
+        let (tw, _, _) = trail.measured_size()
+        assert geom.approx_eq(tw, 20.0, 0.001)
+        assert geom.approx_eq(trail.caret_geom(TextPos { byte: 0u32 }).x, 40.0, 0.001)
+        assert geom.approx_eq(trail.caret_geom(TextPos { byte: 2u32 }).x, 60.0, 0.001)
+        assert geom.approx_eq(trail.caret_geom(TextPos { byte: 3u32 }).x, 70.0, 0.001)
+        assert geom.approx_eq(trail.caret_geom(TextPos { byte: 5u32 }).x, 90.0, 0.001)
+
+        // Double space at a soft-wrap break hangs on line 0; line 1 is not indented; affinity works.
+        let dbl = tc.build_positioned("{\"t\":\"one  two\",\"s\":20,\"ar\":1}", 40.0, 60.0, -1.0, true)
+        assert dbl.line_count() == 2u32
+        let up = dbl.caret_geom(TextPos { byte: 5u32, affinity: .Upstream })
+        let dn = dbl.caret_geom(TextPos { byte: 5u32, affinity: .Downstream })
+        assert up.line == 0u32 && geom.approx_eq(up.x, 50.0, 0.001)
+        assert dn.line == 1u32 && geom.approx_eq(dn.x, 0.0, 0.001)
+        assert geom.approx_eq(dbl.caret_geom(TextPos { byte: 4u32 }).x, 40.0, 0.001)
+        assert dbl.hit_test(80.0, 10.0) == TextPos { byte: 5u32, affinity: .Upstream }
+        assert dbl.hit_test(0.0, 30.0) == TextPos { byte: 5u32, affinity: .Downstream }
+        assert dbl.move_line_edge(TextPos { byte: 1u32 }, true) == TextPos { byte: 5u32, affinity: .Upstream }
+        assert dbl.move_line_edge(TextPos { byte: 5u32, affinity: .Upstream }, false) == TextPos { byte: 0u32, affinity: .Downstream }
+        assert dbl.move_line_edge(TextPos { byte: 5u32, affinity: .Downstream }, true) == TextPos { byte: 8u32, affinity: .Downstream }
+
+        // NBSP (U+00A0) does NOT break a line between "bb" and "cc" (wraps before "bb\u00a0cc").
+        let nb = tc.build_positioned("{\"t\":\"aa bb\\u00a0cc\",\"s\":20,\"ar\":1}", 60.0, 60.0, -1.0, true)
+        assert nb.line_count() == 2u32
+        // "aa " is 0..3, "bb\u00a0cc" is 3..9 (5 graphemes = 50px <= 60px, stays together on line 1).
+        assert nb.caret_geom(TextPos { byte: 3u32, affinity: .Downstream }).line == 1u32
+        assert nb.caret_geom(TextPos { byte: 9u32, affinity: .Downstream }).line == 1u32
+        assert geom.approx_eq(nb.caret_geom(TextPos { byte: 9u32 }).x, 50.0, 0.001)
+    }
+}
+
+test "text_edit: 104/102 selection_rects, paint parity, editing reveal, overflow hit, and move_vert" {
+    provide { TxMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let rhi = RhiBuf.new()
+        let nid: u32 = 1u32
+
+        // 104/102 tight display leading: selection rects use logical [y0, y1) and NEVER overlap.
+        let tight = tc.build_positioned(
+            "{\"t\":\"AA\\n\\nBB\",\"s\":104,\"lh\":102,\"lha\":false,\"ar\":2}",
+            400.0, 400.0, -1.0, true,
+        )
+        assert tight.line_count() == 3u32
+        let rects = tight.selection_rects(6u32, 0u32) // reversed args normalized
+        assert rects.len() == 3u64
+        assert geom.approx_eq(rects[0u64].y, 0.0, 0.001) && geom.approx_eq(rects[0u64].h, 102.0, 0.001)
+        assert geom.approx_eq(rects[1u64].y, 102.0, 0.001) && geom.approx_eq(rects[1u64].h, 102.0, 0.001)
+        assert geom.approx_eq(rects[1u64].w, 0.35 * 104.0, 0.001) // empty selected line visible
+        assert geom.approx_eq(rects[2u64].y, 204.0, 0.001) && geom.approx_eq(rects[2u64].h, 102.0, 0.001)
+        assert rects[0u64].bottom() <= rects[1u64].y && rects[1u64].bottom() <= rects[2u64].y
+        assert tight.selection_rects(2u32, 2u32).is_empty()
+
+        // Negative para_spacing splits overlapping adjacent cells at their midpoint.
+        let neg_ps = tc.build_positioned("{\"t\":\"AA\\nBB\",\"s\":20,\"ps\":-6,\"ar\":2}", 100.0, 60.0, -1.0, true)
+        let nrects = neg_ps.selection_rects(0u32, 5u32)
+        assert nrects.len() == 2u64
+        assert geom.approx_eq(nrects[0u64].bottom(), 17.0, 0.001)
+        assert geom.approx_eq(nrects[1u64].y, 17.0, 0.001)
+
+        // Exact BWC2 paint parity: center, right, justify (incl. double space), align_v, trim_cap, list prefix.
+        let j_just = "{\"t\":\"aa  bb cccccc\",\"s\":20,\"ah\":3,\"av\":1,\"tc\":true,\"ar\":1}"
+        let _ = tc.get_or_raster(1u64, j_just, 100.0, 80.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let js = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        let pt_j = tc.build_positioned(j_just, 100.0, 80.0, -1.0, true)
+        // Line 0: "aa  bb" = 60px in 100px -> justify_extra = 40px across the 2-space piece -> "bb" at 80px.
+        let cj_aa = pt_j.caret_geom(TextPos { byte: 0u32 })
+        let cj_mid_sp = pt_j.caret_geom(TextPos { byte: 3u32 })
+        let cj_bb = pt_j.caret_geom(TextPos { byte: 4u32 })
+        assert geom.approx_eq(cj_aa.x, js.texts[0u64].x.to_f64(), 0.001)
+        assert geom.approx_eq(cj_aa.baseline, js.texts[0u64].y.to_f64(), 0.001)
+        assert geom.approx_eq(cj_bb.x, js.texts[1u64].x.to_f64(), 0.001)
+        assert geom.approx_eq(cj_mid_sp.x, 50.0, 0.001) // 20 + (20 + 40) * 0.5
+        // Second line "cccccc" starts at byte 7.
+        let cj_cc = pt_j.caret_geom(TextPos { byte: 7u32, affinity: .Downstream })
+        assert geom.approx_eq(cj_cc.x, js.texts[2u64].x.to_f64(), 0.001)
+        assert geom.approx_eq(cj_cc.baseline, js.texts[2u64].y.to_f64(), 0.001)
+
+        // Right + bottom + bullet list + trim_cap parity.
+        rhi.reset()
+        let j_rb = "{\"t\":\"Hi\",\"s\":20,\"ah\":2,\"av\":2,\"li\":1,\"tc\":true,\"ar\":2}"
+        let _ = tc.get_or_raster(2u64, j_rb, 100.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let rbs = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        let pt_rb = tc.build_positioned(j_rb, 100.0, 60.0, -1.0, true)
+        let crb = pt_rb.caret_geom(TextPos { byte: 0u32 })
+        assert rbs.texts[1u64].text == "Hi"
+        assert geom.approx_eq(crb.x, rbs.texts[1u64].x.to_f64(), 0.001)
+        assert geom.approx_eq(crb.baseline, rbs.texts[1u64].y.to_f64(), 0.001)
+        assert geom.approx_eq(pt_rb.content_bounds().x, rbs.texts[0u64].x.to_f64(), 0.001)
+
+        // Underline segments for IME preedit.
+        let usegs = pt_rb.underline_segs(0u32, 2u32)
+        assert usegs.len() == 1u64
+        assert geom.approx_eq(usegs[0u64].x0, 80.0, 0.001) && geom.approx_eq(usegs[0u64].x1, 100.0, 0.001)
+        assert geom.approx_eq(usegs[0u64].y, crb.baseline + 1.5, 0.001) // max(1.5, 20*0.06=1.2)
+
+        // editing=true reveals truncated text (ignores ml and ar=3 max_h); editing=false truncates.
+        let j_tr = "{\"t\":\"aa\\nbb\\ncc\",\"s\":20,\"ar\":3,\"ml\":1}"
+        let pt_view = tc.build_positioned(j_tr, 60.0, 20.0, -1.0, false)
+        let pt_edit = tc.build_positioned(j_tr, 60.0, 20.0, -1.0, true)
+        assert pt_view.line_count() == 1u32
+        assert pt_edit.line_count() == 3u32
+
+        // hit_test + hit_any_line + content_bounds on overflowing 3rd line (box_h = 20, line 2 is y 40..60).
+        assert pt_edit.hit_any_line(10.0, 50.0, 0.0, 0.0)
+        assert !pt_edit.hit_any_line(10.0, 80.0, 0.0, 0.0)
+        assert !pt_edit.hit_any_line(50.0, 50.0, 0.0, 0.0)
+        assert pt_edit.hit_any_line(24.0, 50.0, 5.0, 0.0)
+        assert pt_edit.hit_test(12.0, 50.0) == TextPos { byte: 7u32, affinity: .Downstream }
+        assert pt_edit.hit_test(100.0, 200.0) == TextPos { byte: 8u32, affinity: .Downstream }
+        assert pt_edit.hit_test(-10.0, -50.0) == TextPos { byte: 0u32, affinity: .Downstream }
+        assert geom.approx_eq(pt_edit.content_bounds().bottom(), 60.0, 0.001)
+
+        // hit_test in a paragraph-spacing gap picks the nearest line cell boundary.
+        let pt_gap = tc.build_positioned("{\"t\":\"aa\\nbb\",\"s\":20,\"ps\":20,\"ar\":2}", 100.0, 100.0, -1.0, true)
+        assert pt_gap.hit_test(0.0, 29.0) == TextPos { byte: 0u32, affinity: .Downstream }
+        assert pt_gap.hit_test(0.0, 31.0) == TextPos { byte: 3u32, affinity: .Downstream }
+
+        // Negative-align overflow in content_bounds.
+        let pt_neg = tc.build_positioned("{\"t\":\"0123456789\",\"s\":20,\"ah\":2,\"ar\":0}", 40.0, 20.0, -1.0, true)
+        assert geom.approx_eq(pt_neg.content_bounds().x, -60.0, 0.001)
+        assert geom.approx_eq(pt_neg.content_bounds().w, 100.0, 0.001)
+
+        // wrap_w_override: 0.0 = unconstrained, > 0.0 = override width.
+        let pt_unw = tc.build_positioned("{\"t\":\"one two\",\"s\":20,\"ar\":1}", 40.0, 40.0, 0.0, true)
+        assert pt_unw.line_count() == 1u32
+        let pt_ovw = tc.build_positioned("{\"t\":\"one two\",\"s\":20,\"ar\":0}", 200.0, 40.0, 40.0, true)
+        assert pt_ovw.line_count() == 2u32
+
+        // move_vert preserves preferred_x across a shorter middle line.
+        let mv = tc.build_positioned("{\"t\":\"abcdef\\nx\\n123456\",\"s\":20,\"ar\":1}", 200.0, 100.0, -1.0, true)
+        let (p1, px1) = mv.move_vert(TextPos { byte: 4u32 }, 1, std.f64.NAN)
+        assert p1 == TextPos { byte: 8u32, affinity: .Downstream } && geom.approx_eq(px1, 40.0, 0.001)
+        let (p2, px2) = mv.move_vert(p1, 1, px1)
+        assert p2 == TextPos { byte: 13u32, affinity: .Downstream } && geom.approx_eq(px2, 40.0, 0.001)
+        let (p3, _) = mv.move_vert(p2, 1, px2)
+        assert p3 == TextPos { byte: 15u32, affinity: .Downstream } // Down on last line -> EOF
+        let (p4, _) = mv.move_vert(TextPos { byte: 4u32 }, -1, -2.0e8)
+        assert p4 == TextPos { byte: 0u32, affinity: .Downstream } // Up on first line -> BOF
+
+        // Title case carries in_word across styled span boundaries (and resets on newline).
+        rhi.reset()
+        let j_tc = "{\"t\":\"heLLO wORLD\\nfoo\",\"s\":20,\"c\":3,\"sp\":[{\"a\":2,\"b\":5,\"w\":700}]}"
+        let _ = tc.get_or_raster(3u64, j_tc, 300.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let tcs = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert tcs.texts[0u64].text == "He"
+        assert tcs.texts[1u64].text == "llo"
+        assert tcs.texts[2u64].text == "World"
+        assert tcs.texts[3u64].text == "Foo"
+
+        // Span boundary inside a combining mark or ZWJ emoji never splits the grapheme.
+        rhi.reset()
+        let j_sp = "{\"t\":\"e\\u0301x\",\"s\":20,\"sp\":[{\"a\":0,\"b\":1,\"s\":40}]}"
+        let _ = tc.get_or_raster(4u64, j_sp, 200.0, 60.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let sps = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert sps.texts.len() == 1u64 && sps.texts[0u64].text == "e\u{0301}x"
+        let j_zwj = "{\"t\":\"👨\\u200d👩\\u200d👧!\",\"s\":20,\"sp\":[{\"a\":4,\"b\":18,\"s\":40}]}"
+        let m_zwj = measure_text_desc(j_zwj, 0.0)
+        // [4, 18) snaps to [0, 18) (1 grapheme @ 40px = 20px) + "!" @ 20px = 10px -> 30px total.
+        assert geom.approx_eq(m_zwj.w.to_f64(), 30.0, 0.05)
+
+        // Hanging trailing spaces do not get underlined.
+        rhi.reset()
+        let j_ul = "{\"t\":\"hi   \",\"s\":20,\"d\":1,\"ar\":1}"
+        let _ = tc.get_or_raster(5u64, j_ul, 100.0, 40.0, 1.0, 1.0, "#FFF", mut nid, mut rhi)
+        let uls = tx_inspect_bwc2(tx_extract_last_bwc2(rhi).view_of())
+        assert uls.fill_rects == 1u32
+    }
+}
+
+test "text_edit: kerning-aware suffix stops, long-word combined width, and suffix cache bypass" {
+    provide { TeKernMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        // size=20 -> 10px/char, AV/VA kern = -4px.
+        // "AV" = 16px, "V" = 10px -> stop(1) = 16 - 10 = 6px.
+        let av = tc.build_positioned("{\"t\":\"AV\",\"s\":20,\"ar\":0}", 100.0, 40.0, -1.0, true)
+        assert geom.approx_eq(av.caret_geom(TextPos { byte: 0u32 }).x, 0.0, 0.001)
+        assert geom.approx_eq(av.caret_geom(TextPos { byte: 1u32 }).x, 6.0, 0.001)
+        assert geom.approx_eq(av.caret_geom(TextPos { byte: 2u32 }).x, 16.0, 0.001)
+
+        // "AVA" = 22px, "VA" = 16px, "A" = 10px -> stops 0, 6, 12, 22.
+        let ava = tc.build_positioned("{\"t\":\"AVA\",\"s\":20,\"ar\":0}", 100.0, 40.0, -1.0, true)
+        assert geom.approx_eq(ava.caret_geom(TextPos { byte: 1u32 }).x, 6.0, 0.001)
+        assert geom.approx_eq(ava.caret_geom(TextPos { byte: 2u32 }).x, 12.0, 0.001)
+        assert geom.approx_eq(ava.caret_geom(TextPos { byte: 3u32 }).x, 22.0, 0.001)
+
+        // Long-word split measures each resulting combined substring (so "AV" is 16px, not 20px).
+        let sp = tc.build_positioned("{\"t\":\"AVXX\",\"s\":20,\"ar\":1}", 25.0, 60.0, -1.0, true)
+        assert sp.line_count() == 2u32
+        assert geom.approx_eq(sp.caret_geom(TextPos { byte: 2u32, affinity: .Upstream }).x, 16.0, 0.001)
+        assert geom.approx_eq(sp.caret_geom(TextPos { byte: 1u32 }).x, 6.0, 0.001)
+
+        // Huge unbroken piece (> 64 graphemes) does NOT pollute tc.metrics.runs with suffixes.
+        let big_s = std.text.repeat("a", 120u64)
+        let before = tc.metrics.runs.len()
+        let big_pt = tc.build_positioned("{\"t\":\"$big_s\",\"s\":20,\"ar\":0}", 2000.0, 40.0, -1.0, true)
+        let after = tc.metrics.runs.len()
+        assert after <= before + 2u64 // only the full piece itself (not 119 suffixes)
+        assert geom.approx_eq(big_pt.caret_geom(TextPos { byte: 60u32 }).x, 600.0, 0.001)
+        assert geom.approx_eq(big_pt.caret_geom(TextPos { byte: 120u32 }).x, 1200.0, 0.001)
+
+        // Pathological > 4096-grapheme unbroken piece stays monotonic and bounded via interpolation.
+        let huge_s = std.text.repeat("b", 5000u64)
+        let before_h = tc.metrics.runs.len()
+        let huge_pt = tc.build_positioned("{\"t\":\"$huge_s\",\"s\":20,\"ar\":0}", 60000.0, 40.0, -1.0, true)
+        assert tc.metrics.runs.len() <= before_h + 2u64
+        let x_mid = huge_pt.caret_geom(TextPos { byte: 2500u32 }).x
+        let x_end = huge_pt.caret_geom(TextPos { byte: 5000u32 }).x
+        assert geom.approx_eq(x_mid, 25000.0, 0.01) && geom.approx_eq(x_end, 50000.0, 0.01)
+    }
+}
+
+test "text_edit: pure grapheme, word, paragraph, UTF-8/UTF-16, and newline helpers" {
+    // Combining mark ("e\u{0301}" = 3 bytes), ZWJ family (18 bytes), skin tone (8 bytes), flag (8 bytes), CRLF.
+    let g = "e\u{0301}👨‍👩‍👧👍🏽🇺🇸\r\n!"
+    assert text_next_grapheme(g, 0u32) == 3u32
+    assert text_snap_grapheme(g, 1u32) == 0u32
+    assert text_snap_grapheme(g, 2u32) == 0u32
+    assert text_next_grapheme(g, 1u32) == 3u32
+    assert text_prev_grapheme(g, 2u32) == 0u32
+    assert text_next_grapheme(g, 3u32) == 21u32 // ZWJ family
+    assert text_snap_grapheme(g, 10u32) == 3u32
+    assert text_next_grapheme(g, 21u32) == 29u32 // thumbs up + skin tone
+    assert text_snap_grapheme(g, 25u32) == 21u32
+    assert text_next_grapheme(g, 29u32) == 37u32 // US flag (2 regional indicators)
+    assert text_snap_grapheme(g, 33u32) == 29u32
+    assert text_next_grapheme(g, 37u32) == 39u32 // CRLF
+    assert text_snap_grapheme(g, 38u32) == 37u32
+    assert text_prev_grapheme(g, 39u32) == 37u32
+    assert text_next_grapheme(g, 39u32) == 40u32
+    assert text_next_grapheme(g, 99u32) == 40u32
+    assert text_prev_grapheme(g, 37u32) == 29u32
+    assert text_prev_grapheme(g, 21u32) == 3u32
+    assert text_prev_grapheme(g, 0u32) == 0u32
+
+    // Adjacent flags keep correct RI pairing in both directions.
+    let flags = "🇺🇸🇬🇧"
+    assert text_snap_grapheme(flags, 8u32) == 8u32
+    assert text_snap_grapheme(flags, 12u32) == 8u32
+    assert text_prev_grapheme(flags, 16u32) == 8u32
+    assert text_prev_grapheme(flags, 8u32) == 0u32
+
+    // UTF-8 <-> UTF-16 with BMP, 3-byte, and supplementary emoji surrogate pairs.
+    let u = "aé日🎨b" // bytes: a(0..1), é(1..3), 日(3..6), 🎨(6..10), b(10..11)
+    assert text_utf8_to_utf16(u, 0u32) == 0u32
+    assert text_utf8_to_utf16(u, 1u32) == 1u32
+    assert text_utf8_to_utf16(u, 2u32) == 1u32 // mid-scalar snapped
+    assert text_utf8_to_utf16(u, 3u32) == 2u32
+    assert text_utf8_to_utf16(u, 6u32) == 3u32
+    assert text_utf8_to_utf16(u, 8u32) == 3u32 // mid-emoji snapped
+    assert text_utf8_to_utf16(u, 10u32) == 5u32 // surrogate pair = 2 units
+    assert text_utf8_to_utf16(u, 11u32) == 6u32
+    assert text_utf8_to_utf16(u, 99u32) == 6u32
+
+    assert text_utf16_to_utf8(u, 0u32) == 0u32
+    assert text_utf16_to_utf8(u, 1u32) == 1u32
+    assert text_utf16_to_utf8(u, 2u32) == 3u32
+    assert text_utf16_to_utf8(u, 3u32) == 6u32
+    assert text_utf16_to_utf8(u, 4u32) == 6u32 // mid-surrogate snapped to scalar start
+    assert text_utf16_to_utf8(u, 5u32) == 10u32
+    assert text_utf16_to_utf8(u, 6u32) == 11u32
+    assert text_utf16_to_utf8(u, 99u32) == 11u32
+
+    // Word movement and ranges (word incl. _ and combining marks, CJK, punctuation, whitespace).
+    let w = "  foo_bar, cafe\u{0301} 世界ok!"
+    assert text_move_word(w, 0u32, 1) == 9u32
+    assert text_move_word(w, 9u32, 1) == 10u32
+    assert text_move_word(w, 10u32, 1) == 17u32
+    assert text_move_word(w, 17u32, 1) == 24u32 // "世界" (18..24)
+    assert text_move_word(w, 24u32, 1) == 26u32 // "ok"
+    assert text_move_word(w, 26u32, 1) == 27u32 // "!"
+    assert text_move_word(w, 27u32, -1) == 26u32
+    assert text_move_word(w, 26u32, -1) == 24u32
+    assert text_move_word(w, 24u32, -1) == 18u32
+    assert text_move_word(w, 18u32, -1) == 11u32
+    assert text_move_word(w, 11u32, -1) == 9u32
+    assert text_move_word(w, 9u32, -1) == 2u32
+    assert text_move_word(w, 2u32, -1) == 0u32
+
+    assert text_word_range(w, 5u32) == (2u32, 9u32)
+    assert text_word_range(w, 9u32) == (9u32, 10u32)
+    assert text_word_range(w, 15u32) == (11u32, 17u32) // inside "e\u{0301}"
+    assert text_word_range(w, 18u32) == (18u32, 24u32)
+    assert text_word_range(w, 24u32) == (24u32, 26u32)
+    assert text_word_range("foo\n\nbar", 3u32) == (0u32, 3u32)
+    assert text_word_range("foo\n\nbar", 4u32) == (4u32, 4u32)
+    assert text_word_range("foo\n\nbar", 8u32) == (5u32, 8u32)
+    assert text_word_range("", 0u32) == (0u32, 0u32)
+
+    // Paragraph ranges (exclude trailing newline).
+    let pr = "abc\r\n\ndef\n"
+    assert text_para_range(pr, 0u32) == (0u32, 3u32)
+    assert text_para_range(pr, 3u32) == (0u32, 3u32)
+    assert text_para_range(pr, 4u32) == (0u32, 3u32) // inside CRLF
+    assert text_para_range(pr, 5u32) == (5u32, 5u32) // empty paragraph
+    assert text_para_range(pr, 6u32) == (6u32, 9u32)
+    assert text_para_range(pr, 10u32) == (10u32, 10u32)
+
+    // Newline normalization.
+    assert text_normalize_newlines("a\nb") == "a\nb"
+    assert text_normalize_newlines("a\r\nb\rc\r\n\r") == "a\nb\nc\n\n"
+}

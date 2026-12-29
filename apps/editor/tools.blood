@@ -19,6 +19,7 @@ pub enum DragKind {
     Radius
     CreateShape
     CreateText
+    TextSelect
     ProtoNoodle
     AutoGap
     AutoPad
@@ -63,6 +64,12 @@ pub struct NodeDragInit {
     pub rot: f64
     pub radii: geom.Radii
     pub world_bounds: geom.Rect
+    pub flip_x: bool
+    pub flip_y: bool
+    pub world_xf: geom.Affine
+    pub auto_resize: doc.TextAutoResize
+    pub sizing_w: doc.Sizing
+    pub sizing_h: doc.Sizing
 }
 
 /// Active canvas gesture & raster session state (kept separate from `App` so views remain lightweight).
@@ -88,10 +95,15 @@ pub struct ToolSession {
     pub liquify: photo.LiquifyGrid
     pub liquify_src: Option<photo.TileSurface>
     pub liquify_node: geom.NodeId
+    pub liquify_doc_gen: u64
     pub active_tile_undo: photo.TileUndo
     pub tile_undo_stack: Vec<photo.TileUndo>
     pub tile_redo_stack: Vec<photo.TileUndo>
     pub last_click_ms: u64
+    pub last_click_screen: geom.Pt
+    pub click_count: u32
+    pub dbl_armed: bool
+    pub dbl_handled: bool
     pub pen_points: Vec<vector.Anchor>
     pub pen_node: geom.NodeId
     pub pencil_raw: Vec<geom.Pt>
@@ -114,6 +126,20 @@ pub struct ToolSession {
     pub crop_handle: u32
     pub transform_corner: u32
     pub transform_start_quad: [geom.Pt; 4]
+    pub transform_last_quad: [geom.Pt; 4]
+    pub transform_src: Option<photo.TileSurface>
+    pub transform_node: geom.NodeId
+    pub transform_doc_gen: u64
+    pub transform_before: Vec<doc.Node>
+    pub transform_preview_dirty: bool
+    pub transform_preview_moved_only: bool
+    pub transform_preview_applied: bool
+    pub transform_pre_rast: Option<doc.Node>
+    pub transform_did_rast: bool
+    pub transform_rast_sid: u64
+    pub transform_seq: u64
+    pub before_has_subtrees: bool
+    pub alt_orig_sel: Vec<geom.NodeId>
     pub active_guide_id: u32
     pub prev_sel: Vec<geom.NodeId>
     pub replace_fill_idx: i32
@@ -156,10 +182,15 @@ pub fn ToolSession.new() -> ToolSession {
         liquify: photo.LiquifyGrid.new(0u32, 0u32),
         liquify_src: .None,
         liquify_node: none,
+        liquify_doc_gen: 0u64,
         active_tile_undo: po_empty_tile_undo(),
         tile_undo_stack: [],
         tile_redo_stack: [],
         last_click_ms: 0u64,
+        last_click_screen: z,
+        click_count: 0u32,
+        dbl_armed: false,
+        dbl_handled: false,
         pen_points: [],
         pen_node: none,
         pencil_raw: [],
@@ -182,6 +213,20 @@ pub fn ToolSession.new() -> ToolSession {
         crop_handle: 0u32,
         transform_corner: 0u32,
         transform_start_quad: [z, z, z, z],
+        transform_last_quad: [z, z, z, z],
+        transform_src: .None,
+        transform_node: none,
+        transform_doc_gen: 0u64,
+        transform_before: [],
+        transform_preview_dirty: false,
+        transform_preview_moved_only: false,
+        transform_preview_applied: false,
+        transform_pre_rast: .None,
+        transform_did_rast: false,
+        transform_rast_sid: 0u64,
+        transform_seq: 0u64,
+        before_has_subtrees: false,
+        alt_orig_sel: [],
         active_guide_id: 0u32,
         prev_sel: [],
         replace_fill_idx: -1i32,
@@ -274,11 +319,50 @@ priv fn tl_capture_selection(a: App, mut ts: ToolSession) {
                 rot: n.rotation,
                 radii: n.radii,
                 world_bounds: n.world_bounds,
+                flip_x: n.flip_x,
+                flip_y: n.flip_y,
+                world_xf: n.world_xf,
+                auto_resize: match n.text { .Some(td) => td.auto_resize, .None => .Fixed },
+                sizing_w: n.layout.sizing_w,
+                sizing_h: n.layout.sizing_h,
             })
         }
     }
     ts.start_bounds = a.d.bounds_of(a.selection.view_of())
     ts.before_nodes = snapshot_nodes(a.d, a.selection.view_of())
+    ts.before_has_subtrees = false
+}
+
+/// Returns true when resizing `roots` can constrain frame children and the combined subtree
+/// is small enough (<= 4096 nodes) to snapshot directly for exact cancel and undo.
+priv fn tl_should_snapshot_resize_subtrees(d: doc.Doc, roots: [geom.NodeId]) -> bool {
+    let stack: Vec<geom.NodeId> = []
+    let has_frame_children = false
+    for i in 0u64..roots.len() {
+        if d.idx_of(roots[i]) is .Some(ri) && !d.nodes[ri].deleted {
+            if d.nodes[ri].kind.is_frame_like() && !d.nodes[ri].children.is_empty() {
+                has_frame_children = true
+            }
+            stack.push(roots[i])
+        }
+    }
+    if !has_frame_children { return false }
+    let seen: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < stack.len() {
+        let id = stack[idx]
+        idx += 1u64
+        seen += 1u64
+        if seen > 4096u64 { return false }
+        if d.idx_of(id) is .Some(ni) && !d.nodes[ni].deleted {
+            let clen = d.nodes[ni].children.len()
+            if seen + clen > 4096u64 { return false }
+            for ci in 0u64..clen {
+                stack.push(d.nodes[ni].children[ci])
+            }
+        }
+    }
+    true
 }
 
 priv fn tl_world_delta_to_parent(d: doc.Doc, parent_id: geom.NodeId, dx: f64, dy: f64) -> geom.Pt {
@@ -1377,7 +1461,67 @@ priv fn tl_compute_resize_rect(sb: geom.Rect, handle: scene.HandleHit, dx: f64, 
     geom.Rect.from_ltrb(l, t, r, b)
 }
 
+/// Scoped Present-mode hit-test restricted to the active overlay or current frame (never hidden sibling frames).
+priv fn tl_present_hit(a: App, wp: geom.Pt) -> geom.NodeId {
+    if !a.player.active || a.player.transition is .Some(_) { return geom.NodeId.none() }
+    let cf = a.player.current_frame
+    let .Some(ci) = a.d.idx_of(cf) else { return geom.NodeId.none() }
+    if !a.player.overlays.is_empty() {
+        let ov = a.player.overlays[a.player.overlays.len() - 1u64]
+        if a.d.idx_of(ov) is .Some(oi) && !a.d.nodes[oi].deleted {
+            let cwb = a.d.nodes[ci].world_bounds
+            let owb = a.d.nodes[oi].world_bounds
+            let ox = cwb.x + (a.d.nodes[ci].w - a.d.nodes[oi].w) * 0.5
+            let oy = cwb.y + (a.d.nodes[ci].h - a.d.nodes[oi].h) * 0.5
+            let mapped = geom.Pt.new(wp.x - ox + owb.x, wp.y - oy + owb.y)
+            return scene.hit_test_in_root(a.d, ov, mapped, a.cam.zoom)
+        }
+    }
+    scene.hit_test_in_root(a.d, cf, wp, a.cam.zoom)
+}
+
+/// Double-clicking a text node's left/right edge switches to Auto width; top/bottom switches to Auto height.
+priv fn tl_refit_text_edge(mut a: App, id: geom.NodeId, edge_idx: u32, mut reqs: Vec<SideReq>) -> bool {
+    let .Some(ni) = a.d.idx_of(id) else { return false }
+    if a.d.nodes[ni].deleted || a.d.nodes[ni].locked || !(a.d.nodes[ni].kind is .Text) { return false }
+    let .Some(td) = a.d.nodes[ni].text.clone() else { return false }
+    let target: doc.TextAutoResize = if edge_idx == 1u32 || edge_idx == 3u32 { .WidthAndHeight } else { .Height }
+    let before = snapshot_nodes(a.d, [id])
+    let nt = td
+    nt.auto_resize = target
+    nt.invalidate_metrics()
+    a.d.nodes[ni].text = .Some(move nt)
+    a.d.nodes[ni].rev += 1u64
+    record_doc_undo(mut a, "Text resize", before)
+    reqs.push(.RemeasureText(id))
+    a.mark_doc_changed()
+    true
+}
+
+/// Runs a non-editing double-click: checks text-edge refit using the edit-mode handle hit test
+/// (so short 1-line labels like Kicker at 50% zoom and overflowing lines enter edit instead of refitting),
+/// then delegates to `tl_handle_dblclick`.
+priv fn tl_fire_armed_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut reqs: Vec<SideReq>) -> u32 {
+    if !(a.mode is .Dev) && (a.tool is .Move) && a.editing_text.is_none() {
+        if a.single_selected() is .Some(sni) && a.d.nodes[sni].kind is .Text && !a.d.nodes[sni].locked {
+            let sid0 = a.d.nodes[sni].id
+            let srot = a.d.nodes[sni].rotation
+            let over = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), []) == sid0
+            let ehh = scene.hit_text_edit_handle(a.d.nodes[sni], wp, a.cam.zoom, true, over)
+            if ehh is .Edge(ei) {
+                let _ = tl_refit_text_edge(mut a, sid0, ei, mut reqs)
+                return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.cursor_for_handle(ehh, srot))
+            }
+        }
+    }
+    tl_handle_dblclick(mut a, mut ts, wp, mut reqs)
+}
+
 priv fn tl_handle_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut reqs: Vec<SideReq>) -> u32 {
+    if a.editing_text.is_some() {
+        return tl_pack(TL_RET_PREVENT, a.cursor_id)
+    }
+    let dev_ro = a.mode is .Dev
     match a.tool {
         .LassoPoly => {
             let _ = tl_finish_poly_lasso(mut a, mut ts)
@@ -1417,12 +1561,11 @@ priv fn tl_handle_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut req
     }
     let .Some(ni) = a.d.idx_of(hit) else { return tl_pack(0u32, a.cursor_id) }
     let kind = a.d.nodes[ni].kind
-    if kind is .Text {
+    if !dev_ro && kind is .Text && !a.d.nodes[ni].locked {
         a.selection = [hit]
-        a.editing_text = hit
-        a.scene_dirty = true
-        a.overlay_dirty = true
+        ts.click_count = 0u32
         reqs.push(.OpenTextEdit(hit))
+        a.cursor_id = scene.CUR_TEXT
         return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_TEXT)
     }
     if kind.is_container() && !a.d.nodes[ni].children.is_empty() {
@@ -1430,8 +1573,8 @@ priv fn tl_handle_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut req
         let child = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, false, hit, [])
         if child.is_some() && child != hit {
             a.selection = [child]
-            if a.d.idx_of(child) is .Some(ci) && a.d.nodes[ci].kind is .Text {
-                a.editing_text = child
+            if !dev_ro && a.d.idx_of(child) is .Some(ci) && a.d.nodes[ci].kind is .Text && !a.d.nodes[ci].locked {
+                ts.click_count = 0u32
                 reqs.push(.OpenTextEdit(child))
             }
         } else {
@@ -1442,6 +1585,7 @@ priv fn tl_handle_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut req
         a.overlay_dirty = true
         return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_DEFAULT)
     }
+    if dev_ro { return tl_pack(0u32, a.cursor_id) }
     if kind is .Vector || kind is .Boolean || kind is .Polygon || kind is .Star || kind is .Line || kind is .Arrow || (a.mode is .Draw && (kind is .Rect || kind is .Ellipse)) {
         a.selection = [hit]
         let _ = up_enter_vector_edit(mut a)
@@ -1485,15 +1629,9 @@ priv fn tl_handle_down(
         a.menu = .None
         chrome = true
     }
-    if a.editing_text.is_some() {
-        a.editing_text = geom.NodeId.none()
-        reqs.push(.CloseTextEdit)
-        a.scene_dirty = true
-        chrome = true
-    }
-
-    // Right click -> context menu.
+    // Right click -> layer context menu (commit active text edit so menu actions match the layer).
     if button == 2u32 {
+        if a.editing_text.is_some() { reqs.push(.CloseTextEdit) }
         let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, cmd, a.scope_parent, a.selection.view_of())
         if hit.is_some() && !a.is_selected(hit) {
             a.selection = [hit]
@@ -1506,9 +1644,12 @@ priv fn tl_handle_down(
         return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_DEFAULT)
     }
 
-    // Present player click triggers prototype interactions.
+    // Present player click triggers prototype interactions (scoped to active frame/overlay).
     if a.screen is .Present {
-        let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
+        if a.player.transition is .Some(_) {
+            return tl_pack(TL_RET_PREVENT, scene.CUR_DEFAULT)
+        }
+        let hit = tl_present_hit(a, wp)
         if hit.is_some() {
             let fired = a.player.trigger_node(a.d, hit, .Click)
             if !a.player.pending_url.is_empty() {
@@ -1526,7 +1667,7 @@ priv fn tl_handle_down(
         }
         a.player.hotspot_flash_ms = 450.0
         a.overlay_dirty = true
-        return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_RAF, scene.CUR_DEFAULT)
+        return tl_pack(TL_RET_FRAME | TL_RET_RAF, scene.CUR_DEFAULT)
     }
 
     ts.active_pid = pid
@@ -1537,10 +1678,22 @@ priv fn tl_handle_down(
     ts.moved = false
     ts.alt_duped = false
     ts.created_id = geom.NodeId.none()
-    ts.last_click_ms = a.now_ms
+    ts.dbl_armed = false
+    ts.dbl_handled = false
+    if button == 0u32 {
+        let click_slop = if ptype == 2u32 { 24.0 } else { 5.0 }
+        let same_spot = std.f64.hypot(sx - ts.last_click_screen.x, sy - ts.last_click_screen.y) <= click_slop
+        let within = ts.last_click_ms > 0u64 && a.now_ms >= ts.last_click_ms && a.now_ms - ts.last_click_ms <= 500u64
+        ts.click_count = if same_spot && within {
+            if ts.click_count >= 4u32 { 4u32 } else { ts.click_count + 1u32 }
+        } else { 1u32 }
+        ts.last_click_ms = a.now_ms
+        ts.last_click_screen = geom.Pt.new(sx, sy)
+    }
 
-    // Middle-button, Space, or Hand tool -> Pan.
-    if button == 1u32 || space || a.tool is .Hand {
+    // Middle-button, Space (when not editing text), or Hand tool -> Pan without exiting text edit.
+    let pan_space = space && a.editing_text.is_none()
+    if button == 1u32 || pan_space || a.tool is .Hand {
         ts.drag = .Pan
         if a.following_peer != 0u64 {
             a.following_peer = 0u64
@@ -1560,6 +1713,60 @@ priv fn tl_handle_down(
             a.grad_edit = .None
             chrome = true
         }
+    }
+
+    // Active canvas-native text editing: handles -> text lines (incl. overflow) -> outer edge -> box -> switch text -> commit & forward.
+    if a.editing_text.is_some() && button == 0u32 && !(a.tool is .Eyedropper) {
+        let eid = a.editing_text
+        if a.d.idx_of(eid) is .Some(eni) && !a.d.nodes[eni].deleted && a.d.nodes[eni].kind is .Text {
+            let en_rot = a.d.nodes[eni].rotation
+            let en_locked = a.d.nodes[eni].locked
+            let handles_vis = match a.text_edit { .Some(te) => !te.hide_handles, .None => true }
+            let over_line = te_over_text_line(a, wp)
+            let hh = if !en_locked {
+                scene.hit_text_edit_handle(a.d.nodes[eni], wp, a.cam.zoom, handles_vis, over_line)
+            } else { scene.HandleHit.None }
+            if !(hh is .None) {
+                let hcur = scene.cursor_for_handle(hh, en_rot)
+                if ts.click_count == 2u32 && hh is .Edge(ei) {
+                    ts.dbl_handled = true
+                    ts.click_count = 0u32
+                    let _ = tl_refit_text_edge(mut a, eid, ei, mut reqs)
+                    return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, hcur)
+                }
+                a.selection = [eid]
+                tl_capture_selection(a, mut ts)
+                ts.active_handle = hh
+                ts.drag = .Resize
+                a.is_canvas_dragging = true
+                a.cursor_id = hcur
+                return tl_pack(TL_RET_FRAME | TL_RET_PREVENT | (if chrome { TL_RET_CHROME } else { 0u32 }), hcur)
+            }
+            if te_hit_interior(a, wp) {
+                te_pointer_select_down(mut a, wp, shift, ts.click_count)
+                ts.drag = .TextSelect
+                a.is_canvas_dragging = true
+                a.cursor_id = scene.CUR_TEXT
+                return tl_pack(TL_RET_FRAME | TL_RET_PREVENT | (if chrome { TL_RET_CHROME } else { 0u32 }), scene.CUR_TEXT)
+            }
+            // Clicking another editable text layer switches editing directly to it at the clicked caret.
+            let other = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
+            if other.is_some() && other != eid {
+                if a.d.idx_of(other) is .Some(oni) && !a.d.nodes[oni].deleted && a.d.nodes[oni].kind is .Text && !a.d.nodes[oni].locked {
+                    ts.click_count = 1u32
+                    reqs.push(.OpenTextEditAt { id: other, pt: wp })
+                    a.cursor_id = scene.CUR_TEXT
+                    return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_TEXT)
+                }
+            }
+        }
+        // Outside click: commit & close current text edit, then forward this press to normal tool routing.
+        reqs.push(.CloseTextEdit)
+        chrome = true
+    } else if button == 0u32 && ts.click_count == 2u32 && (a.tool is .Move) {
+        // Arm shared double-click (covers web, touch, and native desktop) and fall through so
+        // a quick click-then-drag still drags; fires on PTR_UP only when !ts.moved.
+        ts.dbl_armed = true
     }
 
     // Comment pins always clickable in Comment tool or Comments panel.
@@ -1665,8 +1872,9 @@ priv fn tl_handle_down(
                 match hh {
                     .Corner(_) | .Edge(_) => {
                         tl_capture_selection(a, mut ts)
-                        if a.tool is .Scale {
+                        if (a.tool is .Scale) || tl_should_snapshot_resize_subtrees(a.d, a.selection.view_of()) {
                             ts.before_nodes = up_snapshot_subtrees(a.d, a.selection.view_of())
+                            ts.before_has_subtrees = true
                         }
                         ts.active_handle = hh
                         ts.drag = if a.tool is .Scale { .ScaleDrag } else { .Resize }
@@ -1798,12 +2006,11 @@ priv fn tl_handle_down(
         .Text => {
             let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
             if hit.is_some() {
-                if a.d.idx_of(hit) is .Some(ni) && a.d.nodes[ni].kind is .Text {
+                if a.d.idx_of(hit) is .Some(ni) && a.d.nodes[ni].kind is .Text && !a.d.nodes[ni].locked {
                     a.selection = [hit]
-                    a.editing_text = hit
-                    a.scene_dirty = true
-                    a.overlay_dirty = true
-                    reqs.push(.OpenTextEdit(hit))
+                    ts.click_count = 1u32
+                    reqs.push(.OpenTextEditAt { id: hit, pt: wp })
+                    a.cursor_id = scene.CUR_TEXT
                     return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_TEXT)
                 }
             }
@@ -2337,7 +2544,7 @@ priv fn tl_handle_down(
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
         }
         .FreeTransform => {
-            if !a.transform_active { po_init_transform(mut a) }
+            if !a.transform_active { po_init_transform(mut a, mut ts, mut reqs) }
             let .Some(q) = a.transform_quad else { return tl_pack(0u32, scene.CUR_DEFAULT) }
             ts.transform_start_quad = q
             let ci = tl_hit_transform_corner(a, wp)
@@ -2381,7 +2588,7 @@ priv fn tl_handle_move(
     ts.last_world = wp
 
     if a.screen is .Present {
-        let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
+        let hit = tl_present_hit(a, wp)
         let has_ix = if hit.is_some() {
             let cur = hit
             let ok = false
@@ -2472,6 +2679,32 @@ priv fn tl_handle_move(
             }
 
             let cur = tl_cursor_for_app(a, a.tool, a.space_pan)
+            if a.editing_text.is_some() && !(a.tool is .Hand || a.tool is .Eyedropper) {
+                if sdx * sdx + sdy * sdy > 0.25 {
+                    if te_on_pointer_move_reveal(mut a) { frame = true }
+                }
+                if a.hovered.is_some() {
+                    a.hovered = geom.NodeId.none()
+                    a.overlay_dirty = true
+                    frame = true
+                }
+                let eid = a.editing_text
+                if a.d.idx_of(eid) is .Some(eni) && !a.d.nodes[eni].deleted {
+                    let en = a.d.nodes[eni]
+                    let handles_vis = match a.text_edit { .Some(te) => !te.hide_handles, .None => true }
+                    let over_line = te_over_text_line(a, wp)
+                    let hh = if !en.locked {
+                        scene.hit_text_edit_handle(en, wp, a.cam.zoom, handles_vis, over_line)
+                    } else { scene.HandleHit.None }
+                    if !(hh is .None) {
+                        cur = scene.cursor_for_handle(hh, en.rotation)
+                    } else if te_hit_interior(a, wp) {
+                        cur = scene.CUR_TEXT
+                    }
+                }
+                a.cursor_id = cur
+                return tl_pack(if frame { TL_RET_FRAME } else { 0u32 }, cur)
+            }
             if !a.space_pan && (a.tool is .Move || a.tool is .Scale || a.tool is .Measure) {
                 let on_handle = false
                 if !(a.mode is .Dev) {
@@ -2515,9 +2748,17 @@ priv fn tl_handle_move(
         }
         .Move => {
             if !ts.moved { return tl_pack(0u32, a.cursor_id) }
-            // Alt-drag duplicates once on first real movement.
+            // Alt-drag duplicates once on first real movement (or when Alt is pressed mid-drag).
+            // Restore originals to their drag-start snapshots first so they never stay displaced.
             if alt && !ts.alt_duped && !a.selection.is_empty() {
-                ts.alt_duped = true
+                for bi in 0u64..ts.before_nodes.len() {
+                    let snap = ts.before_nodes[bi].clone()
+                    let sid = snap.id
+                    if a.d.idx_of(sid) is .Some(ni) {
+                        a.d.nodes[ni] = move snap
+                        a.d.recompute_subtree_transforms(sid)
+                    }
+                }
                 let new_sel: Vec<geom.NodeId> = []
                 for i in 0u64..a.selection.len() {
                     let oid = a.selection[i]
@@ -2530,6 +2771,8 @@ priv fn tl_handle_move(
                     }
                 }
                 if !new_sel.is_empty() {
+                    ts.alt_duped = true
+                    ts.alt_orig_sel = a.selection.clone()
                     a.selection = move new_sel
                     tl_capture_selection(a, mut ts)
                     ts.before_nodes.clear() // Created on up!
@@ -2592,6 +2835,9 @@ priv fn tl_handle_move(
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_DEFAULT)
         }
         .Resize | .ScaleDrag => {
+            if !ts.moved {
+                return tl_pack(TL_RET_PREVENT, a.cursor_id)
+            }
             let sp = wp
             if a.snap_enabled && !cmd {
                 let sr = scene.snap_point(a.d, a.page_id, a.selection.view_of(), wp, a.cam.zoom, true, a.snap_pixels)
@@ -2603,6 +2849,14 @@ priv fn tl_handle_move(
             let dx = sp.x - ts.start_world.x
             let dy = sp.y - ts.start_world.y
             let lock = shift || a.aspect_locked || ts.drag is .ScaleDrag
+            let (raw_cw, raw_ch) = match ts.active_handle {
+                .Edge(1u32) | .Edge(3u32) => (true, false),
+                .Edge(0u32) | .Edge(2u32) => (false, true),
+                .Corner(_) => (true, true),
+                _ => (true, true),
+            }
+            let cw = raw_cw || lock
+            let ch = raw_ch || lock
             let nr = tl_compute_resize_rect(ts.start_bounds, ts.active_handle, dx, dy, lock, alt)
             let sb = ts.start_bounds
             let sx_f = if sb.w > 0.001 { nr.w / sb.w } else { 1.0 }
@@ -2627,6 +2881,55 @@ priv fn tl_handle_move(
                         a.d.scale_proportional(ir.id, factor)
                     }
                 }
+            } else if ts.init_rects.len() == 1u64 {
+                // Single-node resize in initial node-local axes so rotated/flipped nodes keep the opposite anchor pinned.
+                let ir = ts.init_rects[0u64]
+                if a.d.idx_of(ir.id) is .Some(ni) && !a.d.nodes[ni].locked {
+                    if ir.world_xf.invert() is .Some(inv0) {
+                        let q0 = inv0.apply(ts.start_world)
+                        let q1 = inv0.apply(sp)
+                        let vdx = if ir.flip_x { -(q1.x - q0.x) } else { q1.x - q0.x }
+                        let vdy = if ir.flip_y { -(q1.y - q0.y) } else { q1.y - q0.y }
+                        let nlock = lock || a.d.nodes[ni].aspect_locked
+                        let ncw = raw_cw || nlock
+                        let nch = raw_ch || nlock
+                        let vr = tl_compute_resize_rect(geom.Rect.new(0.0, 0.0, ir.w, ir.h), ts.active_handle, vdx, vdy, nlock, alt)
+                        let nw = geom.max_f64(1.0, vr.w)
+                        let nh = geom.max_f64(1.0, vr.h)
+                        let vcx = vr.x + nw * 0.5
+                        let vcy = vr.y + nh * 0.5
+                        let lcx = if ir.flip_x { ir.w - vcx } else { vcx }
+                        let lcy = if ir.flip_y { ir.h - vcy } else { vcy }
+                        let wc = ir.world_xf.apply(geom.Pt.new(lcx, lcy))
+                        let pc = tl_world_pt_to_parent(a.d, a.d.nodes[ni].parent, wc)
+                        let old_w = a.d.nodes[ni].w
+                        let old_h = a.d.nodes[ni].h
+                        a.d.nodes[ni].x = pc.x - nw * 0.5
+                        a.d.nodes[ni].y = pc.y - nh * 0.5
+                        a.d.nodes[ni].w = nw
+                        a.d.nodes[ni].h = nh
+                        a.d.nodes[ni].layout.sizing_w = ir.sizing_w
+                        a.d.nodes[ni].layout.sizing_h = ir.sizing_h
+                        if a.d.nodes[ni].kind is .Text {
+                            // Reset to drag-start auto_resize and sizing before applying so toggling Shift mid-drag is exact.
+                            if a.d.nodes[ni].text is .Some(td) {
+                                let nt = td.clone()
+                                nt.auto_resize = ir.auto_resize
+                                a.d.nodes[ni].text = .Some(move nt)
+                            }
+                            te_apply_text_resize_mode(mut a.d.nodes[ni], ncw, nch)
+                            reqs.push(.RemeasureText(ir.id))
+                        } else {
+                            if ncw { a.d.nodes[ni].layout.sizing_w = .Fixed }
+                            if nch { a.d.nodes[ni].layout.sizing_h = .Fixed }
+                        }
+                        a.d.nodes[ni].rev += 1u64
+                        if a.d.nodes[ni].kind.is_frame_like() {
+                            layout.apply_constraints_on_resize(mut a.d, ir.id, old_w, old_h, nw, nh)
+                        }
+                        a.d.recompute_subtree_transforms(ir.id)
+                    }
+                }
             } else {
                 for i in 0u64..ts.init_rects.len() {
                     let ir = ts.init_rects[i]
@@ -2642,8 +2945,20 @@ priv fn tl_handle_move(
                         a.d.nodes[ni].y = ir.y + ld.y
                         a.d.nodes[ni].w = nw
                         a.d.nodes[ni].h = nh
-                        a.d.nodes[ni].layout.sizing_w = .Fixed
-                        a.d.nodes[ni].layout.sizing_h = .Fixed
+                        a.d.nodes[ni].layout.sizing_w = ir.sizing_w
+                        a.d.nodes[ni].layout.sizing_h = ir.sizing_h
+                        if a.d.nodes[ni].kind is .Text {
+                            if a.d.nodes[ni].text is .Some(td) {
+                                let nt = td.clone()
+                                nt.auto_resize = ir.auto_resize
+                                a.d.nodes[ni].text = .Some(move nt)
+                            }
+                            te_apply_text_resize_mode(mut a.d.nodes[ni], cw, ch)
+                            reqs.push(.RemeasureText(ir.id))
+                        } else {
+                            if cw { a.d.nodes[ni].layout.sizing_w = .Fixed }
+                            if ch { a.d.nodes[ni].layout.sizing_h = .Fixed }
+                        }
                         a.d.nodes[ni].rev += 1u64
                         if a.d.nodes[ni].kind.is_frame_like() {
                             layout.apply_constraints_on_resize(mut a.d, ir.id, old_w, old_h, nw, nh)
@@ -2657,6 +2972,11 @@ priv fn tl_handle_move(
             a.scene_dirty = true
             a.overlay_dirty = true
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, a.cursor_id)
+        }
+        .TextSelect => {
+            let ch_sel = te_pointer_select_drag(mut a, wp)
+            a.cursor_id = scene.CUR_TEXT
+            tl_pack((if ch_sel { TL_RET_FRAME } else { 0u32 }) | TL_RET_PREVENT, scene.CUR_TEXT)
         }
         .Rotate => {
             let c = ts.start_bounds.center()
@@ -3137,7 +3457,20 @@ priv fn tl_handle_move(
             let pp = po_world_to_px(a, nid, wp, ts.liquify.w, ts.liquify.h)
             let prev = ts.last_px
             ts.last_px = pp
-            ts.liquify.dab(a.liquify_mode, prev.x, prev.y, pp.x, pp.y, geom.max_f64(4.0, a.brush.size.to_f64() * 0.5), a.brush.opacity)
+            let rad = geom.max_f64(4.0, a.brush.size.to_f64() * 0.5)
+            ts.liquify.dab(a.liquify_mode, prev.x, prev.y, pp.x, pp.y, rad, a.brush.opacity)
+            if ts.liquify_src is .Some(src) {
+                if po_node_surface(a, nid) is .Some((_, si, _, _)) {
+                    let pad = rad + 16.0
+                    let rx0 = std.f64.floor(geom.min_f64(prev.x, pp.x) - pad).to_i32()
+                    let ry0 = std.f64.floor(geom.min_f64(prev.y, pp.y) - pad).to_i32()
+                    let rx1 = std.f64.ceil(geom.max_f64(prev.x, pp.x) + pad).to_i32()
+                    let ry1 = std.f64.ceil(geom.max_f64(prev.y, pp.y) + pad).to_i32()
+                    let dst = po_take_surface(mut a.photo, si)
+                    ts.liquify.apply_rect_preview(src, mut dst, rx0, ry0, rx1, ry1)
+                    po_put_surface(mut a.photo, si, move dst)
+                }
+            }
             a.overlay_dirty = true
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_NONE)
         }
@@ -3178,6 +3511,8 @@ priv fn tl_handle_move(
                     }
                 }
                 a.transform_quad = .Some(q)
+                ts.transform_preview_dirty = true
+                ts.transform_preview_moved_only = false
                 a.overlay_dirty = true
             }
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_MOVE)
@@ -3190,6 +3525,8 @@ priv fn tl_handle_move(
                 q[i] = geom.Pt.new(q[i].x + dx, q[i].y + dy)
             }
             a.transform_quad = .Some(q)
+            if !ts.transform_preview_dirty { ts.transform_preview_moved_only = true }
+            ts.transform_preview_dirty = true
             a.overlay_dirty = true
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_MOVE)
         }
@@ -3201,10 +3538,20 @@ priv fn tl_handle_up(
     mut ts: ToolSession,
     wp: geom.Pt,
     mods: u32,
+    ptype: u32,
     mut reqs: Vec<SideReq>,
 ) -> u32 {
     let dk = ts.drag
-    if dk is .None { return tl_pack(0u32, a.cursor_id) }
+    if dk is .None {
+        if ts.dbl_armed && !ts.moved {
+            ts.dbl_armed = false
+            ts.dbl_handled = true
+            ts.click_count = 0u32
+            return tl_fire_armed_dblclick(mut a, mut ts, wp, mut reqs)
+        }
+        ts.dbl_armed = false
+        return tl_pack(0u32, a.cursor_id)
+    }
     ts.drag = .None
     a.is_canvas_dragging = false
     a.snap_res = scene.SnapResult.empty()
@@ -3280,8 +3627,22 @@ priv fn tl_handle_up(
                 record_doc_undo(mut a, lbl, before)
                 layout.layout_page(mut a.d, a.page_id)
                 a.last_layout_rev = a.d.layout_rev
+                for ri in 0u64..ts.init_rects.len() {
+                    let rid = ts.init_rects[ri].id
+                    if a.d.idx_of(rid) is .Some(rni) && a.d.nodes[rni].kind is .Text {
+                        reqs.push(.RemeasureText(rid))
+                    }
+                }
                 a.mark_doc_changed()
                 chrome = true
+            }
+        }
+        .TextSelect => {
+            let opt = std.mem.replace(mut a.text_edit, .None)
+            if opt is .Some(te) {
+                te_reset_blink(mut te, a.now_ms)
+                te.need_host_sync = true
+                a.text_edit = .Some(move te)
             }
         }
         .CreateShape => {
@@ -3328,32 +3689,28 @@ priv fn tl_handle_up(
             let n = doc.Node.new(id, .Text, "Text")
             n.x = lp.x
             n.y = lp.y
-            let ar = if is_box {
-                if wr.h < 28.0 { doc.TextAutoResize.Height } else { doc.TextAutoResize.Fixed }
-            } else {
-                doc.TextAutoResize.WidthAndHeight
-            }
+            let ar = if is_box { doc.TextAutoResize.Fixed } else { doc.TextAutoResize.WidthAndHeight }
             if is_box {
                 n.w = geom.max_f64(8.0, wr.w)
-                n.h = if wr.h < 28.0 { geom.max_f64(24.0, wr.h) } else { wr.h }
+                n.h = geom.max_f64(8.0, wr.h)
             } else {
-                n.w = 120.0
-                n.h = 24.0
+                n.w = 2.0
+                n.h = 20.0
             }
             let col = if a.dark && parent == a.page_id { geom.Color.white() } else { geom.Color.rgb_u32(0x111113u32) }
             n.fills.push(doc.Paint.solid(col))
-            let td = doc.TextData { content: "Text", style: doc.TextStyle { font_size: 16.0 }, auto_resize: ar }
+            let td = doc.TextData { content: "", style: doc.TextStyle { font_size: 16.0 }, auto_resize: ar }
             n.text = .Some(move td)
             let nid = a.d.add_node(parent, move n)
             up_expand_ancestors(mut a, nid)
             a.d.recompute_subtree_transforms(nid)
-            up_record_created(mut a, "Create text", [nid])
             a.selection = [nid]
-            a.editing_text = nid
             a.tool = .Move
-            a.mark_doc_changed()
+            a.scene_dirty = true
+            a.overlay_dirty = true
             a.rebuild_flat_layers()
-            reqs.push(.OpenTextEdit(nid))
+            ts.click_count = 0u32
+            reqs.push(.OpenTextEditNew(nid))
             chrome = true
         }
         .ProtoNoodle => {
@@ -3732,10 +4089,39 @@ priv fn tl_handle_up(
 
     ts.init_rects.clear()
     ts.before_nodes.clear()
+    ts.before_has_subtrees = false
     ts.active_handle = .None
     ts.alt_duped = false
+    ts.alt_orig_sel.clear()
+    let was_moved = ts.moved
+    let fire_dbl = ts.dbl_armed && !was_moved
+    ts.dbl_armed = false
+    if was_moved {
+        ts.dbl_handled = true
+        let moved_px = std.f64.hypot(a.pointer_screen.x - ts.start_screen.x, a.pointer_screen.y - ts.start_screen.y)
+        if ptype != 2u32 || moved_px > 24.0 { ts.click_count = 0u32 }
+    }
+    // Rearm caret blink after any drag (pan, resize, selection) that preserves text editing.
+    if a.text_edit is .Some(_) {
+        let te_opt = std.mem.replace(mut a.text_edit, .None)
+        if te_opt is .Some(te) {
+            te_reset_blink(mut te, a.now_ms)
+            a.text_edit = .Some(move te)
+        }
+    }
+    if fire_dbl {
+        ts.dbl_handled = true
+        ts.click_count = 0u32
+        let dr = tl_fire_armed_dblclick(mut a, mut ts, wp, mut reqs)
+        let extra = (if frame { TL_RET_FRAME } else { 0u32 }) | (if chrome { TL_RET_CHROME } else { 0u32 })
+        return dr | extra
+    }
     a.overlay_dirty = true
-    a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
+    a.cursor_id = if (dk is .TextSelect) || (a.editing_text.is_some() && te_hit_interior(a, wp)) {
+        scene.CUR_TEXT
+    } else {
+        tl_cursor_for_app(a, a.tool, a.space_pan)
+    }
     tl_pack((if frame { TL_RET_FRAME } else { 0u32 }) | (if chrome { TL_RET_CHROME } else { 0u32 }), a.cursor_id)
 }
 
@@ -3777,13 +4163,86 @@ pub fn handle_pointer(
         a.overlay_dirty = true
         return tl_pack(TL_RET_FRAME, a.cursor_id)
     }
+    if kind == scene.PTR_CANCEL && (ts.drag is .Resize | .ScaleDrag | .Rotate | .Radius | .Move) {
+        let was_resize = ts.drag is .Resize
+        let cancel_chrome = false
+        if ts.alt_duped && !ts.alt_orig_sel.is_empty() {
+            let dupes = a.selection.clone()
+            for di in 0u64..dupes.len() {
+                let _ = a.d.delete_node(dupes[di])
+            }
+            a.selection = std.mem.replace(mut ts.alt_orig_sel, [])
+            a.rebuild_flat_layers()
+            a.scene_dirty = true
+            cancel_chrome = true
+        } else if ts.moved && !ts.before_nodes.is_empty() {
+            if ts.before_has_subtrees {
+                for bi in 0u64..ts.before_nodes.len() {
+                    let snap = ts.before_nodes[bi].clone()
+                    if a.d.idx_of(snap.id) is .Some(ni) {
+                        a.d.nodes[ni] = move snap
+                    }
+                }
+                for ri in 0u64..ts.init_rects.len() {
+                    a.d.recompute_subtree_transforms(ts.init_rects[ri].id)
+                }
+            } else {
+                for bi in 0u64..ts.before_nodes.len() {
+                    let snap = ts.before_nodes[bi].clone()
+                    let sid = snap.id
+                    let sw = snap.w
+                    let sh = snap.h
+                    let is_fl = snap.kind.is_frame_like()
+                    if a.d.idx_of(sid) is .Some(ni) {
+                        let cur_w = a.d.nodes[ni].w
+                        let cur_h = a.d.nodes[ni].h
+                        a.d.nodes[ni] = move snap
+                        if was_resize && is_fl && (std.f64.abs(cur_w - sw) > 1.0e-6 || std.f64.abs(cur_h - sh) > 1.0e-6) {
+                            layout.apply_constraints_on_resize(mut a.d, sid, cur_w, cur_h, sw, sh)
+                        }
+                        a.d.recompute_subtree_transforms(sid)
+                    }
+                }
+            }
+            layout.layout_page_quiet(mut a.d, a.page_id)
+            a.d.bump()
+            a.scene_dirty = true
+            te_invalidate_layout(mut a)
+        }
+        ts.drag = .None
+        ts.dbl_armed = false
+        ts.click_count = 0u32
+        ts.init_rects.clear()
+        ts.before_nodes.clear()
+        ts.before_has_subtrees = false
+        ts.active_handle = .None
+        ts.alt_duped = false
+        ts.alt_orig_sel.clear()
+        a.is_canvas_dragging = false
+        a.snap_res = scene.SnapResult.empty()
+        if a.text_edit is .Some(_) {
+            let te_opt = std.mem.replace(mut a.text_edit, .None)
+            if te_opt is .Some(te) {
+                te_reset_blink(mut te, a.now_ms)
+                a.text_edit = .Some(move te)
+            }
+        }
+        a.overlay_dirty = true
+        a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
+        return tl_pack(TL_RET_FRAME | (if cancel_chrome { TL_RET_CHROME } else { 0u32 }), a.cursor_id)
+    }
+    if kind == scene.PTR_CANCEL { ts.dbl_armed = false }
     if kind == scene.PTR_UP || kind == scene.PTR_CANCEL {
-        return tl_handle_up(mut a, mut ts, wp, mods, mut reqs)
+        return tl_handle_up(mut a, mut ts, wp, mods, ptype, mut reqs)
     }
     if kind == scene.PTR_DBLCLICK {
-        return tl_handle_dblclick(mut a, mut ts, wp, mut reqs)
+        if a.editing_text.is_some() || ts.dbl_handled {
+            return tl_pack(TL_RET_PREVENT, a.cursor_id)
+        }
+        return tl_fire_armed_dblclick(mut a, mut ts, wp, mut reqs)
     }
     if kind == scene.PTR_CONTEXT {
+        if a.editing_text.is_some() { reqs.push(.CloseTextEdit) }
         let cmd = (mods & (scene.MOD_META | scene.MOD_CTRL)) != 0u32
         let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, cmd, a.scope_parent, a.selection.view_of())
         if hit.is_some() && !a.is_selected(hit) {
@@ -3901,7 +4360,9 @@ pub fn build_overlay_input(a: App, ts: ToolSession) -> scene.OverlayInput {
         || a.transform_active
         || (a.mode is .Photo && (a.tool.is_brush_like() || a.tool.is_selection_tool()))
 
-    scene.OverlayInput {
+    let eff_dragging = a.is_canvas_dragging && ts.moved && !(ts.drag is .TextSelect)
+    let is_resizing = (ts.drag is .Resize || ts.drag is .ScaleDrag) && ts.moved
+    let inp = scene.OverlayInput {
         selection: a.selection.clone(),
         hovered: a.hovered,
         marquee: a.marquee,
@@ -3927,13 +4388,16 @@ pub fn build_overlay_input(a: App, ts: ToolSession) -> scene.OverlayInput {
         eyedrop,
         peers: move peer_ovs,
         som: [],
-        is_dragging: a.is_canvas_dragging,
-        show_auto_layout_hints: a.mode is .Design && a.selection.len() == 1u64 && !a.is_canvas_dragging,
+        is_dragging: eff_dragging,
+        is_resizing,
+        show_auto_layout_hints: a.mode is .Design && a.selection.len() == 1u64 && !eff_dragging && a.editing_text.is_none(),
         active_guide_id: ts.active_guide_id,
         dark_theme: a.dark,
         read_only: a.mode is .Dev,
         hide_selection_chrome: hide_sel,
     }
+    te_populate_overlay(a, mut inp)
+    inp
 }
 
 /// Builds the 192-byte `BDRF` v1 `scene.FrameHeader` from current `App` state and extra `flags`.

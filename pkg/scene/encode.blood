@@ -58,6 +58,7 @@ priv struct EncState {
     chunk_root_armed: bool = false
     chunk_op_start: u32 = 0u32
     chunk_first_fill_end: u32 = 0u32
+    saw_editing_text: bool = false
 }
 
 @inline
@@ -1208,17 +1209,17 @@ priv fn enc_push_str_dedup(
     pair
 }
 
-priv fn enc_emit_text(
-    d: doc.Doc,
-    n: doc.Node,
-    fill_op: f32,
-    node_op: f32,
-    clip_ix: u32,
-    ctx: EncCtx,
-    mut text_dedup: Map<u64, (u32, u32)>,
-    mut fb: FrameBuf,
-) {
-    let .Some(td) = n.text else { return }
+@derive(Copy)
+priv struct EncTextPaintInfo {
+    fill_col: geom.Color
+    paint_op: f32
+    fill_rel_op: f32
+    has_fill: bool
+    has_stroke: bool
+    emit_fills: bool
+}
+
+priv fn enc_text_paint_info(d: doc.Doc, n: doc.Node, td: doc.TextData) -> EncTextPaintInfo {
     let has_stroke = false
     for i in 0u64..n.strokes.len() {
         let st = n.strokes[i]
@@ -1255,8 +1256,6 @@ priv fn enc_emit_text(
     } else if has_stroke && !td.style.has_color {
         has_fill = false
     }
-    if !has_fill && !has_stroke { return }
-
     let fill_rel_op = if has_stroke {
         geom.clamp_f32(enc_fin_f32(n.fill_opacity, 1.0f32), 0.0f32, 1.0f32)
     } else {
@@ -1265,27 +1264,95 @@ priv fn enc_emit_text(
     let emit_fills = has_fill && n.fills.len() > 0u64 && (
         has_grad_fill || vis_fills > 1u32 || (has_stroke && fill_rel_op * paint_op < 0.999f32)
     )
-    let eff_op = if has_stroke {
-        geom.clamp_f32(node_op, 0.0f32, 1.0f32)
-    } else if emit_fills {
-        geom.clamp_f32(fill_op, 0.0f32, 1.0f32)
-    } else {
-        geom.clamp_f32(fill_op * paint_op, 0.0f32, 1.0f32)
-    }
-    if eff_op <= 0.0005f32 { return }
+    EncTextPaintInfo { fill_col, paint_op, fill_rel_op, has_fill, has_stroke, emit_fills }
+}
 
-    let base_json = doc.encode_text_desc(td, fill_col)
-    let json = if !has_fill || emit_fills || has_stroke {
-        enc_append_text_paints(d, n, base_json, has_fill, emit_fills, fill_rel_op, has_stroke)
+priv fn enc_format_text_desc(
+    d: doc.Doc,
+    n: doc.Node,
+    td_override: doc.TextData,
+    pi: EncTextPaintInfo,
+    reveal_truncated: bool,
+) -> str {
+    let need_reveal = reveal_truncated && (td_override.max_lines != 0u32 || td_override.auto_resize is .Truncate)
+    let need_fill_wrap = n.layout.sizing_w is .Fill && td_override.auto_resize is .WidthAndHeight
+    let base_json = if need_reveal || need_fill_wrap {
+        let td_adj = td_override.clone()
+        if reveal_truncated {
+            td_adj.max_lines = 0u32
+            if td_adj.auto_resize is .Truncate {
+                td_adj.auto_resize = .Fixed
+            }
+        }
+        if n.layout.sizing_w is .Fill && td_adj.auto_resize is .WidthAndHeight {
+            td_adj.auto_resize = .Height
+        }
+        doc.encode_text_desc(td_adj, pi.fill_col)
+    } else {
+        doc.encode_text_desc(td_override, pi.fill_col)
+    }
+    if !pi.has_fill || pi.emit_fills || pi.has_stroke {
+        enc_append_text_paints(d, n, base_json, pi.has_fill, pi.emit_fills, pi.fill_rel_op, pi.has_stroke)
     } else {
         base_json
     }
+}
+
+/// Builds the exact `TextDraw` descriptor JSON (including fills, gradients, strokes, and
+/// `fill_opacity`) and resolved primary fill color for `n` using `td_override`.
+/// When `reveal_truncated` is true, clears `max_lines`, converts `.Truncate` to `.Fixed`, and
+/// still returns a descriptor (with `"nf":true`) even when `n` has no visible fill or stroke.
+/// When `n.layout.sizing_w is .Fill` and `auto_resize is .WidthAndHeight`, emits `.Height`
+/// (`ar = 1`) so wrapping matches measurement and layout without mutating `d`.
+pub fn encode_node_text_desc(
+    d: doc.Doc,
+    n: doc.Node,
+    td_override: doc.TextData,
+    reveal_truncated: bool,
+) -> Option<(str, geom.Color)> {
+    let pi = enc_text_paint_info(d, n, td_override)
+    if !pi.has_fill && !pi.has_stroke && !reveal_truncated { return .None }
+    .Some((enc_format_text_desc(d, n, td_override, pi, reveal_truncated), pi.fill_col))
+}
+
+priv fn enc_emit_text(
+    d: doc.Doc,
+    n: doc.Node,
+    fill_op: f32,
+    node_op: f32,
+    in_own_layer: bool,
+    clip_ix: u32,
+    ctx: EncCtx,
+    mut st: EncState,
+    mut fb: FrameBuf,
+) {
+    let .Some(td) = n.text else { return }
+    let is_editing = ctx.editing_text.is_some() && n.id == ctx.editing_text && !ctx.is_export
+    let pi = enc_text_paint_info(d, n, td)
+    if !pi.has_fill && !pi.has_stroke && !is_editing { return }
+
+    let eff_op = if !pi.has_fill && !pi.has_stroke {
+        0.0f32
+    } else if pi.has_stroke {
+        geom.clamp_f32(node_op, 0.0f32, 1.0f32)
+    } else if pi.emit_fills {
+        geom.clamp_f32(fill_op, 0.0f32, 1.0f32)
+    } else {
+        geom.clamp_f32(fill_op * pi.paint_op, 0.0f32, 1.0f32)
+    }
+    if eff_op <= 0.0005f32 && !is_editing { return }
+
+    let json = enc_format_text_desc(d, n, td, pi, is_editing)
     // Exact wyhash matches `render`'s text bounds cache; `0` cleanly signals fallback recompute.
     let desc_hash = std.hash.wyhash(json, TEXT_DESC_HASH_SEED)
     let jhash = ((desc_hash ^ (desc_hash >> 32u64)) & 0xffffffffu64).to_u32()
-    let (joff, jlen) = enc_push_str_dedup(mut fb, mut text_dedup, json, desc_hash)
+    let (joff, jlen) = enc_push_str_dedup(mut fb, mut st.text_dedup, json, desc_hash)
     let max_fs = enc_text_max_font_size(td)
-    let flags = if ctx.editing_text.is_some() && n.id == ctx.editing_text { 1u32 } else { 0u32 }
+    let flags = if is_editing {
+        TEXT_FLAG_EDITING | (if in_own_layer { TEXT_FLAG_IN_OWN_LAYER } else { 0u32 })
+    } else {
+        0u32
+    }
     let node_rev = (n.rev & 0xffffffffu64).to_u32() ^ jhash
     let w = geom.max_f64(0.0, if n.w > 0.0 { n.w } else { td.measured_w }).to_f32()
     let h = geom.max_f64(0.0, if n.h > 0.0 { n.h } else { td.measured_h }).to_f32()
@@ -1293,11 +1360,12 @@ priv fn enc_emit_text(
         n.world_xf, ctx.anchor_x, ctx.anchor_y,
         w, h,
         n.id.hash64(), node_rev, clip_ix,
-        fill_col.to_abgr_u32(), eff_op,
+        pi.fill_col.to_abgr_u32(), eff_op,
         joff, jlen, flags,
         max_fs, desc_hash,
     )
     fb.push_op(OP_TEXT, ix, 1u32, 0u32)
+    if is_editing { st.saw_editing_text = true }
 }
 
 @inline
@@ -1343,9 +1411,83 @@ priv fn enc_emit_code_placeholder(n: doc.Node, node_op: f32, clip_ix: u32, ctx: 
     }
 }
 
+/// Node-local bounding rect for a `.Text` node including overflowing `measured_w`/`measured_h`
+/// (and conservative unmeasured estimates for `.WidthAndHeight`, `.Height`, and `.Fixed`)
+/// positioned according to `align_h`/`align_v`. `.Truncate` stays inside `[0, 0, w, h]` unless editing.
+priv fn enc_text_overflow_local_rect(n: doc.Node, td: doc.TextData, is_editing: bool) -> geom.Rect {
+    let bw = geom.max_f64(0.0, n.w)
+    let bh = geom.max_f64(0.0, n.h)
+    let max_fs = geom.max_f64(enc_text_max_font_size(td).to_f64(), 14.0)
+    let mw = if std.f64.is_finite(td.measured_w) { geom.max_f64(0.0, td.measured_w) } else { 0.0 }
+    let mh = if std.f64.is_finite(td.measured_h) { geom.max_f64(0.0, td.measured_h) } else { 0.0 }
+    if td.auto_resize is .Truncate && !is_editing {
+        let tw0 = if bw > 0.0 { bw } else { mw }
+        let th0 = if bh > 0.0 { bh } else if mh > 0.0 { mh } else { max_fs * 1.5 }
+        return geom.Rect.new(0.0, 0.0, tw0, th0)
+    }
+    let tw = geom.max_f64(bw, mw)
+    let th = geom.max_f64(bh, mh)
+    let eff_ar = if is_editing && td.auto_resize is .Truncate {
+        doc.TextAutoResize.Fixed
+    } else if n.layout.sizing_w is .Fill && td.auto_resize is .WidthAndHeight {
+        doc.TextAutoResize.Height
+    } else {
+        td.auto_resize
+    }
+    let clen = td.content.len()
+    if mw <= 0.0 && eff_ar is .WidthAndHeight {
+        let est_w = geom.min_f64(clen.to_f64() * max_fs, 16384.0)
+        if est_w > tw { tw = est_w }
+    }
+    let need_est_h = mh <= 0.0 || (is_editing && (td.auto_resize is .Truncate || td.max_lines > 0u32))
+    if need_est_h {
+        let nl: u64 = 0u64
+        let scan = if clen < 16384u64 { clen } else { 16384u64 }
+        for i in 0u64..scan {
+            if td.content.byte(i) == '\n' { nl += 1u64 }
+        }
+        let est_lines = if (eff_ar is .Height || eff_ar is .Fixed) && tw > 0.0 {
+            let wrap_lines = std.f64.ceil((clen.to_f64() * max_fs) / geom.max_f64(tw, max_fs))
+            geom.max_f64(1.0, wrap_lines + nl.to_f64())
+        } else {
+            (nl + 1u64).to_f64()
+        }
+        let est_h = geom.min_f64(est_lines * max_fs * 2.0, 16384.0)
+        if est_h > th { th = est_h }
+    }
+    if th <= 0.0 { th = max_fs * 1.5 }
+    let x0 = if bw > 0.0 && tw > bw {
+        let extra_w = tw - bw
+        match td.align_h {
+            .Center => -extra_w * 0.5,
+            .Right => -extra_w,
+            _ => 0.0,
+        }
+    } else { 0.0 }
+    let y0 = if bh > 0.0 && th > bh {
+        let extra_h = th - bh
+        match td.align_v {
+            .Middle => -extra_h * 0.5,
+            .Bottom => -extra_h,
+            .Top => 0.0,
+        }
+    } else { 0.0 }
+    geom.Rect.new(x0, y0, tw, th)
+}
+
 /// Bounded union of `n`'s world bounds and overflowing descendants for unclipped offscreen layers.
-priv fn enc_layer_bounds(d: doc.Doc, n: doc.Node, depth: u32) -> geom.Rect {
-    let self_bb = if depth > 0u32 { n.world_bounds.expand(enc_effect_pad(n)) } else { n.world_bounds }
+priv fn enc_layer_bounds(d: doc.Doc, n: doc.Node, editing_text: geom.NodeId, depth: u32) -> geom.Rect {
+    let base_bb = if n.kind is .Text && n.text is .Some(td) {
+        let is_ed = editing_text.is_some() && n.id == editing_text
+        if !(td.auto_resize is .Truncate) || is_ed {
+            n.world_bounds.union(n.world_xf.transform_rect(enc_text_overflow_local_rect(n, td, is_ed)))
+        } else {
+            n.world_bounds
+        }
+    } else {
+        n.world_bounds
+    }
+    let self_bb = if depth > 0u32 { base_bb.expand(enc_effect_pad(n)) } else { base_bb }
     if depth >= 8u32 || n.clip_content || n.kind is .Boolean || n.children.len() == 0u64 {
         return self_bb
     }
@@ -1357,7 +1499,7 @@ priv fn enc_layer_bounds(d: doc.Doc, n: doc.Node, depth: u32) -> geom.Rect {
     let lim = if n.children.len() < 2048u64 { n.children.len() } else { 2048u64 }
     for k in 0u64..lim {
         if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
-            let cb = enc_layer_bounds(d, d.nodes[ci], depth + 1u32)
+            let cb = enc_layer_bounds(d, d.nodes[ci], editing_text, depth + 1u32)
             bb = bb.union(cb)
         }
     }
@@ -1479,6 +1621,22 @@ priv fn enc_effect_stage(k: doc.EffectKind) -> u32 {
     }
 }
 
+/// Returns true when `anc_id` is a strict ancestor of `desc_id` with no clipping container in between.
+priv fn enc_is_unclipped_ancestor(d: doc.Doc, anc_id: geom.NodeId, desc_id: geom.NodeId) -> bool {
+    let .Some(di) = d.idx_of(desc_id) else { return false }
+    let cur = d.nodes[di].parent
+    let steps: u32 = 0u32
+    while cur.is_some() && steps < 64u32 {
+        let .Some(ci) = d.idx_of(cur) else { return false }
+        let an = d.nodes[ci]
+        if an.kind is .Page || an.clip_content || an.kind is .Boolean { return false }
+        if cur == anc_id { return true }
+        cur = an.parent
+        steps += 1u32
+    }
+    false
+}
+
 priv fn enc_push_layer_fx(
     d: doc.Doc,
     n: doc.Node,
@@ -1490,7 +1648,8 @@ priv fn enc_push_layer_fx(
     mut fb: FrameBuf,
 ) -> (u32, u32) {
     let first = fb.fx_count()
-    let wb = enc_layer_bounds(d, n, 0u32)
+    let ed_id = if ctx.is_export { geom.NodeId.none() } else { ctx.editing_text }
+    let wb = enc_layer_bounds(d, n, ed_id, 0u32)
     let nb = n.world_bounds
     let pad = enc_layer_blur_pad(n, include_shadows)
     // p0..p3 = union bounds (scissor + unclipped shadow silhouette);
@@ -1516,8 +1675,12 @@ priv fn enc_push_layer_fx(
             .None => (0u32, 0u32, false),
         }
     } else { (0u32, 0u32, false) }
+    let is_editing_text = n.kind is .Text && ed_id.is_some() && n.id == ed_id
+    let has_editing_text = !is_editing_text && ed_id.is_some() && !n.clip_content && n.kind.is_container() && enc_is_unclipped_ancestor(d, n.id, ed_id)
     let hdr_flags = (if defer_fill_op { FX_HDR_STYLE_FILL_OP } else { 0u32 })
         | (if minv { ENC_FX_HDR_MASK_INVERT } else { 0u32 })
+        | (if is_editing_text { FX_HDR_EDITING_TEXT } else { 0u32 })
+        | (if has_editing_text { FX_HDR_HAS_EDITING_TEXT } else { 0u32 })
     let bi_active = n.blend_if.is_active()
     let bi_this = if bi_active { n.blend_if.pack_this() } else { 0u32 }
     if bi_active {
@@ -1745,22 +1908,12 @@ priv fn enc_chunk_node_pad(n: doc.Node) -> f64 {
     geom.clamp_f64(geom.finite_or((st_ext + sh_pad + blur_pad + adj_pad) * sc, 0.0), 0.0, 1.0e7)
 }
 
-priv fn enc_chunk_node_self_bounds(n: doc.Node) -> geom.Rect {
+priv fn enc_chunk_node_self_bounds(n: doc.Node, editing_text: geom.NodeId) -> geom.Rect {
     let bb = n.world_bounds
     if n.kind is .Text && n.text is .Some(td) {
+        let is_ed = editing_text.is_some() && n.id == editing_text
         let max_fs = geom.max_f64(enc_text_max_font_size(td).to_f64(), 14.0)
-        let tw = geom.max_f64(geom.max_f64(0.0, n.w), geom.max_f64(0.0, td.measured_w))
-        let th = geom.max_f64(geom.max_f64(0.0, n.h), geom.max_f64(0.0, td.measured_h))
-        if td.measured_w <= 0.0 && td.auto_resize is .WidthAndHeight {
-            let est_w = geom.min_f64(td.content.len().to_f64() * max_fs, 16384.0)
-            if est_w > tw { tw = est_w }
-        } else if td.measured_h <= 0.0 && td.auto_resize is .Height && tw > 0.0 {
-            let est_lines = std.f64.ceil((td.content.len().to_f64() * max_fs) / geom.max_f64(tw, max_fs))
-            let est_h = geom.min_f64(est_lines * max_fs * 2.0, 16384.0)
-            if est_h > th { th = est_h }
-        }
-        if th <= 0.0 { th = max_fs * 1.5 }
-        let tb = n.world_xf.transform_rect(geom.Rect.new(0.0, 0.0, tw, th))
+        let tb = n.world_xf.transform_rect(enc_text_overflow_local_rect(n, td, is_ed))
         let sx = std.f64.hypot(n.world_xf.a, n.world_xf.b)
         let sy = std.f64.hypot(n.world_xf.c, n.world_xf.d)
         let sc = geom.max_f64(1.0, geom.finite_or(geom.max_f64(sx, sy), 1.0))
@@ -1772,10 +1925,10 @@ priv fn enc_chunk_node_self_bounds(n: doc.Node) -> geom.Rect {
 
 /// Conservative world-space bounds for a top-level `SceneChunk`. O(1) for clipped frames;
 /// unions all visible descendants (matching `ENC_MAX_DEPTH`) for groups, sections, and unclipped nodes.
-priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, depth: u32) -> geom.Rect {
+priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, editing_text: geom.NodeId, depth: u32) -> geom.Rect {
     if depth > ENC_MAX_DEPTH { return geom.Rect.empty() }
     let n = d.nodes[ni]
-    let self_bb = enc_chunk_node_self_bounds(n)
+    let self_bb = enc_chunk_node_self_bounds(n, editing_text)
     let pad = enc_chunk_node_pad(n)
     let stop_at_clip = n.clip_content && !(n.kind is .Group) && !(n.kind is .Section)
     if stop_at_clip || n.children.len() == 0u64 {
@@ -1784,7 +1937,7 @@ priv fn enc_chunk_bounds(d: doc.Doc, ni: u64, depth: u32) -> geom.Rect {
     let bb = if n.kind is .Group { geom.Rect.empty() } else { self_bb }
     for k in 0u64..n.children.len() {
         if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
-            let cb = enc_chunk_bounds(d, ci, depth + 1u32)
+            let cb = enc_chunk_bounds(d, ci, editing_text, depth + 1u32)
             if cb.is_valid() { bb = bb.union(cb) }
         }
     }
@@ -1811,12 +1964,14 @@ priv fn enc_finish_chunk(
     op_start: u32,
     op_end: u32,
     raw_ffe: u32,
+    has_editing_text: bool,
     ctx: EncCtx,
     mut fb: FrameBuf,
 ) {
     if op_end <= op_start { return }
     let n = d.nodes[ci]
-    let bb = enc_chunk_bounds(d, ci, 0u32)
+    let ed_id = if ctx.is_export { geom.NodeId.none() } else { ctx.editing_text }
+    let bb = enc_chunk_bounds(d, ci, ed_id, 0u32)
     if !bb.is_valid() { return }
 
     let x0 = bb.x - ctx.anchor_x
@@ -1913,6 +2068,7 @@ priv fn enc_finish_chunk(
         | (if has_bd { CHUNK_FLAG_HAS_BACKDROP_BLUR } else { 0u32 })
         | (if has_live { CHUNK_FLAG_HAS_LIVE_SHADER } else { 0u32 })
         | (if non_normal { CHUNK_FLAG_NON_NORMAL_BLEND } else { 0u32 })
+        | (if has_editing_text { CHUNK_FLAG_HAS_EDITING_TEXT } else { 0u32 })
 
     fb.chunks.push(SceneChunk {
         node_id: n.id,
@@ -2027,12 +2183,16 @@ priv fn enc_children(
                 st.chunk_root_armed = true
                 st.chunk_op_start = op_start
                 st.chunk_first_fill_end = op_start
+                let prev_saw_ed = st.saw_editing_text
+                st.saw_editing_text = false
                 enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
+                let chunk_has_ed = st.saw_editing_text
+                st.saw_editing_text = prev_saw_ed || chunk_has_ed
                 st.chunk_root_armed = false
                 let ffe = st.chunk_first_fill_end
                 let op_end = fb.op_count()
                 fb.last_op_kind = 0u32
-                enc_finish_chunk(d, ci, op_start, op_end, ffe, ctx, mut fb)
+                enc_finish_chunk(d, ci, op_start, op_end, ffe, chunk_has_ed, ctx, mut fb)
             } else {
                 enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
             }
@@ -2055,6 +2215,7 @@ priv fn enc_children(
     }
 }
 
+@inline
 priv fn enc_node(
     d: doc.Doc,
     ni: u64,
@@ -2064,18 +2225,32 @@ priv fn enc_node(
     mut st: EncState,
     mut fb: FrameBuf,
 ) {
+    enc_node_val(d, ni, d.nodes[ni], true, clip_ix, ctx, depth, mut st, mut fb)
+}
+
+priv fn enc_node_val(
+    d: doc.Doc,
+    ni: u64,
+    n: doc.Node,
+    draw_children: bool,
+    clip_ix: u32,
+    ctx: EncCtx,
+    depth: u32,
+    mut st: EncState,
+    mut fb: FrameBuf,
+) {
     let is_chunk_root = st.chunk_root_armed
     st.chunk_root_armed = false
     if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
-    let n = d.nodes[ni]
     if n.deleted || !n.visible { return }
     if n.kind is .Slice || n.kind is .Page { return }
+    let is_editing_text = n.kind is .Text && ctx.editing_text.is_some() && n.id == ctx.editing_text && !ctx.is_export
     let raw_op = geom.clamp_f32(enc_fin_f32(n.opacity, 1.0f32), 0.0f32, 1.0f32)
-    if raw_op <= 0.0005f32 && !ctx.outline { return }
+    if raw_op <= 0.0005f32 && !ctx.outline && !is_editing_text { return }
 
     let is_container = n.kind.is_container() || n.kind is .Code
     let self_visible = true
-    if ctx.cull_rect is .Some(cr) {
+    if !is_editing_text && ctx.cull_rect is .Some(cr) {
         let pad = enc_effect_pad(n)
         if !n.world_bounds.expand(pad).intersects(cr) {
             if !is_container || n.clip_content || n.children.len() == 0u64 || n.kind is .Boolean {
@@ -2181,7 +2356,7 @@ priv fn enc_node(
                 }
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if n.children.len() > 0u64 {
+            if draw_children && n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
@@ -2203,7 +2378,7 @@ priv fn enc_node(
                 had_fill = enc_emit_box_fills(d, n, false, false, fill_op, inner_clip, ctx, mut fb)
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if n.children.len() > 0u64 {
+            if draw_children && n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
@@ -2220,7 +2395,7 @@ priv fn enc_node(
             }
         },
         .Group => {
-            if n.children.len() > 0u64 {
+            if draw_children && n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
@@ -2284,7 +2459,7 @@ priv fn enc_node(
             }
         },
         .Text => {
-            enc_emit_text(d, n, fill_op, node_op, inner_clip, ctx, mut st.text_dedup, mut fb)
+            enc_emit_text(d, n, fill_op, node_op, needs_layer, inner_clip, ctx, mut st, mut fb)
         },
         .Pixel => {
             let drew_px = false
@@ -2336,12 +2511,12 @@ priv fn enc_node(
                 }
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if n.children.len() > 0u64 {
+            if draw_children && n.children.len() > 0u64 {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
                 enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
-            } else if self_visible && !ctx.outline {
+            } else if self_visible && !ctx.outline && n.children.len() == 0u64 && (draw_children || d.nodes[ni].children.len() == 0u64) {
                 enc_emit_code_placeholder(n, node_op, inner_clip, ctx, mut fb)
             }
             if self_visible {
@@ -2522,6 +2697,480 @@ pub fn encode_transition(
             enc_transition_frame(d, ti, 0.0, 0.0, 1.0f32, clip_ix, stage, ctx, mut st, mut fb)
         },
     }
+    fb.seal_scene_strings()
+}
+
+/// One sampled layer (matched tween or unmatched fade) for GPU-native Present-mode Morph encoding.
+/// Coordinates `(x, y, w, h)` are in `to_id`-local space with rotation `rot` (degrees) around
+/// `(x + w/2, y + h/2)`.
+@derive(Copy, Eq, Show)
+pub struct MorphLayer {
+    pub node_id: geom.NodeId
+    pub from_id: geom.NodeId
+    pub to_id: geom.NodeId
+    pub matched: bool
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub rot: f64
+    pub opacity: f32
+    pub radii: geom.Radii
+    pub color: geom.Color
+    pub has_color: bool
+}
+
+priv fn enc_vis_fill_summary(n: doc.Node) -> (u32, bool, doc.BlendMode) {
+    let cnt: u32 = 0u32
+    let all_solid = true
+    let first_bl = doc.BlendMode.Normal
+    for i in 0u64..n.fills.len() {
+        let p = n.fills[i]
+        if !p.visible { continue }
+        if cnt == 0u32 { first_bl = p.blend }
+        if !(p.kind is .Solid) { all_solid = false }
+        cnt += 1u32
+    }
+    (cnt, all_solid, first_bl)
+}
+
+priv fn enc_is_simple_solid_root(n: doc.Node) -> bool {
+    let nop = geom.clamp_f32(enc_fin_f32(n.opacity, 1.0f32), 0.0f32, 1.0f32)
+    let fop = geom.clamp_f32(enc_fin_f32(n.fill_opacity, 1.0f32), 0.0f32, 1.0f32)
+    if nop < 0.999f32 || fop < 0.999f32 { return false }
+    let (vc, all_solid, bl) = enc_vis_fill_summary(n)
+    if vc > 1u32 || (vc == 1u32 && (!all_solid || bl.to_u32() >= 2u32)) { return false }
+    for i in 0u64..n.strokes.len() {
+        let st = n.strokes[i]
+        if !st.paint.visible || enc_fin_f32(st.paint.opacity, 1.0f32) <= 0.0005f32 { continue }
+        let sw = if st.per_side {
+            geom.max_f64(geom.max_f64(st.sides.top, st.sides.right), geom.max_f64(st.sides.bottom, st.sides.left))
+        } else { st.weight }
+        if sw > 0.0 { return false }
+    }
+    true
+}
+
+/// Compares two paints visually, ignoring local `Paint.id` (which changes on frame duplication)
+/// and checking resolved variable colors across `a_id` / `b_id` mode contexts.
+priv fn enc_paint_vis_eq(d: doc.Doc, a: doc.Paint, a_id: geom.NodeId, b: doc.Paint, b_id: geom.NodeId) -> bool {
+    if a.visible != b.visible { return false }
+    if !a.visible { return true }
+    if a.kind != b.kind || a.blend != b.blend { return false }
+    if std.f32.abs(a.opacity - b.opacity) > 0.0005f32 { return false }
+    let pa = a.clone()
+    pa.id = b.id
+    if pa != b { return false }
+    if a.var_id.is_some() && d.resolve_paint_color(a, a_id) != d.resolve_paint_color(b, b_id) {
+        return false
+    }
+    for i in 0u64..a.stops.len() {
+        if a.stops[i].var_id.is_some()
+            && enc_resolve_stop_color(d, a.stops[i], a_id) != enc_resolve_stop_color(d, b.stops[i], b_id)
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enc_fills_vis_eq(d: doc.Doc, a: doc.Node, b: doc.Node) -> bool {
+    if a.fills.len() != b.fills.len() { return false }
+    for i in 0u64..a.fills.len() {
+        if !enc_paint_vis_eq(d, a.fills[i], a.id, b.fills[i], b.id) { return false }
+    }
+    true
+}
+
+priv fn enc_strokes_vis_eq(d: doc.Doc, a: doc.Node, b: doc.Node) -> bool {
+    if a.strokes.len() != b.strokes.len() { return false }
+    for i in 0u64..a.strokes.len() {
+        let sa = a.strokes[i]
+        let sb = b.strokes[i]
+        if sa.paint.visible != sb.paint.visible { return false }
+        if !sa.paint.visible { continue }
+        if !enc_paint_vis_eq(d, sa.paint, a.id, sb.paint, b.id) { return false }
+        if sa.weight != sb.weight || sa.sides != sb.sides || sa.per_side != sb.per_side
+            || sa.align != sb.align || sa.cap_start != sb.cap_start || sa.cap_end != sb.cap_end
+            || sa.join != sb.join || sa.miter_limit != sb.miter_limit
+            || sa.dash_offset != sb.dash_offset || sa.dash != sb.dash
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn enc_effects_vis_eq(a: doc.Node, b: doc.Node) -> bool {
+    if a.effects.len() != b.effects.len() { return false }
+    for i in 0u64..a.effects.len() {
+        let ea = a.effects[i]
+        let eb = b.effects[i]
+        if ea.visible != eb.visible { return false }
+        if !ea.visible { continue }
+        if (doc.Effect { id: eb.id, ..ea }) != eb { return false }
+    }
+    true
+}
+
+priv fn enc_adjustments_vis_eq(a: doc.Node, b: doc.Node) -> bool {
+    if a.adjustments.len() != b.adjustments.len() { return false }
+    for i in 0u64..a.adjustments.len() {
+        let aa = a.adjustments[i]
+        let ab = b.adjustments[i]
+        if aa.visible != ab.visible { return false }
+        if !aa.visible { continue }
+        let ac = aa.clone()
+        ac.id = ab.id
+        if ac != ab { return false }
+    }
+    true
+}
+
+/// Returns `(can_draw_single, apply_interpolated_color)` for a matched Morph pair.
+priv fn enc_can_morph_single(d: doc.Doc, a: doc.Node, b: doc.Node) -> (bool, bool) {
+    if a.kind != b.kind { return (false, false) }
+    if a.flip_x != b.flip_x || a.flip_y != b.flip_y { return (false, false) }
+    if a.blend != b.blend || a.blend_if != b.blend_if { return (false, false) }
+    if std.f32.abs(a.fill_opacity - b.fill_opacity) > 0.001f32 { return (false, false) }
+    if a.shape != b.shape || a.pixel != b.pixel { return (false, false) }
+    if !enc_strokes_vis_eq(d, a, b) || !enc_effects_vis_eq(a, b) || !enc_adjustments_vis_eq(a, b) {
+        return (false, false)
+    }
+    if a.kind is .Boolean {
+        if a.children.len() > 0u64 || b.children.len() > 0u64 || a.vector != b.vector {
+            return (false, false)
+        }
+    } else if a.kind is .Vector {
+        if a.vector != b.vector { return (false, false) }
+    } else if a.kind is .Text {
+        if a.layout.sizing_w != b.layout.sizing_w { return (false, false) }
+        let same_txt = match (a.text, b.text) {
+            (.Some(ta), .Some(tb)) => {
+                ta.content == tb.content && ta.style == tb.style && ta.spans == tb.spans
+                    && ta.align_h == tb.align_h && ta.align_v == tb.align_v
+                    && ta.auto_resize == tb.auto_resize && ta.max_lines == tb.max_lines
+                    && ta.trim_cap == tb.trim_cap
+            },
+            (.None, .None) => true,
+            _ => false,
+        }
+        if !same_txt { return (false, false) }
+    }
+    let (ac, a_solid, a_bl) = enc_vis_fill_summary(a)
+    let (bc, b_solid, b_bl) = enc_vis_fill_summary(b)
+    if ac == 1u32 && bc == 1u32 && a_solid && b_solid && a_bl == b_bl {
+        return (true, true)
+    }
+    if ac == 0u32 && bc == 0u32 {
+        if (a.fills.len() == 0u64) != (b.fills.len() == 0u64) { return (false, false) }
+        return (true, a.kind is .Text && a.fills.len() == 0u64)
+    }
+    if enc_fills_vis_eq(d, a, b) {
+        return (true, false)
+    }
+    (false, false)
+}
+
+priv fn enc_has_boolean_ancestor(d: doc.Doc, start_parent: geom.NodeId, stop_a: geom.NodeId, stop_b: geom.NodeId) -> bool {
+    let cur = start_parent
+    let depth: u32 = 0u32
+    while cur.is_some() && cur != stop_a && cur != stop_b && depth <= ENC_MAX_DEPTH {
+        let .Some(pi) = d.idx_of(cur) else { return false }
+        if d.nodes[pi].deleted || d.nodes[pi].kind is .Page { return false }
+        if d.nodes[pi].kind is .Boolean { return true }
+        cur = d.nodes[pi].parent
+        depth += 1u32
+    }
+    false
+}
+
+priv fn enc_morph_apply_color(mut cn: doc.Node, c: geom.Color) {
+    let updated = false
+    for i in 0u64..cn.fills.len() {
+        if cn.fills[i].visible && cn.fills[i].kind is .Solid {
+            cn.fills[i].color = c
+            cn.fills[i].opacity = 1.0f32
+            cn.fills[i].var_id = geom.NodeId.none()
+            updated = true
+            break
+        }
+    }
+    if cn.kind is .Text && cn.text is .Some(td_in) {
+        if !updated && (td_in.style.has_color || cn.fills.len() == 0u64) {
+            let td = td_in.clone()
+            td.style.color = c
+            td.style.has_color = true
+            cn.text = .Some(move td)
+        }
+    } else if !updated {
+        cn.fills.push(doc.Paint.solid(c))
+    }
+}
+
+priv fn enc_morph_root_box(src: doc.Node, tr: geom.Rect, w: f64, h: f64, sr: geom.Radii) -> doc.Node {
+    let rn = src.clone()
+    rn.children = []
+    rn.visible = true
+    rn.x = tr.x
+    rn.y = tr.y
+    rn.w = w
+    rn.h = h
+    rn.rotation = 0.0
+    rn.flip_x = false
+    rn.flip_y = false
+    rn.radii = sr
+    rn.world_xf = geom.Affine.translate(tr.x, tr.y)
+    rn.world_bounds = geom.Rect.new(tr.x, tr.y, w, h)
+    rn
+}
+
+priv fn enc_morph_emit_node(
+    d: doc.Doc,
+    ni: u64,
+    l: MorphLayer,
+    tr: geom.Rect,
+    op: f32,
+    apply_color: bool,
+    clip_ix: u32,
+    ctx: EncCtx,
+    mut st: EncState,
+    mut fb: FrameBuf,
+) {
+    let src = d.nodes[ni]
+    if src.deleted || src.kind is .Group || src.kind is .Slice || src.kind is .Page { return }
+    let eop = geom.clamp_f32(enc_fin_f32(op, 0.0f32), 0.0f32, 1.0f32)
+    if eop <= 0.001f32 { return }
+    let cn = src.clone()
+    let orig_w = src.w
+    let orig_h = src.h
+    let lw = geom.max_f64(0.0, l.w)
+    let lh = geom.max_f64(0.0, l.h)
+    let rot = geom.finite_or(l.rot, 0.0)
+    let base_xf = geom.Affine.from_box(tr.x + l.x, tr.y + l.y, lw, lh, rot, cn.flip_x, cn.flip_y)
+    cn.children = []
+    cn.visible = true
+    cn.x = tr.x + l.x
+    cn.y = tr.y + l.y
+    cn.rotation = rot
+    cn.opacity = eop
+    cn.radii = l.radii
+    cn.world_bounds = base_xf.transform_rect(geom.Rect.new(0.0, 0.0, lw, lh))
+    if cn.kind is .Vector || cn.kind is .Boolean {
+        // Path vertices live in `[0..orig_w, 0..orig_h]`; scale `world_xf` and keep original
+        // local dimensions so fill UVs, gradients, and image paints match the interpolated box.
+        let sx = if orig_w > 1.0e-6 { lw / orig_w } else { 1.0 }
+        let sy = if orig_h > 1.0e-6 { lh / orig_h } else { 1.0 }
+        cn.w = if orig_w > 1.0e-6 { orig_w } else { lw }
+        cn.h = if orig_h > 1.0e-6 { orig_h } else { lh }
+        cn.world_xf = if std.f64.abs(sx - 1.0) > 1.0e-6 || std.f64.abs(sy - 1.0) > 1.0e-6 {
+            base_xf.mul(geom.Affine.scale(sx, sy))
+        } else {
+            base_xf
+        }
+    } else {
+        cn.w = lw
+        cn.h = lh
+        cn.world_xf = base_xf
+    }
+    if apply_color && l.has_color {
+        enc_morph_apply_color(mut cn, l.color)
+    }
+    enc_node_val(d, ni, cn, false, clip_ix, ctx, 0u32, mut st, mut fb)
+}
+
+/// Encodes an in-flight Present-mode Morph transition natively on the GPU, aligned to `to_id`'s
+/// `world_bounds`. `layers` are flattened descendants in paint order; containers draw only their
+/// own fills/effects/strokes (no recursive children), `.Group` and `.Boolean` operand descendants
+/// are skipped (`.Boolean` draws its combined path as a leaf), and matched layers whose non-solid
+/// paints, text, vector, or effects differ cross-fade at the interpolated box.
+pub fn encode_smart_animate(
+    d: doc.Doc,
+    from_id: geom.NodeId,
+    to_id: geom.NodeId,
+    progress: f64,
+    bg: geom.Color,
+    has_bg: bool,
+    stage_radii: geom.Radii,
+    layers: [MorphLayer],
+    opts: EncodeOpts,
+    mut fb: FrameBuf,
+) {
+    let .Some(fi) = d.idx_of(from_id) else {
+        encode_page(d, geom.NodeId.none(), EncodeOpts { only_node: to_id, ..opts }, mut fb)
+        return
+    }
+    let .Some(ti) = d.idx_of(to_id) else {
+        encode_page(d, geom.NodeId.none(), EncodeOpts { only_node: from_id, ..opts }, mut fb)
+        return
+    }
+    if d.nodes[fi].deleted || d.nodes[ti].deleted {
+        encode_page(d, geom.NodeId.none(), EncodeOpts { only_node: to_id, ..opts }, mut fb)
+        return
+    }
+    fb.clear_scene()
+    let z = geom.clamp_f64(geom.finite_or(opts.zoom, 1.0), 0.01, 256.0)
+    let ctx = EncCtx {
+        anchor_x: geom.finite_or(opts.anchor_x, 0.0),
+        anchor_y: geom.finite_or(opts.anchor_y, 0.0),
+        cull_rect: .None,
+        editing_text: geom.NodeId.none(),
+        outline: opts.outline,
+        is_export: false,
+        zoom: z,
+        tol: 0.25,
+        aa_px: geom.clamp_f64(0.75 / geom.max_f64(z, 0.25), 0.05, 1.0),
+        max_nodes: opts.max_nodes,
+    }
+    let tr = d.nodes[ti].world_bounds
+    let w = geom.max_f64(1.0, tr.w)
+    let h = geom.max_f64(1.0, tr.h)
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let sr = stage_radii.clamped(w, h)
+    let stage_xf = geom.Affine.translate(tr.x, tr.y)
+    let clip_ix = fb.push_clip(stage_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, sr, NO_CLIP, 0u32)
+    let tc = geom.clamp_f64(geom.finite_or(progress, 1.0), 0.0, 1.0).to_f32()
+    let inv = 1.0f32 - tc
+    let st = EncState {}
+
+    let simple_roots = enc_is_simple_solid_root(d.nodes[fi]) && enc_is_simple_solid_root(d.nodes[ti])
+    let f_op = geom.clamp_f32(enc_fin_f32(d.nodes[fi].opacity, 1.0f32), 0.0f32, 1.0f32)
+    let t_op = geom.clamp_f32(enc_fin_f32(d.nodes[ti].opacity, 1.0f32), 0.0f32, 1.0f32)
+    if simple_roots {
+        if has_bg && bg.a > 0.0005f32 && !ctx.outline {
+            enc_emit_solid_rect(stage_xf, wf, hf, sr, SK_RECT_FILL, 1u32, bg.to_abgr_u32(), 1.0f32, 0.0f32, 0.0f32, 0.0f32, clip_ix, ctx, mut fb)
+        }
+    } else {
+        let f_fop = f_op * geom.clamp_f32(enc_fin_f32(d.nodes[fi].fill_opacity, 1.0f32), 0.0f32, 1.0f32)
+        let t_fop = t_op * geom.clamp_f32(enc_fin_f32(d.nodes[ti].fill_opacity, 1.0f32), 0.0f32, 1.0f32)
+        if enc_fills_vis_eq(d, d.nodes[fi], d.nodes[ti]) && std.f32.abs(f_fop - t_fop) <= 0.001f32 {
+            let trn = enc_morph_root_box(d.nodes[ti], tr, w, h, sr)
+            let _ = enc_emit_box_fills(d, trn, false, false, t_fop, clip_ix, ctx, mut fb)
+        } else {
+            let both_opaque = enc_has_opaque_fill(d, d.nodes[fi]) && enc_has_opaque_fill(d, d.nodes[ti])
+            if inv > 0.001f32 {
+                let frn = enc_morph_root_box(d.nodes[fi], tr, w, h, sr)
+                // Keep an opaque `from` backdrop at full alpha beneath an opaque `to` fade-in
+                // so the stage never dips to translucent mid-transition (matches `.Dissolve`).
+                let f_scale = if both_opaque { 1.0f32 } else { inv }
+                let _ = enc_emit_box_fills(d, frn, false, false, f_fop * f_scale, clip_ix, ctx, mut fb)
+            }
+            if tc > 0.001f32 {
+                let trn = enc_morph_root_box(d.nodes[ti], tr, w, h, sr)
+                let (t_vc, _, _) = enc_vis_fill_summary(d.nodes[ti])
+                if both_opaque && tc < 0.999f32 && t_vc > 1u32 {
+                    let fx0 = fb.fx_count()
+                    let hdr_p = doc.AdjParams {
+                        p0: (tr.x - ctx.anchor_x).to_f32(),
+                        p1: (tr.y - ctx.anchor_y).to_f32(),
+                        p2: wf,
+                        p3: hf,
+                    }
+                    let _ = fb.push_fx(FX_LAYER_HEADER, doc.BlendMode.Normal.to_u32(), 0u32, tc, hdr_p, 0u32, 0u32, 0u32)
+                    fb.push_op(OP_PUSH_LAYER, fx0, 1u32, clip_ix)
+                    let _ = enc_emit_box_fills(d, trn, false, false, t_fop, NO_CLIP, ctx, mut fb)
+                    fb.push_op(OP_POP_LAYER, fx0, 1u32, clip_ix)
+                } else {
+                    let _ = enc_emit_box_fills(d, trn, false, false, t_fop * tc, clip_ix, ctx, mut fb)
+                }
+            }
+        }
+    }
+
+    for i in 0u64..layers.len() {
+        if st.visited >= ctx.max_nodes { break }
+        let l = layers[i]
+        let lop = geom.clamp_f32(enc_fin_f32(l.opacity, 0.0f32), 0.0f32, 1.0f32)
+        if lop <= 0.001f32 { continue }
+        if !std.f64.is_finite(l.x) || !std.f64.is_finite(l.y)
+            || !std.f64.is_finite(l.w) || !std.f64.is_finite(l.h)
+        {
+            continue
+        }
+        if l.w <= 0.0 && l.h <= 0.0 { continue }
+
+        if l.matched {
+            let f_live: Option<u64> = match d.idx_of(l.from_id) {
+                .Some(ix) => if !d.nodes[ix].deleted { Option.Some(ix) } else { Option.None },
+                .None => Option.None,
+            }
+            let t_live: Option<u64> = match d.idx_of(l.to_id) {
+                .Some(ix) => if !d.nodes[ix].deleted { Option.Some(ix) } else { Option.None },
+                .None => Option.None,
+            }
+            match (f_live, t_live) {
+                (.Some(fni), .Some(tni)) => {
+                    let f_in_bool = enc_has_boolean_ancestor(d, d.nodes[fni].parent, from_id, to_id)
+                    let t_in_bool = enc_has_boolean_ancestor(d, d.nodes[tni].parent, from_id, to_id)
+                    if f_in_bool && t_in_bool { continue }
+                    if f_in_bool {
+                        if tc > 0.001f32 {
+                            enc_morph_emit_node(d, tni, l, tr, lop * tc, false, clip_ix, ctx, mut st, mut fb)
+                        }
+                    } else if t_in_bool {
+                        if inv > 0.001f32 {
+                            enc_morph_emit_node(d, fni, l, tr, lop * inv, false, clip_ix, ctx, mut st, mut fb)
+                        }
+                    } else if !(d.nodes[fni].kind is .Group && d.nodes[tni].kind is .Group) {
+                        let (can_single, can_col) = enc_can_morph_single(d, d.nodes[fni], d.nodes[tni])
+                        if can_single {
+                            enc_morph_emit_node(d, tni, l, tr, lop, can_col, clip_ix, ctx, mut st, mut fb)
+                        } else {
+                            if inv > 0.001f32 {
+                                enc_morph_emit_node(d, fni, l, tr, lop * inv, false, clip_ix, ctx, mut st, mut fb)
+                            }
+                            if tc > 0.001f32 {
+                                enc_morph_emit_node(d, tni, l, tr, lop * tc, false, clip_ix, ctx, mut st, mut fb)
+                            }
+                        }
+                    }
+                },
+                (.None, .Some(tni)) => {
+                    if !enc_has_boolean_ancestor(d, d.nodes[tni].parent, from_id, to_id) {
+                        enc_morph_emit_node(d, tni, l, tr, lop, false, clip_ix, ctx, mut st, mut fb)
+                    }
+                },
+                (.Some(fni), .None) => {
+                    if !enc_has_boolean_ancestor(d, d.nodes[fni].parent, from_id, to_id) {
+                        enc_morph_emit_node(d, fni, l, tr, lop, false, clip_ix, ctx, mut st, mut fb)
+                    }
+                },
+                (.None, .None) => {},
+            }
+        } else {
+            let sid = if l.node_id.is_some() {
+                l.node_id
+            } else if l.to_id.is_some() {
+                l.to_id
+            } else {
+                l.from_id
+            }
+            let .Some(ni) = d.idx_of(sid) else { continue }
+            if d.nodes[ni].deleted || d.nodes[ni].kind is .Group { continue }
+            if enc_has_boolean_ancestor(d, d.nodes[ni].parent, from_id, to_id) { continue }
+            enc_morph_emit_node(d, ni, l, tr, lop, false, clip_ix, ctx, mut st, mut fb)
+        }
+    }
+
+    if !simple_roots {
+        if enc_strokes_vis_eq(d, d.nodes[fi], d.nodes[ti]) && std.f32.abs(f_op - t_op) <= 0.001f32 {
+            if d.nodes[ti].strokes.len() > 0u64 {
+                let trn = enc_morph_root_box(d.nodes[ti], tr, w, h, sr)
+                let _ = enc_emit_box_strokes(d, trn, false, false, t_op, NO_CLIP, ctx, mut fb)
+            }
+        } else {
+            if inv > 0.001f32 && d.nodes[fi].strokes.len() > 0u64 {
+                let frn = enc_morph_root_box(d.nodes[fi], tr, w, h, sr)
+                let _ = enc_emit_box_strokes(d, frn, false, false, f_op * inv, NO_CLIP, ctx, mut fb)
+            }
+            if tc > 0.001f32 && d.nodes[ti].strokes.len() > 0u64 {
+                let trn = enc_morph_root_box(d.nodes[ti], tr, w, h, sr)
+                let _ = enc_emit_box_strokes(d, trn, false, false, t_op * tc, NO_CLIP, ctx, mut fb)
+            }
+        }
+    }
+
     fb.seal_scene_strings()
 }
 
@@ -3269,4 +3918,276 @@ test "encode_page text meta/dedup, shape blend aux, shader live flag, and SceneC
     assert (ch2.flags & CHUNK_FLAG_CLIPPED) == 0u32
     assert (ch2.flags & CHUNK_FLAG_NON_NORMAL_BLEND) != 0u32
     assert ch2.max_x >= 2300.0f32 // (2000 + 300 + 50) - 50 = 2300
+}
+
+test "encode_node_text_desc, editing text flags, overflow bounds, and chunk flag" {
+    let none = geom.NodeId.none()
+    let d = doc.Doc.new("ed1", "EditText", 1u64)
+    let page = d.pages[0u64]
+    let red = geom.Color.rgb_u32(0xe12631u32)
+    let blue = geom.Color.rgb_u32(0x2563ebu32)
+
+    // 1. encode_node_text_desc: reveal_truncated, .Fill -> .Height (ar=1), hidden fill, and gradient+stroke.
+    let tn = doc.Node.new(none, .Text, "Trunc")
+    tn.w = 120.0; tn.h = 30.0
+    tn.fills.push(doc.Paint.linear(red, blue, geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 0.0)))
+    let td_trunc = doc.TextData { content: "Line one\nLine two\nLine three", auto_resize: .Truncate, max_lines: 2u32 }
+    let .Some((j_norm, col_norm)) = encode_node_text_desc(d, tn, td_trunc, false) else { assert false; return }
+    assert col_norm == red
+    assert std.text.contains(j_norm, "\"ar\":3")
+    assert std.text.contains(j_norm, "\"ml\":2")
+    assert std.text.contains(j_norm, "\"fl\":[{\"k\":1,")
+    let .Some((j_rev, _)) = encode_node_text_desc(d, tn, td_trunc, true) else { assert false; return }
+    assert std.text.contains(j_rev, "\"ar\":2")
+    assert std.text.contains(j_rev, "\"ml\":0")
+
+    let tf = doc.Node.new(none, .Text, "FillWrap")
+    tf.w = 140.0; tf.h = 24.0
+    tf.layout.sizing_w = .Fill
+    let td_wh = doc.TextData { content: "Wrap me inside fill", auto_resize: .WidthAndHeight }
+    let .Some((j_fill, _)) = encode_node_text_desc(d, tf, td_wh, false) else { assert false; return }
+    assert std.text.contains(j_fill, "\"ar\":1")
+    assert td_wh.auto_resize is .WidthAndHeight
+
+    let thid = doc.Node.new(none, .Text, "NoPaint")
+    let hp = doc.Paint.solid(red); hp.visible = false
+    thid.fills.push(move hp)
+    assert encode_node_text_desc(d, thid, td_wh, false).is_none()
+    let .Some((j_nf, _)) = encode_node_text_desc(d, thid, td_wh, true) else { assert false; return }
+    assert std.text.contains(j_nf, "\"nf\":true")
+
+    // 2. Chunk 0 holds edited text with DropShadow (own layer) + centered/middle overflow;
+    //    Chunk 1 holds a plain text node (must NOT get CHUNK_FLAG_HAS_EDITING_TEXT).
+    let f0 = doc.Node.new(none, .Frame, "B0")
+    f0.x = 100.0; f0.y = 100.0; f0.w = 100.0; f0.h = 40.0; f0.clip_content = false
+    let f0_id = d.add_node(page, move f0)
+
+    let t_fx = doc.Node.new(none, .Text, "ShadowText")
+    t_fx.x = 0.0; t_fx.y = 0.0; t_fx.w = 100.0; t_fx.h = 40.0
+    t_fx.text = .Some(doc.TextData {
+        content: "Overflowing centered text",
+        align_h: .Center,
+        align_v: .Middle,
+        auto_resize: .Fixed,
+        measured_w: 200.0,
+        measured_h: 100.0,
+    })
+    t_fx.effects.push(doc.Effect.drop_shadow(0.0, 4.0, 8.0, 0.0, geom.Color.black()))
+    let t_fx_id = d.add_node(f0_id, move t_fx)
+
+    let f1 = doc.Node.new(none, .Frame, "B1")
+    f1.x = 600.0; f1.y = 100.0; f1.w = 100.0; f1.h = 40.0; f1.clip_content = false
+    let f1_id = d.add_node(page, move f1)
+    let t_plain = doc.Node.new(none, .Text, "Plain")
+    t_plain.w = 80.0; t_plain.h = 20.0
+    t_plain.text = .Some(doc.TextData {
+        content: "A\nB\nC\nD\nE",
+        auto_resize: .Fixed,
+        align_v: .Bottom,
+        measured_w: 0.0,
+        measured_h: 0.0,
+    })
+    let t_plain_id = d.add_node(f1_id, move t_plain)
+
+    let fb = FrameBuf.new()
+    encode_page(d, page, EncodeOpts { editing_text: t_fx_id }, mut fb)
+    assert fb.text_count() == 2u32
+    assert read_u32_le(fb.texts, 64u64) == (TEXT_FLAG_EDITING | TEXT_FLAG_IN_OWN_LAYER)
+    assert read_u32_le(fb.texts, STRIDE_TEXT + 64u64) == 0u32
+    // FX_LAYER_HEADER carries FX_HDR_EDITING_TEXT and expanded center/middle overflow bounds:
+    // x = 100 - (200-100)/2 = 50, y = 100 - (100-40)/2 = 70, w = 200, h = 100.
+    assert fb.fx_count() == 2u32
+    assert (read_u32_le(fb.fx, 8u64) & FX_HDR_EDITING_TEXT) != 0u32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.fx, 16u64)) - 50.0f32) < 0.5f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.fx, 20u64)) - 70.0f32) < 0.5f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.fx, 24u64)) - 200.0f32) < 0.5f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.fx, 28u64)) - 100.0f32) < 0.5f32
+    // Chunk 0 has CHUNK_FLAG_HAS_EDITING_TEXT and covers negative overflow; Chunk 1 does not,
+    // and its unmeasured .Fixed bottom-aligned 5-line text expands min_y well above y=100.
+    assert fb.chunks.len() == 2u64
+    assert (fb.chunks[0u64].flags & CHUNK_FLAG_HAS_EDITING_TEXT) != 0u32
+    assert fb.chunks[0u64].min_x <= 50.0f32 && fb.chunks[0u64].max_x >= 250.0f32
+    assert fb.chunks[0u64].min_y <= 70.0f32 && fb.chunks[0u64].max_y >= 170.0f32
+    assert (fb.chunks[1u64].flags & CHUNK_FLAG_HAS_EDITING_TEXT) == 0u32
+    assert fb.chunks[1u64].min_y < 0.0f32
+
+    // Editing plain text (no own layer) sets only TEXT_FLAG_EDITING; export suppresses all edit flags.
+    encode_page(d, page, EncodeOpts { editing_text: t_plain_id }, mut fb)
+    assert read_u32_le(fb.texts, STRIDE_TEXT + 64u64) == TEXT_FLAG_EDITING
+    assert (fb.chunks[0u64].flags & CHUNK_FLAG_HAS_EDITING_TEXT) == 0u32
+    assert (fb.chunks[1u64].flags & CHUNK_FLAG_HAS_EDITING_TEXT) != 0u32
+
+    encode_page(d, page, EncodeOpts { editing_text: t_fx_id, is_export: true }, mut fb)
+    assert read_u32_le(fb.texts, 64u64) == 0u32
+    assert (read_u32_le(fb.fx, 8u64) & FX_HDR_EDITING_TEXT) == 0u32
+    assert (fb.chunks[0u64].flags & CHUNK_FLAG_HAS_EDITING_TEXT) == 0u32
+
+    // 3. 0%-opacity, hidden-fill, empty, and off-cull-rect edited text still emits OP_TEXT anchor.
+    let d2 = doc.Doc.new("ed2", "Anchor", 1u64)
+    let p2 = d2.pages[0u64]
+    let tz = doc.Node.new(none, .Text, "Ghost")
+    tz.x = 5000.0; tz.y = 5000.0; tz.w = 80.0; tz.h = 20.0; tz.opacity = 0.0f32
+    let hp2 = doc.Paint.solid(red); hp2.visible = false
+    tz.fills.push(move hp2)
+    tz.text = .Some(doc.TextData { content: "" })
+    let tz_id = d2.add_node(p2, move tz)
+    let cull = geom.Rect.new(0.0, 0.0, 100.0, 100.0)
+    encode_page(d2, p2, EncodeOpts { cull_rect: .Some(cull) }, mut fb)
+    assert fb.text_count() == 0u32
+    encode_page(d2, p2, EncodeOpts { cull_rect: .Some(cull), editing_text: tz_id }, mut fb)
+    assert fb.text_count() == 1u32
+    assert read_u32_le(fb.texts, 64u64) == TEXT_FLAG_EDITING
+    assert std.f32.from_bits(read_u32_le(fb.texts, 52u64)) == 0.0f32
+    let jo = read_u32_le(fb.texts, 56u64).to_u64()
+    let jl = read_u32_le(fb.texts, 60u64).to_u64()
+    let jz = std.text.from_utf8_lossy(fb.strings.view_of()[jo..(jo + jl)])
+    assert std.text.contains(jz, "\"nf\":true")
+}
+
+test "encode_smart_animate morphs matched solids, cross-fades text/gradient/image, and skips double-draw" {
+    let none = geom.NodeId.none()
+    let d = doc.Doc.new("sa1", "Morph", 1u64)
+    let page = d.pages[0u64]
+    let red = geom.Color.rgb_u32(0xff0000u32)
+    let blue = geom.Color.rgb_u32(0x0000ffu32)
+    let green = geom.Color.rgb_u32(0x00ff00u32)
+    let mid = geom.Color.lerp(red, blue, 0.5f32)
+
+    let fa = doc.Node.new(none, .Frame, "From")
+    fa.x = 0.0; fa.y = 0.0; fa.w = 200.0; fa.h = 100.0
+    fa.fills.push(doc.Paint.solid(geom.Color.black()))
+    let fa_id = d.add_node(page, move fa)
+
+    let fb_n = doc.Node.new(none, .Frame, "To")
+    fb_n.x = 400.0; fb_n.y = 50.0; fb_n.w = 200.0; fb_n.h = 100.0
+    fb_n.fills.push(doc.Paint.solid(geom.Color.white()))
+    let fb_id = d.add_node(page, move fb_n)
+
+    // Matched solid container with child (child must NOT be double-drawn when container is encoded),
+    // and different Paint/Effect IDs (as produced by frame duplication) still morph as ONE node.
+    let ca = doc.Node.new(none, .Frame, "Card"); ca.x = 10.0; ca.y = 10.0; ca.w = 60.0; ca.h = 40.0
+    let cpa = doc.Paint.solid(red); cpa.id = 11u32; ca.fills.push(move cpa)
+    let ca_id = d.add_node(fa_id, move ca)
+    let cb = doc.Node.new(none, .Frame, "Card"); cb.x = 50.0; cb.y = 20.0; cb.w = 100.0; cb.h = 60.0
+    let cpb = doc.Paint.solid(blue); cpb.id = 22u32; cb.fills.push(move cpb)
+    let cb_id = d.add_node(fb_id, move cb)
+    let c_kid = doc.Node.new(none, .Rect, "Inner"); c_kid.w = 10.0; c_kid.h = 10.0
+    c_kid.fills.push(doc.Paint.solid(green))
+    let c_kid_id = d.add_node(cb_id, move c_kid)
+
+    // Matched text with changed content -> cross-fade (2 OP_TEXT at t=0.5, 1 at t=1.0).
+    let ta = doc.Node.new(none, .Text, "Title"); ta.w = 80.0; ta.h = 20.0
+    ta.text = .Some(doc.TextData { content: "Start" })
+    let ta_id = d.add_node(fa_id, move ta)
+    let tb = doc.Node.new(none, .Text, "Title"); tb.w = 80.0; tb.h = 20.0
+    tb.text = .Some(doc.TextData { content: "Done" })
+    let tb_id = d.add_node(fb_id, move tb)
+
+    // Matched image with changed asset -> cross-fade (2 ImageDraws at t=0.5).
+    let ia = doc.Node.new(none, .Rect, "Photo"); ia.w = 40.0; ia.h = 40.0
+    ia.fills.push(doc.Paint.image("img_a", 40u32, 40u32, .Fill))
+    let ia_id = d.add_node(fa_id, move ia)
+    let ib = doc.Node.new(none, .Rect, "Photo"); ib.w = 40.0; ib.h = 40.0
+    ib.fills.push(doc.Paint.image("img_b", 40u32, 40u32, .Fill))
+    let ib_id = d.add_node(fb_id, move ib)
+
+    // Matched identical gradient (different Paint.id) -> single shape, no cross-fade dip.
+    let ga = doc.Node.new(none, .Rect, "Grad"); ga.w = 30.0; ga.h = 20.0
+    let gpa = doc.Paint.linear(red, blue, geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 0.0)); gpa.id = 1u32
+    ga.fills.push(move gpa)
+    let ga_id = d.add_node(fa_id, move ga)
+    let gb = doc.Node.new(none, .Rect, "Grad"); gb.w = 60.0; gb.h = 20.0
+    let gpb = doc.Paint.linear(red, blue, geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 0.0)); gpb.id = 2u32
+    gb.fills.push(move gpb)
+    let gb_id = d.add_node(fb_id, move gb)
+
+    // Unmatched group (skipped) + unmatched fading-in child `c_kid`.
+    let grp = doc.Node.new(none, .Group, "Grp"); grp.w = 20.0; grp.h = 20.0
+    let grp_id = d.add_node(fb_id, move grp)
+
+    let zr = geom.Radii.zero()
+    let layers: Vec<MorphLayer> = [
+        MorphLayer { node_id: cb_id, from_id: ca_id, to_id: cb_id, matched: true, x: 30.0, y: 15.0, w: 80.0, h: 50.0, rot: 0.0, opacity: 1.0f32, radii: geom.Radii.all(8.0), color: mid, has_color: true },
+        MorphLayer { node_id: c_kid_id, from_id: none, to_id: c_kid_id, matched: false, x: 35.0, y: 20.0, w: 10.0, h: 10.0, rot: 0.0, opacity: 0.5f32, radii: zr, color: green, has_color: true },
+        MorphLayer { node_id: grp_id, from_id: none, to_id: grp_id, matched: false, x: 0.0, y: 0.0, w: 20.0, h: 20.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+        MorphLayer { node_id: tb_id, from_id: ta_id, to_id: tb_id, matched: true, x: 10.0, y: 70.0, w: 80.0, h: 20.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+        MorphLayer { node_id: ib_id, from_id: ia_id, to_id: ib_id, matched: true, x: 120.0, y: 10.0, w: 50.0, h: 50.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+        MorphLayer { node_id: gb_id, from_id: ga_id, to_id: gb_id, matched: true, x: 120.0, y: 70.0, w: 45.0, h: 20.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+    ]
+
+    let fb = FrameBuf.new()
+    encode_smart_animate(d, fa_id, fb_id, 0.5, mid, true, geom.Radii.all(12.0), layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.clip_count() == 1u32
+    // Shapes: 1 bg + 1 morphed Card (not 2, and child not recursed) + 1 unmatched Inner + 1 single Grad = 4.
+    assert fb.shape_count() == 4u32
+    // Card aligned to to_id.world_bounds (400, 50) + (30, 15) = (430, 65), interpolated color `mid`.
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.shapes, STRIDE_SHAPE + 16u64)) - 430.0f32) < 0.01f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.shapes, STRIDE_SHAPE + 20u64)) - 65.0f32) < 0.01f32
+    assert read_u32_le(fb.shapes, STRIDE_SHAPE + 64u64) == mid.to_abgr_u32()
+    // Changed text cross-fades at 0.5 / 0.5; changed image cross-fades at 0.5 / 0.5.
+    assert fb.text_count() == 2u32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.texts, 52u64)) - 0.5f32) < 0.01f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.texts, STRIDE_TEXT + 52u64)) - 0.5f32) < 0.01f32
+    assert fb.img_count() == 2u32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.images, 96u64)) - 0.5f32) < 0.01f32
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.images, STRIDE_IMAGE + 96u64)) - 0.5f32) < 0.01f32
+    assert fb.scene_str_end == fb.strings.len() && fb.scene_str_end > 0u64
+
+    // At t = 0.0 and t = 1.0, only one half of cross-faded text & image emits (zero pop).
+    encode_smart_animate(d, fa_id, fb_id, 0.0, geom.Color.black(), true, geom.Radii.all(12.0), layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.text_count() == 1u32 && fb.img_count() == 1u32
+    encode_smart_animate(d, fa_id, fb_id, 1.0, geom.Color.white(), true, geom.Radii.all(12.0), layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.text_count() == 1u32 && fb.img_count() == 1u32
+
+    // Boolean draws as a leaf and its flattened operand descendant is skipped;
+    // Vector scales from orig (20x20) to interpolated (40x60) via world_xf.
+    let bn = doc.Node.new(none, .Boolean, "Bool"); bn.w = 20.0; bn.h = 20.0
+    bn.fills.push(doc.Paint.solid(red))
+    let bn_id = d.add_node(fb_id, move bn)
+    let bo = doc.Node.new(none, .Rect, "Op"); bo.w = 20.0; bo.h = 20.0
+    bo.fills.push(doc.Paint.solid(green))
+    let bo_id = d.add_node(bn_id, move bo)
+    let vn = doc.Node.new(none, .Vector, "Vec"); vn.w = 20.0; vn.h = 20.0
+    vn.vector = .Some(vector.shape_to_path(.Rect, 20.0, 20.0, zr, doc.ShapeGeom {}))
+    vn.fills.push(doc.Paint.solid(blue))
+    let vn_id = d.add_node(fb_id, move vn)
+    let bv_layers: Vec<MorphLayer> = [
+        MorphLayer { node_id: bn_id, from_id: none, to_id: bn_id, matched: false, x: 0.0, y: 0.0, w: 20.0, h: 20.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+        MorphLayer { node_id: bo_id, from_id: none, to_id: bo_id, matched: false, x: 0.0, y: 0.0, w: 20.0, h: 20.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+        MorphLayer { node_id: vn_id, from_id: none, to_id: vn_id, matched: false, x: 100.0, y: 10.0, w: 40.0, h: 60.0, rot: 0.0, opacity: 1.0f32, radii: zr, color: geom.Color.clear(), has_color: false },
+    ]
+    encode_smart_animate(d, fa_id, fb_id, 0.5, geom.Color.clear(), false, zr, bv_layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.shape_count() == 0u32 // operand Rect skipped (Boolean & Vector emit OP_TRIS)
+    let max_vx = -1.0e9f32
+    let max_vy = -1.0e9f32
+    for vi in 0u64..fb.vert_count().to_u64() {
+        let cov = std.f32.from_bits(read_u32_le(fb.verts, vi * STRIDE_VERT + 20u64))
+        if cov > 0.5f32 {
+            let vx = std.f32.from_bits(read_u32_le(fb.verts, vi * STRIDE_VERT))
+            let vy = std.f32.from_bits(read_u32_le(fb.verts, vi * STRIDE_VERT + 4u64))
+            if vx > max_vx { max_vx = vx }
+            if vy > max_vy { max_vy = vy }
+        }
+    }
+    // Vector at (400+100, 50+10) = (500, 60) scaled to 40x60 -> max (540, 120).
+    assert std.f32.abs(max_vx - 540.0f32) < 1.5f32
+    assert std.f32.abs(max_vy - 120.0f32) < 1.5f32
+
+    // Complex gradient root frames + stroke cross-fade root fills and emit root stroke after layers.
+    let .Some(fi) = d.idx_of(fa_id) else { assert false; return }
+    let .Some(ti) = d.idx_of(fb_id) else { assert false; return }
+    d.nodes[fi].fills = [doc.Paint.linear(red, green, geom.Pt.new(0.0, 0.0), geom.Pt.new(1.0, 0.0))]
+    d.nodes[ti].fills = [doc.Paint.linear(blue, green, geom.Pt.new(0.0, 0.0), geom.Pt.new(0.0, 1.0))]
+    d.nodes[ti].strokes = [doc.Stroke.solid(red, 2.0, .Inside)]
+    let empty_layers: Vec<MorphLayer> = []
+    encode_smart_animate(d, fa_id, fb_id, 0.25, geom.Color.clear(), false, zr, empty_layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.shape_count() == 3u32 // from grad + to grad + to stroke
+    assert read_u32_le(fb.shapes, 52u64) == PK_LINEAR
+    assert read_u32_le(fb.shapes, STRIDE_SHAPE + 52u64) == PK_LINEAR
+    assert std.f32.abs(std.f32.from_bits(read_u32_le(fb.shapes, STRIDE_SHAPE + 76u64)) - 0.25f32) < 0.01f32
+    assert read_u32_le(fb.shapes, 2u64 * STRIDE_SHAPE + 48u64) == SK_RECT_STROKE
+
+    // Missing from_id falls back to encode_page(only_node: to_id).
+    encode_smart_animate(d, none, fb_id, 0.5, geom.Color.clear(), false, zr, empty_layers.view_of(), EncodeOpts {}, mut fb)
+    assert fb.text_count() == 1u32 && fb.img_count() == 1u32
 }

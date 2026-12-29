@@ -99,6 +99,7 @@ pub struct EditorRuntime {
     pub pending_aes: Map<u32, PendingAes> = Map.new<u32, PendingAes>()
     pub pending_font_css: Map<u32, (str, u16, bool)> = Map.new<u32, (str, u16, bool)>()
     pub pending_raster: Map<u32, (geom.NodeId, u64)> = Map.new<u32, (geom.NodeId, u64)>()
+    pub pending_raster_tf: Map<u32, u64> = Map.new<u32, u64>()
     pub pending_raster_rpc: Vec<PendingExport> = []
     pub pending_bleed: Vec<PendingBleed> = []
     pub pending_seg: Vec<PendingSeg> = []
@@ -150,9 +151,10 @@ pub struct EditorRuntime {
     pub rtc_remote_sdp: str = ""
     pub rtc_open_ids: Vec<u32> = []
 
-    pub text_edit_orig: str = ""
-    pub text_edit_before: Vec<doc.Node> = []
-    pub last_text_edit_style: str = ""
+    pub scene_encode_count: u64 = 0u64
+    pub page_layout_count: u64 = 0u64
+    pub gpu_submit_count: u64 = 0u64
+    pub overlay_present_count: u64 = 0u64
 
     pub next_ws_id: u32 = 1u32
     pub next_req_id: u32 = 1u32
@@ -389,6 +391,12 @@ priv fn mn_drain_queued(mut h: web.IslandHost<EditorRuntime, Msg>, mut dirty: bo
 priv fn mn_commit_or_cmds(mut h: web.IslandHost<EditorRuntime, Msg>, dirty: bool, mut out: [u8]) -> u32 needs { BdHost } {
     let d = dirty || h.state.app.chrome_dirty
     mn_drain_queued(mut h, mut d)
+    te_reconcile_external(mut h.state, mut h.cmds)
+    te_flush_host_cmds(mut h.state, mut h.cmds)
+    if h.state.app.need_stage_sync {
+        h.state.app.need_stage_sync = false
+        h.cmds.ext(0u32, "{\"op\":\"stage.sync\"}")
+    }
     if h.state.app.font_favs_dirty {
         hi_flush_font_favs(mut h.state, mut h.cmds)
     }
@@ -493,6 +501,7 @@ priv fn mn_on_fonts_ready(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>) needs 
             let tmp = render.RhiBuf.new()
             rt.text.bump_font_gen(mut tmp)
             hi_submit_rhi_free_buf(true, mut tmp)
+            te_invalidate_layout(mut rt.app)
             rt.gpu.invalidate_frame()
             rt.ov.invalidate()
             hi_emit_frame(mut cmds, false)
@@ -570,6 +579,38 @@ priv fn mn_build_stats_json(mut rt: EditorRuntime) -> str {
     doc.push_json_f64(mut b, rt.gpu.render_scale().to_f64())
     b.push_str(",\"nodeCount\":")
     b.push_u64(nc)
+    b.push_str(",\"stageX\":")
+    doc.push_json_f64(mut b, rt.app.cam.stage_x)
+    b.push_str(",\"stageY\":")
+    doc.push_json_f64(mut b, rt.app.cam.stage_y)
+    b.push_str(",\"stageW\":")
+    doc.push_json_f64(mut b, rt.app.cam.stage_w)
+    b.push_str(",\"stageH\":")
+    doc.push_json_f64(mut b, rt.app.cam.stage_h)
+    b.push_str(",\"sceneEncodes\":")
+    b.push_u64(rt.scene_encode_count)
+    b.push_str(",\"pageLayouts\":")
+    b.push_u64(rt.page_layout_count)
+    b.push_str(",\"gpuSubmits\":")
+    b.push_u64(rt.gpu_submit_count)
+    b.push_str(",\"overlayPresents\":")
+    b.push_u64(rt.overlay_present_count)
+    b.push_str(",\"editingText\":")
+    if rt.app.text_edit is .Some(te) {
+        doc.push_json_str(mut b, te.node_id.to_key())
+        b.push_str(",\"textEditAnchor\":")
+        b.push_u64(te.anchor.byte.to_u64())
+        b.push_str(",\"textEditFocus\":")
+        b.push_u64(te.focus.byte.to_u64())
+        b.push_str(",\"textEditCaretVis\":")
+        b.push_str(if te.caret_visible { "true" } else { "false" })
+        b.push_str(",\"textEditHideHandles\":")
+        b.push_str(if te.hide_handles { "true" } else { "false" })
+        b.push_str(",\"textEditPreedit\":")
+        b.push_str(if te.preedit_active { "true" } else { "false" })
+    } else {
+        b.push_str("null")
+    }
     b.push_str(",\"digest\":")
     doc.push_json_str(mut b, dig)
     b.push_byte('}')
@@ -816,6 +857,21 @@ pub fn bd_resize(handle: u64, win_w: f32, win_h: f32, sx: f32, sy: f32, sw: f32,
     } else {
         (fsx, fsy, fsw, fsh)
     }
+    let cam0 = bx.host.state.app.cam
+    let same_vp = !first_valid
+        && !is_present
+        && !(ww > 900.0 && bx.host.state.app.mobile_drawer != 0u8)
+        && std.f64.abs(cam0.win_w - ww) < 1.0e-4
+        && std.f64.abs(cam0.win_h - wh) < 1.0e-4
+        && std.f64.abs(cam0.stage_x - vsx) < 1.0e-4
+        && std.f64.abs(cam0.stage_y - vsy) < 1.0e-4
+        && std.f64.abs(cam0.stage_w - vsw) < 1.0e-4
+        && std.f64.abs(cam0.stage_h - vsh) < 1.0e-4
+        && std.f64.abs(cam0.dpr - fdpr) < 1.0e-4
+    if same_vp {
+        let _ = std.hot.try_box_put<MnBox>(handle, move bx)
+        return 0u32
+    }
     bx.host.state.app.cam.set_viewport(ww, wh, vsx, vsy, vsw, vsh, fdpr, !first_valid && !is_present)
     if is_present && bx.host.state.app.player.current_frame.is_some() {
         if first_valid { bx.host.state.did_initial_fit = true }
@@ -872,6 +928,11 @@ pub fn bd_pointer(
             if po_restore_before_after(mut bx.host.state.app) { reqs.push(.RequestFrame(true)); r = r | MN_RET_CHROME | MN_RET_FRAME }
         }
         flush_side_reqs(mut bx.host.state, mut reqs, mut bx.host.cmds)
+        te_flush_host_cmds(mut bx.host.state, mut bx.host.cmds)
+        if bx.host.state.app.need_stage_sync {
+            bx.host.state.app.need_stage_sync = false
+            bx.host.cmds.ext(0u32, "{\"op\":\"stage.sync\"}")
+        }
         if kind == scene.PTR_MOVE {
             hi_maybe_send_presence(mut bx.host.state, mut bx.host.cmds)
         } else if kind == scene.PTR_UP {
@@ -957,10 +1018,14 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             p_changed = bx.host.state.app.player.step(bx.host.state.app.d, p_dt)
             let flash_ended = was_flashing && bx.host.state.app.player.hotspot_flash_ms <= 0.0
             if p_changed { let _ = up_sync_present_vars(mut bx.host.state.app) }
-            if p_changed || flash_ended || bx.host.state.app.player.current_frame != prev_cf {
+            if p_changed || bx.host.state.app.player.current_frame != prev_cf {
                 bx.host.state.app.scene_dirty = true
                 bx.host.state.app.overlay_dirty = true
-                bx.host.state.app.chrome_dirty = true
+                if bx.host.state.app.player.current_frame != prev_cf {
+                    bx.host.state.app.chrome_dirty = true
+                }
+            } else if flash_ended || (bx.host.state.app.player.hotspot_flash_ms > 0.0 && bx.host.state.app.player.hotspot_flash_ms <= 180.0) {
+                bx.host.state.app.overlay_dirty = true
             }
             let cf = bx.host.state.app.player.current_frame
             let sm = bx.host.state.app.player.scale_mode
@@ -980,10 +1045,37 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
         hi_flush_coalescer(mut bx.host.state, false, mut bx.host.cmds)
         hi_maybe_send_presence(mut bx.host.state, mut bx.host.cmds)
 
+        // Keep live photo previews and canvas-native text editing reconciled before layout/encode.
+        if bx.host.state.app.transform_active && bx.host.state.ts.transform_node.is_some()
+            && po_target_node(bx.host.state.app) != bx.host.state.ts.transform_node
+        {
+            let _ = po_restore_transform_preview(mut bx.host.state.app, mut bx.host.state.ts)
+            bx.host.state.app.transform_active = false
+            bx.host.state.app.transform_quad = .None
+            if bx.host.state.app.tool is .FreeTransform { bx.host.state.app.tool = .Move }
+            bx.host.state.app.chrome_dirty = true
+        } else if !bx.host.state.app.transform_active && bx.host.state.ts.transform_node.is_some() {
+            let _ = po_restore_transform_preview(mut bx.host.state.app, mut bx.host.state.ts)
+        } else if bx.host.state.app.transform_active && bx.host.state.ts.transform_preview_dirty {
+            let _ = po_flush_transform_preview(mut bx.host.state.app, mut bx.host.state.ts)
+        }
+        if bx.host.state.app.liquify_active && bx.host.state.ts.liquify_node.is_some()
+            && po_target_node(bx.host.state.app) != bx.host.state.ts.liquify_node
+        {
+            let _ = po_restore_liquify_preview(mut bx.host.state.app, mut bx.host.state.ts)
+            bx.host.state.app.liquify_active = false
+            if bx.host.state.app.tool is .Liquify { bx.host.state.app.tool = .Move }
+            bx.host.state.app.chrome_dirty = true
+        } else if !bx.host.state.app.liquify_active && bx.host.state.ts.liquify_node.is_some() {
+            let _ = po_restore_liquify_preview(mut bx.host.state.app, mut bx.host.state.ts)
+        }
+        te_reconcile_external(mut bx.host.state, mut bx.host.cmds)
+
         // Layout if stale.
         if bx.host.state.app.d.layout_rev != bx.host.state.app.last_layout_rev {
             let pid = bx.host.state.app.page_id
             layout.layout_page(mut bx.host.state.app.d, pid)
+            bx.host.state.page_layout_count = bx.host.state.page_layout_count.wrapping_add(1u64)
             bx.host.state.app.last_layout_rev = bx.host.state.app.d.layout_rev
             bx.host.state.app.scene_dirty = true
             bx.host.state.app.overlay_dirty = true
@@ -1013,27 +1105,101 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             }
             let pid = bx.host.state.app.page_id
             if is_present && bx.host.state.app.player.transition is .Some(tr) && !(tr.kind is .Instant) {
-                scene.encode_transition(
-                    bx.host.state.app.d,
-                    tr.from_frame, tr.to_frame, tr.kind, tr.dir, tr.progress,
-                    opts, mut bx.host.state.app.fb,
-                )
+                let did_morph = false
+                if tr.kind is .SmartAnimate && !tr.pairs.is_empty() {
+                    if flow.sample_smart_animate_frame(bx.host.state.app.d, tr) is .Some(sf) {
+                        let mls: Vec<scene.MorphLayer> = Vec.with_capacity(sf.layers.len())
+                        for mi in 0u64..sf.layers.len() {
+                            let sl = sf.layers[mi]
+                            mls.push(scene.MorphLayer {
+                                node_id: sl.node_id,
+                                from_id: sl.from_id,
+                                to_id: sl.to_id,
+                                matched: sl.matched,
+                                x: sl.x, y: sl.y, w: sl.w, h: sl.h,
+                                rot: sl.rot, opacity: sl.opacity, radii: sl.radii,
+                                color: sl.color, has_color: sl.has_color,
+                            })
+                        }
+                        scene.encode_smart_animate(
+                            bx.host.state.app.d,
+                            tr.from_frame, tr.to_frame, tr.progress,
+                            sf.bg, sf.has_bg, sf.radii, mls.view_of(),
+                            opts, mut bx.host.state.app.fb,
+                        )
+                        did_morph = true
+                    }
+                }
+                if !did_morph {
+                    scene.encode_transition(
+                        bx.host.state.app.d,
+                        tr.from_frame, tr.to_frame, tr.kind, tr.dir, tr.progress,
+                        opts, mut bx.host.state.app.fb,
+                    )
+                }
             } else {
                 scene.encode_page(bx.host.state.app.d, pid, opts, mut bx.host.state.app.fb)
             }
+            bx.host.state.scene_encode_count = bx.host.state.scene_encode_count.wrapping_add(1u64)
             bx.host.state.app.scene_dirty = false
             bx.host.state.app.last_encoded_rev = bx.host.state.app.d.rev
             bx.host.state.app.last_encoded_page = pid
             bx.host.state.app.last_outline = bx.host.state.app.outline_mode
             bx.host.state.app.last_editing_text = bx.host.state.app.editing_text
             bx.host.state.last_only_node = only_node
+            let te_opt = std.mem.replace(mut bx.host.state.app.text_edit, .None)
+            if te_opt is .Some(te) {
+                if te.fast_path_dirty {
+                    te.fast_path_dirty = false
+                    te.edit_gen = te.edit_gen.wrapping_add(1u64)
+                }
+                bx.host.state.app.text_edit = .Some(move te)
+            }
             scene_rebuilt = true
         }
+
+        // Refresh active text edit layout and GPU override before building overlays and rendering.
+        te_sync_gpu(mut bx.host.state)
 
         let ov_rebuilt = false
         if bx.host.state.app.overlay_dirty || scene_rebuilt || cam_moved {
             if is_present {
                 bx.host.state.app.fb.clear_overlays()
+                let flash = bx.host.state.app.player.hotspot_flash_ms
+                let show_hs = bx.host.state.app.player.show_hotspots
+                let p_active = bx.host.state.app.player.active && bx.host.state.app.player.transition is .None
+                if p_active && (show_hs || flash > 0.0) {
+                    let cf = bx.host.state.app.player.current_frame
+                    if bx.host.state.app.d.idx_of(cf) is .Some(cfi) {
+                        let fade: f32 = if show_hs || flash >= 150.0 {
+                            1.0f32
+                        } else {
+                            geom.clamp_f32((flash / 150.0).to_f32(), 0.0f32, 1.0f32)
+                        }
+                        let brand = geom.Color.rgb_u32(0xe12631u32)
+                        let stroke_abgr = brand.with_alpha(fade).to_abgr_u32()
+                        let fill_abgr = brand.with_alpha(0.18f32 * fade).to_abgr_u32()
+                        let ox = bx.host.state.app.d.nodes[cfi].world_bounds.x
+                        let oy = bx.host.state.app.d.nodes[cfi].world_bounds.y
+                        let pcam = bx.host.state.app.cam
+                        let spots = bx.host.state.app.player.hotspots(bx.host.state.app.d)
+                        for si in 0u64..spots.len() {
+                            let (_, sr) = spots[si]
+                            let p0 = pcam.world_to_screen(ox + sr.x, oy + sr.y)
+                            let sw = (sr.w * pcam.zoom).to_f32()
+                            let sh = (sr.h * pcam.zoom).to_f32()
+                            if sw > 0.5f32 && sh > 0.5f32 {
+                                bx.host.state.app.fb.push_ov(
+                                    scene.OV_RECT, scene.OVF_SCREEN_SPACE | scene.OVF_FILLED,
+                                    stroke_abgr, fill_abgr,
+                                    p0.x.to_f32(), p0.y.to_f32(), sw, sh,
+                                    1.0f32, 4.0f32, 0.0f32, 0.0f32,
+                                    0u32, 0u32, 0u32, 0u32,
+                                )
+                            }
+                        }
+                    }
+                }
             } else {
                 let inp = build_overlay_input(bx.host.state.app, bx.host.state.ts)
                 let pid = bx.host.state.app.page_id
@@ -1126,6 +1292,14 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
             if bx.host.state.gpu.last_frame_submitted() {
                 mn_flush_rhi(mut bx.host.state.gpu, bx.host.state.app.fb, bx.host.state.app.photo)
                 gpu_submitted = true
+                bx.host.state.gpu_submit_count = bx.host.state.gpu_submit_count.wrapping_add(1u64)
+            }
+            if !is_present && te_note_mask_flag(mut bx.host.state.app, bx.host.state.gpu.active_text_sel_in_mask()) {
+                let inp = build_overlay_input(bx.host.state.app, bx.host.state.ts)
+                let pid = bx.host.state.app.page_id
+                let cam = bx.host.state.app.cam
+                scene.encode_overlays(bx.host.state.app.d, pid, cam, inp, mut bx.host.state.app.fb)
+                hdr.flags = hdr.flags | scene.FF_OVERLAY_DIRTY
             }
         }
 
@@ -1138,6 +1312,7 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
         )
         if ov_out.overlay_dirty && !ov_out.overlay_bwc2.is_empty() {
             BdHost.c2d_present(MN_C2D_OVERLAY, ov_out.overlay_bwc2.view_of())
+            bx.host.state.overlay_present_count = bx.host.state.overlay_present_count.wrapping_add(1u64)
         }
         if ov_out.ruler_x_dirty && !ov_out.ruler_x_bwc2.is_empty() {
             BdHost.c2d_present(MN_C2D_RULER_X, ov_out.ruler_x_bwc2.view_of())
@@ -1163,7 +1338,11 @@ pub fn bd_frame(handle: u64, now_ms: f64, dt_ms: f32, force_scene: u32) -> u32 {
         }
 
         hi_drain_media_requests(mut bx.host.state, mut bx.host.cmds)
-        hi_sync_inline_editor(mut bx.host.state, mut bx.host.cmds)
+        te_flush_host_cmds(mut bx.host.state, mut bx.host.cmds)
+        if bx.host.state.app.need_stage_sync {
+            bx.host.state.app.need_stage_sync = false
+            bx.host.cmds.ext(0u32, "{\"op\":\"stage.sync\"}")
+        }
 
         if !bx.host.state.first_frame_done && bx.host.state.gpu_ready {
             bx.host.state.first_frame_done = true

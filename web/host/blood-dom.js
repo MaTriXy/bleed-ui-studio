@@ -150,12 +150,12 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     if (n.id === "bd-quick-input" || n.getAttribute?.("role") === "combobox" || n.closest?.(".bd-search")) return;
     if (ev.key === "Escape") {
       const isRename = n.classList?.contains("bd-layer-rename") || n.classList?.contains("bd-file-name");
-      const inModal = !isRename && Boolean(n.closest?.('[aria-modal="true"]'));
+      const inOverlay = !isRename && Boolean(n.closest?.('[aria-modal="true"], .bd-popover'));
       const dirty = n.__bdModelVal !== undefined && n.value !== n.__bdModelVal;
       delete n.__bdPendingVal;
       if (isRename) n.value = "";
       else if (n.__bdModelVal !== undefined) n.value = n.__bdModelVal;
-      if (inModal && !dirty) { n.blur(); return; }
+      if (inOverlay && !dirty) { n.blur(); return; }
       ev.preventDefault();
       ev.stopPropagation();
       n.blur();

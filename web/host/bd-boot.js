@@ -49,7 +49,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const memoryRef = { memory: null }, randBuf = new Uint8Array(8), randDv = new DataView(randBuf.buffer);
   const pendingIn = [], pendingQa = new Map(), pendingRpc = new Map(), exportMeta = new Map(), cleanups = [];
   let app = null, rhi = null, destroyed = false, inWasm = false, isReady = false, resolveReady;
-  let canvasEl = null, overlayEl = null, stageEl = null, stageOvEl = null, rxEl = null, ryEl = null, ro = null;
+  let canvasEl = null, overlayEl = null, stageEl = null, rxEl = null, ryEl = null, ro = null;
+  let needStageSync = false, stageSyncQueued = false, stageRaf = 0;
+  const stageTransitions = new Set();
   let rafId = 0, rafChained = false, schedAt = 0, settleTimer = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
   let lastSizeKey = "", tickId = 0, dragCleanup = null, dropDepth = 0, reqSeq = 1, lastDownX = null, lastDownY = null, fontsP = null, fontsTimer = 0;
   const readyPromise = new Promise((ok) => { resolveReady = ok; });
@@ -134,6 +136,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
 
   function runFrame(force, dtMs) {
     if (destroyed || !app || inWasm) return 0;
+    if (needStageSync) syncResize(true);
     if (settleTimer) { win.clearTimeout(settleTimer); settleTimer = 0; }
     const flags = typeof force === "number" ? (force >>> 0) : (force ? 1 : 0);
     const t0 = performance.now();
@@ -145,6 +148,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
 
   function syncResize(force = false) {
     if (destroyed || !app || inWasm) return;
+    if (force) needStageSync = false;
     const ww = win.innerWidth || 1, wh = win.innerHeight || 1, dpr = win.devicePixelRatio || 1;
     const r = stageEl?.getBoundingClientRect?.() || { left: 0, top: 0, width: ww, height: wh };
     const key = `${ww},${wh},${r.left},${r.top},${r.width},${r.height},${dpr}`;
@@ -153,20 +157,62 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     handleRet(withWasm(() => app.ex.bd_resize(app.handle, ww, wh, r.left, r.top, r.width, r.height, dpr) >>> 0));
   }
 
+  function afterApply() {
+    refreshRefs();
+    // notify() can apply a complete patch inside withWasm. Coalesce its layout reads
+    // until the host can call bd_resize again, retaining any explicit stage.sync.
+    if (!inWasm) syncResize(needStageSync);
+    else if (!stageSyncQueued) {
+      stageSyncQueued = true;
+      queueMicrotask(() => { stageSyncQueued = false; syncResize(needStageSync); });
+    }
+  }
+
+  // ResizeObserver misses changes of origin when both stage edges move together.
+  const transitionEvents = ["transitionrun", "transitionend", "transitioncancel"];
+  function trackStage() {
+    stageRaf = 0;
+    syncResize(false);
+    if (stageTransitions.size && !stageRaf) stageRaf = win.requestAnimationFrame(trackStage);
+  }
+  function onStageTransition(e) {
+    if (e.target !== stageEl || !/^(left|right|inset(?:-.+)?)$/.test(e.propertyName)) return;
+    if (e.type === "transitionrun") {
+      stageTransitions.add(e.propertyName);
+      if (!stageRaf) stageRaf = win.requestAnimationFrame(trackStage);
+    } else {
+      stageTransitions.delete(e.propertyName);
+      if (stageTransitions.size) return;
+      if (stageRaf) win.cancelAnimationFrame(stageRaf);
+      stageRaf = 0;
+      syncResize(true);
+    }
+  }
+  function unbindStage(el) {
+    for (const ev of transitionEvents) el?.removeEventListener(ev, onStageTransition);
+    if (stageRaf) win.cancelAnimationFrame(stageRaf);
+    stageRaf = 0;
+    stageTransitions.clear();
+  }
+  cleanups.push(() => unbindStage(stageEl));
+
   function refreshRefs() {
     const prevRx = rxEl, prevRy = ryEl, prevStage = stageEl;
     if (!canvasEl?.isConnected) canvasEl = root.querySelector("canvas.bd-canvas");
     if (!overlayEl?.isConnected) overlayEl = root.querySelector("canvas.bd-overlay-canvas");
     if (!stageEl?.isConnected) stageEl = root.querySelector(".bd-stage");
-    if (!stageOvEl?.isConnected) stageOvEl = root.querySelector(".bd-stage-overlay");
     if (!rxEl?.isConnected || !ryEl?.isConnected) {
       const hasR = !!root.querySelector(".bd-ruler");
       if (!rxEl?.isConnected) rxEl = hasR ? root.querySelector('.bd-ruler[data-axis="x"] > canvas') : null;
       if (!ryEl?.isConnected) ryEl = hasR ? root.querySelector('.bd-ruler[data-axis="y"] > canvas') : null;
     }
-    if (ro && stageEl !== prevStage) { if (prevStage) ro.unobserve(prevStage); if (stageEl) ro.observe(stageEl); }
+    if (stageEl !== prevStage) {
+      unbindStage(prevStage);
+      for (const ev of transitionEvents) stageEl?.addEventListener(ev, onStageTransition);
+      if (prevStage) ro?.unobserve(prevStage);
+      if (stageEl) ro?.observe(stageEl);
+    }
     if ((rxEl && rxEl !== prevRx) || (ryEl && ryEl !== prevRy)) scheduleFrame(true);
-    return stageEl !== prevStage;
   }
 
   const sendRgba = (reqId, w, h, u8) => sendBin(packTag(8, 12, (dv) => {
@@ -266,8 +312,9 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     onRgba: (reqId, _h, w, h, u8) => sendRgba(reqId, w, h, u8), onMissing: (hash) => sendExt({ op: "img.missing", hash }),
   });
   const text = createTextShim({
+    hostEl: doc.body,
     onFontLoaded: (family, weight, style, ok) => sendExt({ op: "font.loaded", family, weight, style, ok }),
-    onTextEdit: (e) => { if (e.kind !== "select") sendExt({ op: `text_edit.${e.kind}`, text: e.text }); },
+    onTextEdit: (msg) => sendExt(msg),
   });
   const net = createNetShim({
     onBcMsg: (u8) => sendBin(packTag(1, 0, null, u8)),
@@ -456,8 +503,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     "fonts.ensure": () => void ensureFonts(),
     "ml.status": (m) => void readMlStatus().then((s) => sendExt({ op: "ml.status", reqId: (m.reqId || 0) >>> 0, ...s })).catch(() => sendExt({ op: "ml.status", reqId: (m.reqId || 0) >>> 0, supported: false, cachedFast: false, cachedHd: false, loadedFast: false, loadedHd: false })),
     "ml.preload": (m) => { const model = ML_MODELS.includes(m.model) && m.model !== "auto" ? m.model : "fast", reqId = (m.reqId || 0) >>> 0; void getMl().then(async (ml) => { const ok = ml ? !!(await ml.preload(model).catch(() => false)) : false; const s = await readMlStatus(); sendExt({ op: "ml.preload", reqId, model, ok, ...s }); }).catch(() => sendExt({ op: "ml.preload", reqId, model, ok: false })); },
-    "text_edit.open": (m) => text.openInlineEditor(stageOvEl || stageEl || root, m.style, m.text),
-    "text_edit.update": (m) => text.updateInlineEditor(m.style), "text_edit.close": () => text.closeInlineEditor(),
+    "text_edit.open": text.openTextEdit,
+    "text_edit.sync": text.syncTextEdit,
+    "text_edit.caret": text.moveTextCaret,
+    "text_edit.wake": text.wakeTextEdit,
+    "text_edit.close": (m) => { if (text.closeTextEdit(m)) focusCanvasPtr(); },
+    "stage.sync": () => { needStageSync = true; if (!inWasm) afterApply(); },
     "drag.start": (m) => startDrag(m.cursor, m.x, m.y), "drag.stop": () => dragCleanup?.(),
     "eyedrop.open": () => typeof win.EyeDropper === "function" ? new win.EyeDropper().open().then((r) => sendExt({ op: "eyedrop.color", hex: r.sRGBHex })).catch(noop) : sendExt({ op: "eyedrop.fallback" }),
     "shader.validate": (m) => { const reqId = (m.reqId || 0) >>> 0; void Promise.resolve().then(() => (rhi?.validateShader ? rhi.validateShader(m.code) : { ok: true, skipped: true, msg: "" })).then((r) => sendExt({ op: "shader.validate", reqId, ok: !!r?.ok, msg: String(r?.msg || "") })).catch(() => sendExt({ op: "shader.validate", reqId, ok: true, msg: "" })); },
@@ -530,10 +581,10 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   try {
     app = await mountWasm(wasmUrl, root, {
       state: JSON.stringify(init), initialOutCap: 131072, imports: { env }, memoryRef, onExtCmd,
-      onAfterApply: () => { if (refreshRefs()) syncResize(false); },
+      onAfterApply: afterApply,
     });
   } catch (err) {
-    destroyPre(); cleanups.forEach((fn) => fn());
+    destroyPre(); cleanups.forEach((fn) => fn()); text.destroy();
     console.error("Bleed WASM boot failed:", err);
     showFatal(root, "Bleed could not start", err?.message || err);
     return null;
@@ -556,7 +607,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       }
     }
   }
-  if (!rhi) { cleanups.forEach((fn) => fn()); showFatal(root, "Graphics unavailable", "Bleed requires WebGPU or WebGL2 to render the canvas."); app.close(); return null; }
+  if (!rhi) { cleanups.forEach((fn) => fn()); text.destroy(); showFatal(root, "Graphics unavailable", "Bleed requires WebGPU or WebGL2 to render the canvas."); app.close(); return null; }
 
   const sendPtr = (kind, e) => {
     if (destroyed || !app || inWasm) return;
@@ -571,8 +622,56 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     });
     handleRet(flags | (cur << 16), e, true); flushIn();
   };
-  const focusCanvasPtr = () => { canvasEl.dataset.ptrFocus = "1"; canvasEl.focus({ preventScroll: true, focusVisible: false }); };
+  function focusCanvasPtr() {
+    if (!canvasEl || canvasEl.inert) return;
+    canvasEl.dataset.ptrFocus = "1";
+    canvasEl.focus({ preventScroll: true, focusVisible: false });
+  }
+  function keepTextFocus(e) {
+    if (e.button !== 0 || !text.isTextEditOpen() || canvasEl.inert) return;
+    e.preventDefault();
+    text.focusTextEdit();
+  }
+  function canvasDown(e) {
+    const editing = text.isTextEditOpen();
+    if (!editing) focusCanvasPtr();
+    // bd_pointer flushes open/close commands before returning, still in the gesture.
+    sendPtr(1, e);
+    if (text.isTextEditOpen()) keepTextFocus(e);
+    else if (editing && doc.activeElement !== canvasEl) focusCanvasPtr();
+  }
   on(canvasEl, "blur", () => { delete canvasEl.dataset.ptrFocus; });
+  on(canvasEl, "mousedown", keepTextFocus);
+  const rightDock = '.bd-dock[data-side="right"]';
+  on(root, "mousedown", (e) => {
+    if (!text.isTextEditOpen() || e.button !== 0 || isEditable(e.target)) return;
+    const button = e.target?.closest?.("button");
+    if (button?.closest(`${rightDock}, .bd-popover, .bd-hud`) &&
+        !e.target.closest('input, textarea, select, [contenteditable], [aria-modal="true"], .bd-dialog, dialog')) e.preventDefault();
+  }, true);
+  const openOverlaySel = ':is([aria-modal="true"], .bd-popover, .bd-menu):not([data-state="closed"], [data-state="closed"] *)';
+  const refocusTextAfterOverlay = () => win.setTimeout(() => {
+    if (destroyed || !text.isTextEditOpen() || canvasEl?.inert) return;
+    if (!root.querySelector(openOverlaySel)) text.focusTextEdit();
+  }, 0);
+  function returnFromInspector(e) {
+    if (!text.isTextEditOpen() || e.isComposing || e.keyCode === 229 || (e.key !== "Enter" && e.key !== "Escape")) return;
+    const field = e.target;
+    if (!/^(INPUT|SELECT)$/.test(field?.tagName) || !field.closest(`${rightDock}, .bd-popover`) || field.closest('[aria-modal="true"], .bd-dialog, dialog')) return;
+    // Prevent Enter's default action and defer refocus past the current key task so a
+    // newline cannot leak into the hidden textarea and closing popovers settle first.
+    if (e.key === "Enter" && field.tagName === "INPUT" && !field.closest("form")) e.preventDefault();
+    refocusTextAfterOverlay();
+  }
+  on(root, "keydown", returnFromInspector);
+  // The DOM host stops Escape on the root in capture after reverting a field.
+  on(root, "keydown", (e) => { if (e.cancelBubble) returnFromInspector(e); }, true);
+  // Also return focus to the active text edit when Escape dismisses a popover/menu from body (e.g. after reverting a dirty field).
+  on(doc, "keydown", (e) => {
+    if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && text.isTextEditOpen() && root.querySelector(openOverlaySel)) {
+      refocusTextAfterOverlay();
+    }
+  }, true);
   // Two-finger touch pan & pinch-zoom (routes through bd_wheel; cancels any 1-finger drag cleanly).
   const touches = new Map();
   let pinching = false, prevPinch = null, primaryTouch = null;
@@ -595,7 +694,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       if (pinching) return;
       primaryTouch = e;
     }
-    focusCanvasPtr(); sendPtr(1, e);
+    canvasDown(e);
   });
   on(root, "pointerdown", (e) => {
     const rc = e.target?.closest?.('.bd-ruler[data-axis="x"] > canvas, .bd-ruler[data-axis="y"] > canvas');
@@ -603,8 +702,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     e.preventDefault();
     let cap = false;
     try { canvasEl.setPointerCapture(e.pointerId); cap = true; } catch {}
-    focusCanvasPtr();
-    sendPtr(1, e);
+    canvasDown(e);
     if (!cap) {
       const mv = (ev) => { if (ev.pointerId === e.pointerId) sendPtr(2, ev); };
       const up = (ev) => { if (ev.pointerId !== e.pointerId) return; win.removeEventListener("pointermove", mv); win.removeEventListener("pointerup", up); win.removeEventListener("pointercancel", up); sendPtr(ev.type === "pointercancel" ? 4 : 3, ev); };
@@ -645,7 +743,8 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     }
     sendPtr(2, e);
   });
-  for (const [ev, k] of [["pointerleave", 5], ["dblclick", 6]]) on(canvasEl, ev, (e) => { if (!pinching) sendPtr(k, e); });
+  on(canvasEl, "pointerleave", (e) => { if (!pinching) sendPtr(5, e); });
+  on(canvasEl, "dblclick", (e) => { if (!pinching) { sendPtr(6, e); keepTextFocus(e); } });
   on(canvasEl, "contextmenu", (e) => { e.preventDefault(); sendPtr(7, e); });
   on(canvasEl, "wheel", (e) => {
     if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
@@ -666,7 +765,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(win, "focus", () => sendExt({ op: "win.focus" }));
   on(win, "hashchange", () => sendExt({ op: "hash.change", hash: location.hash || "" }));
   on(win, "paste", (e) => {
-    const cd = !isEditable(e.target) && e.clipboardData;
+    const cd = !text.isTextEditFocused() && !isEditable(e.target) && e.clipboardData;
     if (!cd) return;
     if (cd.files?.length) { e.preventDefault(); void sendFiles([...cd.files]); return; }
     sendExt({ op: "paste", text: cd.getData("text/plain") || "", html: cd.getData("text/html") || "" });

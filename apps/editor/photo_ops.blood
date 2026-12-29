@@ -31,6 +31,7 @@ priv const PO_PEND_TRIM: u32 = 25u32
 priv const PO_PEND_FREQ_SEP: u32 = 26u32
 priv const PO_PEND_MATCH_COLOR: u32 = 27u32
 priv const PO_PEND_MATCH_COLOR_SRC: u32 = 28u32
+priv const PO_PEND_INIT_TRANSFORM: u32 = 29u32
 priv const PO_PEND_BAKE_ONE_BASE: u32 = 1000u32
 
 priv const PO_MAX_TILE_UNDO: u64 = 64u64
@@ -1168,6 +1169,16 @@ pub fn ingest_rgba_into_node(mut a: App, mut ts: ToolSession, node_id: geom.Node
     if rgba.len() < need { return false }
     let .Some(ni) = a.d.idx_of(node_id) else { return false }
     if a.d.nodes[ni].deleted { return false }
+    let is_tf_init = ts.pending_photo_op == PO_PEND_INIT_TRANSFORM
+        && (ts.pending_photo_node == node_id || ts.pending_photo_node.is_none())
+    if is_tf_init && (!a.transform_active || ts.transform_node != node_id || ts.transform_doc_gen != a.doc_gen) {
+        // FreeTransform was canceled or switched away before the async decode returned: do not mutate the layer.
+        ts.pending_photo_op = PO_PEND_NONE
+        ts.pending_photo_node = geom.NodeId.none()
+        a.toasts.retain({ t => t.text != "Rasterizing layer..." && t.text != "Rasterizing image for painting..." })
+        a.chrome_dirty = true
+        return false
+    }
 
     let before = snapshot_nodes(a.d, [node_id])
     let _old_src = match a.d.nodes[ni].pixel {
@@ -1282,7 +1293,14 @@ pub fn ingest_rgba_into_node(mut a: App, mut ts: ToolSession, node_id: geom.Node
     a.d.nodes[ni].rev += 1u64
     let wb = a.d.nodes[ni].world_bounds
     a.d.bump()
-    record_doc_undo(mut a, "Rasterize layer", before)
+    if is_tf_init {
+        // Defer committing the rasterization undo entry until FreeTransform Apply so Cancel leaves the original layer untouched.
+        if !before.is_empty() { ts.transform_pre_rast = .Some(before[0u64].clone()) }
+        ts.transform_did_rast = true
+        ts.transform_rast_sid = sid
+    } else {
+        record_doc_undo(mut a, "Rasterize layer", before)
+    }
 
     // Resample selection mask if bound to this node with different dimensions.
     if a.sel_mask_id != 0u64 && a.sel_mask_node == node_id {
@@ -1336,6 +1354,7 @@ pub fn ingest_rgba_into_node(mut a: App, mut ts: ToolSession, node_id: geom.Node
             25u32 => { let _ = handle_photo_msg(mut a, mut ts, .PhotoTrim, ev, mut reqs) }
             26u32 => { let _ = handle_photo_msg(mut a, mut ts, .PhotoApplyFreqSep, ev, mut reqs) }
             27u32 | 28u32 => { let _ = handle_photo_msg(mut a, mut ts, .PhotoApplyMatchColor, ev, mut reqs) }
+            29u32 => { po_capture_transform_surface(mut a, mut ts) }
             _ => {
                 if op >= PO_PEND_BAKE_ONE_BASE {
                     let _ = handle_photo_msg(mut a, mut ts, .PhotoBakeAdjust(op - PO_PEND_BAKE_ONE_BASE), ev, mut reqs)
@@ -1397,7 +1416,189 @@ priv fn po_apply_crop_ratio(mut a: App, ratio_idx: u32) {
     a.overlay_dirty = true
 }
 
-priv fn po_init_transform(mut a: App) {
+priv fn po_clear_transform_state(mut ts: ToolSession) {
+    ts.transform_src = .None
+    ts.transform_node = geom.NodeId.none()
+    ts.transform_doc_gen = 0u64
+    ts.transform_before.clear()
+    ts.transform_preview_dirty = false
+    ts.transform_preview_moved_only = false
+    ts.transform_preview_applied = false
+    ts.transform_pre_rast = .None
+    ts.transform_did_rast = false
+    ts.transform_rast_sid = 0u64
+}
+
+/// Restores the pre-preview surface and node geometry when canceling or leaving FreeTransform.
+priv fn po_restore_transform_preview(mut a: App, mut ts: ToolSession) -> bool {
+    let restored = false
+    if ts.transform_doc_gen == a.doc_gen && ts.transform_node.is_some() && (ts.transform_preview_applied || ts.transform_did_rast) {
+        let nid = ts.transform_node
+        if ts.transform_did_rast && ts.transform_pre_rast is .Some(orig) {
+            if a.d.idx_of(nid) is .Some(ni) && !a.d.nodes[ni].deleted {
+                a.d.nodes[ni] = orig.clone()
+                a.d.recompute_subtree_transforms(nid)
+                restored = true
+            }
+            if ts.transform_rast_sid != 0u64 {
+                a.photo.delete_surface(ts.transform_rast_sid)
+            }
+        } else {
+            if po_node_surface(a, nid) is .Some((sid, si, _, _)) {
+                if ts.transform_src is .Some(src) {
+                    let sw = src.width
+                    let sh = src.height
+                    let back = src.clone_surface(sid)
+                    back.mark_all_dirty()
+                    po_put_surface(mut a.photo, si, move back)
+                    po_sync_pixel_ref_dims(mut a, sid, sw, sh)
+                    restored = true
+                }
+            }
+            if !ts.transform_before.is_empty() && ts.transform_before[0u64].id == nid {
+                if a.d.idx_of(nid) is .Some(ni) && !a.d.nodes[ni].deleted {
+                    a.d.nodes[ni] = ts.transform_before[0u64].clone()
+                    a.d.recompute_subtree_transforms(nid)
+                    restored = true
+                }
+            }
+        }
+        if restored {
+            refresh_histogram(mut a)
+            a.scene_dirty = true
+            a.overlay_dirty = true
+            a.chrome_dirty = true
+        }
+    }
+    po_clear_transform_state(mut ts)
+    restored
+}
+
+/// Restores the pre-preview surface when canceling or leaving Liquify without applying.
+priv fn po_restore_liquify_preview(mut a: App, mut ts: ToolSession) -> bool {
+    let restored = false
+    if ts.liquify_doc_gen == a.doc_gen && ts.liquify_node.is_some() {
+        if po_node_surface(a, ts.liquify_node) is .Some((sid, si, _, _)) {
+            if ts.liquify_src is .Some(src) {
+                let back = src.clone_surface(sid)
+                back.mark_all_dirty()
+                po_put_surface(mut a.photo, si, move back)
+                restored = true
+            }
+        }
+    }
+    ts.liquify_src = .None
+    ts.liquify_node = geom.NodeId.none()
+    ts.liquify_doc_gen = 0u64
+    ts.liquify.reset()
+    if restored {
+        refresh_histogram(mut a)
+        a.scene_dirty = true
+        a.overlay_dirty = true
+        a.chrome_dirty = true
+    }
+    restored
+}
+
+priv fn po_capture_transform_surface(mut a: App, mut ts: ToolSession) {
+    if !a.transform_active || ts.transform_doc_gen != a.doc_gen || ts.transform_node.is_none() { return }
+    let nid = ts.transform_node
+    if po_node_surface(a, nid) is .Some((_, si, _, _)) {
+        ts.transform_src = .Some(a.photo.surfaces[si].clone_surface(0u64))
+        ts.transform_before = snapshot_nodes(a.d, [nid])
+        if a.transform_quad is .Some(q) {
+            let .Some(ni) = a.d.idx_of(nid) else { return }
+            let orig_q = a.d.nodes[ni].world_xf.box_corners(a.d.nodes[ni].w, a.d.nodes[ni].h)
+            let diff = false
+            for i in 0u64..4u64 {
+                if q[i].dist(orig_q[i]) > 0.05 { diff = true; break }
+            }
+            if diff {
+                ts.transform_preview_dirty = true
+                ts.transform_preview_moved_only = false
+                a.scene_dirty = true
+            }
+        }
+    }
+}
+
+/// Applies the pending live bilinear FreeTransform preview once per rendered frame (capped at 1024 px).
+priv fn po_flush_transform_preview(mut a: App, mut ts: ToolSession) -> bool {
+    if !a.transform_active || !ts.transform_preview_dirty { return false }
+    ts.transform_preview_dirty = false
+    let moved_only = ts.transform_preview_moved_only
+    ts.transform_preview_moved_only = false
+    if ts.transform_doc_gen != a.doc_gen || ts.transform_node.is_none() {
+        po_clear_transform_state(mut ts)
+        return false
+    }
+    let nid = ts.transform_node
+    let .Some(q) = a.transform_quad else { return false }
+    if !photo.is_convex_quad(q) { return false }
+    let .Some(ni) = a.d.idx_of(nid) else { return false }
+    if a.d.nodes[ni].deleted { return false }
+    let min_x = geom.min_f64(geom.min_f64(q[0u64].x, q[1u64].x), geom.min_f64(q[2u64].x, q[3u64].x))
+    let min_y = geom.min_f64(geom.min_f64(q[0u64].y, q[1u64].y), geom.min_f64(q[2u64].y, q[3u64].y))
+    let max_x = geom.max_f64(geom.max_f64(q[0u64].x, q[1u64].x), geom.max_f64(q[2u64].x, q[3u64].x))
+    let max_y = geom.max_f64(geom.max_f64(q[0u64].y, q[1u64].y), geom.max_f64(q[2u64].y, q[3u64].y))
+    let bw = geom.max_f64(1.0, max_x - min_x)
+    let bh = geom.max_f64(1.0, max_y - min_y)
+
+    // Pure translation: shift node origin in O(1) with zero pixel resampling.
+    if moved_only && (ts.transform_preview_applied || (ts.transform_src is .Some(_))) {
+        let prev_q = ts.transform_last_quad
+        let wdx = q[0u64].x - prev_q[0u64].x
+        let wdy = q[0u64].y - prev_q[0u64].y
+        let ld = tl_world_delta_to_parent(a.d, a.d.nodes[ni].parent, wdx, wdy)
+        a.d.nodes[ni].x += ld.x
+        a.d.nodes[ni].y += ld.y
+        a.d.nodes[ni].rev += 1u64
+        a.d.recompute_subtree_transforms(nid)
+        ts.transform_last_quad = q
+        ts.transform_preview_applied = true
+        a.scene_dirty = true
+        return true
+    }
+
+    let .Some(src) = ts.transform_src else { return false }
+    let .Some((sid, si, _, _)) = po_node_surface(a, nid) else { return false }
+    let max_side = geom.max_f64(bw, bh)
+    let cap_sc = if max_side > 1024.0 { 1024.0 / max_side } else { 1.0 }
+    let ow = geom.clamp_f64(std.f64.round(bw * cap_sc), 1.0, 1024.0).to_u32()
+    let oh = geom.clamp_f64(std.f64.round(bh * cap_sc), 1.0, 1024.0).to_u32()
+    let sx = ow.to_f64() / bw
+    let sy = oh.to_f64() / bh
+    let dst_q: [geom.Pt; 4] = [
+        geom.Pt.new((q[0u64].x - min_x) * sx, (q[0u64].y - min_y) * sy),
+        geom.Pt.new((q[1u64].x - min_x) * sx, (q[1u64].y - min_y) * sy),
+        geom.Pt.new((q[2u64].x - min_x) * sx, (q[2u64].y - min_y) * sy),
+        geom.Pt.new((q[3u64].x - min_x) * sx, (q[3u64].y - min_y) * sy),
+    ]
+    if !photo.is_convex_quad(dst_q) { return false }
+    let ns = photo.transform_perspective(src, dst_q, ow, oh, false, sid)
+    ns.mark_all_dirty()
+    po_put_surface(mut a.photo, si, move ns)
+    po_sync_pixel_ref_dims(mut a, sid, ow, oh)
+    let lp = tl_world_pt_to_parent(a.d, a.d.nodes[ni].parent, geom.Pt.new(min_x, min_y))
+    a.d.nodes[ni].x = lp.x
+    a.d.nodes[ni].y = lp.y
+    a.d.nodes[ni].w = bw
+    a.d.nodes[ni].h = bh
+    a.d.nodes[ni].rotation = 0.0
+    a.d.nodes[ni].flip_x = false
+    a.d.nodes[ni].flip_y = false
+    a.d.nodes[ni].rev += 1u64
+    a.d.recompute_subtree_transforms(nid)
+    ts.transform_last_quad = q
+    ts.transform_preview_applied = true
+    a.scene_dirty = true
+    true
+}
+
+priv fn po_init_transform(mut a: App, mut ts: ToolSession, mut reqs: Vec<SideReq>) {
+    if ts.transform_node.is_some() {
+        let _ = po_restore_transform_preview(mut a, mut ts)
+    }
     let nid = po_target_node(a)
     let .Some(ni) = a.d.idx_of(nid) else {
         a.transform_active = false
@@ -1408,10 +1609,22 @@ priv fn po_init_transform(mut a: App) {
     let q = n.world_xf.box_corners(n.w, n.h)
     a.transform_quad = .Some(q)
     a.transform_active = true
+    ts.transform_node = nid
+    ts.transform_doc_gen = a.doc_gen
+    ts.transform_seq = ts.transform_seq.wrapping_add(1u64)
+    ts.transform_last_quad = q
+    ts.transform_before = snapshot_nodes(a.d, [nid])
+    if po_require_surface(mut a, mut ts, PO_PEND_INIT_TRANSFORM, mut reqs) is .Some((_, _, si)) {
+        ts.transform_src = .Some(a.photo.surfaces[si].clone_surface(0u64))
+        ts.transform_before = snapshot_nodes(a.d, [nid])
+    }
     a.overlay_dirty = true
 }
 
 priv fn po_init_liquify(mut a: App, mut ts: ToolSession, mut reqs: Vec<SideReq>) {
+    if ts.liquify_node.is_some() {
+        let _ = po_restore_liquify_preview(mut a, mut ts)
+    }
     let .Some((nid, _, si)) = po_require_surface(mut a, mut ts, PO_PEND_INIT_LIQUIFY, mut reqs) else {
         a.liquify_active = false
         return
@@ -1421,6 +1634,7 @@ priv fn po_init_liquify(mut a: App, mut ts: ToolSession, mut reqs: Vec<SideReq>)
     ts.liquify = photo.LiquifyGrid.new(w, h)
     ts.liquify_src = .Some(a.photo.surfaces[si].clone_surface(0u64))
     ts.liquify_node = nid
+    ts.liquify_doc_gen = a.doc_gen
     a.liquify_active = true
     a.overlay_dirty = true
 }
@@ -2539,18 +2753,7 @@ pub fn handle_photo_msg(mut a: App, mut ts: ToolSession, msg: Msg, ev: web.Event
             true
         }
         .PhotoCancelLiquify => {
-            if ts.liquify_node.is_some() {
-                if po_node_surface(a, ts.liquify_node) is .Some((sid, si, _, _)) {
-                    if ts.liquify_src is .Some(src) {
-                        let restored = src.clone_surface(sid)
-                        restored.mark_all_dirty()
-                        po_put_surface(mut a.photo, si, move restored)
-                    }
-                }
-            }
-            ts.liquify_src = .None
-            ts.liquify_node = geom.NodeId.none()
-            ts.liquify.reset()
+            let _ = po_restore_liquify_preview(mut a, mut ts)
             a.liquify_active = false
             a.tool = .Move
             a.d.bump()
@@ -2692,13 +2895,30 @@ pub fn handle_photo_msg(mut a: App, mut ts: ToolSession, msg: Msg, ev: web.Event
         }
         .PhotoSetTransformMode(m) => {
             a.transform_mode = std.num.min(m, 2u32)
-            if !a.transform_active { po_init_transform(mut a) }
+            if !a.transform_active { po_init_transform(mut a, mut ts, mut reqs) }
             true
         }
         .PhotoApplyTransform => {
             let .Some(q) = a.transform_quad else {
+                po_clear_transform_state(mut ts)
                 a.transform_active = false
                 a.tool = .Move
+                return true
+            }
+            if !photo.is_convex_quad(q) {
+                a.push_toast("Keep the transform corners convex", .Warning)
+                return true
+            }
+            let pinned_nid = if ts.transform_doc_gen == a.doc_gen && ts.transform_node.is_some() {
+                ts.transform_node
+            } else { po_target_node(a) }
+            if pinned_nid.is_some() && po_target_node(a) != pinned_nid {
+                // Selection moved to another layer: cancel the stale preview instead of transforming the wrong layer.
+                let _ = po_restore_transform_preview(mut a, mut ts)
+                a.transform_active = false
+                a.transform_quad = .None
+                a.tool = .Move
+                reqs.push(.RequestFrame(true))
                 return true
             }
             let .Some((nid, sid, si)) = po_require_surface(mut a, mut ts, PO_PEND_APPLY_TRANSFORM, mut reqs) else { return true }
@@ -2719,24 +2939,42 @@ pub fn handle_photo_msg(mut a: App, mut ts: ToolSession, msg: Msg, ev: web.Event
                 geom.Pt.new((q[2u64].x - min_x) * sx, (q[2u64].y - min_y) * sy),
                 geom.Pt.new((q[3u64].x - min_x) * sx, (q[3u64].y - min_y) * sy),
             ]
-            let before = snapshot_nodes(a.d, [nid])
-            let s = po_take_surface(mut a.photo, si)
-            let u = photo.TileUndo.begin(s)
-            u.capture_all(s)
-            let ns = photo.transform_perspective(s, dst_q, ow, oh, true, sid)
+            if !photo.is_convex_quad(dst_q) {
+                a.push_toast("Keep the transform corners convex", .Warning)
+                return true
+            }
+            let has_snap = ts.transform_doc_gen == a.doc_gen && ts.transform_node == nid
+            let before: Vec<doc.Node> = if has_snap && ts.transform_did_rast && ts.transform_pre_rast is .Some(pr) {
+                let v: Vec<doc.Node> = [pr.clone()]
+                v
+            } else if has_snap && !ts.transform_before.is_empty() {
+                std.mem.replace(mut ts.transform_before, [])
+            } else {
+                snapshot_nodes(a.d, [nid])
+            }
+            let saved_src: Option<photo.TileSurface> = if has_snap { std.mem.replace(mut ts.transform_src, .None) } else { .None }
+            let cur_s = po_take_surface(mut a.photo, si)
+            let src = match saved_src { .Some(ss) => ss, .None => cur_s }
+            let u = photo.TileUndo.begin(src)
+            u.surface_id = sid
+            u.capture_all(src)
+            let ns = photo.transform_perspective(src, dst_q, ow, oh, true, sid)
             ns.mark_all_dirty()
             po_put_surface(mut a.photo, si, move ns)
             po_sync_pixel_ref_dims(mut a, sid, ow, oh)
-            let wb = a.d.nodes[ni].world_bounds
-            a.d.nodes[ni].x += min_x - wb.x
-            a.d.nodes[ni].y += min_y - wb.y
+            let lp = tl_world_pt_to_parent(a.d, a.d.nodes[ni].parent, geom.Pt.new(min_x, min_y))
+            a.d.nodes[ni].x = lp.x
+            a.d.nodes[ni].y = lp.y
             a.d.nodes[ni].w = bw
             a.d.nodes[ni].h = bh
             a.d.nodes[ni].rotation = 0.0
+            a.d.nodes[ni].flip_x = false
+            a.d.nodes[ni].flip_y = false
             a.d.nodes[ni].rev += 1u64
             a.d.recompute_subtree_transforms(nid)
             a.d.bump_layout()
             po_record_doc_and_tile_undo(mut a, mut ts, "Free transform", before, move u)
+            po_clear_transform_state(mut ts)
             a.transform_active = false
             a.transform_quad = .None
             a.tool = .Move
@@ -2745,11 +2983,13 @@ pub fn handle_photo_msg(mut a: App, mut ts: ToolSession, msg: Msg, ev: web.Event
             true
         }
         .PhotoCancelTransform => {
+            let restored = po_restore_transform_preview(mut a, mut ts)
             a.transform_active = false
             a.transform_quad = .None
             a.tool = .Move
+            if restored { a.d.bump() }
             a.overlay_dirty = true
-            reqs.push(.RequestFrame(false))
+            reqs.push(.RequestFrame(restored))
             true
         }
         .PhotoSetChannelView(ch) => {

@@ -259,6 +259,8 @@ priv struct GxSceneCtx {
     zoom: f64
     view_scale: f64
     native_view_scale: f64
+    anchor_x: f64
+    anchor_y: f64
     cam_rel_x: f64
     cam_rel_y: f64
     stage_cx: f64
@@ -291,6 +293,7 @@ priv struct GxPassState {
     y_flip_neg: bool
     pend_shape_first: u32
     pend_shape_count: u32
+    edit_text_bounds: geom.Rect
     pass_temp_rts: Vec<GxRtRef>
     shapes_drawn: u32
     need_followup: bool
@@ -351,6 +354,9 @@ priv struct GxFrameSig {
     img_next_asset: u32 = 0u32
     text_font_gen: u64 = 0u64
     text_entries: u32 = 0u32
+    active_text_on: bool = false
+    active_text_gen: u64 = 0u64
+    active_text_node: u64 = 0u64
 }
 
 @derive(Copy, Eq, Show)
@@ -368,6 +374,23 @@ priv struct GxGradStop {
     g: f64
     b: f64
     a: f64
+}
+
+/// Transient descriptor, geometry and selection for the single actively edited text node.
+pub struct ActiveTextEdit {
+    pub active: bool = false
+    pub node_hash: u64 = 0u64
+    /// Bump whenever the descriptor, box, transform or selection changes.
+    pub edit_gen: u64 = 0u64
+    pub has_desc: bool = false
+    pub desc_json: str = ""
+    pub desc_hash: u64 = 0u64
+    pub box_w: f32 = 0.0f32
+    pub box_h: f32 = 0.0f32
+    pub world_xf: geom.Affine = geom.Affine.identity()
+    pub sel_rects: Vec<geom.Rect> = []
+    /// Straight ABGR from `geom.Color.to_abgr_u32()`; both texture shaders premultiply the tint.
+    pub sel_abgr: u32 = 0u32
 }
 
 /// Unified, backend-agnostic GPU renderer compiling `scene.FrameBuf` into `BDGP` v1 commands.
@@ -396,6 +419,8 @@ pub struct GpuRenderer {
     priv next_pipe_id: u32 = PIPE_CUSTOM_BASE
 
     priv white_tex_id: u32 = 0u32
+    priv active_text: ActiveTextEdit = ActiveTextEdit {}
+    priv active_text_in_mask: bool = false
     priv main_rt_id: u32 = 0u32
     priv main_rt_w: u32 = 0u32
     priv main_rt_h: u32 = 0u32
@@ -519,6 +544,7 @@ priv fn gx_make_frame_sig(
     chan_mask_inv: bool,
     images: ImageCache,
     text: TextCache,
+    edit: ActiveTextEdit,
 ) -> GxFrameSig {
     GxFrameSig {
         fb_scene_gen: fb.scene_gen,
@@ -569,6 +595,9 @@ priv fn gx_make_frame_sig(
         img_next_asset: images.next_asset_id,
         text_font_gen: text.font_gen(),
         text_entries: text.entry_count(),
+        active_text_on: edit.active,
+        active_text_gen: edit.edit_gen,
+        active_text_node: edit.node_hash,
     }
 }
 
@@ -2976,6 +3005,40 @@ priv fn gx_get_or_compile_custom(
 // Per-op draw encoders (TEXT, IMAGES, PIXEL_LAYER, SHADER)
 // ---------------------------------------------------------------------------
 
+/// An outer mask can still be collecting its head inside a nested layer or mask content.
+priv fn gx_in_mask_head(scopes: [GxScope]) -> bool {
+    for i in 0u64..scopes.len() {
+        let kind = scopes[i].kind
+        if (kind == GX_SCOPE_MASK || kind == GX_SCOPE_MASK_SKIP) && !scopes[i].in_content { return true }
+    }
+    false
+}
+
+priv fn gx_emit_text_sel_quads(
+    mut r: GpuRenderer, mut st: GxPassState, mut pool: GxRtPool, ctx: GxSceneCtx,
+    a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32, clip_ix: u32,
+) {
+    let tint = r.active_text.sel_abgr
+    if ctx.is_export || (tint >> 24u32) == 0u32 || r.active_text.sel_rects.is_empty() { return }
+    let (wx0, wy0, wx1, wy1) = gx_active_vis_world(ctx, st.cur_scissor)
+    let white = r.white_tex_id
+    for si in 0u64..r.active_text.sel_rects.len() {
+        let rc = r.active_text.sel_rects[si]
+        if !rc.is_valid() || rc.w <= 0.0 || rc.h <= 0.0 { continue }
+        if !gx_box_intersects_world(
+            a.to_f64(), b.to_f64(), c.to_f64(), d.to_f64(), tx.to_f64(), ty.to_f64(),
+            rc.x, rc.y, rc.right(), rc.bottom(), wx0, wy0, wx1, wy1,
+        ) { continue }
+        gx_emit_tex_quad(mut r, mut st, mut pool, ctx, white, white, SAMP_LINEAR_CLAMP, TexUbo {
+            a, b, c, d, tx, ty,
+            qx0: rc.x.to_f32(), qy0: rc.y.to_f32(), qx1: rc.right().to_f32(), qy1: rc.bottom().to_f32(),
+            opacity: 1.0f32, clip_ix,
+            flags: TEX_FLAG_HAS_TINT | TEX_FLAG_NO_BOX_CLIP | TEX_FLAG_NO_AA_EXPAND,
+            tint_abgr: tint,
+        })
+    }
+}
+
 priv fn gx_draw_text_range(
     mut r: GpuRenderer,
     mut st: GxPassState,
@@ -2984,6 +3047,7 @@ priv fn gx_draw_text_range(
     texts: [u8],
     clips: [u8],
     strings: [u8],
+    scopes: [GxScope],
     mut text: TextCache,
     first: u32,
     count: u32,
@@ -2997,14 +3061,27 @@ priv fn gx_draw_text_range(
         let o = i.to_u64() * scene.STRIDE_TEXT
         i += 1u32
         let t_flags = gx_u32(texts, o + 64u64)
-        if (t_flags & 1u32) != 0u32 { continue } // Inline editing: DOM textarea owns rendering.
+        let is_editing = (t_flags & scene.TEXT_FLAG_EDITING) != 0u32 && !ctx.is_export
+        let active = is_editing && r.active_text.active && gx_u64(texts, o + 32u64) == r.active_text.node_hash
+        let use_desc = active && r.active_text.has_desc
+        let own_layer = (t_flags & scene.TEXT_FLAG_IN_OWN_LAYER) != 0u32
         let opacity = gx_fin32(gx_f32(texts, o + 52u64), 0.0f32)
-        if opacity <= 0.0f32 { continue }
+        if opacity <= 0.0f32 && !active { continue }
 
         let a = gx_f32(texts, o)
         let b = gx_f32(texts, o + 4u64)
         let c = gx_f32(texts, o + 8u64)
         let d = gx_f32(texts, o + 12u64)
+        let tx = gx_f32(texts, o + 16u64)
+        let ty = gx_f32(texts, o + 20u64)
+        let w = gx_f32(texts, o + 24u64)
+        let h = gx_f32(texts, o + 28u64)
+        if use_desc {
+            let xf = r.active_text.world_xf
+            a = xf.a.to_f32(); b = xf.b.to_f32(); c = xf.c.to_f32(); d = xf.d.to_f32()
+            tx = (xf.tx - ctx.anchor_x).to_f32(); ty = (xf.ty - ctx.anchor_y).to_f32()
+            w = r.active_text.box_w; h = r.active_text.box_h
+        }
         let af = a.to_f64(); let bf = b.to_f64(); let cf = c.to_f64(); let df = d.to_f64()
         let det = af * df - bf * cf
         if !std.f64.is_finite(det) || std.f64.abs(det) < 1e-12 { continue }
@@ -3015,15 +3092,14 @@ priv fn gx_draw_text_range(
         let screen_scale = eff_zoom * ctx.dpr
         let max_font_size = gx_f32(texts, o + 68u64)
         let has_font_sz = std.f32.is_finite(max_font_size) && max_font_size > 0.0f32
-        if !ctx.is_export && has_font_sz {
+        let enforce_budget = !ctx.is_export && !is_editing
+        if enforce_budget && has_font_sz {
             let min_font_px = if ctx.low_q { 3.0 } else { 2.0 }
             if max_font_size.to_f64() * screen_scale < min_font_px { continue }
         }
 
-        let w = gx_f32(texts, o + 24u64)
-        let h = gx_f32(texts, o + 28u64)
         let clip_ix = gx_u32(texts, o + 44u64)
-        if !ctx.is_export && !has_font_sz && clip_ix != NO_INDEX && w > 0.0f32 && h > 0.0f32 {
+        if enforce_budget && !has_font_sz && clip_ix != NO_INDEX && w > 0.0f32 && h > 0.0f32 {
             if std.f64.max(w.to_f64(), h.to_f64()) * screen_scale < 0.75 { continue }
         }
         let vwx0 = base_wx0; let vwy0 = base_wy0; let vwx1 = base_wx1; let vwy1 = base_wy1
@@ -3031,16 +3107,28 @@ priv fn gx_draw_text_range(
             continue
         }
 
-        let json_off = gx_u32(texts, o + 56u64)
-        let json_len = gx_u32(texts, o + 60u64)
-        if json_len == 0u32 || !gx_span_ok(strings.len(), json_off, json_len) { continue }
-        let jo = json_off.to_u64()
-        let desc_bytes = strings[jo..(jo + json_len.to_u64())]
+        // A selected newline can have no glyph texture, and paint opacity never dims selection.
+        if active && !own_layer && !r.active_text.sel_rects.is_empty() {
+            if gx_in_mask_head(scopes) {
+                r.active_text_in_mask = true
+            } else {
+                gx_emit_text_sel_quads(mut r, mut st, mut pool, ctx, a, b, c, d, tx, ty, clip_ix)
+            }
+        }
+        if opacity <= 0.0f32 { continue }
 
-        let tx = gx_f32(texts, o + 16u64)
-        let ty = gx_f32(texts, o + 20u64)
+        let desc_bytes: [u8] = if use_desc {
+            if r.active_text.desc_json.is_empty() { continue }
+            r.active_text.desc_json
+        } else {
+            let json_off = gx_u32(texts, o + 56u64)
+            let json_len = gx_u32(texts, o + 60u64)
+            if json_len == 0u32 || !gx_span_ok(strings.len(), json_off, json_len) { continue }
+            let jo = json_off.to_u64()
+            strings[jo..(jo + json_len.to_u64())]
+        }
         let color_abgr = gx_u32(texts, o + 48u64)
-        let desc_hash = gx_u64(texts, o + 72u64)
+        let desc_hash = if use_desc { r.active_text.desc_hash } else { gx_u64(texts, o + 72u64) }
 
         // Use native_dpr for TextCache scale-bucket selection so DRS toggles never re-rasterize text.
         let ntid = r.next_tex_id
@@ -3049,7 +3137,7 @@ priv fn gx_draw_text_range(
             eff_zoom, ctx.native_dpr, color_abgr,
             af, bf, cf, df, tx.to_f64(), ty.to_f64(),
             vwx0, vwy0, vwx1, vwy1,
-            !ctx.is_export,
+            enforce_budget,
             mut ntid, mut r.rhi,
         )
         r.next_tex_id = if ntid == 0u32 || ntid == NO_INDEX { 1u32 } else { ntid }
@@ -3075,6 +3163,12 @@ priv fn gx_draw_text_range(
             continue
         }
 
+        if use_desc {
+            // The raster includes overflow on every side, even with a fixed box and no selection;
+            // also feeds enclosing unclipped ancestor layers marked FX_HDR_HAS_EDITING_TEXT.
+            let xf = geom.Affine { a: af, b: bf, c: cf, d: df, tx: tx.to_f64(), ty: ty.to_f64() }
+            st.edit_text_bounds = xf.transform_rect(geom.Rect.new(qx0, qy0, lw, lh))
+        }
         let white = r.white_tex_id
         gx_emit_tex_quad(mut r, mut st, mut pool, ctx, entry.tex_id, white, SAMP_LINEAR_CLAMP, TexUbo {
             a, b, c, d, tx, ty,
@@ -4170,7 +4264,8 @@ priv fn gx_mask_head_definitely_empty(
             while ti < end {
                 let to = ti.to_u64() * scene.STRIDE_TEXT
                 ti += 1u32
-                if (gx_u32(texts, to + 64u64) & 1u32) != 0u32 { continue }
+                // Even transparent text can need a mask-head selection fallback during editing.
+                if !ctx.is_export && (gx_u32(texts, to + 64u64) & scene.TEXT_FLAG_EDITING) != 0u32 { return false }
                 if gx_fin32(gx_f32(texts, to + 52u64), 0.0f32) <= 0.0f32 { continue }
                 let cix = gx_u32(texts, to + 44u64)
                 let vx0 = base_wx0; let vy0 = base_wy0; let vx1 = base_wx1; let vy1 = base_wy1
@@ -4257,6 +4352,7 @@ priv fn gx_encode_scene(
     let ctx = GxSceneCtx {
         flags, is_export, low_q, y_flip_neg, frame_ubo_off,
         win_w, win_h, dpr, native_dpr, zoom, view_scale, native_view_scale,
+        anchor_x: ax, anchor_y: ay,
         cam_rel_x, cam_rel_y, stage_cx, stage_cy,
         time_sec, channel_view, phys_w, phys_h,
         stage_scissor, stage_uv,
@@ -4276,6 +4372,7 @@ priv fn gx_encode_scene(
         y_flip_neg,
         pend_shape_first: 0u32,
         pend_shape_count: 0u32,
+        edit_text_bounds: geom.Rect.empty(),
         pass_temp_rts: [],
         shapes_drawn: 0u32,
         need_followup: false,
@@ -4374,7 +4471,9 @@ priv fn gx_encode_scene(
                     let cmin_y = ch.min_y.to_f64()
                     let cmax_x = ch.max_x.to_f64()
                     let cmax_y = ch.max_y.to_f64()
+                    let has_edit = (ch.flags & scene.CHUNK_FLAG_HAS_EDITING_TEXT) != 0u32
                     if ch.op_end > ch.op_start
+                        && !(has_edit && !is_export && r.active_text.active && r.active_text.has_desc)
                         && std.f64.is_finite(cmin_x) && std.f64.is_finite(cmin_y)
                         && std.f64.is_finite(cmax_x) && std.f64.is_finite(cmax_y)
                         && cmax_x >= cmin_x && cmax_y >= cmin_y {
@@ -4395,7 +4494,7 @@ priv fn gx_encode_scene(
                         }
                         let sw_px = std.f64.max(0.0, sx1 - sx0)
                         let sh_px = std.f64.max(0.0, sy1 - sy0)
-                        if !is_export && !is_outline
+                        if !is_export && !is_outline && !has_edit
                             && (ch.flags & scene.CHUNK_FLAG_CLIPPED) != 0u32
                             && (ch.flags & scene.CHUNK_FLAG_HAS_OPAQUE_FILL) != 0u32
                             && (ch.flags & scene.CHUNK_FLAG_NON_NORMAL_BLEND) == 0u32
@@ -4534,7 +4633,7 @@ priv fn gx_encode_scene(
             }
         } else if kind == scene.OP_TEXT {
             if count > 0u32 {
-                gx_draw_text_range(mut r, mut st, mut pool, ctx, texts, clips_bytes, strings, mut text, first, count)
+                gx_draw_text_range(mut r, mut st, mut pool, ctx, texts, clips_bytes, strings, scopes.view_of(), mut text, first, count)
             }
         } else if kind == scene.OP_IMAGES {
             if count > 0u32 {
@@ -4549,6 +4648,22 @@ priv fn gx_encode_scene(
                 gx_draw_shader_range(mut r, mut st, mut pool, ctx, sh_bytes, clips_bytes, strings, first, count)
             }
         } else if kind == scene.OP_PUSH_LAYER {
+            let meta = gx_read_layer_meta(fx_bytes, first, count)
+            let edit_layer = !is_export && (meta.hdr_flags & scene.FX_HDR_EDITING_TEXT) != 0u32
+            let edit_anc = !is_export && (meta.hdr_flags & scene.FX_HDR_HAS_EDITING_TEXT) != 0u32
+            let override_layer = (edit_layer || edit_anc) && r.active_text.active && r.active_text.has_desc
+            // Paint on the parent before isolation, flattening, or a zero-opacity layer skip.
+            if edit_layer && r.active_text.active {
+                if gx_in_mask_head(scopes.view_of()) {
+                    r.active_text_in_mask = true
+                } else if !r.active_text.sel_rects.is_empty() && (r.active_text.sel_abgr >> 24u32) > 0u32 {
+                    let xf = r.active_text.world_xf
+                    gx_emit_text_sel_quads(
+                        mut r, mut st, mut pool, ctx, xf.a.to_f32(), xf.b.to_f32(), xf.c.to_f32(), xf.d.to_f32(),
+                        (xf.tx - ctx.anchor_x).to_f32(), (xf.ty - ctx.anchor_y).to_f32(), aux,
+                    )
+                }
+            }
             if real_depth >= GX_MAX_STACK_DEPTH {
                 scopes.push(GxScope {
                     kind: GX_SCOPE_LAYER_SKIP, in_content: false,
@@ -4559,13 +4674,17 @@ priv fn gx_encode_scene(
                 })
                 continue
             }
-            let meta = gx_read_layer_meta(fx_bytes, first, count)
             // Cull off-screen, zero-opacity, or sub-pixel layers BEFORE breaking the parent render
             // pass or acquiring a full-window offscreen RT (matches OP_POP_LAYER's discard test).
             if count > 0u32 {
                 let culled = meta.opacity <= 0.0f32
-                if !culled && meta.bw > 0.0 && meta.bh > 0.0 {
-                    if !is_export && std.f64.max(meta.bw, meta.bh) * view_scale < 1.0 {
+                if override_layer {
+                    // The old box may be offstage. Only the ancestor clip is still authoritative.
+                    if aux != NO_INDEX && (gx_narrow_scissor_by_clip(ctx, clips_bytes, aux, st.cur_scissor) is .None) {
+                        culled = true
+                    }
+                } else if !culled && meta.bw > 0.0 && meta.bh > 0.0 {
+                    if !is_export && !edit_layer && std.f64.max(meta.bw, meta.bh) * view_scale < 1.0 {
                         culled = true
                     } else {
                         let lr = gx_layer_rect(ctx, meta, 2.0)
@@ -4590,6 +4709,7 @@ priv fn gx_encode_scene(
                     let fill_ok = (!use_fill || meta.fill_opacity >= 0.99f32)
                         && (!meta.has_style_fill_op || meta.style_fill_op >= 0.99f32)
                     if meta.blend <= 1u32 && !has_lm && !use_bi && meta.opacity >= 0.99f32 && fill_ok
+                        && (!override_layer || aux == NO_INDEX)
                         && gx_layer_fx_all_subpixel(fx_bytes, first, count, meta.fx_pad, view_scale, low_q)
                         && gx_layer_clip_contains_bounds(clips_bytes, aux, meta, view_scale) {
                         scopes.push(GxScope {
@@ -4612,7 +4732,7 @@ priv fn gx_encode_scene(
                 let ly1 = gx_clamp_f64_to_u32(stage_scissor.y.to_f64() + stage_scissor.h.to_f64() + pad_px, ly0, phys_h)
                 layer_scissor = GxRect { x: lx0, y: ly0, w: lx1 - lx0, h: ly1 - ly0 }
             }
-            if !is_export && count > 0u32 && meta.bw > 0.0 && meta.bh > 0.0 {
+            if !is_export && !override_layer && count > 0u32 && meta.bw > 0.0 && meta.bh > 0.0 {
                 let lr_sc = gx_layer_rect(ctx, meta, 8.0)
                 let .Some(tight_ls) = gx_intersect_rect(layer_scissor, lr_sc) else {
                     oi = gx_skip_balanced_op(ops, op_count, oi, scene.OP_PUSH_LAYER, scene.OP_POP_LAYER)
@@ -4663,6 +4783,27 @@ priv fn gx_encode_scene(
                 continue
             }
 
+            if !is_export && !st.edit_text_bounds.is_empty() {
+                if (meta.hdr_flags & scene.FX_HDR_EDITING_TEXT) != 0u32 {
+                    // Tighten composite and FX scissors to the live raster. Region-based effects
+                    // still use the actual node box, independent of glyph padding and overflow.
+                    let ink = st.edit_text_bounds
+                    meta.bx = ink.x; meta.by = ink.y; meta.bw = ink.w; meta.bh = ink.h
+                    let xf = r.active_text.world_xf
+                    xf.tx -= ctx.anchor_x; xf.ty -= ctx.anchor_y
+                    let box = xf.transform_rect(geom.Rect.new(0.0, 0.0, r.active_text.box_w.to_f64(), r.active_text.box_h.to_f64()))
+                    meta.rx = box.x; meta.ry = box.y; meta.rw = box.w; meta.rh = box.h
+                    if meta.fx_pad > 0.0 { st.edit_text_bounds = ink.expand(meta.fx_pad) }
+                } else if (meta.hdr_flags & scene.FX_HDR_HAS_EDITING_TEXT) != 0u32 {
+                    // Include live (e.g. IME preedit) text ink in enclosing unclipped layer scissors.
+                    let ink = st.edit_text_bounds
+                    let u = if meta.bw > 0.0 && meta.bh > 0.0 {
+                        geom.Rect.new(meta.bx, meta.by, meta.bw, meta.bh).union(ink)
+                    } else { ink }
+                    meta.bx = u.x; meta.by = u.y; meta.bw = u.w; meta.bh = u.h
+                    if meta.fx_pad > 0.0 { st.edit_text_bounds = ink.expand(meta.fx_pad) }
+                }
+            }
             let reg = gx_uv_full()
             let bounds_uv = GxUvRect { u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32 }
             let valid_uv = GxUvRect {
@@ -4936,6 +5077,10 @@ priv fn gx_encode_scene(
         } else if kind == scene.OP_APPLY_MASK {
             if scopes.is_empty() { continue }
             let top_i = scopes.len() - 1u64
+            if scopes[top_i].kind == GX_SCOPE_MASK_SKIP {
+                scopes[top_i].in_content = true
+                continue
+            }
             if scopes[top_i].kind != GX_SCOPE_MASK || scopes[top_i].in_content { continue }
             let mask_rt = scopes[top_i].primary_rt
             gx_flush_pending_shapes(mut r, mut st, mut pool)
@@ -5153,6 +5298,22 @@ pub fn GpuRenderer.invalidate_frame(mut r: GpuRenderer) {
     r.frame_invalidated = true
 }
 
+/// The frame signature tracks the edit independently of the static scene buffers.
+pub fn GpuRenderer.set_active_text_edit(mut r: GpuRenderer, move edit: ActiveTextEdit) {
+    if edit.active == r.active_text.active && edit.edit_gen == r.active_text.edit_gen
+        && edit.node_hash == r.active_text.node_hash { return }
+    r.active_text = move edit
+}
+
+pub fn GpuRenderer.clear_active_text_edit(mut r: GpuRenderer) {
+    r.set_active_text_edit(ActiveTextEdit {})
+}
+
+/// The last rendered frame suppressed the underlay in a mask head; use `OV_SEL_QUAD` on the overlay.
+pub fn GpuRenderer.active_text_sel_in_mask(r: GpuRenderer) -> bool {
+    r.active_text_in_mask
+}
+
 /// Returns true when the last rendered interactive frame actually drew a live (`SHADER_FLAG_LIVE`)
 /// shader large enough to warrant continuous animation frames.
 pub fn GpuRenderer.has_visible_live_shader(r: GpuRenderer) -> bool {
@@ -5367,6 +5528,31 @@ pub fn GpuRenderer.sync_photo_tiles(mut r: GpuRenderer, mut store: photo.PhotoSt
         }
 
         let dirty = store.surfaces[i].take_dirty()
+        // Reap cached GPU tiles absent from the current TileSurface (e.g. whole-surface replacement
+        // during FreeTransform, Crop, Trim, or Undo/Cancel, which does not populate `take_removed`).
+        if s_chg || !dirty.is_empty() || r.px_surfaces[si].tiles.len() != store.surfaces[i].map.len() {
+            let stale: Vec<u64> = []
+            {
+                let ks = r.px_surfaces[si].tiles.keys_view()
+                let vs = r.px_surfaces[si].tiles.values_view()
+                for k in 0u64..ks.len() {
+                    if !store.surfaces[i].has_tile(vs[k].tx, vs[k].ty) {
+                        stale.push(ks[k])
+                    }
+                }
+            }
+            for k in 0u64..stale.len() {
+                if r.px_surfaces[si].tiles.remove(stale[k]) is .Some(old) {
+                    changed = true
+                    if old.tex_id != 0u32 {
+                        r.pending_frees.push(old.tex_id)
+                        gx_drop_pending_tile(mut r, old.tex_id)
+                    }
+                    if r.px_tile_count > 0u32 { r.px_tile_count -= 1u32 }
+                    r.px_tile_bytes = gx_sat_sub_u64(r.px_tile_bytes, GX_PX_TILE_RGBA_BYTES)
+                }
+            }
+        }
         let coords = if resync { store.surfaces[i].tile_coords() } else { dirty }
         for k in 0u64..coords.len() {
             let c = coords[k]
@@ -5516,7 +5702,7 @@ pub fn GpuRenderer.render_frame(
         let time_matters = (r.last_has_visible_live_shader || r.last_has_animated_ants)
             && (hdr.flags & scene.FF_REDUCED_MOTION) == 0u32
         if !time_matters || time_bits == r.prev_time_bits {
-            let cur_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text)
+            let cur_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text, r.active_text)
             if cur_sig == r.prev_sig {
                 r.last_submitted = false
                 r.rhi.reset()
@@ -5526,6 +5712,7 @@ pub fn GpuRenderer.render_frame(
         }
     }
 
+    r.active_text_in_mask = false
     gx_begin_submit(mut r)
 
     if !r.configured || r.cfg_w != phys_w || r.cfg_h != phys_h || r.cfg_cs != want_cs {
@@ -5605,7 +5792,7 @@ pub fn GpuRenderer.render_frame(
     r.frame_invalidated = false
     r.has_prev_frame = true
     r.prev_time_bits = time_bits
-    r.prev_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text)
+    r.prev_sig = gx_make_frame_sig(fb, hdr, eff_scale, eff_low_q, r.channel_mask_invert, images, text, r.active_text)
     r.needs_frame = need_followup || images.has_pending()
 }
 
@@ -6029,6 +6216,7 @@ priv struct GxBdgpAudit {
     ants_draws: u32
     grid_draws: u32
     tex_draws: u32
+    tex_binds: Vec<(u32, u32, u32)> // target, sampled texture, draw UBO offset in submission order
     tex_allocs: u32
     tex_writes: u32
     tex_from_c2d: u32
@@ -6052,7 +6240,7 @@ priv fn gx_audit_bdgp(framed: [u8], ubo_len: u64, watch_rt: u32) -> GxBdgpAudit 
         shape_draws: 0u32, shape_insts: 0u32, present_draws: 0u32,
         blur_draws: 0u32, blend_draws: 0u32, fx_draws: 0u32,
         backdrop_draws: 0u32, paper_draws: 0u32, ants_draws: 0u32,
-        grid_draws: 0u32, tex_draws: 0u32, tex_allocs: 0u32,
+        grid_draws: 0u32, tex_draws: 0u32, tex_binds: [], tex_allocs: 0u32,
         tex_writes: 0u32, tex_from_c2d: 0u32, tex_from_bmp: 0u32,
         tex_copies: 0u32, tex_frees: 0u32, read_pixels: 0u32, exports: 0u32,
         fbo_yflip_pos: 0u32, fbo_yflip_neg: 0u32,
@@ -6181,6 +6369,9 @@ priv fn gx_audit_bdgp(framed: [u8], ubo_len: u64, watch_rt: u32) -> GxBdgpAudit 
             let yf = framed[p + 25u64]
             if f_off % UBO_ALIGN != 0u32 || d_off % UBO_ALIGN != 0u32 { return a }
             if d_len > 0u32 && d_off.to_u64() + d_len.to_u64() > ubo_len { return a }
+            if cur_pipe == PIPE_TEX || cur_pipe == PIPE_TEX_REPLACE {
+                a.tex_binds.push((cur_target, gx_u32(framed, p + 12u64), d_off))
+            }
             if cur_target == 0u32 {
                 if yf != 0u8 { a.swap_yflip_neg += 1u32 } else { a.swap_yflip_pos += 1u32 }
             } else {
@@ -6365,10 +6556,11 @@ priv fn gx_test_rich_graph_for(backend: GpuBackend) needs { TextMeasureHost } {
     fb.push_op(scene.OP_SHAPES, c_ix, 1u32, 0u32)
     fb.push_op(scene.OP_POP_MASK, 0u32, 0u32, 0u32)
 
-    // OP_TEXT (1 visible, 1 editing skipped via flags & 1).
+    // OP_TEXT coalesces ordinary and edited text; both descriptors must reach the rasterizer.
     let (jo, jl) = fb.push_str("{\"t\":\"Hello\",\"f\":\"Inter\",\"w\":400,\"s\":16,\"ar\":2}")
+    let (eo, el) = fb.push_str("{\"t\":\"Editing\",\"f\":\"Inter\",\"w\":400,\"s\":16,\"ar\":2}")
     let t0 = fb.push_text(geom.Affine.translate(-40.0, -20.0), 0.0, 0.0, 100.0f32, 32.0f32, 42u64, 1u32, NO_INDEX, 0xffffffffu32, 1.0f32, jo, jl, 0u32)
-    let t1 = fb.push_text(geom.Affine.translate(-40.0, 20.0), 0.0, 0.0, 100.0f32, 32.0f32, 43u64, 1u32, NO_INDEX, 0xffffffffu32, 1.0f32, jo, jl, 1u32)
+    let t1 = fb.push_text(geom.Affine.translate(-40.0, 20.0), 0.0, 0.0, 100.0f32, 32.0f32, 43u64, 1u32, NO_INDEX, 0xffffffffu32, 1.0f32, eo, el, scene.TEXT_FLAG_EDITING)
     fb.push_op(scene.OP_TEXT, t0, 1u32, 0u32)
     fb.push_op(scene.OP_TEXT, t1, 1u32, 0u32)
 
@@ -6430,7 +6622,7 @@ priv fn gx_test_rich_graph_for(backend: GpuBackend) needs { TextMeasureHost } {
     assert a1.fx_draws == 3u32
     assert a1.tex_copies >= 1u32 // Multiply blend copies dst
     assert a1.blend_draws >= 2u32
-    assert a1.tex_from_c2d == 1u32 // editing text was skipped
+    assert a1.tex_from_c2d == 2u32
     assert a1.paper_draws == 1u32  // aurora drew; custom still compiling (placeholder quad)
     assert a1.ants_draws == 1u32
     assert a1.grid_draws == 0u32   // zoom < 8
@@ -6530,6 +6722,116 @@ test "GpuRenderer executes full render graph, export, context loss, and destroy 
     provide { TextMeasureEstimate } {
         gx_test_rich_graph_for(.WebGpu)
         gx_test_rich_graph_for(.WebGl2)
+    }
+}
+
+test "GpuRenderer keeps edited glyphs in the scene, isolates selection, skips blinks and exports committed text" {
+    provide { TextMeasureEstimate } {
+        let backends: [GpuBackend; 2] = [.WebGpu, .WebGl2]
+        for bi in 0u64..2u64 {
+            let r = GpuRenderer.new()
+            r.init_backend(backends[bi], 4096u32)
+            let imgs = ImageCache.new(IMG_DEFAULT_VRAM_BYTES)
+            let txt = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+            let fb = scene.FrameBuf.new()
+            fb.clear_scene()
+            let ax = 1.0e9; let ay = -1.0e9
+            let hdr = scene.FrameHeader {
+                win_w: 640.0f32, win_h: 480.0f32, stage_w: 640.0f32, stage_h: 480.0f32,
+                anchor_x: ax, anchor_y: ay, cam_x: ax, cam_y: ay, dpr: 1.0f32,
+            }
+            let clip = fb.push_clip(geom.Affine.translate(-100.0, -100.0), 0.0, 0.0, 200.0f32, 200.0f32, geom.Radii.zero(), NO_INDEX, 0u32)
+            let (jo, jl) = fb.push_str("{\"t\":\"Original\",\"s\":16,\"ar\":2}")
+            let id = 0x1234_5678_0000_002au64
+            let xf = geom.Affine.translate(-20.0, -10.0)
+            let plain = fb.push_text(xf, 0.0, 0.0, 80.0f32, 24.0f32, 42u64, 1u32, clip, 0xffffffffu32, 1.0f32, jo, jl, 0u32)
+            let ti = fb.push_text_meta(xf, 0.0, 0.0, 80.0f32, 24.0f32, id, 1u32, clip, 0xffffffffu32, 1.0f32, jo, jl, scene.TEXT_FLAG_EDITING, 1.0f32, 0u64)
+            fb.push_op(scene.OP_TEXT, plain, 1u32, 0u32)
+            fb.push_op(scene.OP_TEXT, ti, 1u32, 0u32)
+            r.render_frame(fb, hdr, mut imgs, mut txt, false)
+            let base = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+            assert base.ok && base.tex_draws == 2u32 && !r.rhi.dirty_bufs.is_empty()
+            let orig = base.tex_binds[1u64].1
+
+            let gen = fb.scene_gen
+            let tint = 0x483126e1u32
+            let preedit = "{\"t\":\"Composing\",\"s\":16,\"ar\":2}"
+            let revisions: [u64; 3] = [1u64, 1u64, 2u64]
+            for k in 0u64..3u64 {
+                r.set_active_text_edit(ActiveTextEdit {
+                    active: true, node_hash: id, edit_gen: revisions[k], has_desc: true,
+                    desc_json: preedit.clone(), desc_hash: std.hash.wyhash(preedit, scene.TEXT_DESC_HASH_SEED),
+                    world_xf: geom.Affine.translate(ax + 12.5, ay - 6.25), box_w: 90.0f32, box_h: 28.0f32,
+                    sel_rects: [geom.Rect.new(-9.0, 30.0, 18.0, 14.0), geom.Rect.zero(), geom.Rect.new(4000.0, 0.0, 10.0, 10.0)],
+                    sel_abgr: tint,
+                })
+                let tick = scene.FrameHeader { overlay_gen: k, time_sec: k.to_f32(), ..hdr }
+                r.render_frame(fb, tick, mut imgs, mut txt, false)
+                assert fb.scene_gen == gen && r.rhi.dirty_bufs.is_empty()
+                if k == 1u64 {
+                    assert !r.last_frame_submitted() && r.rhi.op_count == 0u32
+                    continue
+                }
+                assert r.last_frame_submitted() && !r.active_text_sel_in_mask()
+                let a = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+                assert a.ok && a.tex_draws == 3u32 && a.tex_binds[0u64].1 == orig
+                assert a.tex_binds[1u64].1 == r.white_tex_id && a.tex_binds[2u64].1 != orig
+                let sel = a.tex_binds[1u64].2.to_u64()
+                let glyph = a.tex_binds[2u64].2.to_u64()
+                let u = r.rhi.ubo.view_of()
+                assert gx_u32(u, sel + 120u64) == tint && gx_u32(u, sel + 112u64) == clip
+                assert gx_u32(u, sel + 116u64) == (TEX_FLAG_HAS_TINT | TEX_FLAG_NO_BOX_CLIP | TEX_FLAG_NO_AA_EXPAND)
+                assert gx_f32(u, sel + 32u64) == -9.0f32 && gx_f32(u, sel + 44u64) == 44.0f32
+                assert gx_f32(u, sel + 16u64) == 12.5f32 && gx_f32(u, glyph + 20u64) == -6.25f32
+                assert gx_f32(u, glyph + 24u64) == 90.0f32 && (gx_u32(u, glyph + 116u64) & TEX_FLAG_HAS_TINT) == 0u32
+            }
+            r.render_export(fb, hdr, 640u32, 480u32, EXP_PNG, 92u8, 1u32, mut imgs, mut txt)
+            let ex = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+            assert ex.ok && ex.tex_draws == 2u32 && ex.tex_binds[1u64].1 == orig
+
+            // The pre-edit chunk and own layer are both offstage. The underlay stays on the parent.
+            fb.ops.clear(); fb.scene_gen += 1u64
+            let fx = fb.push_fx(scene.FX_LAYER_HEADER, 1u32, scene.FX_HDR_EDITING_TEXT, 0.5f32,
+                doc.AdjParams { p0: 5000.0f32, p1: 5000.0f32, p2: 10.0f32, p3: 10.0f32 }, 0u32, 0u32, 0u32)
+            let own = fb.push_text(geom.Affine.translate(5000.0, 5000.0), 0.0, 0.0, 10.0f32, 10.0f32, id, 1u32,
+                NO_INDEX, 0xffffffffu32, 1.0f32, jo, jl, scene.TEXT_FLAG_EDITING | scene.TEXT_FLAG_IN_OWN_LAYER)
+            fb.push_op(scene.OP_PUSH_LAYER, fx, 1u32, clip)
+            fb.push_op(scene.OP_TEXT, own, 1u32, 0u32)
+            fb.push_op(scene.OP_POP_LAYER, fx, 1u32, clip)
+            fb.chunks.push(scene.SceneChunk {
+                node_id: geom.NodeId.none(), content_hash: 1u64, op_start: 0u32, op_end: 3u32, first_fill_op_end: 0u32,
+                min_x: 5000.0f32, min_y: 5000.0f32, max_x: 5010.0f32, max_y: 5010.0f32, flags: scene.CHUNK_FLAG_HAS_EDITING_TEXT,
+            })
+            r.render_frame(fb, hdr, mut imgs, mut txt, false)
+            let layer = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+            assert layer.ok && layer.tex_draws == 3u32
+            assert layer.tex_binds[0u64].0 == r.main_rt_id && layer.tex_binds[0u64].1 == r.white_tex_id
+            assert gx_u32(r.rhi.ubo.view_of(), layer.tex_binds[0u64].2.to_u64() + 112u64) == clip
+            assert layer.tex_binds[1u64].0 != r.main_rt_id && layer.tex_binds[2u64].1 == layer.tex_binds[1u64].0
+
+            // A bare or isolated text mask must still shade its content, with selection on the overlay.
+            fb.chunks.clear()
+            let shape = gx_test_push_rect(mut fb, -50.0, -50.0, 100.0f32, 100.0f32, 0xffffffffu32)
+            for m in 0u32..2u32 {
+                fb.ops.clear(); fb.scene_gen += 1u64
+                fb.push_op(scene.OP_PUSH_MASK, 0u32, 0u32, BLEND_MASK_ALPHA)
+                if m == 1u32 { fb.push_op(scene.OP_PUSH_LAYER, fx, 1u32, NO_INDEX) }
+                fb.push_op(scene.OP_TEXT, if m == 1u32 { own } else { ti }, 1u32, 0u32)
+                if m == 1u32 { fb.push_op(scene.OP_POP_LAYER, fx, 1u32, NO_INDEX) }
+                fb.push_op(scene.OP_APPLY_MASK, 0u32, 0u32, BLEND_MASK_ALPHA)
+                fb.push_op(scene.OP_SHAPES, shape, 1u32, 0u32)
+                fb.push_op(scene.OP_POP_MASK, 0u32, 0u32, 0u32)
+                r.render_frame(fb, hdr, mut imgs, mut txt, false)
+                let mask = gx_audit_bdgp(r.rhi.framed.view_of(), r.rhi.ubo.len(), 0u32)
+                assert mask.ok && mask.tex_draws == 1u32 && mask.tex_binds[0u64].1 != r.white_tex_id
+                assert mask.shape_draws == 1u32 && mask.blend_draws >= 1u32 && r.active_text_sel_in_mask()
+                r.render_frame(fb, hdr, mut imgs, mut txt, false)
+                assert !r.last_frame_submitted() && r.active_text_sel_in_mask()
+            }
+            r.clear_active_text_edit()
+            r.render_frame(fb, hdr, mut imgs, mut txt, false)
+            assert r.last_frame_submitted() && !r.active_text_sel_in_mask() && r.rhi.dirty_bufs.is_empty()
+        }
     }
 }
 

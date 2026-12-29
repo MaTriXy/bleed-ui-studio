@@ -156,11 +156,148 @@ priv fn pump_editor_cmds(mut hs: HostServices, host_h: u64, ed_h: u64, mut sh: u
 {
     let changed = hs.poll(ed_h, host_h)
     let frame = hs.handle_cmds(ed_h, host_h, editor.desktop_drain_cmds(ed_h))
+    if hs.te.wake_pending {
+        hs.te.wake_pending = false
+        hs.te.wake_at_ns = if hs.te.open && hs.te.wake_delay_ms > 0u64 {
+            HostBridge.mono_ns() + hs.te.wake_delay_ms * 1_000_000u64
+        } else { 0u64 }
+    }
     if !hs.title.is_empty() {
         let _ = sh.set_title(hs.title)
         hs.title = ""
     }
     changed || frame
+}
+
+priv fn canvas_insert(ed_h: u64, sid: str, text: str, is_commit: bool) -> bool needs { editor.BdHost } {
+    editor.desktop_host_ext(ed_h, "{\"op\":\"text_edit.insert\",\"sid\":${doc.json_escape(sid)},\"text\":${doc.json_escape(text)},\"commit\":$is_commit}")
+}
+
+priv fn canvas_preedit(mut te: HsTextEdit, ed_h: u64, text: str, cursor: u32) -> bool needs { editor.BdHost } {
+    te.te_composing = !text.is_empty()
+    editor.desktop_host_ext(ed_h, "{\"op\":\"text_edit.preedit\",\"sid\":${doc.json_escape(te.sid)},\"text\":${doc.json_escape(text)},\"cursor\":$cursor}")
+}
+
+/// Drop both the transient text and the OS marked range before switching targets.
+priv fn cancel_canvas_preedit(mut te: HsTextEdit, ed_h: u64, mut sh: ui.Window) needs { editor.BdHost, ui.WindowHost } {
+    if !te.te_composing { return }
+    let _ = canvas_preedit(mut te, ed_h, "", 0u32)
+    let _ = sh.set_ime_cursor(ui.ImeCursor.inactive())
+    te.caret_dirty = true
+}
+
+/// Re-evaluate after each event as well as after shell autofocus. An inspector
+/// click and the next keystroke can both be in the same native poll batch.
+priv fn sync_canvas_focus(mut te: HsTextEdit, mut app: DesktopApp, mut scene_ui: ui.Scene<DesktopMsg>, mut sh: ui.Window, win_focused: bool) -> bool
+    needs { editor.BdHost, ui.WindowHost }
+{
+    if !te.open { return false }
+    let available = win_focused && !app.snap.overlay_open && app.select is .None
+    if te.want_focus {
+        te.want_focus = false
+        if available && shell_typing(scene_ui) {
+            scene_ui.input_with(mut app, .Focus { id: ui.Id.none() }, draw_shell, on_shell_msg)
+        }
+    }
+    let owner = if !available { "none" } else if shell_typing(scene_ui) { "inspector" } else { "canvas" }
+    if owner == te.last_te_owner { return false }
+    cancel_canvas_preedit(mut te, app.editor_h, mut sh)
+    let _ = editor.desktop_host_ext(app.editor_h, "{\"op\":\"text_edit.focus\",\"sid\":${doc.json_escape(te.sid)},\"owner\":\"$owner\"}")
+    te.last_te_owner = owner
+    te.caret_dirty = true
+    true
+}
+
+priv fn canvas_global_key(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    if !mods.cmd || mods.opt || mods.ctrl { return false }
+    let .Char { ch } = key else { return false }
+    ch == 's' || ch == 'k' || ch == '/' || ch == '\\' || ch == '=' || ch == '+' || ch == '-' || ch == '0'
+}
+
+/// `ui.edit_key` normalizes the primary modifier (Command on macOS, Control
+/// elsewhere), word/line steps, and the macOS Control editing chords.
+priv fn canvas_command(key: ui.KeyIn, mods: ui.Mods, edit: ui.EditKey) -> str {
+    let mac = std.os.macos()
+    match key {
+        .Home => return if mods.cmd || (mac && mods.ctrl) { "doc_start" } else { "line_start" },
+        .End => return if mods.cmd || (mac && mods.ctrl) { "doc_end" } else { "line_end" },
+        .Up => return if mac && mods.cmd { "doc_start" } else { "up" },
+        .Down => return if mac && mods.cmd { "doc_end" } else { "down" },
+        .PageUp => return "page_up",
+        .PageDown => return "page_down",
+        .Enter => return if mods.cmd || mods.ctrl { "escape" } else { "enter" },
+        .Tab => return "tab",
+        .Escape => return "escape",
+        .Char { ch } => {
+            if mods.cmd && !mods.ctrl && !mods.opt {
+                if ch == 'b' { return "bold" }
+                if ch == 'i' { return "italic" }
+                if ch == 'u' { return "underline" }
+                if ch == 'x' && mods.shift { return "strike" }
+            }
+        }
+        _ => {}
+    }
+    match edit {
+        .Move { unit, right, .. } => match unit {
+            .Grapheme => if right { "right" } else { "left" },
+            .Word => if right { "word_right" } else { "word_left" },
+            .Line => if right { "line_end" } else { "line_start" },
+        },
+        .Delete { unit, right } => match unit {
+            .Grapheme => if right { "delete" } else { "backspace" },
+            .Word => if right { "del_word_right" } else { "del_word_left" },
+            .Line => if right { "del_line_right" } else { "del_line_left" },
+        },
+        .SelectAll => "select_all",
+        .Undo => "undo",
+        .Redo => "redo",
+        _ => "",
+    }
+}
+
+priv fn canvas_text_key(ed_h: u64, sid: str, sh: ui.Window, key: ui.KeyIn, mods: ui.Mods, edit: ui.EditKey) -> bool
+    needs { editor.BdHost, ui.WindowHost }
+{
+    // The native hosts deliver a plain space as a named key, with no EV_TEXT.
+    if key is .Space && !mods.cmd && !mods.ctrl && !mods.opt { return canvas_insert(ed_h, sid, " ", false) }
+    let cmd = match edit {
+        .Copy | .Cut => {
+            let s = editor.desktop_text_edit_selected(ed_h)
+            if s.is_empty() { return false }
+            let wrote = sh.clipboard_write(s)
+            if !wrote || edit is .Copy { return false }
+            "backspace"
+        }
+        .Paste => {
+            if sh.clipboard_read() is .Some(s) && !s.is_empty() { return canvas_insert(ed_h, sid, s, true) }
+            return false
+        }
+        _ => canvas_command(key, mods, edit),
+    }
+    if cmd.is_empty() { return false }
+    let ctrl = if std.os.macos() { mods.ctrl } else { mods.cmd }
+    let meta = if std.os.macos() { mods.cmd } else { mods.ctrl }
+    editor.desktop_host_ext(ed_h, "{\"op\":\"text_edit.cmd\",\"sid\":${doc.json_escape(sid)},\"cmd\":\"$cmd\",\"shift\":${mods.shift},\"alt\":${mods.opt},\"ctrl\":$ctrl,\"meta\":$meta}")
+}
+
+priv fn canvas_text_input(mut te: HsTextEdit, ed_h: u64, inp: ui.Input) -> bool needs { editor.BdHost } {
+    match inp {
+        // Window.event_input decodes EV_TEXT as Key, using the shifted scalar.
+        .Key { key, .. } => {
+            let ch = match key { .Char { ch } => ch, .Space => 32u32, _ => 0u32 }
+            if ch < 32u32 || ch == 127u32 || ch > 0x10ffffu32 || (ch >= 0xd800u32 && ch <= 0xdfffu32) { return false }
+            te.te_composing = false
+            canvas_insert(ed_h, te.sid, std.text.from_scalar(ch), false)
+        }
+        .Preedit { text, cursor_end, .. } => canvas_preedit(mut te, ed_h, text, cursor_end),
+        .Commit { text, composed } => {
+            if text.is_empty() { return canvas_preedit(mut te, ed_h, "", 0u32) }
+            te.te_composing = false
+            canvas_insert(ed_h, te.sid, text, composed)
+        }
+        _ => false,
+    }
 }
 
 priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
@@ -371,6 +508,7 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
     let ptr_y: f32 = 0.0
     let buttons_mask: u32 = 0u32
     let canvas_captured = false
+    let win_focused = true
     let last_frame_ns = HostBridge.mono_ns()
     let last_tick_ns = last_frame_ns
     let settle_at_ns: u64 = 0u64
@@ -379,6 +517,11 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
 
     while open && !app.quit_requested {
         let now_ns = HostBridge.mono_ns()
+        if hs.te.open && hs.te.wake_at_ns != 0u64 && now_ns >= hs.te.wake_at_ns {
+            hs.te.wake_at_ns = 0u64
+            let _ = editor.desktop_host_ext(ed_h, "{\"op\":\"text_edit.wake\",\"sid\":${doc.json_escape(hs.te.sid)},\"gen\":${hs.te.wake_gen}}")
+            need_ed_frame = true
+        }
         if now_ns >= last_tick_ns + 1_000_000_000u64 {
             last_tick_ns = now_ns
             if editor.desktop_tick(ed_h) { scene_ui.invalidate() }
@@ -424,17 +567,39 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         }
 
         let kind = step_shell(mut app, mut scene_ui, mut atlas, mut sh)
+        if sync_canvas_focus(mut hs.te, mut app, mut scene_ui, mut sh, win_focused) {
+            if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) { need_ed_frame = true }
+        }
         if !(kind is ui.engine.FrameKind.Idle) {
+            // present flushes the shell's own cursor (including field blur).
+            // Restore the canvas cursor after that flush, even if it hasn't moved.
+            if hs.te.last_te_owner == "canvas" && (sh.core.cancel_ime || sh.core.ime_dirty) { hs.te.caret_dirty = true }
             let _ = sh.present(mut scene_ui, kind, wants_raf || need_ed_frame || scene_ui.wants_frame())
+        }
+        if hs.te.caret_dirty && !shell_typing(scene_ui) {
+            let cursor = if hs.te.open && hs.te.last_te_owner == "canvas" {
+                let rect = ui.Rect.new(hs.te.caret_x, hs.te.caret_y, 2.0, hs.te.caret_h)
+                ui.ImeCursor.at(rect, hs.te.start16, hs.te.end16)
+            } else { ui.ImeCursor.inactive() }
+            let _ = sh.set_ime_cursor(cursor)
+            hs.te.caret_dirty = false
         }
 
         let wait_ms = if need_ed_frame || wants_raf || scene_ui.wants_frame() { 4u64 } else { 16u64 }
+        if hs.te.wake_at_ns != 0u64 {
+            let now = HostBridge.mono_ns()
+            let left = if now >= hs.te.wake_at_ns { 0u64 } else { (hs.te.wake_at_ns - now + 999_999u64) / 1_000_000u64 }
+            if left < wait_ms { wait_ms = left }
+        }
         let n_ev = {
             let dst: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 64u64)
             sh.poll(wait_ms, mut dst)
         }
         for ei in 0u64..n_ev {
             let ev = ev_buf.get(ei)
+            let canvas_text_active = hs.te.open && hs.te.last_te_owner == "canvas"
+            let pump = false
+            let chrome_changed = false
             if ev.kind == ui.engine.EV_QUIT {
                 open = false
                 break
@@ -470,6 +635,7 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
                 app.ptr_x = ptr_x; app.ptr_y = ptr_y; app.ptr_mods = ev.mods
                 if app.canvas_at(ptr_x, ptr_y) {
                     canvas_captured = true
+                    if canvas_text_active { cancel_canvas_preedit(mut hs.te, ed_h, mut sh) }
                     // A press on the canvas ends typing in a panel, which commits it.
                     if shell_typing(scene_ui) {
                         scene_ui.input_with(mut app, .Down { x: -1.0, y: -1.0 }, draw_shell, on_shell_msg)
@@ -479,7 +645,8 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
                     let pk = if btn == 2u32 { 7u32 } else { 1u32 }
                     let r = editor.bd_pointer(ed_h, pk, ptr_x.to_f64(), ptr_y.to_f64(), 0.5f32, btn, buttons_mask, ui_mods_to_editor(ev.mods), 1u32, 0u32)
                     if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
-                    if (r & ED_RET_CHROME) != 0u32 { if sync_shell(mut app) { need_ed_frame = true }; scene_ui.invalidate() }
+                    chrome_changed = (r & ED_RET_CHROME) != 0u32
+                    pump = true
                 } else {
                     app.ui_captured = true
                     app.right_press = btn == 2u32
@@ -494,7 +661,8 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
                     let r = editor.bd_pointer(ed_h, 3u32, ptr_x.to_f64(), ptr_y.to_f64(), 0.0f32, btn, buttons_mask, ui_mods_to_editor(ev.mods), 1u32, 0u32)
                     if buttons_mask == 0u32 { canvas_captured = false }
                     if (r & ED_RET_FRAME) != 0u32 { need_ed_frame = true }
-                    if (r & ED_RET_CHROME) != 0u32 { if sync_shell(mut app) { need_ed_frame = true }; scene_ui.invalidate() }
+                    chrome_changed = (r & ED_RET_CHROME) != 0u32
+                    pump = true
                 } else {
                     app.ui_captured = false
                     scene_ui.input_with(mut app, .Up { x: ptr_x, y: ptr_y }, draw_shell, on_shell_msg)
@@ -511,38 +679,63 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
                     scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
                 }
             } else if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_KEY_UP {
-                let typing = shell_typing(scene_ui)
                 let is_up = ev.kind == ui.engine.EV_KEY_UP
-                // Use the window's shortcut table: Control on Windows and Linux,
-                // Command on macOS. Modified shortcuts such as Paste Style stay with the editor.
-                let edit = if ev.input(ptr_x, ptr_y) is .Some(.Key { key, mods }) {
-                    ui.edit_key(key, mods)
-                } else { ui.EditKey.Pass }
-                if typing && !is_up {
-                    let _ = sh.route_event_with(ev, mut scene_ui, mut app, draw_shell, on_shell_msg)
-                    if edit is .Copy | .Cut | .Paste { continue }
-                }
-                if format_editor_key(ev, typing) is .Some(payload) {
-                    let changed = if !typing && edit is .Paste { host_paste(ed_h) }
-                        else { editor.desktop_key(ed_h, is_up, payload) }
-                    if changed {
-                        let _ = sync_shell(mut app)
-                        scene_ui.invalidate()
-                        need_ed_frame = true
+                if ev.a <= 0i32 || (hs.te.open && !win_focused) || (canvas_text_active && is_up) { continue }
+                let key = ui.engine.mac_key(ev.a)
+                let mods = ui.engine.mac_mods(ev.mods)
+                let edit = if is_up { ui.EditKey.Pass } else { ui.edit_key(key, mods) }
+                if canvas_text_active && !canvas_global_key(key, mods) {
+                    // Candidate navigation, acceptance and cancellation belong to the IME.
+                    if hs.te.te_composing { continue }
+                    chrome_changed = canvas_text_key(ed_h, hs.te.sid, sh, key, mods, edit)
+                } else {
+                    let typing = shell_typing(scene_ui)
+                    if typing && !is_up {
+                        let _ = sh.route_event_with(ev, mut scene_ui, mut app, draw_shell, on_shell_msg)
+                        if edit is .Copy | .Cut | .Paste { continue }
                     }
-                    if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) { need_ed_frame = true }
+                    if format_editor_key(ev, typing) is .Some(payload) {
+                        chrome_changed = if !typing && edit is .Paste { host_paste(ed_h) }
+                            else { editor.desktop_key(ed_h, is_up, payload) }
+                    }
                 }
+                pump = true
             } else if ev.kind == ui.engine.EV_BLUR {
+                win_focused = false
                 canvas_captured = false
                 app.ui_captured = false
                 buttons_mask = 0u32
                 if editor.desktop_blur(ed_h) { need_ed_frame = true; scene_ui.invalidate() }
                 scene_ui.input_with(mut app, .Cancel, draw_shell, on_shell_msg)
             } else if ev.kind == ui.engine.EV_FOCUS {
+                win_focused = true
                 editor.desktop_focus(ed_h)
             } else if sh.event_input(ev, ptr_x, ptr_y) is .Some(inp) {
-                // Also carries EV_PREEDIT and EV_COMMIT, with the input method's text.
-                scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
+                // Always decode first: each EV_COMMIT owns one host FIFO entry,
+                // including commits queued before a focus change in this batch.
+                if canvas_text_active && (ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_PREEDIT || ev.kind == ui.engine.EV_COMMIT) {
+                    chrome_changed = canvas_text_input(mut hs.te, ed_h, inp)
+                    pump = true
+                } else {
+                    scene_ui.input_with(mut app, inp, draw_shell, on_shell_msg)
+                }
+            }
+            if chrome_changed {
+                let _ = sync_shell(mut app)
+                scene_ui.invalidate()
+                need_ed_frame = true
+            }
+            // Dispatch panel actions that can open a modal before routing the next key.
+            if hs.te.open && !app.pending_msgs.is_empty() && ev.kind != ui.engine.EV_MOVE {
+                if run_shell_msgs(mut app, HostBridge.mono_ns()) {
+                    need_ed_frame = true
+                    scene_ui.invalidate()
+                    pump = true
+                }
+            }
+            if pump && pump_editor_cmds(mut hs, host_h, ed_h, mut sh) { need_ed_frame = true }
+            if sync_canvas_focus(mut hs.te, mut app, mut scene_ui, mut sh, win_focused) {
+                if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) { need_ed_frame = true }
             }
         }
 
