@@ -1,0 +1,792 @@
+/// Server-only daily aggregates. The append log contains counts; visitor keys and
+/// the random salt used to derive them live for at most one UTC day in this process.
+namespace server
+
+priv const DEFAULT_DESKTOP_TAG: str = "v0.1.0-alpha.1"
+priv const MAX_STATS_FILE_BYTES: u64 = 67_108_864u64
+priv const ST_DAY_MS: u64 = 86_400_000u64
+priv const ST_FLUSH_MS: u64 = 30_000u64
+priv const ST_UNIQUE_CAP: u64 = 200_000u64
+priv const ST_REF_CAP: u64 = 64u64
+priv const ST_LINE_LIMIT: u64 = 3_500u64
+
+priv fn st_valid_release_tag(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 64u64 || tag.contains("..") { return false }
+    for i in 0u64..tag.len() {
+        let b = tag.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        if i == 0u64 || (b != '.' && b != '_' && b != '-') { return false }
+    }
+    true
+}
+
+priv fn st_archive(target: str) -> Option<str> {
+    match target {
+        "macos-arm64" => .Some("Bleed-macos-arm64.zip"),
+        "windows-x86_64" => .Some("Bleed-windows-x86_64.zip"),
+        "linux-x86_64" => .Some("Bleed-linux-x86_64.tar.gz"),
+        _ => .None,
+    }
+}
+
+priv fn st_download_url(target: str, tag: str) -> Option<str> {
+    if !st_valid_release_tag(tag) { return .None }
+    let .Some(name) = st_archive(target) else { return .None }
+    .Some("https://github.com/R44VC0RP/bleed/releases/download/$tag/$name")
+}
+
+/// Gregorian civil_from_days (Howard Hinnant), for nonnegative Unix days.
+priv fn st_utc_day(days: u64) -> str {
+    let z = days + 719_468u64
+    let era = z / 146_097u64
+    let doe = z % 146_097u64
+    let yoe = (doe - doe / 1_460u64 + doe / 36_524u64 - doe / 146_096u64) / 365u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let y = yoe + era * 400u64 + (if m <= 2u64 { 1u64 } else { 0u64 })
+    let mm = if m < 10u64 { "0$m" } else { "$m" }
+    let dd = if d < 10u64 { "0$d" } else { "$d" }
+    "$y-$mm-$dd"
+}
+
+priv fn st_prefetch(req: http.Request) -> bool {
+    for name in ["Purpose", "Sec-Purpose", "X-Moz", "X-Purpose"] {
+        if req.header(name) is .Some(value) {
+            let lo = std.text.ascii_lower_str(value)
+            if lo.contains("prefetch") || lo.contains("prerender") { return true }
+        }
+    }
+    false
+}
+
+/// The router passes the original path without its leading slash. Extensionless
+/// misses outside the app also serve app.html, but aren't editor navigations.
+priv fn st_page_path(effective: str, original: str) -> str {
+    match effective {
+        "index.html" => "/",
+        "app.html" => if original.is_empty() || original == "app" || original == "app.html" || original.starts_with("app/") { "/app" } else { "" },
+        "index.md" => "/index.md",
+        "llms.txt" => "/llms.txt",
+        _ => "",
+    }
+}
+
+priv fn st_page_allowed(req: http.Request, page: str, has_range: bool, status: u16) -> bool {
+    if page.is_empty() || !(req.method() is .Get) || has_range || (status != 200u16 && status != 304u16) || st_prefetch(req) {
+        return false
+    }
+    if page == "/" || page == "/app" {
+        let dest = std.text.ascii_lower_str((req.header("Sec-Fetch-Dest") ?? "").trim())
+        // The service worker forwards navigations, but its precache fetches have destination "empty".
+        return dest.is_empty() || dest == "document" || dest == "iframe"
+    }
+    true
+}
+
+priv fn st_sample(query: [u8]) -> str {
+    let pairs = parse_query_pairs(query)
+    let sample = query_get(pairs.view_of(), "sample") ?? ""
+    match sample {
+        "showcase" | "photo" | "teslanav" | "stress10k" | "stress100k" | "empty" => return sample,
+        "photolab" => return "photo",
+        _ => (),
+    }
+    let view_name = query_get(pairs.view_of(), "view") ?? ""
+    if view_name == "home" || view_name == "ds" { return view_name }
+    if query_get(pairs.view_of(), "new") == .Some("1") { "new" } else { "" }
+}
+
+priv fn st_is_bot(lower_ua: str) -> bool {
+    if lower_ua.trim().is_empty() { return true }
+    for marker in [
+        "bot", "crawler", "spider", "slurp", "curl/", "wget/", "python-", "go-http-client",
+        "java/", "libwww", "headlesschrome", "playwright", "puppeteer", "facebookexternalhit",
+        "whatsapp", "telegrambot", "preview", "uptime", "kube-probe", "healthcheck", "bleed-health",
+        "okhttp", "scrapy", "httpclient", "axios/", "node-fetch", "undici",
+    ] {
+        if lower_ua.contains(marker) { return true }
+    }
+    false
+}
+
+priv fn st_os(lower_ua: str) -> str {
+    if lower_ua.contains("iphone") || lower_ua.contains("ipad") || lower_ua.contains("ipod") { return "ios" }
+    if lower_ua.contains("android") { return "android" }
+    if lower_ua.contains("macintosh") || lower_ua.contains("mac os x") { return "macos" }
+    if lower_ua.contains("windows") { return "windows" }
+    if lower_ua.contains("linux") || lower_ua.contains("x11") { return "linux" }
+    "other"
+}
+
+priv fn st_host(authority: str) -> str {
+    let host = std.text.ascii_lower_str(authority_host(authority))
+    if host.starts_with("www.") { host[4u64..host.len()].clone() } else { host }
+}
+
+priv fn st_valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 80u64 || !host.contains(".") || host.starts_with(".")
+        || host.ends_with(".") || host.contains("..") { return false }
+    // IPv4 literals (even with leading zeros) and IPv6 literals must never become buckets.
+    let has_letter = false
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if b >= 'a' && b <= 'z' { has_letter = true; continue }
+        if (b < '0' || b > '9') && b != '-' && b != '.' { return false }
+    }
+    has_letter
+}
+
+priv fn st_referrer(raw: str, host: str, forwarded_host: str) -> str {
+    let url = raw.trim()
+    let start = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { return "direct" }
+    let end = start
+    while end < url.len() {
+        let b = url.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        if b <= 0x20u8 || b == '\\' { return "direct" }
+        end += 1u64
+    }
+    let authority = url[start..end]
+    let offset = match rfind_byte(authority, '@') { .Some(i) => i + 1u64, .None => 0u64 }
+    let name = st_host(authority[offset..authority.len()])
+    if !st_valid_host(name) || name == "bleed.build" || name == st_host(host) || name == st_host(forwarded_host) {
+        return "direct"
+    }
+    name
+}
+
+priv struct StCounts {
+    pub pv: Map<str, u64> = Map.new()
+    pub u_site: u64 = 0u64
+    pub u_home: u64 = 0u64
+    pub u_app: u64 = 0u64
+    pub u_dl: u64 = 0u64
+    pub dl: Map<str, u64> = Map.new()
+    pub dl_tag: Map<str, u64> = Map.new()
+    pub sample: Map<str, u64> = Map.new()
+    pub refs: Map<str, u64> = Map.new()
+    pub os: Map<str, u64> = Map.new()
+    pub bot_pv: u64 = 0u64
+    pub bot_dl: u64 = 0u64
+}
+
+priv struct StatsStore {
+    pub day: u64 = std.u64.MAX
+    pub last_flush_ms: u64 = 0u64
+    pub delta: StCounts = StCounts {}
+    pub salt: Vec<u8> = []
+    pub seen_site: Set<u64> = Set.new()
+    pub seen_home: Set<u64> = Set.new()
+    pub seen_app: Set<u64> = Set.new()
+    pub seen_dl: Set<u64> = Set.new()
+    pub ref_hosts: Set<str> = Set.new()
+}
+
+priv struct StEvent {
+    pub page: str = ""
+    pub target: str = ""
+    pub tag: str = ""
+    pub sample: str = ""
+    pub referrer: str = "direct"
+    pub os: str = "other"
+    pub bot: bool = false
+}
+
+priv fn st_add(mut counts: Map<str, u64>, key: str, amount: u64) {
+    if amount == 0u64 { return }
+    let total = sat_add_u64(counts.lookup_str(key) ?? 0u64, amount)
+    counts.insert(key.clone(), total)
+}
+
+priv fn st_bucket_ref(mut hosts: Set<str>, name: str) -> str {
+    if name == "direct" || hosts.contains(name) { return name.clone() }
+    if hosts.len() >= ST_REF_CAP { return "other" }
+    let _ = hosts.insert(name.clone())
+    name.clone()
+}
+
+priv fn st_visitor(salt: [u8], ip: str, ua: str) -> u64 {
+    let input = std.bytes.Bytes.with_capacity(salt.len() + ip.len() + ua.len() + 1u64)
+    input.push_bytes(salt)
+    input.push_str(ip)
+    input.push_byte(0u8)
+    input.push_str(ua)
+    let digest = std.crypto.sha256(input.view_of())
+    std.bytes.load_u64_le(digest, 0u64)
+}
+
+priv fn st_first(mut seen: Set<u64>, key: u64) -> bool {
+    seen.len() < ST_UNIQUE_CAP && seen.insert(key)
+}
+
+priv fn st_map_json(mut w: std.json.Writer, name: str, counts: Map<str, u64>) {
+    w.key(name)
+    w.begin_object()
+    let keys = counts.keys_view()
+    let values = counts.values_view()
+    for i in 0u64..keys.len() { w.field_u64(keys[i], values[i]) }
+    w.end_object()
+}
+
+priv fn st_line_start(mut w: std.json.Writer, day: str, now_ms: u64) {
+    w.begin_object()
+    w.field_u64("v", 1u64)
+    w.field_str("day", day)
+    w.field_u64("ts_ms", now_ms)
+}
+
+/// Split only at a field boundary. All keys here are bounded ASCII, so 35 bytes
+/// cover punctuation, a 20-digit count, closing braces, and the final newline.
+priv fn st_split_map(mut w: std.json.Writer, mut lines: Vec<str>, day: str, now_ms: u64, name: str, counts: Map<str, u64>) {
+    let keys = counts.keys_view()
+    let values = counts.values_view()
+    let open = false
+    for i in 0u64..keys.len() {
+        if w.len() + name.len() + keys[i].len() + 35u64 >= ST_LINE_LIMIT {
+            if open { w.end_object(); open = false }
+            w.end_object()
+            w.newline()
+            lines.push(std.text.from_utf8_lossy(w.view_of()))
+            w.clear()
+            st_line_start(mut w, day, now_ms)
+        }
+        if !open { w.key(name); w.begin_object(); open = true }
+        w.field_u64(keys[i], values[i])
+    }
+    if open { w.end_object() }
+}
+
+priv fn st_delta_lines(mut lines: Vec<str>, d: StCounts, day: str, now_ms: u64) {
+    // The fixed sets of paths, samples, and OS families fit even at u64.MAX.
+    let w = std.json.Writer.with_capacity(512u64)
+    st_line_start(mut w, day, now_ms)
+    if !d.pv.is_empty() { st_map_json(mut w, "pv", d.pv) }
+    if d.u_site > 0u64 { w.field_u64("u_site", d.u_site) }
+    if d.u_home > 0u64 { w.field_u64("u_home", d.u_home) }
+    if d.u_app > 0u64 { w.field_u64("u_app", d.u_app) }
+    if d.u_dl > 0u64 { w.field_u64("u_dl", d.u_dl) }
+    if !d.dl.is_empty() { st_map_json(mut w, "dl", d.dl) }
+    if !d.sample.is_empty() { st_map_json(mut w, "sample", d.sample) }
+    if !d.os.is_empty() { st_map_json(mut w, "os", d.os) }
+    if d.bot_pv > 0u64 { w.field_u64("bot_pv", d.bot_pv) }
+    if d.bot_dl > 0u64 { w.field_u64("bot_dl", d.bot_dl) }
+    st_split_map(mut w, mut lines, day, now_ms, "dl_tag", d.dl_tag)
+    st_split_map(mut w, mut lines, day, now_ms, "ref", d.refs)
+    w.end_object()
+    w.newline()
+    lines.push(w.finish())
+}
+
+priv fn st_drain(mut st: StatsStore, now_ms: u64, mut lines: Vec<str>) {
+    if st.delta.pv.is_empty() && st.delta.dl.is_empty() && st.delta.bot_pv == 0u64 && st.delta.bot_dl == 0u64 { return }
+    st_delta_lines(mut lines, st.delta, st_utc_day(st.day), now_ms)
+    st.delta = StCounts {}
+    st.last_flush_ms = now_ms
+}
+
+priv fn st_roll_day(mut st: StatsStore, now_ms: u64, mut lines: Vec<str>) {
+    let today = now_ms / ST_DAY_MS
+    if st.day == today { return }
+    st_drain(mut st, now_ms, mut lines)
+    st = StatsStore { day: today, last_flush_ms: now_ms }
+}
+
+priv fn st_flush_due(st: StatsStore, now_ms: u64) -> bool {
+    now_ms < st.last_flush_ms || now_ms - st.last_flush_ms >= ST_FLUSH_MS
+}
+
+priv fn st_tick(mut st: StatsStore, now_ms: u64, force: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    st_roll_day(mut st, now_ms, mut lines)
+    if force || st_flush_due(st, now_ms) { st_drain(mut st, now_ms, mut lines) }
+    lines
+}
+
+/// Apply exactly one eligible GET. Only this function and st_tick touch the
+/// accumulator; both return complete lines to append after releasing its lock.
+priv fn st_apply(mut st: StatsStore, now_ms: u64, event: StEvent, ip: str, ua: str, fresh_salt: [u8]) -> (Vec<str>, str) {
+    let lines: Vec<str> = []
+    st_roll_day(mut st, now_ms, mut lines)
+    if st.salt.is_empty() && fresh_salt.len() == 32u64 { st.salt = br_copy_slice(fresh_salt) }
+    let download = !event.target.is_empty()
+    let bucket = event.referrer.clone()
+    if event.bot {
+        if download { st.delta.bot_dl += 1u64 } else { st.delta.bot_pv += 1u64 }
+    } else {
+        if download {
+            st_add(mut st.delta.dl, event.target, 1u64)
+            st_add(mut st.delta.dl_tag, "${event.tag}:${event.target}", 1u64)
+        } else {
+            st_add(mut st.delta.pv, event.page, 1u64)
+            if event.page == "/app" && !event.sample.is_empty() { st_add(mut st.delta.sample, event.sample, 1u64) }
+        }
+        bucket = st_bucket_ref(mut st.ref_hosts, event.referrer)
+        st_add(mut st.delta.refs, bucket, 1u64)
+        st_add(mut st.delta.os, event.os, 1u64)
+        if st.salt.len() == 32u64 {
+            let key = st_visitor(st.salt.view_of(), ip, ua)
+            if st_first(mut st.seen_site, key) { st.delta.u_site += 1u64 }
+            if event.page == "/" && st_first(mut st.seen_home, key) { st.delta.u_home += 1u64 }
+            if event.page == "/app" && st_first(mut st.seen_app, key) { st.delta.u_app += 1u64 }
+            if download && st_first(mut st.seen_dl, key) { st.delta.u_dl += 1u64 }
+        }
+    }
+    if download || st_flush_due(st, now_ms) { st_drain(mut st, now_ms, mut lines) }
+    (move lines, move bucket)
+}
+
+/// A report can combine deltas from multiple processes in any append order.
+priv struct StDay {
+    pub day: str
+    pub counts: StCounts = StCounts {}
+}
+
+priv struct StReport {
+    pub days: Vec<StDay> = []
+    pub totals: StCounts = StCounts {}
+    pub skipped_lines: u64 = 0u64
+}
+
+priv fn st_valid_day(day: str) -> bool {
+    if day.len() != 10u64 || day.byte(4u64) != '-' || day.byte(7u64) != '-' { return false }
+    let .Some(y) = br_parse_digits_u64(day[0u64..4u64]) else { return false }
+    let .Some(m) = br_parse_digits_u64(day[5u64..7u64]) else { return false }
+    let .Some(d) = br_parse_digits_u64(day[8u64..10u64]) else { return false }
+    if y < 1970u64 || m < 1u64 || m > 12u64 || d < 1u64 { return false }
+    let leap = y % 4u64 == 0u64 && (y % 100u64 != 0u64 || y % 400u64 == 0u64)
+    let max_day = match m {
+        2u64 => if leap { 29u64 } else { 28u64 },
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64,
+        _ => 31u64,
+    }
+    d <= max_day
+}
+
+priv fn st_valid_key(name: str, key: str) -> bool {
+    match name {
+        "pv" => key == "/" || key == "/app" || key == "/index.md" || key == "/llms.txt",
+        "dl" => st_archive(key) is .Some(_),
+        "dl_tag" => {
+            let colon = find_byte(key, ':', 0u64)
+            colon < key.len() && st_valid_release_tag(key[0u64..colon]) && st_archive(key[colon + 1u64..key.len()]) is .Some(_)
+        }
+        "sample" => match key {
+            "showcase" | "photo" | "teslanav" | "stress10k" | "stress100k" | "empty" | "home" | "ds" | "new" => true,
+            _ => false,
+        },
+        "os" => match key {
+            "ios" | "android" | "macos" | "windows" | "linux" | "other" => true,
+            _ => false,
+        },
+        "ref" => key == "direct" || key == "other" || st_valid_host(key),
+        _ => false,
+    }
+}
+
+priv fn st_read_map(mut counts: Map<str, u64>, name: str, node: std.json.DocNode) -> bool {
+    if !node.is_object() { return false }
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        let key = field.key_str()
+        let .Some(n) = field.value.as_u64() else { return false }
+        if !st_valid_key(name, key) || counts.contains_str(key) { return false }
+        st_add(mut counts, key, n)
+    }
+    true
+}
+
+/// Validate a whole line before merging anything. A truncated tail during a
+/// concurrent append cannot contribute partial counts.
+priv fn st_read_delta(line: [u8]) -> Option<StDay> {
+    if line.is_empty() || line.len() >= ST_LINE_LIMIT { return .None }
+    let .Ok(jd) = (try std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: 3u64 })) else { return .None }
+    let root = jd.root()
+    let .Some(version) = root.get("v") else { return .None }
+    if version.as_u64() != .Some(1u64) { return .None }
+    let .Some(day) = jdoc_str(root, "day") else { return .None }
+    if !st_valid_day(day) { return .None }
+    let d = StCounts {}
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        let name = f.key_str()
+        match name {
+            "v" | "day" => (),
+            "pv" => if !st_read_map(mut d.pv, name, f.value) { return .None },
+            "dl" => if !st_read_map(mut d.dl, name, f.value) { return .None },
+            "dl_tag" => if !st_read_map(mut d.dl_tag, name, f.value) { return .None },
+            "ref" => if !st_read_map(mut d.refs, name, f.value) { return .None },
+            "os" => if !st_read_map(mut d.os, name, f.value) { return .None },
+            "sample" => if !st_read_map(mut d.sample, name, f.value) { return .None },
+            _ => {
+                let .Some(n) = f.value.as_u64() else { return .None }
+                match name {
+                    "ts_ms" => (),
+                    "u_site" => d.u_site = n,
+                    "u_home" => d.u_home = n,
+                    "u_app" => d.u_app = n,
+                    "u_dl" => d.u_dl = n,
+                    "bot_pv" => d.bot_pv = n,
+                    "bot_dl" => d.bot_dl = n,
+                    _ => return .None,
+                }
+            }
+        }
+    }
+    .Some(StDay { day: move day, counts: move d })
+}
+
+priv fn st_merge_map(mut dst: Map<str, u64>, src: Map<str, u64>) {
+    let keys = src.keys_view()
+    let values = src.values_view()
+    for i in 0u64..keys.len() { st_add(mut dst, keys[i], values[i]) }
+}
+
+priv fn st_merge(mut dst: StCounts, src: StCounts) {
+    st_merge_map(mut dst.pv, src.pv)
+    st_merge_map(mut dst.dl, src.dl)
+    st_merge_map(mut dst.dl_tag, src.dl_tag)
+    st_merge_map(mut dst.sample, src.sample)
+    st_merge_map(mut dst.refs, src.refs)
+    st_merge_map(mut dst.os, src.os)
+    dst.u_site = sat_add_u64(dst.u_site, src.u_site)
+    dst.u_home = sat_add_u64(dst.u_home, src.u_home)
+    dst.u_app = sat_add_u64(dst.u_app, src.u_app)
+    dst.u_dl = sat_add_u64(dst.u_dl, src.u_dl)
+    dst.bot_pv = sat_add_u64(dst.bot_pv, src.bot_pv)
+    dst.bot_dl = sat_add_u64(dst.bot_dl, src.bot_dl)
+}
+
+priv fn st_aggregate_jsonl(data: [u8], days: u64) -> StReport {
+    let report = StReport {}
+    let index: Map<str, u64> = Map.new()
+    let cursor = 0u64
+    while cursor < data.len() {
+        let start = cursor
+        while cursor < data.len() && data[cursor] != '\n' { cursor += 1u64 }
+        let line = data[start..cursor]
+        if cursor < data.len() { cursor += 1u64 }
+        let .Some(row) = st_read_delta(line) else { report.skipped_lines += 1u64; continue }
+        if index.lookup_str(row.day) is .Some(i) {
+            st_merge(mut report.days[i].counts, row.counts)
+        } else {
+            index.insert(row.day.clone(), report.days.len())
+            report.days.push(move row)
+        }
+    }
+    report.days.sort_by({ a, b => std.text.cmp(b.day, a.day) })
+    if days > 0u64 && report.days.len() > days { report.days.truncate(days) }
+    for i in 0u64..report.days.len() { st_merge(mut report.totals, report.days[i].counts) }
+    report
+}
+
+priv fn st_sum(counts: Map<str, u64>) -> u64 {
+    let total = 0u64
+    for n in counts.values_view() { total = sat_add_u64(total, n) }
+    total
+}
+
+priv fn st_report_json(report: StReport) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("skipped_lines", report.skipped_lines)
+    w.key("totals")
+    w.begin_object()
+    let t = report.totals
+    w.field_u64("pv", st_sum(t.pv))
+    st_map_json(mut w, "pv_by_path", t.pv)
+    w.field_u64("approx_uniques_sum", t.u_site)
+    w.field_u64("downloads", st_sum(t.dl))
+    st_map_json(mut w, "downloads_by_target", t.dl)
+    st_map_json(mut w, "downloads_by_tag", t.dl_tag)
+    st_map_json(mut w, "samples", t.sample)
+    st_map_json(mut w, "referrers", t.refs)
+    st_map_json(mut w, "os", t.os)
+    w.field_u64("bot_pv", t.bot_pv)
+    w.field_u64("bot_dl", t.bot_dl)
+    w.end_object()
+    w.key("days")
+    w.begin_array()
+    for i in 0u64..report.days.len() {
+        let row = report.days[i]
+        let d = row.counts
+        w.begin_object()
+        w.field_str("day", row.day)
+        w.field_u64("pv", st_sum(d.pv))
+        st_map_json(mut w, "pv_by_path", d.pv)
+        w.field_u64("u_site", d.u_site)
+        w.field_u64("u_home", d.u_home)
+        w.field_u64("u_app", d.u_app)
+        w.field_u64("u_dl", d.u_dl)
+        w.field_u64("dl", st_sum(d.dl))
+        st_map_json(mut w, "dl_by_target", d.dl)
+        w.field_u64("bot_pv", d.bot_pv)
+        w.field_u64("bot_dl", d.bot_dl)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+priv fn st_pad(value: str, width: u64) -> str {
+    if value.len() >= width { return value.clone() }
+    let pad = std.text.repeat(" ", width - value.len())
+    "$pad$value"
+}
+
+priv fn st_table_row(day: str, d: StCounts) -> str {
+    let views = st_sum(d.pv)
+    let home = d.pv.lookup_str("/") ?? 0u64
+    let app = d.pv.lookup_str("/app") ?? 0u64
+    let mac = d.dl.lookup_str("macos-arm64") ?? 0u64
+    let win = d.dl.lookup_str("windows-x86_64") ?? 0u64
+    let lin = d.dl.lookup_str("linux-x86_64") ?? 0u64
+    let downloads = "${st_sum(d.dl)} ($mac/$win/$lin)"
+    let bots = "${d.bot_pv}/${d.bot_dl}"
+    let pv_col = st_pad("$views", 7u64)
+    let home_col = st_pad("$home", 6u64)
+    let app_col = st_pad("$app", 6u64)
+    let unique_col = st_pad("${d.u_site}", 8u64)
+    "$day | $pv_col | $home_col | $app_col | $unique_col | ${st_pad(downloads, 16u64)} | ${st_pad(bots, 12u64)}\n"
+}
+
+priv fn st_breakdown(counts: Map<str, u64>, limit: u64) -> str {
+    if counts.is_empty() { return "none" }
+    let ranked: Vec<(str, u64)> = []
+    let keys = counts.keys_view()
+    let values = counts.values_view()
+    for i in 0u64..keys.len() { ranked.push((keys[i].clone(), values[i])) }
+    ranked.sort_by({ a, b =>
+        if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { std.text.cmp(a.0, b.0) }
+    })
+    let text = ""
+    for i in 0u64..ranked.len() {
+        if i == limit { break }
+        if i > 0u64 { text.push(", ") }
+        text.push("${ranked[i].0} ${ranked[i].1}")
+    }
+    text
+}
+
+priv fn st_report_text(report: StReport) -> str {
+    let out = "Day        |   Views |      / |   /app | ~Uniques | DL (mac/win/lin) | Bots (PV/DL)\n"
+    for i in 0u64..report.days.len() {
+        out.push(st_table_row(report.days[i].day, report.days[i].counts))
+    }
+    out.push(st_table_row("Total     ", report.totals))
+    out.push("\nTop referrers: ${st_breakdown(report.totals.refs, 10u64)}\n")
+    out.push("OS: ${st_breakdown(report.totals.os, 6u64)}\n")
+    out.push("Samples: ${st_breakdown(report.totals.sample, 9u64)}\n")
+    if report.skipped_lines > 0u64 { out.push("Skipped lines: ${report.skipped_lines}\n") }
+    out.push("~Uniques uses an in-memory salt rotated daily (UTC) and never saved; restarts can slightly overcount same-day repeat visitors.")
+    out
+}
+
+priv fn st_run_stats(path: str, days: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let report = match try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_STATS_FILE_BYTES) {
+        .Ok(bytes) => st_aggregate_jsonl(bytes.view_of(), days),
+        .Err(e) => {
+            if !(e.kind is .NotFound) {
+                std.sys.Stdio.eprintln("cannot read stats at '$path': $e")
+                return 1u8
+            }
+            StReport {}
+        }
+    }
+    let _ = write_stdout_line(if json { st_report_json(report) } else { st_report_text(report) })
+    0u8
+}
+
+test "UTC stats dates handle leap days, midnight, and the year boundary" {
+    assert st_utc_day(0u64) == "1970-01-01"
+    assert st_utc_day(1_709_164_800_000u64 / ST_DAY_MS) == "2024-02-29"
+    assert st_utc_day(1_798_569_000_000u64 / ST_DAY_MS) == "2026-12-29"
+    assert st_utc_day(1_798_761_599_999u64 / ST_DAY_MS) == "2026-12-31"
+    assert st_utc_day(1_798_761_600_000u64 / ST_DAY_MS) == "2027-01-01"
+    assert st_valid_day("2000-02-29") && !st_valid_day("2100-02-29")
+}
+
+test "desktop downloads use fixed assets, validated tags, and uncached empty redirects" {
+    assert DEFAULT_DESKTOP_TAG == "v0.1.0-alpha.1"
+    assert st_valid_release_tag(DEFAULT_DESKTOP_TAG)
+    assert st_valid_release_tag("0") && st_valid_release_tag("A.b_c-4")
+    assert st_valid_release_tag(std.text.repeat("a", 64u64))
+    assert !st_valid_release_tag(std.text.repeat("a", 65u64))
+    for bad in ["", "..", "v..2", "x/y", "v1\r\nLocation: bad", "x y", ".a", "-b", "_c", "v?test", "é"] {
+        assert !st_valid_release_tag(bad)
+        assert st_download_url("macos-arm64", bad) is .None
+    }
+    let base = "https://github.com/R44VC0RP/bleed/releases/download/v1/"
+    assert st_download_url("macos-arm64", "v1") == .Some("${base}Bleed-macos-arm64.zip")
+    assert st_download_url("windows-x86_64", "v1") == .Some("${base}Bleed-windows-x86_64.zip")
+    assert st_download_url("linux-x86_64", "v1") == .Some("${base}Bleed-linux-x86_64.tar.gz")
+    for bad in ["", "linux", "macos-arm64/", "MACOS-arm64", "linux-x86_64%0d", "x/y"] {
+        assert st_download_url(bad, "v1") is .None
+    }
+    assert !is_spa_fallback_path("download") && !is_spa_fallback_path("/download/foo/bar")
+    let r = st_redirect("/#download")
+    assert r.status == 302u16 && r.body.as_bytes().is_empty()
+    assert r.header("Location") == .Some("/#download")
+    assert r.header("Cache-Control") == .Some("no-store")
+    assert r.header("X-Robots-Tag") == .Some("noindex, nofollow")
+    assert r.header("Referrer-Policy") == .Some("no-referrer")
+    assert r.header("Set-Cookie") is .None
+}
+
+test "page stats require eligible navigation headers, GET, status, and canonical paths" {
+    for (method, headers, allowed) in [
+        ("GET", "", true), ("GET", "Sec-Fetch-Dest: document\r\n", true),
+        ("GET", "Sec-Fetch-Dest: iframe\r\n", true), ("GET", "Sec-Fetch-Dest: empty\r\n", false),
+        ("GET", "Sec-Fetch-Dest: image\r\n", false), ("GET", "Purpose: PREFETCH\r\n", false),
+        ("GET", "Sec-Purpose: Prefetch;prerender\r\n", false), ("GET", "X-Moz: prefetch\r\n", false),
+        ("GET", "X-Purpose: PrErEnDeR\r\n", false), ("HEAD", "", false),
+    ] {
+        let raw = "$method /app.html HTTP/1.1\r\nHost: localhost\r\n$headers\r\n"
+        let req = http.Request {
+            head: http.parse_head(raw, raw.len())?, rx: std.bytes.Bytes.from_vec(std.bytes.of_str(raw)),
+            body_span: std.bytes.Span { off: raw.len().to_u32(), len: 0u32 },
+        }
+        assert st_page_allowed(req, "/", false, 200u16) == allowed
+        assert st_page_allowed(req, "/app", false, 304u16) == allowed
+        assert !st_page_allowed(req, "/app", true, 200u16)
+        assert !st_page_allowed(req, "/app", false, 404u16)
+        assert !st_page_allowed(req, "", false, 200u16)
+        if headers.contains("empty") { assert st_page_allowed(req, "/llms.txt", false, 200u16) }
+    }
+    assert st_page_path("index.html", "") == "/"
+    for original in ["", "app", "app/", "app.html", "app/open"] { assert st_page_path("app.html", original) == "/app" }
+    assert st_page_path("app.html", "wp-admin") == ""
+    assert st_page_path("app.html", "apple") == ""
+    assert st_page_path("index.md", "index.md") == "/index.md"
+    assert st_page_path("llms.txt", "llms.txt") == "/llms.txt"
+    assert st_page_path("assets/index.html", "assets/") == ""
+    assert st_sample("sample=photolab&key=private") == "photo"
+    assert st_sample("sample=showcase&view=home") == "showcase"
+    assert st_sample("view=ds") == "ds" && st_sample("view=home") == "home"
+    assert st_sample("sample=ignore&new=1") == "new"
+    assert st_sample("sample=private&doc=private") == ""
+}
+
+test "stats classify bots and mobile OS families before their desktop counterparts" {
+    for agent_name in ["", "  ", "ExampleBot", "Crawler", "curl/8", "HeadlessChrome", "Go-http-client", "Node-Fetch", "Undici", "Bleed-Health"] {
+        assert st_is_bot(std.text.ascii_lower_str(agent_name))
+    }
+    assert !st_is_bot("mozilla/5.0 (x11; linux x86_64)")
+    assert st_os("iphone; cpu iphone os like mac os x") == "ios"
+    assert st_os("ipad; macintosh") == "ios"
+    assert st_os("linux; android 15") == "android"
+    assert st_os("macintosh; intel mac os x") == "macos"
+    assert st_os("windows nt") == "windows" && st_os("x11") == "linux"
+    assert st_os("unknown") == "other"
+}
+
+test "referrer buckets discard credentials, addresses, paths, queries and self-hosts and cap distinct hosts" {
+    assert st_referrer("https://user:password@WWW.news.Example:443/path?q=private#tag", "", "") == "news.example"
+    assert st_referrer("http://T.CO?doc=private", "", "") == "t.co"
+    assert st_referrer("https://www.other.example#x", "other.example:8080", "") == "direct"
+    assert st_referrer("https://other.example/", "", "WWW.OTHER.EXAMPLE:443") == "direct"
+    for bad in ["", "https://www.bleed.build/foo", "http://localhost:80", "http://127.0.0.1", "http://192.0.2.5/private",
+        "https://[::1]", "mailto:a@example.com", "https://x", "https://bad_host.example", "https://bad host.example", "https://a..b"] {
+        assert st_referrer(bad, "", "") == "direct"
+    }
+    let hosts: Set<str> = Set.new()
+    assert st_bucket_ref(mut hosts, "direct") == "direct" && hosts.is_empty()
+    for i in 0u64..64u64 { assert st_bucket_ref(mut hosts, "$i.example") == "$i.example" }
+    assert st_bucket_ref(mut hosts, "overflow.example") == "other"
+    assert st_bucket_ref(mut hosts, "2.example") == "2.example" && hosts.len() == 64u64
+}
+
+test "daily uniques deduplicate across flushes, reset at UTC midnight, and skip missing entropy" {
+    let st = StatsStore {}
+    let now = 1_798_761_540_000u64
+    let salt = "0123456789abcdef0123456789abcdef"
+    let salt2 = "abcdef0123456789abcdef0123456789"
+    let ip = "192.0.2.1"
+    let ua = "Visitor/1"
+    assert st_visitor(salt, ip, ua) == 6_339_786_478_206_998_515u64
+    let home = StEvent { page: "/", referrer: "t.co", os: "macos" }
+    let app = StEvent { page: "/app", sample: "photo" }
+    let download = StEvent { target: "macos-arm64", tag: DEFAULT_DESKTOP_TAG }
+    assert st_apply(mut st, now, home, ip, ua, "").0.is_empty()
+    assert st.delta.u_site == 0u64 && st.salt.is_empty()
+    let _ = st_apply(mut st, now + 1u64, home, ip, ua, salt)
+    let _ = st_apply(mut st, now + 2u64, home, ip, ua, "")
+    let _ = st_apply(mut st, now + 3u64, app, ip, ua, "")
+    assert st.delta.u_site == 1u64 && st.delta.u_home == 1u64 && st.delta.u_app == 1u64
+    assert st_tick(mut st, now + 29_999u64, false).is_empty()
+    let first = st_tick(mut st, now + 30_000u64, false)
+    assert first.len() == 1u64 && !first[0].contains(ip) && !first[0].contains(ua) && !first[0].contains(salt)
+    let report = st_aggregate_jsonl(first[0], 0u64)
+    assert report.skipped_lines == 0u64 && report.totals.u_site == 1u64
+    assert report.totals.pv.lookup_str("/") == .Some(3u64) && report.totals.sample.lookup_str("photo") == .Some(1u64)
+    assert st.delta.pv.is_empty() && st.ref_hosts.len() == 1u64
+    let dl = st_apply(mut st, now + 30_001u64, download, ip, ua, "").0
+    assert dl.len() == 1u64
+    let d = st_aggregate_jsonl(dl[0], 0u64)
+    assert d.totals.u_site == 0u64 && d.totals.u_dl == 1u64
+    assert d.totals.dl_tag.lookup_str("v0.1.0-alpha.1:macos-arm64") == .Some(1u64)
+    let _ = st_apply(mut st, now + 30_002u64, app, ip, ua, "")
+    let _ = st_apply(mut st, now + 30_003u64, app, ip, "Visitor/2", "")
+    assert st.delta.u_app == 1u64 && st.delta.u_site == 1u64
+    let old = st_apply(mut st, now + 60_000u64, app, ip, ua, salt2).0
+    assert old.len() == 1u64 && old[0].contains("2026-12-31")
+    assert st.salt == std.bytes.of_str(salt2) && st.seen_home.is_empty() && st.seen_dl.is_empty() && st.ref_hosts.is_empty()
+    assert st.delta.u_site == 1u64 && st.delta.u_app == 1u64 && st.seen_site.len() == 1u64
+    let last = st_tick(mut st, now + 60_001u64, true)
+    assert last.len() == 1u64 && last[0].contains("2027-01-01")
+    assert st_tick(mut st, now + 60_002u64, true).is_empty()
+}
+
+test "bot requests only increment bot totals, including immediate download flushes" {
+    let st = StatsStore {}
+    let bot = StEvent { page: "/app", sample: "showcase", referrer: "t.co", os: "linux", bot: true }
+    let _ = st_apply(mut st, 1u64, bot, "ip", "curl/8", "0123456789abcdef0123456789abcdef")
+    let dl = StEvent { target: "windows-x86_64", tag: "v1", bot: true }
+    let lines = st_apply(mut st, 2u64, dl, "ip", "curl/8", "").0
+    assert lines.len() == 1u64 && st.seen_site.is_empty() && st.ref_hosts.is_empty()
+    let report = st_aggregate_jsonl(lines[0], 0u64)
+    assert report.totals.bot_pv == 1u64 && report.totals.bot_dl == 1u64
+    assert report.totals.pv.is_empty() && report.totals.dl.is_empty() && report.totals.u_site == 0u64
+    assert report.totals.sample.is_empty() && report.totals.os.is_empty() && report.totals.refs.is_empty()
+}
+
+test "split delta lines round-trip and merge out-of-order days, ignoring corrupt records" {
+    let d = StCounts { u_site: 4u64, u_home: 2u64, u_app: 3u64, u_dl: 1u64, bot_pv: 1u64 }
+    st_add(mut d.pv, "/", 3u64)
+    st_add(mut d.pv, "/app", 5u64)
+    st_add(mut d.dl, "linux-x86_64", 1u64)
+    st_add(mut d.dl_tag, "v0.1.0-alpha.1:linux-x86_64", 1u64)
+    st_add(mut d.os, "linux", 8u64)
+    st_add(mut d.sample, "showcase", 2u64)
+    let prefix = std.text.repeat("a", 70u64)
+    for i in 0u64..64u64 { st_add(mut d.refs, "$prefix$i.example", i + 1u64) }
+    let lines: Vec<str> = []
+    st_delta_lines(mut lines, d, "2026-12-29", 1_798_569_000_000u64)
+    assert lines.len() >= 2u64
+    let raw = ""
+    for line in lines.view_of() {
+        assert line.len() < 3_500u64 && line.ends_with("\n") && !line.contains("bot_dl")
+        assert (try std.json.Doc.parse(line)) is .Ok(_)
+        raw.push(line)
+    }
+    let old = "{\"v\":1,\"day\":\"2026-12-28\",\"ts_ms\":1,\"pv\":{\"/\":1}}\n"
+    let bad = "\n{broken}\n{\"day\":\"2026-02-29\",\"v\":1}\n{\"day\":\"2026-12-29\",\"v\":1,\"pv\":{\"/\":2},\"dl\":false}\n"
+    let joined = "$raw$bad$old$raw"
+    let report = st_aggregate_jsonl(joined, 0u64)
+    assert report.skipped_lines == 4u64 && report.days.len() == 2u64
+    assert report.days[0].day == "2026-12-29" && report.days[1].day == "2026-12-28"
+    assert st_sum(report.totals.pv) == 17u64 && report.totals.u_site == 8u64
+    assert report.totals.refs.len() == 64u64 && st_sum(report.totals.refs) == 4_160u64
+    assert report.totals.dl_tag.lookup_str("v0.1.0-alpha.1:linux-x86_64") == .Some(2u64)
+    let recent = st_aggregate_jsonl(joined, 1u64)
+    assert recent.days.len() == 1u64 && st_sum(recent.totals.pv) == 16u64
+    let jd = std.json.Doc.parse(st_report_json(recent))?
+    assert jd.root().get("totals") is .Some(t) && jdoc_u64(t, "pv") == .Some(16u64) && jdoc_u64(t, "downloads") == .Some(2u64)
+    assert jd.root().get("days") is .Some(rows) && rows.len() == 1u64
+    let text = st_report_text(recent)
+    assert text.contains("2026-12-29") && text.contains("2 (0/0/2)") && text.contains("showcase 4")
+    let blank = st_aggregate_jsonl("", 14u64)
+    assert blank.days.is_empty() && blank.skipped_lines == 0u64 && st_report_json(blank).contains("\"downloads\":0")
+}

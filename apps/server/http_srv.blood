@@ -43,6 +43,9 @@ priv const ROUTE_BROWSER_OPTS: u32 = 30u32
 priv const ROUTE_FEEDBACK_POST: u32 = 31u32
 priv const ROUTE_FEEDBACK_OPTS: u32 = 32u32
 priv const ROUTE_FEEDBACK_GET: u32 = 33u32
+priv const ROUTE_DOWNLOAD_INDEX: u32 = 34u32
+priv const ROUTE_DOWNLOAD: u32 = 35u32
+priv const ROUTE_DOWNLOAD_HEAD: u32 = 36u32
 priv const MAX_FEEDBACK_BODY_BYTES: u64 = 16_384u64
 priv const MAX_BROWSER_REVOKE_BYTES: u64 = 4_096u64
 priv const MAX_PAIR_BODY_BYTES: u64 = 16_384u64
@@ -58,6 +61,8 @@ priv const BLOB_CORS_EXPOSE_HEADERS: str = "Accept-Ranges, Content-Range, Conten
 pub struct ServeConfig {
     pub instance_id: str = ""
     pub feedback_file: str = ""
+    pub stats_file: str = ""
+    pub desktop_tag: str = DEFAULT_DESKTOP_TAG
     pub host: str = DEFAULT_HOST
     pub port: u16 = DEFAULT_PORT
     pub dist: str = DEFAULT_DIST
@@ -1464,12 +1469,17 @@ priv fn serve_static_from_disk(
 /// Files `> 1 MiB` (both disk-served and `StaticCache`) stream in 64 KiB chunks via `Outcome.Pull`.
 priv fn handle_static(
     streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    stats: std.sync.Shared<std.sync.Mutex<StatsStore>>,
+    stats_file: str,
     request_id: u64,
     req: http.Request,
     url_path: str,
-) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock } {
+) -> http.Outcome needs { RelayHub, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, WinApi } {
     let raw_path = url_path.clone()
     // Guard reserved API prefixes that fall through to `GET /*path`.
+    if raw_path == "download" || raw_path.starts_with("download/") {
+        return .Reply(st_download_missing())
+    }
     if raw_path == "agent" || raw_path.starts_with("agent/") {
         if raw_path.ends_with("/rpc") || raw_path.ends_with("/mcp") {
             return .Reply(apply_agent_cors(req, http.Response.wrong_method("POST, OPTIONS")))
@@ -1485,6 +1495,9 @@ priv fn handle_static(
 
     let rel_opt = normalize_static_rel_path(raw_path)
     if std.os.windows() && rel_opt is .None { return .Reply(http.Response.status(404u16)) }
+    if rel_opt is .Some(normalized) && (normalized == "download" || normalized.starts_with("download/")) {
+        return .Reply(st_download_missing())
+    }
     if rel_opt is .Some(want_rel) && is_app_shell_request(want_rel, req.query()) {
         raw_path = APP_SHELL_HTML
         rel_opt = .Some(APP_SHELL_HTML)
@@ -1510,27 +1523,32 @@ priv fn handle_static(
     // Apply per-IP large-stream sub-cap only for proxied remote clients; direct loopback keeps the 24 global cap.
     let client_ip = request_client_ip(req)
 
-    if !has_range && rel_opt is .Some(rel) {
-        if RelayHub.static_lookup(rel, want_br, want_gz, is_head, inm) is .Some(hit) {
-            return build_cached_static_outcome(streams, request_id, client_ip, move hit, rel, cc)
-        }
-    }
-
-    let dist_root = RelayHub.dist_root()
-    if dist_root.is_empty() { return .Reply(http.Response.status(404u16)) }
-    let root = std.path.OsPath.from_str(dist_root)
-    let out = serve_static_from_disk(streams, request_id, client_ip, root, dist_root, raw_path, rel_opt, req, cc, want_br, want_gz, has_range, true)
-    let is_404 = match out {
-        .Reply(r) => r.status == 404u16,
-        _ => false,
-    }
-    if is_404 && !raw_path.is_empty() && is_spa_fallback_path(raw_path) {
-        if !has_range {
-            if RelayHub.static_lookup(APP_SHELL_HTML, want_br, want_gz, is_head, inm) is .Some(hit) {
+    let out = if !has_range && rel_opt is .Some(rel) && RelayHub.static_lookup(rel, want_br, want_gz, is_head, inm) is .Some(hit) {
+        build_cached_static_outcome(streams, request_id, client_ip, move hit, rel, cc)
+    } else {
+        let dist_root = RelayHub.dist_root()
+        if dist_root.is_empty() { return .Reply(http.Response.status(404u16)) }
+        let root = std.path.OsPath.from_str(dist_root)
+        let disk = serve_static_from_disk(streams, request_id, client_ip, root, dist_root, raw_path, rel_opt, req, cc, want_br, want_gz, has_range, true)
+        if disk is .Reply(r) && r.status == 404u16 && !raw_path.is_empty() && is_spa_fallback_path(raw_path) {
+            // Real editor URLs were resolved above. A generic SPA miss isn't a page view.
+            if !has_range && RelayHub.static_lookup(APP_SHELL_HTML, want_br, want_gz, is_head, inm) is .Some(hit) {
                 return build_cached_static_outcome(streams, request_id, client_ip, move hit, APP_SHELL_HTML, "no-cache")
             }
+            return serve_static_from_disk(streams, request_id, client_ip, root, dist_root, APP_SHELL_HTML, .Some(APP_SHELL_HTML), req, "no-cache", want_br, want_gz, has_range, false)
         }
-        return serve_static_from_disk(streams, request_id, client_ip, root, dist_root, APP_SHELL_HTML, .Some(APP_SHELL_HTML), req, "no-cache", want_br, want_gz, has_range, false)
+        move disk
+    }
+    if !stats_file.is_empty() && rel_opt is .Some(rel) {
+        let page = st_page_path(rel, url_path)
+        let status = match out {
+            .Reply(r) => r.status,
+            .Pull { .. } => 200u16,
+            _ => 0u16,
+        }
+        if st_page_allowed(req, page, has_range, status) {
+            st_record(stats, stats_file, req, client_ip, page, "", "", "$request_id")
+        }
     }
     out
 }
@@ -1915,6 +1933,84 @@ priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16,
     .Ok(())
 }
 
+/// The file writer reuses feedback's append-only, no-follow descriptor path.
+/// No file operations or logging run under the stats mutex.
+priv fn st_append(path: str, lines: [str], rid: str)
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio, WinApi }
+{
+    for line in lines {
+        if fb_append_line(path, line, MAX_STATS_FILE_BYTES) is .Err((_, why)) {
+            let reason = if why == "feedback_full" { "file size limit reached" } else { why }
+            emit_log(RelayHub.log_format(), "warn", "stats write failed: $reason", rid)
+        }
+    }
+}
+
+priv fn st_flush(stats: std.sync.Shared<std.sync.Mutex<StatsStore>>, path: str, force: bool)
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio, WinApi }
+{
+    if path.is_empty() { return }
+    let now = wall_now_ms()
+    let lines = std.sync.Shared.with_mutex(stats) { mut st => st_tick(mut st, now, force) }
+    st_append(path, lines.view_of(), "")
+}
+
+priv fn st_record(
+    stats: std.sync.Shared<std.sync.Mutex<StatsStore>>, path: str, req: http.Request, client_ip: str,
+    page: str, target: str, tag: str, rid: str,
+) needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
+    let ua = req.header("User-Agent") ?? ""
+    let lower = std.text.ascii_lower_str(ua)
+    let bot = st_is_bot(lower)
+    let os = st_os(lower)
+    let source = st_referrer(req.header("Referer") ?? "", req.header("Host") ?? "", req.header("X-Forwarded-Host") ?? "")
+    if !path.is_empty() {
+        let event = StEvent {
+            page: page.clone(), target: target.clone(), tag: tag.clone(), os: os.clone(), bot,
+            referrer: source.clone(), sample: if page == "/app" && !bot { st_sample(req.query()) } else { "" },
+        }
+        let now = wall_now_ms()
+        let need_salt = std.sync.Shared.with_mutex(stats) { st => st.day != now / ST_DAY_MS || st.salt.is_empty() }
+        // Retry on the next event if the OS could not supply entropy.
+        let fresh: Vec<u8> = if need_salt { (try std.sys.Random.bytes(32u64)).ok() ?? [] } else { [] }
+        let (lines, bucket) = std.sync.Shared.with_mutex(stats) { mut st =>
+            st_apply(mut st, now, event, client_ip, ua, fresh.view_of())
+        }
+        source = move bucket
+        st_append(path, lines.view_of(), rid)
+    }
+    if !target.is_empty() {
+        let bot_flag = if bot { "1" } else { "0" }
+        emit_log(RelayHub.log_format(), "info", "download target=$target tag=$tag os=$os ref=$source bot=$bot_flag", rid)
+    }
+}
+
+priv fn st_download_missing() -> http.Response {
+    json_error_response(404u16, "not_found", "Unknown download target")
+}
+
+priv fn st_redirect(location: str) -> http.Response {
+    let r = http.Response.with_header(http.Response.empty(302u16), "Location", location)
+    let r = http.Response.with_header(move r, "Cache-Control", "no-store")
+    let r = http.Response.with_header(move r, "X-Robots-Tag", "noindex, nofollow")
+    http.Response.with_header(move r, "Referrer-Policy", "no-referrer")
+}
+
+priv fn handle_download(
+    stats: std.sync.Shared<std.sync.Mutex<StatsStore>>, path: str, tag: str, req: http.Request, request_id: u64,
+) -> http.Response needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
+    let target = req.param(0u64) ?? ""
+    let .Some(url) = st_download_url(target, tag) else {
+        return st_download_missing()
+    }
+    if req.method() is .Get && !st_prefetch(req) {
+        let ip = if path.is_empty() { "" } else { request_client_ip(req) }
+        // Use the server-generated ID, never an arbitrary inbound header.
+        st_record(stats, path, req, ip, "", target, tag, "$request_id")
+    }
+    st_redirect(url)
+}
+
 priv fn handle_feedback_post(req: http.Request) -> http.Response
     needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
 {
@@ -2185,11 +2281,19 @@ priv fn register_server_routes(mut b: http.RouterBuilder) fails { http.RouteConf
     b.add_with_plan(.Delete, "/room/{room_id}/blob/{hash}", ROUTE_BLOB_DELETE, .Discard)?
     b.add_with_plan(.Post, "/room/{room_id}/blob/{hash}/claim", ROUTE_BLOB_CLAIM, .Discard)?
     b.add_with_plan(.Options, "/room/*rest", ROUTE_BLOB_OPTS, .Discard)?
+    b.add_with_plan(.Get, "/download", ROUTE_DOWNLOAD_INDEX, .Discard)?
+    b.add_with_plan(.Get, "/download/{target}", ROUTE_DOWNLOAD, .Discard)?
+    b.add_with_plan(.Head, "/download/{target}", ROUTE_DOWNLOAD_HEAD, .Discard)?
     b.add_with_plan(.Get, "/", ROUTE_ROOT, .Discard)?
     b.add_with_plan(.Get, "/*path", ROUTE_STATIC, .Discard)?
 }
 
-priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>): http.Exchange needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
+priv layer BdExchange(
+    streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>>,
+    stats: std.sync.Shared<std.sync.Mutex<StatsStore>>,
+    stats_file: str,
+    desktop_tag: str,
+): http.Exchange needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         register_server_routes(mut b)?
     }
@@ -2223,10 +2327,19 @@ priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>
             return .Reply(handle_blob_options(req))
         }
         if http.unmatched_response(req) is .Some(r) {
+            // Rejected parameter encodings can miss both the route and the static wildcard.
+            if r.status == 404u16 && std.bytes.starts_with(req.path(), "/download/") {
+                return .Reply(st_download_missing())
+            }
             return .Reply(move r)
         }
         if meta.route_id == ROUTE_HEALTHZ || meta.route_id == ROUTE_HEALTH {
+            if req.method() is .Get { st_flush(stats, stats_file, false) }
             .Reply(handle_healthz(RelayHub.instance_id()))
+        } else if meta.route_id == ROUTE_DOWNLOAD_INDEX {
+            .Reply(st_redirect("/#download"))
+        } else if meta.route_id == ROUTE_DOWNLOAD || meta.route_id == ROUTE_DOWNLOAD_HEAD {
+            .Reply(handle_download(stats, stats_file, desktop_tag, req, meta.request_id))
         } else if meta.route_id == ROUTE_WS_ROOM {
             handle_ws_upgrade(req, .Room)
         } else if meta.route_id == ROUTE_WS_AGENT {
@@ -2272,10 +2385,10 @@ priv layer BdExchange(streams: std.sync.Shared<std.sync.Mutex<StaticStreamTable>
         } else if meta.route_id == ROUTE_BLOB_OPTS || meta.route_id == ROUTE_DROP_OPTS {
             .Reply(handle_blob_options(req))
         } else if meta.route_id == ROUTE_ROOT {
-            handle_static(streams, meta.request_id, req, "")
+            handle_static(streams, stats, stats_file, meta.request_id, req, "")
         } else if meta.route_id == ROUTE_STATIC {
             let raw = req.param(0u64) ?? ""
-            handle_static(streams, meta.request_id, req, raw)
+            handle_static(streams, stats, stats_file, meta.request_id, req, raw)
         } else if is_rpc_route(meta.route_id) {
             .Reply(apply_agent_cors(req, admission_error(.Global)))
         } else {
@@ -2513,11 +2626,12 @@ pub fn run_server(cfg: ServeConfig) -> u8
                 }
             }
             let static_streams = std.sync.Shared.new_mutex<StaticStreamTable>(static_stream_table_new())
+            let stats = std.sync.Shared.new_mutex<StatsStore>(StatsStore {})
             let run_code: u8 = provide {
                 BdAsyncAgentLane(lane),
                 http.Ticker.None,
                 http.PipeLane.None,
-                BdExchange(static_streams),
+                BdExchange(static_streams, stats, cfg.stats_file, cfg.desktop_tag),
             } {
                 try {
                     http.BoundServer.run_on_signals(move srv, sigs)?
@@ -2533,6 +2647,8 @@ pub fn run_server(cfg: ServeConfig) -> u8
                     }
                 }
             }
+            st_flush(stats, cfg.stats_file, true)
+            std.sync.Shared.release_mutex(move stats)
             std.sync.Shared.release_mutex_with(move static_streams) { move tbl =>
                 close_static_stream_table(move tbl)
             }
@@ -2750,7 +2866,9 @@ test "async agent lane returns before the browser answers and releases the job o
             defer {
                 std.sync.Shared.release_mutex_with(move streams) { move tbl => close_static_stream_table(move tbl) }
             }
-            provide { BdAsyncAgentLane(lane), BdExchange(streams) } {
+            let stats = std.sync.Shared.new_mutex<StatsStore>(StatsStore {})
+            defer std.sync.Shared.release_mutex(move stats)
+            provide { BdAsyncAgentLane(lane), BdExchange(streams, stats, "", DEFAULT_DESKTOP_TAG) } {
                 assert http.Exchange.check_head(meta, req) is .Proceed
                 let incoming = http.ResponseHead.new(503u16)
                 http.Exchange.on_send(meta, mut incoming)

@@ -84,7 +84,7 @@ To work without a browser open, use `bleed mcp` from the [command line](#command
 
 ## Your files stay with you
 
-There are no accounts, no central database, no cookies, and no telemetry. No design files are stored on our server.
+There are no accounts, no central database, no cookies, and no client-side telemetry. The hosted server keeps aggregate daily page-view and download counts on the server (opt-in via `BLEED_STATS_FILE`, with no IP addresses in the stats file). No design files are stored on our server.
 
 | Way to share | How it works |
 |---|---|
