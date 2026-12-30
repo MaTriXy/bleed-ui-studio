@@ -29,7 +29,8 @@ priv struct CmConfig {
 
 priv const CM_LOCAL_DESC_MAX: u64 = 4_096u64
 priv const CM_LOCAL_OFFLINE_MSG: str = "No local Bleed desktop session is active. Open Bleed desktop, go to Agents (Local), and click Connect agent (or call project_open with a local .bleed file path)."
-priv const CM_LOCAL_ONLY_ERR: str = "bleed mcp --local only allows loopback (127.0.0.1) connections; remove --local to use a remote relay."
+priv const CM_LOCAL_ENDED_MSG: str = "The pinned local Bleed desktop session ended. Call project_connect (with no code) to attach to the current active local session, or click Connect agent in Bleed desktop."
+priv const CM_LOCAL_ONLY_ERR: str = "bleed mcp --local only allows literal http://127.0.0.1 loopback connections; remove --local to use a remote relay."
 
 @derive(Eq, Show)
 priv struct CmLocalDesc {
@@ -103,6 +104,7 @@ priv struct CmState {
     pub images_loaded: bool
     pub local_auto: bool = false
     pub local_detached: bool = false
+    pub local_pinned_sid: str = ""
 }
 
 // ---------------------------------------------------------------------------
@@ -945,6 +947,7 @@ priv fn cm_teardown_active(
     }
     st.mode = .Idle
     st.local_auto = false
+    st.local_pinned_sid = ""
     st.dirty = false
     st.doc_gen += 1u64
     st.d = doc.Doc.new("idle", "Untitled", 1u64)
@@ -1704,8 +1707,16 @@ priv fn cm_handle_project_tool(
             let keep_b = cm_jdoc_bool(a, "keep", false)
             let relay_arg = (jdoc_str(a, "relay") ?? "").trim().clone()
             let eff_relay = if relay_arg.is_empty() { st.cfg.relay.clone() } else { relay_arg }
-            if st.cfg.local && mode_arg != "snapshot" && !is_loopback_http_url(eff_relay) {
-                return agent.format_mcp_tool_err(id_raw, "bleed mcp --local refuses to upload to a remote relay; pass mode='snapshot' or a loopback relay.")
+            if st.cfg.local && !is_loopback_http_url(eff_relay) {
+                if mode_arg != "snapshot" {
+                    return agent.format_mcp_tool_err(id_raw, "bleed mcp --local refuses to upload to a remote relay; pass mode='snapshot' with open=false or a http://127.0.0.1 relay.")
+                }
+                if open_b {
+                    return agent.format_mcp_tool_err(id_raw, "bleed mcp --local refuses to open a snapshot on a non-loopback host; pass open=false or a http://127.0.0.1 relay.")
+                }
+                if !relay_arg.is_empty() {
+                    return agent.format_mcp_tool_err(id_raw, CM_LOCAL_ONLY_ERR)
+                }
             }
 
             if mode_arg == "live" {
@@ -1942,16 +1953,31 @@ priv fn cm_read_local_desc(data_dir: str, now_ms: u64) -> Result<Option<CmLocalD
     .Ok(.Some(move desc))
 }
 
-/// Refreshes `st.mode` from the desktop app's `local-mcp.json` when running `bleed mcp --local`.
+/// Attaches `st.mode` to the desktop app's `local-mcp.json` when running `bleed mcp --local`.
+/// Once attached, the session ID stays pinned until `project_disconnect` or an explicit
+/// `project_connect` (no code), so revoking a Read session cannot silently switch an
+/// existing client onto a newer Edit session.
 priv fn cm_sync_local_desktop(mut st: CmState) -> Result<(), str>
     needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Clock }
 {
     if !st.cfg.local || st.local_detached { return .Ok(()) }
     if !(st.mode is .Idle) && !st.local_auto { return .Ok(()) }
-    match cm_read_local_desc(cm_desktop_data_dir(), wall_now_ms()) {
+    let now_ms = wall_now_ms()
+    if !st.local_pinned_sid.is_empty() {
+        if st.mode is .RemoteTab { expires_ms, .. } && expires_ms > 0u64 && now_ms >= expires_ms {
+            st.mode = .Idle
+            st.local_auto = false
+            st.local_detached = true
+            st.local_pinned_sid = ""
+            return .Err(CM_LOCAL_ENDED_MSG)
+        }
+        return .Ok(())
+    }
+    match cm_read_local_desc(cm_desktop_data_dir(), now_ms) {
         .Ok(.Some(d)) => {
             let base = "http://127.0.0.1:${d.port}"
             let mcp_url = "$base/agent/${d.sid}/mcp"
+            st.local_pinned_sid = d.sid.clone()
             st.mode = .RemoteTab {
                 base_url: move base,
                 mcp_url: move mcp_url,
@@ -1966,18 +1992,12 @@ priv fn cm_sync_local_desktop(mut st: CmState) -> Result<(), str>
             st.local_auto = true
             .Ok(())
         }
-        .Ok(.None) => {
-            if st.local_auto { st.mode = .Idle; st.local_auto = false }
-            .Ok(())
-        }
-        .Err(msg) => {
-            if st.local_auto { st.mode = .Idle; st.local_auto = false }
-            .Err(move msg)
-        }
+        .Ok(.None) => .Ok(()),
+        .Err(msg) => .Err(move msg),
     }
 }
 
-priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str, is_tool_call: bool = true) -> str
+priv fn cm_forward_remote_tab(mut st: CmState, line: str, id_raw: str, is_tool_call: bool = true) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
 {
     let (mcp_url, sid, relay_token, e2ee_key, allow_http) = match st.mode {
@@ -1996,24 +2016,32 @@ priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str, is_tool_call:
             .None => post_agent_json(mcp_url, relay_token, line, "application/json, text/event-stream"),
         }
     }
-    let offline_reply = if id_raw.is_empty() {
+    let ended_reply = if id_raw.is_empty() {
         ""
     } else if is_tool_call {
-        agent.format_mcp_tool_err(id_raw, CM_LOCAL_OFFLINE_MSG)
+        agent.format_mcp_tool_err(id_raw, CM_LOCAL_ENDED_MSG)
     } else {
-        format_jsonrpc_error(id_raw, -32000i64, CM_LOCAL_OFFLINE_MSG)
+        format_jsonrpc_error(id_raw, -32000i64, CM_LOCAL_ENDED_MSG)
     }
     match move res {
         .Ok((status, body)) => {
             if st.local_auto && (status == 401u16 || status == 404u16 || status == 410u16) {
-                offline_reply
+                st.mode = .Idle
+                st.local_auto = false
+                st.local_detached = true
+                st.local_pinned_sid = ""
+                ended_reply
             } else {
                 cm_map_remote_tab_reply(status, body, id_raw)
             }
         }
         .Err(err) => {
             if st.local_auto {
-                offline_reply
+                st.mode = .Idle
+                st.local_auto = false
+                st.local_detached = true
+                st.local_pinned_sid = ""
+                ended_reply
             } else if !id_raw.is_empty() {
                 format_jsonrpc_error(id_raw, -32000i64, "Upstream error: $err")
             } else {
@@ -2244,7 +2272,7 @@ priv fn cm_handle_line(
                     .LocalFile { .. } | .LocalDir { .. } => {
                         cm_handle_local_doc_call(mut st, mut sc, cr_cmd_ch, cr_ready_ch, cr_slot, room_shared, tool_name, args_raw, line, id_raw)
                     }
-                    .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
+                    .RemoteTab { .. } => cm_forward_remote_tab(mut st, line, id_raw),
                     .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
                 }
             }
@@ -2259,7 +2287,7 @@ priv fn cm_handle_line(
         }
     }
     let reply = match st.mode {
-        .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw, false),
+        .RemoteTab { .. } => cm_forward_remote_tab(mut st, line, id_raw, false),
         .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
         _ => st.bridge.handle_json(
             line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
@@ -2535,8 +2563,11 @@ test "cli_mcp project create avoids overwrite and project list skips non-project
 
     // Local desktop MCP discovery parsing & strict loopback checks.
     assert is_loopback_http_url("http://127.0.0.1:48996/agent/s1/mcp")
-    assert is_loopback_http_url("http://localhost:48996")
-    assert is_loopback_http_url("http://[::1]:48996/mcp")
+    assert is_loopback_http_url("http://127.0.0.1")
+    assert !is_loopback_http_url("http://127.0.0.1:0/mcp")
+    assert !is_loopback_http_url("http://127.0.0.1:70000/mcp")
+    assert !is_loopback_http_url("http://localhost:48996")
+    assert !is_loopback_http_url("http://[::1]:48996/mcp")
     assert !is_loopback_http_url("https://bleed.build/mcp")
     assert !is_loopback_http_url("http://127.0.0.1.evil.test:48996/mcp")
     assert !is_loopback_http_url("http://10.0.0.2:48996/mcp")

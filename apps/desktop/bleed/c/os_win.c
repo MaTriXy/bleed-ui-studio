@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shobjidl.h>
 #include <shellapi.h>
+#include <aclapi.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
@@ -197,6 +198,36 @@ uint32_t bd_os_clip_read(uint32_t k, uint8_t *out, size_t cap) {
     if (p) GlobalUnlock(data);
     CloseClipboard();
     return n;
+}
+
+// Replace inherited ACLs on a freshly created file handle with a single
+// protected ACE for the current process user before writing private data.
+// Refuses existing readers via FILE_SHARE_WRITE (mirrors apps/server/windows.blood).
+uint32_t bd_os_make_private(uint64_t source) {
+    HANDLE h = ReOpenFile((HANDLE)(uintptr_t)source,
+        READ_CONTROL | WRITE_DAC | FILE_APPEND_DATA,
+        FILE_SHARE_WRITE,
+        FILE_FLAG_OPEN_REPARSE_POINT);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    uint64_t user_buf[32] = {0};
+    DWORD used = 0;
+    HANDLE tok = (HANDLE)(intptr_t)-4; /* GetCurrentProcessToken() */
+    uint32_t ok = 0;
+    if (GetTokenInformation(tok, TokenUser, user_buf, (DWORD)sizeof(user_buf), &used) && used >= sizeof(TOKEN_USER)) {
+        TOKEN_USER *tu = (TOKEN_USER *)user_buf;
+        uint64_t acl_buf[32] = {0};
+        PACL acl = (PACL)acl_buf;
+        if (tu->User.Sid &&
+            InitializeAcl(acl, (DWORD)sizeof(acl_buf), ACL_REVISION) &&
+            AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, tu->User.Sid) &&
+            SetSecurityInfo(h, SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                NULL, NULL, acl, NULL) == ERROR_SUCCESS) {
+            ok = 1;
+        }
+    }
+    CloseHandle(h);
+    return ok;
 }
 
 // Publish a sibling relative to the pinned directory, without re-resolving

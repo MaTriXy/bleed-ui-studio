@@ -22,7 +22,12 @@ priv const LM_LOOPBACK_IPV4: u32 = 0x7f00_0001u32
 priv const LM_DEFAULT_PORT: u16 = 48996u16
 priv const LM_MAX_BODY_BYTES: u64 = 37_748_736u64
 priv const LM_MAX_WORKER_RESP_BYTES: u64 = 524_288u64
+/// Bodies above 256 KiB stream via `Outcome.Pull`, reserving headroom for HTTP
+/// response headers inside `LM_MAX_WORKER_RESP_BYTES` (matches `apps/server`).
+priv const LM_STREAM_THRESHOLD: u64 = 262_144u64
 priv const LM_MAX_STREAM_TOTAL_BYTES: u64 = 134_217_728u64
+priv const LM_LOCK_FILE: str = "local-mcp.lock"
+priv const LM_LOCK_STALE_MS: u64 = 5_000u64
 priv const LM_STREAM_CHUNK_BYTES: u64 = 65_536u64
 priv const LM_MAX_INFLIGHT: u64 = 32u64
 priv const LM_MAX_JSON_DEPTH: u64 = 64u64
@@ -96,34 +101,42 @@ priv fn lm_shared_release(move st: LmShared) {
 }
 
 priv enum LmCmd {
-    Start { prefer_port: u16 }
-    Stop
+    Start { gen: u64, prefer_port: u16 }
 }
 
 priv enum LmReady {
-    Started { port: u16, handle: http.ServerHandle }
-    Failed { err: str }
+    Started { gen: u64, port: u16, handle: http.ServerHandle }
+    Failed { gen: u64, err: str }
+    Exited { gen: u64 }
 }
 
 priv fn lm_drop_ready(move r: LmReady) {
     match move r {
-        .Started { port: _, handle } => {
+        .Started { gen: _, port: _, handle } => {
             handle.shutdown()
             http.ServerHandle.release(move handle)
         }
-        .Failed { err: _ } => (),
+        .Failed { .. } | .Exited { .. } => (),
     }
 }
 
-priv struct LmLaneState {
+priv linear struct LmLaneState {
     pub reactor_id: Option<u64> = .None
     pub queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    /// Queues detached on `release_reactor` (e.g. Linux `io_uring` -> `Poll`
+    /// fallback) stay alive until `BoundServer.run` exits and all jobs drain.
+    pub retired: Vec<http.OffloadQueue<http.Outcome>>
     pub closed: bool = false
+}
+
+priv fn lm_lane_new() -> LmLaneState {
+    LmLaneState { retired: Vec.new_linear<http.OffloadQueue<http.Outcome>>() }
 }
 
 /// Window-thread controller for the lazy loopback MCP server and `local-mcp.json`.
 priv linear struct LmCtrl {
     pub local_mode: bool = true
+    pub gen: u64 = 0u64
     pub port: u16 = 0u16
     pub starting: bool = false
     pub pending_create: bool = false
@@ -220,15 +233,63 @@ priv fn lm_route_is_worker(route_id: u32) -> bool {
     route_id == LM_ROUTE_AGENT_MCP || route_id == LM_ROUTE_AGENT_RPC || route_id == LM_ROUTE_MCP_POST
 }
 
+@derive(Eq, Show)
+priv enum LmHdr {
+    Absent
+    One(str)
+    Invalid
+}
+
+/// Scans raw header lines for `name`, rejecting duplicate occurrences and
+/// invalid UTF-8 instead of returning only the first valid value.
+priv fn lm_scan_header(req: http.Request, name: str) -> LmHdr {
+    let rx = req.rx.view_of()
+    let lines = req.head.headers
+    let start = lines.off.to_u64()
+    let len = lines.len.to_u64()
+    if start > rx.len() || len > rx.len() - start { return .Invalid }
+    let headers = rx[start..(start + len)]
+    let cur: u64 = 0u64
+    let seen: Option<str> = .None
+    while cur < len {
+        let rest = std.bytes.Span { off: cur.to_u32(), len: (len - cur).to_u32() }
+        let .Ok(val) = (try http.header_in(headers, rest, name)) else { break }
+        if seen is .Some(_) { return .Invalid }
+        let v_off = val.off.to_u64()
+        let v_end = v_off + val.len.to_u64()
+        if v_end > len { return .Invalid }
+        let .Ok(s) = (try http.text(headers, v_off, v_end)) else { return .Invalid }
+        seen = .Some(s.trim().clone())
+        let next = http.line_end_of(headers, v_end, len) + 2u64
+        if next <= cur { return .Invalid }
+        cur = next
+    }
+    match move seen {
+        .Some(v) => .One(move v),
+        .None => .Absent,
+    }
+}
+
 priv fn lm_check_guard(shared: std.sync.Shared<std.sync.Mutex<LmShared>>, req: http.Request) -> Option<http.Response> {
     let port = std.sync.Shared.with_mutex(shared) { st => st.port }
-    let .Some(host) = req.header("Host") else {
-        return .Some(lm_err_resp(403u16, "forbidden_host", "Missing Host header"))
+    let host = match lm_scan_header(req, "Host") {
+        .One(h) => move h,
+        _ => return .Some(lm_err_resp(403u16, "forbidden_host", "Missing or duplicate Host header")),
     }
     if !lm_is_allowed_host(host, port) {
         return .Some(lm_err_resp(403u16, "forbidden_host", "Host must be 127.0.0.1:$port"))
     }
-    if lm_is_browser_request(req.header("Origin"), req.header("Sec-Fetch-Site")) {
+    let orig_opt: Option<str> = match lm_scan_header(req, "Origin") {
+        .Absent => .None,
+        .One(v) => .Some(move v),
+        .Invalid => return .Some(lm_err_resp(403u16, "forbidden_origin", "Browser-origin requests are not allowed on local MCP")),
+    }
+    let sfs_opt: Option<str> = match lm_scan_header(req, "Sec-Fetch-Site") {
+        .Absent => .None,
+        .One(v) => .Some(move v),
+        .Invalid => return .Some(lm_err_resp(403u16, "forbidden_origin", "Browser-origin requests are not allowed on local MCP")),
+    }
+    if lm_is_browser_request(orig_opt, sfs_opt) {
         return .Some(lm_err_resp(403u16, "forbidden_origin", "Browser-origin requests are not allowed on local MCP"))
     }
     .None
@@ -252,6 +313,9 @@ priv fn lm_auth_request(
         raw.clone()
     } else {
         ""
+    }
+    if lm_scan_header(req, "Authorization") is .Invalid {
+        return .Err(lm_err_resp(401u16, "unauthorized", "Invalid or duplicate Authorization header"))
     }
     let token = (req.bearer() ?? "").trim().clone()
     let non_empty = !token.is_empty()
@@ -417,13 +481,26 @@ priv fn lm_drain_pending_for_ws(shared: std.sync.Shared<std.sync.Mutex<LmShared>
     }
 }
 
-priv fn lm_complete_pending(
+/// Formats the response outside the mutex, then atomically exchanges the
+/// pending entry for an inline `.Reply` or a charged `.Pull` stream so an
+/// `on_close` disconnect cannot strand a stream in `st.streams`.
+priv fn lm_complete_reply(
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
-    move p: LmPending,
+    ws_id: u32,
+    req_id: u64,
     move body: str,
     now_ms: u64,
 ) {
-    let LmPending { http_req_id, is_mcp, notification, e2ee_passthrough, mcp_modern, job, .. } = move p
+    let flags: Option<(bool, bool, bool, bool)> = std.sync.Shared.with_mutex(shared) { st =>
+        for i in 0u64..st.pending.len() {
+            let p = st.pending[i]
+            if p.req_id == req_id && p.ws_id == ws_id {
+                return .Some((p.is_mcp, p.notification, p.e2ee_passthrough, p.mcp_modern))
+            }
+        }
+        .None
+    }
+    let .Some((is_mcp, notification, e2ee_passthrough, mcp_modern)) = flags else { return }
     let trimmed = body.trim()
     let resp = if e2ee_passthrough {
         if trimmed.is_empty() || trimmed == "null" {
@@ -444,28 +521,34 @@ priv fn lm_complete_pending(
         lm_json_resp(200u16, move body)
     }
 
-    let len = resp.body.len()
-    if len <= LM_MAX_WORKER_RESP_BYTES {
-        let _ = job.complete(.Reply(move resp))
-        return
-    }
-    let outcome: http.Outcome = std.sync.Shared.with_mutex<LmShared, http.Outcome>(shared) { mut st =>
-        if st.stream_bytes + len > LM_MAX_STREAM_TOTAL_BYTES {
-            return .Reply(lm_err_resp(503u16, "overloaded", "Local MCP response buffer is full"))
+    let held_resp: Option<http.Response> = .Some(move resp)
+    let ready = std.sync.Shared.with_mutex<LmShared, Option<(http.OffloadJob<http.Outcome>, u64, bool, http.Outcome)>>(shared) { mut st =>
+        let .Some(p) = lm_take_pending_by_req(mut st, ws_id, req_id) else { return .None }
+        let LmPending { http_req_id, job, .. } = move p
+        let .Some(r) = std.mem.replace<Option<http.Response>>(mut held_resp, .None) else {
+            return .Some((move job, http_req_id, false, .Abort))
         }
-        let head = http.ResponseHead.new(resp.status)
-        let _ = try head.headers.set("Content-Type", resp.content_type)
+        let len = r.body.len()
+        if len <= LM_STREAM_THRESHOLD {
+            return .Some((move job, http_req_id, false, .Reply(move r)))
+        }
+        if len > LM_MAX_STREAM_TOTAL_BYTES || st.stream_bytes > LM_MAX_STREAM_TOTAL_BYTES - len {
+            return .Some((move job, http_req_id, false, .Reply(lm_err_resp(503u16, "overloaded", "Local MCP response buffer is full"))))
+        }
+        let head = http.ResponseHead.new(r.status)
+        let _ = try head.headers.set("Content-Type", r.content_type)
         let _ = try head.headers.set("Cache-Control", "no-store")
         let _ = try head.headers.set("X-Content-Type-Options", "nosniff")
         st.stream_bytes += len
         st.streams.insert(http_req_id, LmReplyStream {
-            body: move resp.body,
+            body: move r.body,
             offset: 0u64,
             deadline_ms: lm_sat_add(now_ms, LM_STREAM_TTL_MS),
         })
-        .Pull { head: move head, flight: http.FlightId.new(http_req_id) }
+        .Some((move job, http_req_id, true, .Pull { head: move head, flight: http.FlightId.new(http_req_id) }))
     }
-    if job.complete(move outcome) is .Err(_) {
+    let .Some((job, http_req_id, streamed, outcome)) = move ready else { return }
+    if job.complete(move outcome) is .Err(_) && streamed {
         std.sync.Shared.with_mutex(shared) { mut st => lm_close_stream(mut st, http_req_id) }
     }
 }
@@ -585,8 +668,13 @@ priv layer LmWorkerLane(
     fn release_reactor(reactor_id: u64) {
         std.sync.Shared.with_mutex(lane) { mut st =>
             if st.reactor_id == .Some(reactor_id) {
-                st.closed = true
-                if st.queue is .Some(q) { q.close() }
+                // Detach without permanently closing the lane so Linux
+                // `io_uring` -> `Poll` startup fallback can re-claim it.
+                st.reactor_id = .None
+                if std.mem.replace<Option<http.OffloadQueue<http.Outcome>>>(mut st.queue, .None) is .Some(q) {
+                    q.close()
+                    st.retired.push(move q)
+                }
             }
         }
     }
@@ -760,11 +848,10 @@ priv fn lm_server_worker(
             .Err(_) => return,
         }
         match move cmd {
-            .Stop => return,
-            .Start { prefer_port } => {
+            .Start { gen, prefer_port } => {
                 match lm_bind(prefer_port) {
                     .Err(err) => {
-                        let sr = ready_ch.send(.Failed { err })
+                        let sr = ready_ch.send(.Failed { gen, err })
                         if move sr is .Err(se) {
                             match move se { .Full { item } | .Closed { item } => lm_drop_ready(move item) }
                             return
@@ -773,14 +860,14 @@ priv fn lm_server_worker(
                     .Ok((srv, handle)) => {
                         let port = srv.port()
                         std.sync.Shared.with_mutex(shared) { mut st => st.port = port }
-                        let sr = ready_ch.send(.Started { port, handle: move handle })
+                        let sr = ready_ch.send(.Started { gen, port, handle: move handle })
                         if move sr is .Err(se) {
                             match move se { .Full { item } | .Closed { item } => lm_drop_ready(move item) }
                             std.sync.Shared.with_mutex(shared) { mut st => st.port = 0u16 }
                             http.BoundServer.close(move srv)
                             return
                         }
-                        let lane = std.sync.Shared.new_mutex<LmLaneState>(LmLaneState {})
+                        let lane = std.sync.Shared.new_mutex<LmLaneState>(lm_lane_new())
                         provide {
                             http.SseHub.None,
                             LmWorkerLane(lane, shared, results),
@@ -794,11 +881,18 @@ priv fn lm_server_worker(
                                 _ => (),
                             }
                         }
-                        // Drain all outstanding OffloadJobs before releasing the queue.
+                        std.sync.Shared.with_mutex(lane) { mut ls => ls.closed = true }
+                        // Drain all outstanding OffloadJobs before releasing the queue(s).
                         lm_drain_pending_for_ws(shared, 0u32, true)
                         std.sync.Shared.with_mutex(shared) { mut st => st.port = 0u16 }
                         std.sync.Shared.release_mutex_with(move lane) { move ls =>
-                            if move ls.queue is .Some(q) { q.release() }
+                            let LmLaneState { queue, retired, .. } = move ls
+                            if move queue is .Some(q) { q.release() }
+                            std.Vec.drain_with(move retired) { move q => q.release() }
+                        }
+                        let ex = ready_ch.try_send(.Exited { gen })
+                        if move ex is .Err(se) {
+                            match move se { .Full { item } | .Closed { item } => lm_drop_ready(move item) }
                         }
                     }
                 }
@@ -844,10 +938,45 @@ priv fn lm_set_mode(mut lm: LmCtrl, root: str, headless: bool, ed_h: u64, is_loc
     editor.desktop_set_local_agent(ed_h, is_local, lm_origin(lm))
 }
 
-priv fn lm_remove_discovery(mut lm: LmCtrl, root: str) needs { std.os.Libc, std.sys.Fs } {
+/// Best-effort cross-instance `O_EXCL` lockfile serializing `local-mcp.json`
+/// publication and check-then-unlink. Stale locks older than 5 s are reclaimed.
+priv fn lm_lock_discovery(root: str, now_ms: u64, create_dir: bool) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock }
+{
+    let .Some(parent) = hst_dir(root, "", create_dir) else { return false }
+    defer std.os.DirFd.close_quiet(move parent)
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let stamp = "$now_ms\n"
+    let sb = std.bytes.of_str(stamp)
+    for attempt in 0u32..25u32 {
+        if (try parent.open_at_bytes(LM_LOCK_FILE, flags, 384u32)) is .Ok(fd) {
+            let _ = try std.os.write_all(fd, sb.view_of())
+            std.os.close_quiet(move fd)
+            return true
+        }
+        if attempt == 0u32 && hst_read(root, LM_LOCK_FILE, 64u64) is .Some(raw) {
+            let txt = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+            let ts: Option<u64> = try std.num.parse_u64(txt)
+            if ts is .Some(t) && now_ms > t && now_ms - t > LM_LOCK_STALE_MS {
+                let _ = hst_remove(root, LM_LOCK_FILE)
+                continue
+            }
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    false
+}
+
+priv fn lm_unlock_discovery(root: str) needs { std.os.Libc, std.sys.Fs } {
+    let _ = hst_remove(root, LM_LOCK_FILE)
+}
+
+priv fn lm_remove_discovery(mut lm: LmCtrl, root: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     if lm.last_pub.is_empty() { return }
     lm.last_pub = ""
     if root.is_empty() { return }
+    let locked = lm_lock_discovery(root, lm_wall_ms(), false)
+    defer { if locked { lm_unlock_discovery(root) } }
     // Only delete `local-mcp.json` if it still belongs to this desktop instance.
     if hst_read(root, LM_DESC_FILE, 4_096u64) is .Some(raw) {
         let txt = std.text.from_utf8_lossy(raw.view_of())
@@ -864,8 +993,9 @@ priv fn lm_stop_server(
     mut hs: HostServices,
     ed_h: u64,
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
-) needs { std.os.Libc, std.sys.Fs } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     lm_remove_discovery(mut lm, hs.root)
+    lm.gen = lm_sat_add(lm.gen, 1u64)
     lm.port = 0u16
     hs.local_ws_prefix = ""
     if ed_h != 0u64 {
@@ -885,16 +1015,25 @@ priv fn lm_ctrl_shutdown(
     root: str,
     ready_ch: std.sync.Channel<LmReady>,
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
-) needs { std.os.Libc, std.sys.Fs } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     lm_remove_discovery(mut lm, root)
-    let LmCtrl { starting, handle, .. } = move lm
+    let LmCtrl { gen: want_gen, starting, handle, .. } = move lm
     if move handle is .Some(h) {
         h.shutdown()
         let _ = h.wait_timeout(LM_STOP_TIMEOUT_NS)
         http.ServerHandle.release(move h)
     } else if starting {
-        if (try ready_ch.recv()) is .Ok(r) {
-            lm_drop_ready(move r)
+        while (try ready_ch.recv()) is .Ok(r) {
+            let done = match move r {
+                .Started { gen, port: _, handle } => {
+                    handle.shutdown()
+                    http.ServerHandle.release(move handle)
+                    gen == want_gen
+                }
+                .Failed { gen, err: _ } => gen == want_gen,
+                .Exited { gen: _ } => false,
+            }
+            if done { break }
         }
     }
     lm_drain_pending_for_ws(shared, 0u32, true)
@@ -951,12 +1090,7 @@ priv fn lm_on_ws_send(
     now_ms: u64,
 ) -> bool {
     if lm_split_reply_frame(text) is .Some((rid, body)) {
-        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
-            lm_take_pending_by_req(mut st, wid, rid)
-        }
-        if move taken is .Some(p) {
-            lm_complete_pending(shared, move p, move body, now_ms)
-        }
+        lm_complete_reply(shared, wid, rid, move body, now_ms)
         return false
     }
     let .Ok(jd) = (try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: LM_MAX_JSON_DEPTH })) else {
@@ -996,12 +1130,7 @@ priv fn lm_on_ws_send(
         return true
     }
     if root.get("id") is .Some(iv) && iv.as_u64() is .Some(rid) && root.get("body") is .Some(bv) {
-        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
-            lm_take_pending_by_req(mut st, wid, rid)
-        }
-        if move taken is .Some(p) {
-            lm_complete_pending(shared, move p, bv.encode(), now_ms)
-        }
+        lm_complete_reply(shared, wid, rid, bv.encode(), now_ms)
     }
     false
 }
@@ -1012,7 +1141,7 @@ priv fn lm_sync_sessions(
     ed_h: u64,
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
     now_ms: u64,
-) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock } {
     if lm.port == 0u16 { return false }
     let list = editor.desktop_local_sessions(ed_h)
     let any_alive = false
@@ -1060,9 +1189,11 @@ priv fn lm_sync_sessions(
             w.end_object()
             let json = "${w.finish()}\n"
             let jb = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
-            if hst_write(hs.root, LM_DESC_FILE, jb.view_of()) {
+            let locked = lm_lock_discovery(hs.root, now_ms, true)
+            if hst_write(hs.root, LM_DESC_FILE, jb.view_of(), true) {
                 lm.last_pub = sig
             }
+            if locked { lm_unlock_discovery(hs.root) }
             jb.zeroize()
         }
     } else {
@@ -1098,9 +1229,14 @@ priv fn lm_pump(
         dirty = true
     }
     while ready_ch.try_recv() is .Ok(ev) {
-        lm.starting = false
         match move ev {
-            .Started { port, handle } => {
+            .Started { gen, port, handle } => {
+                if gen != lm.gen {
+                    handle.shutdown()
+                    http.ServerHandle.release(move handle)
+                    continue
+                }
+                lm.starting = false
                 if std.mem.replace<Option<http.ServerHandle>>(mut lm.handle, .Some(move handle)) is .Some(old) {
                     old.shutdown()
                     http.ServerHandle.release(move old)
@@ -1117,12 +1253,34 @@ priv fn lm_pump(
                 }
                 dirty = true
             }
-            .Failed { err: _ } => {
+            .Failed { gen, err: _ } => {
+                if gen != lm.gen { continue }
+                lm.starting = false
                 lm.pending_create = false
                 lm.port = 0u16
                 hs.local_ws_prefix = ""
                 editor.desktop_set_local_agent(ed_h, lm.local_mode, "")
                 editor.desktop_push_toast(ed_h, "Could not start local MCP server", true)
+                dirty = true
+            }
+            .Exited { gen } => {
+                if gen != lm.gen || lm.port == 0u16 { continue }
+                let wids: Vec<u32> = std.sync.Shared.with_mutex(shared) { st =>
+                    let out: Vec<u32> = []
+                    for i in 0u64..st.sessions.len() { out.push(st.sessions[i].ws_id) }
+                    out
+                }
+                lm.pending_create = false
+                lm_stop_server(mut lm, mut hs, ed_h, shared)
+                for wid in wids {
+                    let _ = hs.sockets.remove(wid)
+                    let _ = hs.results.try_send(HsPacket {
+                        op: "ws.end", id: wid,
+                        text: "{\"op\":\"ws.close\",\"id\":$wid,\"code\":4002,\"reason\":\"local server exited\"}",
+                    })
+                }
+                hs.poll_more = true
+                editor.desktop_push_toast(ed_h, "Local MCP server stopped", true)
                 dirty = true
             }
         }
@@ -1144,7 +1302,9 @@ priv fn lm_pump(
                         }
                         dirty = true
                     } else if !lm.starting {
-                        if cmd_ch.try_send(.Start { prefer_port: LM_DEFAULT_PORT }) is .Ok(()) {
+                        let next_gen = lm_sat_add(lm.gen, 1u64)
+                        if cmd_ch.try_send(.Start { gen: next_gen, prefer_port: LM_DEFAULT_PORT }) is .Ok(()) {
+                            lm.gen = next_gen
                             lm.starting = true
                             hs.poll_more = true
                         } else {
@@ -1223,6 +1383,10 @@ priv fn lm_tick(
         let LmPending { job, .. } = move p
         let _ = job.complete(.Reply(lm_err_resp(504u16, "gateway_timeout", "Local MCP request timed out")))
     }
+    // Recover if another quitting instance removed `local-mcp.json` while we stay active.
+    if !lm.last_pub.is_empty() && !hs.root.is_empty() && (hst_read(hs.root, LM_DESC_FILE, 4_096u64) is .None) {
+        lm.last_pub = ""
+    }
     let changed = lm_sync_sessions(mut lm, mut hs, ed_h, shared, now_ms)
     if app.local_mcp_port != lm.port { app.local_mcp_port = lm.port; return true }
     changed
@@ -1289,6 +1453,12 @@ test "local MCP: host/origin guards, frame split, CLI path, and live loopback ro
                     let method = if ir.get("body") is .Some(bv) { hs_str(bv, "method") } else { "" }
                     let reply_body = if method == "notifications/initialized" {
                         "null"
+                    } else if method == "edge" {
+                        // Exactly 524,288 bytes (previous threshold without header headroom) must stream cleanly.
+                        let prefix = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"pad\":\""
+                        let suffix = "\"}}"
+                        let pad = std.text.repeat("b", 524_288u64 - prefix.len() - suffix.len())
+                        "$prefix$pad$suffix"
                     } else if method == "big" {
                         let pad = std.text.repeat("a", 600_000u64)
                         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"pad\":\"$pad\"}}"
@@ -1299,11 +1469,11 @@ test "local MCP: host/origin guards, frame split, CLI path, and live loopback ro
                     let _ = lm_on_ws_send(shared, res_ch, 7u32, frame, lm_wall_ms())
                 }
             }
-            assert cmd_ch.try_send(.Start { prefer_port: 0u16 }) is .Ok(())
+            assert cmd_ch.try_send(.Start { gen: 1u64, prefer_port: 0u16 }) is .Ok(())
             let .Ok(ev) = (try ready_ch.recv()) else { assert false; return }
             let (port, handle) = match move ev {
-                .Started { port, handle } => (port, move handle),
-                .Failed { err: _ } => { assert false; return }
+                .Started { gen: _, port, handle } => (port, move handle),
+                .Failed { .. } | .Exited { .. } => { assert false; return }
             }
             let base = "http://127.0.0.1:$port"
             // 1. Healthz ok, no CORS header.
@@ -1347,6 +1517,11 @@ test "local MCP: host/origin guards, frame split, CLI path, and live loopback ro
             let rg1 = http.ClientRequest.with_json_body(move rg0, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"big\"}")
             let .Some(rg) = hn_execute(move rg1, true, 2_000_000u64, false) else { assert false; return }
             assert rg.status == 200u16 && rg.body.len() > 600_000u64
+            // 8b. Exact 524,288-byte body streams via Outcome.Pull without overflowing worker header budget.
+            let .Ok(re0) = (try http.ClientRequest.with_bearer(http.ClientRequest.post("$base/mcp"), tok)) else { assert false; return }
+            let re1 = http.ClientRequest.with_json_body(move re0, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"edge\"}")
+            let .Some(re) = hn_execute(move re1, true, 2_000_000u64, false) else { assert false; return }
+            assert re.status == 200u16 && re.body.len() == 524_288u64
             // 9. Revoke -> 401 on subsequent request.
             lm_on_ws_close(shared, 7u32)
             let .Ok(rr_req) = (try http.ClientRequest.with_bearer(http.ClientRequest.get("$base/agent/sid_local_1/info"), tok)) else { assert false; return }
