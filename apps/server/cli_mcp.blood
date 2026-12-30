@@ -24,6 +24,21 @@ priv struct CmConfig {
     pub tmp_dir: str = ""
     pub argv0: str = ""
     pub allow_insecure_http: bool = false
+    pub local: bool = false
+}
+
+priv const CM_LOCAL_DESC_MAX: u64 = 4_096u64
+priv const CM_LOCAL_OFFLINE_MSG: str = "No local Bleed desktop session is active. Open Bleed desktop, go to Agents (Local), and click Connect agent (or call project_open with a local .bleed file path)."
+priv const CM_LOCAL_ONLY_ERR: str = "bleed mcp --local only allows loopback (127.0.0.1) connections; remove --local to use a remote relay."
+
+@derive(Eq, Show)
+priv struct CmLocalDesc {
+    pub port: u16
+    pub sid: str
+    pub token: str
+    pub scope: str
+    pub name: str
+    pub expires_ms: u64
 }
 
 priv enum CmMode {
@@ -86,6 +101,8 @@ priv struct CmState {
     pub last_rules: str
     pub images: Map<str, raster.DecodedImage>
     pub images_loaded: bool
+    pub local_auto: bool = false
+    pub local_detached: bool = false
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +944,7 @@ priv fn cm_teardown_active(
         std.os.DirFd.close_quiet(move fd)
     }
     st.mode = .Idle
+    st.local_auto = false
     st.dirty = false
     st.doc_gen += 1u64
     st.d = doc.Doc.new("idle", "Untitled", 1u64)
@@ -1095,6 +1113,9 @@ priv fn cm_connect_code(
         } else {
             cli_strip_trailing_slashes(st.cfg.relay)
         }
+        if st.cfg.local && !is_loopback_http_url(base) {
+            return .Err(CM_LOCAL_ONLY_ERR)
+        }
         let info_url = "$base/agent/${ac.sid}/info"
         let allow_http = check_cli_bearer_url(info_url, st.cfg.allow_insecure_http)?
         let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
@@ -1148,6 +1169,9 @@ priv fn cm_connect_code(
         } else {
             cli_strip_trailing_slashes(st.cfg.relay)
         }
+        if st.cfg.local && !is_loopback_http_url(base) {
+            return .Err(CM_LOCAL_ONLY_ERR)
+        }
         let allow_http = check_cli_bearer_url("$base/mcp", st.cfg.allow_insecure_http)?
         let mcp_sid = ""
         let init_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$CM_MCP_PROTO_VER\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bleed-cli\",\"version\":\"$VERSION\"}}}"
@@ -1177,6 +1201,9 @@ priv fn cm_connect_code(
 
     if code.starts_with("bda_") && !url.is_empty() {
         let mcp_url = normalize_agent_endpoint(url, "/mcp")
+        if st.cfg.local && !is_loopback_http_url(mcp_url) {
+            return .Err(CM_LOCAL_ONLY_ERR)
+        }
         let allow_http = check_cli_bearer_url(mcp_url, st.cfg.allow_insecure_http)?
         let base = cm_strip_agent_suffix(url)
         let sid = cm_extract_agent_sid(url)
@@ -1464,7 +1491,11 @@ priv fn cm_format_status_json(
             doc.push_json_str(mut out, st.ctx.page_id.to_key())
         }
         .RemoteTab { sid, e2ee_key, scope, name, expires_ms, .. } => {
-            out.push_str("\"mode\":\"remote_tab\",\"e2ee\":")
+            if st.local_auto {
+                out.push_str("\"mode\":\"local_desktop\",\"local\":true,\"e2ee\":")
+            } else {
+                out.push_str("\"mode\":\"remote_tab\",\"e2ee\":")
+            }
             out.push_str(if e2ee_key is .Some(_) { "true" } else { "false" })
             out.push_str(",\"sid\":")
             doc.push_json_str(mut out, sid)
@@ -1488,6 +1519,9 @@ priv fn cm_format_status_json(
     out.push_u64(st.fonts_loaded.to_u64())
     out.push_str(",\"vibe_loaded\":")
     out.push_str(if st.vibe_loaded { "true" } else { "false" })
+    if st.cfg.local {
+        out.push_str(",\"local_only\":true")
+    }
     out.push_str(",\"live_room\":")
     if rs.active {
         out.push_str("{\"url\":")
@@ -1632,10 +1666,22 @@ priv fn cm_handle_project_tool(
             let code = jdoc_str(a, "code") ?? ""
             let url = jdoc_str(a, "url") ?? ""
             if code.trim().is_empty() {
+                if st.cfg.local {
+                    cm_teardown_active(mut st, mut sc, room_shared)
+                    st.local_detached = false
+                    if cm_sync_local_desktop(mut st) is .Err(e) {
+                        return agent.format_mcp_tool_err(id_raw, e)
+                    }
+                    if !st.local_auto {
+                        return agent.format_mcp_tool_err(id_raw, CM_LOCAL_OFFLINE_MSG)
+                    }
+                    let sj = cm_format_status_json(st, sc, room_shared)
+                    return agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
+                }
                 return agent.format_mcp_tool_err(id_raw, "project_connect requires 'code'")
             }
             match cm_connect_code(mut st, mut sc, room_shared, code, url, id_raw) {
-                .Ok(reply) => reply,
+                .Ok(reply) => { st.local_detached = false; reply }
                 .Err(e) => agent.format_mcp_tool_err(id_raw, e),
             }
         }
@@ -1644,8 +1690,9 @@ priv fn cm_handle_project_tool(
                 .LocalFile { leaf, .. } => (true, leaf.clone()),
                 .LocalDir { .. } => (false, ""),
                 .RemoteTab { .. } | .RemoteGateway { .. } => {
-                    let sj = "{\"already_live\":true,\"message\":\"This project is already open live in the browser.\"}"
-                    return agent.format_mcp_tool_ok_structured(id_raw, "This project is already open live in the browser.", sj)
+                    let msg = if st.local_auto { "This project is already open live in Bleed desktop." } else { "This project is already open live in the browser." }
+                    let sj = "{\"already_live\":true,\"message\":${doc.json_escape(msg)}}"
+                    return agent.format_mcp_tool_ok_structured(id_raw, msg, sj)
                 }
                 .Idle => {
                     return agent.format_mcp_tool_err(id_raw, "No project open. Call project_create or project_open first.")
@@ -1657,6 +1704,9 @@ priv fn cm_handle_project_tool(
             let keep_b = cm_jdoc_bool(a, "keep", false)
             let relay_arg = (jdoc_str(a, "relay") ?? "").trim().clone()
             let eff_relay = if relay_arg.is_empty() { st.cfg.relay.clone() } else { relay_arg }
+            if st.cfg.local && mode_arg != "snapshot" && !is_loopback_http_url(eff_relay) {
+                return agent.format_mcp_tool_err(id_raw, "bleed mcp --local refuses to upload to a remote relay; pass mode='snapshot' or a loopback relay.")
+            }
 
             if mode_arg == "live" {
                 let cur_rs = cl_room_status(room_shared)
@@ -1729,6 +1779,11 @@ priv fn cm_handle_project_tool(
             agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
         }
         "project_status" => {
+            if st.cfg.local && !st.local_detached && ((st.mode is .Idle) || st.local_auto) {
+                if cm_sync_local_desktop(mut st) is .Err(e) {
+                    return agent.format_mcp_tool_err(id_raw, e)
+                }
+            }
             if st.mode is .RemoteGateway { .. } {
                 return cm_forward_gateway(mut st, line, id_raw)
             }
@@ -1738,6 +1793,7 @@ priv fn cm_handle_project_tool(
         }
         "project_disconnect" => {
             cm_teardown_active(mut st, mut sc, room_shared)
+            if st.cfg.local { st.local_detached = true }
             let sj = "{\"disconnected\":true,\"mode\":\"idle\"}"
             agent.format_mcp_tool_ok_structured(id_raw, sj, sj)
         }
@@ -1796,7 +1852,132 @@ priv fn cm_map_remote_tab_reply(status: u16, body: str, id_raw: str) -> str {
     }
 }
 
-priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str) -> str
+/// Mirrors `bleed_desktop.host_data_dir()` so `bleed mcp --local` finds `local-mcp.json`.
+priv fn cm_desktop_data_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        return if local.is_empty() { "" } else { "$local\\Bleed" }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if std.os.linux() {
+        let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        if xdg.starts_with("/") { return "$xdg/bleed" }
+        return if !home.starts_with("/") { "" } else { "$home/.local/share/bleed" }
+    }
+    if !home.starts_with("/") { "" } else { "$home/Library/Application Support/Bleed" }
+}
+
+priv fn cm_is_safe_local_sid(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn cm_is_safe_local_token(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b >= 0x7Fu8 { return false }
+    }
+    true
+}
+
+/// Parses `local-mcp.json` strictly. Intentionally ignores any `host`/`url` field:
+/// callers always dial `http://127.0.0.1:<port>/agent/<sid>/mcp`.
+priv fn cm_parse_local_desc(raw: str) -> Option<CmLocalDesc> {
+    if raw.is_empty() || raw.len() > CM_LOCAL_DESC_MAX { return .None }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, std.json.ParseOptions { max_depth: 8u64 })) else { return .None }
+    let r = jd.root()
+    if !r.is_object() { return .None }
+    if (jdoc_u64(r, "v") ?? 0u64) != 1u64 { return .None }
+    let port_u = jdoc_u64(r, "port") ?? 0u64
+    if port_u == 0u64 || port_u > 65535u64 { return .None }
+    let sid = jdoc_str(r, "sid") ?? ""
+    let token = jdoc_str(r, "token") ?? ""
+    if !cm_is_safe_local_sid(sid) || !cm_is_safe_local_token(token) { return .None }
+    let scope = truncate_utf8(jdoc_str(r, "scope") ?? "", 32u64)
+    let name = truncate_utf8(jdoc_str(r, "name") ?? "", 128u64)
+    let expires_ms = jdoc_u64(r, "expires_ms") ?? 0u64
+    .Some(CmLocalDesc { port: port_u.to_u16(), sid, token, scope, name, expires_ms })
+}
+
+/// Reads `local-mcp.json` from `data_dir` without following symlinks, requiring a
+/// single-link regular file (and owner-only `0600` permissions on POSIX).
+priv fn cm_read_local_desc(data_dir: str, now_ms: u64) -> Result<Option<CmLocalDesc>, str>
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if data_dir.is_empty() { return .Ok(.None) }
+    let base_path = cli_expand_os_prefix(data_dir)
+    let .Ok(parent) = cli_open_dir_nofollow(base_path, false) else { return .Ok(.None) }
+    defer std.os.DirFd.close_quiet(move parent)
+    let leaf = "local-mcp.json"
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK | std.os.O_CLOEXEC
+    let fd = match try parent.open_at_bytes(leaf, flags, 0u32) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e.code == std.os.ENOENT { return .Ok(.None) }
+            return .Err("refusing to read local-mcp.json (symlinks rejected): ${e.message()}")
+        }
+    }
+    defer std.os.close_quiet(move fd)
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else {
+        return .Err("cannot stat local-mcp.json")
+    }
+    if !(st.kind is .File) || st.nlink != 1u64 || st.len > CM_LOCAL_DESC_MAX {
+        return .Err("refusing local-mcp.json: must be a single-link regular file under 4 KiB")
+    }
+    if !std.os.windows() && (st.mode & 63u16) != 0u16 {
+        return .Err("refusing local-mcp.json: permissions must be owner-only (0600)")
+    }
+    let .Ok(buf) = (try std.sys.Fs.read_regular_bounded_fd(fd, CM_LOCAL_DESC_MAX)) else {
+        return .Err("cannot read local-mcp.json")
+    }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let .Some(desc) = cm_parse_local_desc(text) else { return .Ok(.None) }
+    if desc.expires_ms > 0u64 && now_ms >= desc.expires_ms { return .Ok(.None) }
+    .Ok(.Some(move desc))
+}
+
+/// Refreshes `st.mode` from the desktop app's `local-mcp.json` when running `bleed mcp --local`.
+priv fn cm_sync_local_desktop(mut st: CmState) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Clock }
+{
+    if !st.cfg.local || st.local_detached { return .Ok(()) }
+    if !(st.mode is .Idle) && !st.local_auto { return .Ok(()) }
+    match cm_read_local_desc(cm_desktop_data_dir(), wall_now_ms()) {
+        .Ok(.Some(d)) => {
+            let base = "http://127.0.0.1:${d.port}"
+            let mcp_url = "$base/agent/${d.sid}/mcp"
+            st.mode = .RemoteTab {
+                base_url: move base,
+                mcp_url: move mcp_url,
+                sid: d.sid,
+                relay_token: d.token,
+                e2ee_key: .None,
+                allow_http: true,
+                scope: d.scope,
+                name: d.name,
+                expires_ms: d.expires_ms,
+            }
+            st.local_auto = true
+            .Ok(())
+        }
+        .Ok(.None) => {
+            if st.local_auto { st.mode = .Idle; st.local_auto = false }
+            .Ok(())
+        }
+        .Err(msg) => {
+            if st.local_auto { st.mode = .Idle; st.local_auto = false }
+            .Err(move msg)
+        }
+    }
+}
+
+priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str, is_tool_call: bool = true) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
 {
     let (mcp_url, sid, relay_token, e2ee_key, allow_http) = match st.mode {
@@ -1805,6 +1986,9 @@ priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str) -> str
         }
         _ => return agent.format_mcp_tool_err(id_raw, "Not connected to a remote tab."),
     }
+    if st.cfg.local && !is_loopback_http_url(mcp_url) {
+        return if !id_raw.is_empty() { agent.format_mcp_tool_err(id_raw, CM_LOCAL_ONLY_ERR) } else { "" }
+    }
     let fcfg = http.ClientFetchConfig { allow_http, allow_private_ips: true }
     let res = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
         match e2ee_key {
@@ -1812,10 +1996,25 @@ priv fn cm_forward_remote_tab(st: CmState, line: str, id_raw: str) -> str
             .None => post_agent_json(mcp_url, relay_token, line, "application/json, text/event-stream"),
         }
     }
+    let offline_reply = if id_raw.is_empty() {
+        ""
+    } else if is_tool_call {
+        agent.format_mcp_tool_err(id_raw, CM_LOCAL_OFFLINE_MSG)
+    } else {
+        format_jsonrpc_error(id_raw, -32000i64, CM_LOCAL_OFFLINE_MSG)
+    }
     match move res {
-        .Ok((status, body)) => cm_map_remote_tab_reply(status, body, id_raw),
+        .Ok((status, body)) => {
+            if st.local_auto && (status == 401u16 || status == 404u16 || status == 410u16) {
+                offline_reply
+            } else {
+                cm_map_remote_tab_reply(status, body, id_raw)
+            }
+        }
         .Err(err) => {
-            if !id_raw.is_empty() {
+            if st.local_auto {
+                offline_reply
+            } else if !id_raw.is_empty() {
                 format_jsonrpc_error(id_raw, -32000i64, "Upstream error: $err")
             } else {
                 ""
@@ -2034,21 +2233,33 @@ priv fn cm_handle_line(
         let reply = if agent.is_project_tool(tool_name) {
             cm_handle_project_tool(mut st, mut sc, room_cmd_ch, room_shared, tool_name, args_raw, line, id_raw)
         } else {
-            match st.mode {
-                .Idle => agent.format_mcp_tool_err(id_raw, "No project open. Call project_create, project_open, or project_connect first."),
-                .LocalFile { .. } | .LocalDir { .. } => {
-                    cm_handle_local_doc_call(mut st, mut sc, cr_cmd_ch, cr_ready_ch, cr_slot, room_shared, tool_name, args_raw, line, id_raw)
+            let sync_err = if st.cfg.local && !st.local_detached && ((st.mode is .Idle) || st.local_auto) {
+                match cm_sync_local_desktop(mut st) { .Err(e) => e, .Ok(()) => "" }
+            } else { "" }
+            if !sync_err.is_empty() {
+                agent.format_mcp_tool_err(id_raw, sync_err)
+            } else {
+                match st.mode {
+                    .Idle => agent.format_mcp_tool_err(id_raw, if st.cfg.local { CM_LOCAL_OFFLINE_MSG } else { "No project open. Call project_create, project_open, or project_connect first." }),
+                    .LocalFile { .. } | .LocalDir { .. } => {
+                        cm_handle_local_doc_call(mut st, mut sc, cr_cmd_ch, cr_ready_ch, cr_slot, room_shared, tool_name, args_raw, line, id_raw)
+                    }
+                    .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
+                    .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
                 }
-                .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
-                .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
             }
         }
         return if modern { agent.ensure_mcp_modern_result(reply) } else { reply }
     }
 
     // Any other JSON-RPC method (e.g. resources/list, prompts/list, unknown).
+    if st.cfg.local && !st.local_detached && ((st.mode is .Idle) || st.local_auto) {
+        if cm_sync_local_desktop(mut st) is .Err(e) {
+            return if !id_raw.is_empty() { format_jsonrpc_error(id_raw, -32000i64, e) } else { "" }
+        }
+    }
     let reply = match st.mode {
-        .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw),
+        .RemoteTab { .. } => cm_forward_remote_tab(st, line, id_raw, false),
         .RemoteGateway { .. } => cm_forward_gateway(mut st, line, id_raw),
         _ => st.bridge.handle_json(
             line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
@@ -2321,4 +2532,21 @@ test "cli_mcp project create avoids overwrite and project list skips non-project
     assert cm_map_remote_tab_reply(200u16, "   ", "") == ""
     let empty_err = cm_map_remote_tab_reply(200u16, "   ", "42")
     assert empty_err.contains("-32603") && empty_err.contains("Empty reply from remote Bleed session")
+
+    // Local desktop MCP discovery parsing & strict loopback checks.
+    assert is_loopback_http_url("http://127.0.0.1:48996/agent/s1/mcp")
+    assert is_loopback_http_url("http://localhost:48996")
+    assert is_loopback_http_url("http://[::1]:48996/mcp")
+    assert !is_loopback_http_url("https://bleed.build/mcp")
+    assert !is_loopback_http_url("http://127.0.0.1.evil.test:48996/mcp")
+    assert !is_loopback_http_url("http://10.0.0.2:48996/mcp")
+    assert !is_loopback_http_url("")
+    let ok_d = cm_parse_local_desc(r#"{"v":1,"host":"evil.test","port":48996,"sid":"abc_12-Z","token":"bda_tok123","scope":"edit","name":"Agent","expires_ms":9999}"#)
+    assert ok_d == .Some(CmLocalDesc { port: 48996u16, sid: "abc_12-Z", token: "bda_tok123", scope: "edit", name: "Agent", expires_ms: 9999u64 })
+    assert cm_parse_local_desc(r#"{"v":2,"port":48996,"sid":"abc","token":"bda_t"}"#) is .None
+    assert cm_parse_local_desc(r#"{"v":1,"port":0,"sid":"abc","token":"bda_t"}"#) is .None
+    assert cm_parse_local_desc(r#"{"v":1,"port":70000,"sid":"abc","token":"bda_t"}"#) is .None
+    assert cm_parse_local_desc(r#"{"v":1,"port":48996,"sid":"../x","token":"bda_t"}"#) is .None
+    assert cm_parse_local_desc(r#"{"v":1,"port":48996,"sid":"abc","token":"bad tok"}"#) is .None
+    assert cm_parse_local_desc(r#"{"v":1,"port":48996,"sid":"abc","token":""}"#) is .None
 }

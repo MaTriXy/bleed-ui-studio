@@ -311,7 +311,14 @@ priv fn canvas_text_input(mut te: HsTextEdit, ed_h: u64, inp: ui.Input) -> bool 
     }
 }
 
-priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
+priv fn run_app(
+    mut hs: HostServices,
+    opts: CliOpts,
+    assets: str,
+    lm_cmd: std.sync.Channel<LmCmd>,
+    lm_ready: std.sync.Channel<LmReady>,
+    lm_shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+) -> u8 needs {
     std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, HstRename, std.sys.Random, OsHost, std.Unsafe,
     ui.WindowHost, DawnHost, DawnCompute, C2dHost, HostBridge, editor.BdHost,
 } {
@@ -398,6 +405,8 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
     let _ = editor.bd_init_gpu(ed_h, 1u32, max_tex_dim)
     if reg_inter { editor.desktop_fonts_ready(ed_h) }
     editor.desktop_set_theme(ed_h, opts.dark)
+    let lm = lm_ctrl_new(hs.root, assets, headless)
+    editor.desktop_set_local_agent(ed_h, lm.local_mode, "")
 
     let lay = compute_shell_layout(win_w, win_h, false)
     let _ = editor.bd_resize(ed_h, win_w, win_h, lay.stage_x, lay.stage_y, lay.stage_w, lay.stage_h, dpr)
@@ -447,18 +456,20 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         let fi = 0u32
         let uploading = false
         let settle = false
-        while fi < total_frames || uploading || settle || hs.pending > 0u64 {
+        while fi < total_frames || uploading || settle || hs.pending > 0u64 || lm.starting || !hs.lm_out.is_empty() {
             // Open the document before scripting it. Every frame can enqueue
             // another decode; wait for those replies and the deferred uploads.
-            while hs.pending > 0u64 && HostBridge.mono_ns() - t_boot < 30_000_000_000u64 {
+            while (hs.pending > 0u64 || lm.starting || !hs.lm_out.is_empty()) && HostBridge.mono_ns() - t_boot < 30_000_000_000u64 {
                 let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
-                if hs.pending > 0u64 { std.time.sleep(std.time.millis(1i64)) }
+                let _ = lm_pump(mut lm, mut hs, mut app, ed_h, lm_cmd, lm_ready, lm_shared)
+                if hs.pending > 0u64 || lm.starting { std.time.sleep(std.time.millis(1i64)) }
             }
             if hs.load_failed || hs.pending > 0u64 || fi >= total_frames + 90u32 { break }
             if fi == 0u32 && !opts.script.is_empty() {
                 let _ = sync_shell(mut app)
                 run_script(mut app, mut scene_ui, mut atlas, mut sh, opts.script)
                 let _ = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+                let _ = lm_pump(mut lm, mut hs, mut app, ed_h, lm_cmd, lm_ready, lm_shared)
             }
             let tf0 = HostBridge.mono_ns()
             // A capture can force full quality instead of waiting on the live settle timer.
@@ -466,7 +477,9 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
             let bits = editor.bd_frame(ed_h, HostBridge.now_ms(), 0.0f32, force)
             let tf1 = HostBridge.mono_ns()
             last_bd_ns = tf1 - tf0
-            let changed = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+            let p_ch = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+            let lm_ch = lm_pump(mut lm, mut hs, mut app, ed_h, lm_cmd, lm_ready, lm_shared)
+            let changed = p_ch || lm_ch
             let rhi = hs.handle_rhi_events(ed_h, host_engine_drain_events(host_h))
             let resized = sync_shell(mut app)
             let sx_px = std.f32.round(app.layout.stage_x * dpr).to_u32()
@@ -505,6 +518,7 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         let psz = sh.pixel_size()
         let report = "bleed-capture: path=${opts.capture_path} ok=${saved} bound=${bound_ok} px=${psz.w}x${psz.h} adapter=\"${adapter_name}\" present=${final_mode} inter=${reg_inter}/${reg_inter_it}/ui=${ui_inter} icons=${sprite_count} doc=\"${app.snap.doc_name}\" page=\"${app.snap.page_name}\" zoom=${app.snap.zoom_label} cold_first_frame_ms=${fmt_ms(first_frame_ns)} f0_bd_frame_ms=${fmt_ms(first_bd_ns)} f0_dawn_submit_ms=${fmt_ms(first_submit_ns)} f0_present_ms=${fmt_ms(first_present_ns)} warm_bd_frame_ms=${fmt_ms(last_bd_ns)} warm_dawn_submit_ms=${fmt_ms(m.submit_ns)} ops=${m.op_count} draws=${m.draw_count} c2d_tex=${m.total_c2d_count} pipes=${m.compiled_pipes} warmed=${warmed} custom_pipes=${m.compiled_custom_pipes} measures=${m.measure_calls} dawn_errors=${m.dawn_errors}\n"
         let _ = try std.sys.Stdio.write_out(report)
+        lm_ctrl_shutdown(move lm, hs.root, lm_ready, lm_shared)
         atlas.clear_gpu(mut sh)
         kt_reg_close(app.reg)
         sh.clear_external(slot)
@@ -548,6 +562,7 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         if now_ns >= last_tick_ns + 1_000_000_000u64 {
             last_tick_ns = now_ns
             if editor.desktop_tick(ed_h) { scene_ui.invalidate() }
+            if lm_tick(mut lm, mut hs, mut app, ed_h, lm_shared) { scene_ui.invalidate() }
             let ucmd = update_tick(mut app.updater, now_ns / 1_000_000_000u64)
             if !(ucmd is .None) { update_dispatch(hs, move ucmd) }
         }
@@ -578,7 +593,10 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         } else {
             last_wn_ns = now_ns
         }
-        if pump_editor_cmds(mut hs, host_h, ed_h, mut sh) {
+        let pumped = pump_editor_cmds(mut hs, host_h, ed_h, mut sh)
+        let lm_dirty = lm_pump(mut lm, mut hs, mut app, ed_h, lm_cmd, lm_ready, lm_shared)
+        let lm_flushed = if lm_dirty { flush_editor_cmds(mut hs, host_h, ed_h, mut sh) } else { false }
+        if pumped || lm_dirty || lm_flushed {
             need_ed_frame = true
             let _ = sync_shell(mut app)
             scene_ui.invalidate()
@@ -860,6 +878,7 @@ priv fn run_app(mut hs: HostServices, opts: CliOpts, assets: str) -> u8 needs {
         }
     }
 
+    lm_ctrl_shutdown(move lm, hs.root, lm_ready, lm_shared)
     if app.reserve_traffic_lights { let _ = OsHost.titlebar_poll(0u64, mut tb_xyh) }
     let _ = pres_mode
     atlas.clear_gpu(mut sh)

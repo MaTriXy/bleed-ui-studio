@@ -1,0 +1,1370 @@
+/// In-process loopback-only MCP and agent RPC server for Bleed desktop.
+///
+/// Binds strictly to `127.0.0.1` (preferring port 48996, falling back to an
+/// ephemeral port) only while at least one local agent session exists. No
+/// traffic ever leaves this machine or touches `bleed.build`.
+///
+/// Requests are routed into the editor's existing `/ws/agent/{sid}` handler
+/// through in-memory virtual socket packets, so scopes (`Read`/`Comment`/`Edit`),
+/// TTLs, file-switch pausing, revocation, design rules, turn undo, async GPU
+/// renders, and `RED-18` all follow the exact same path as relayed sessions.
+///
+/// Loopback hardening:
+/// - Strict `Host: 127.0.0.1:<port>` (rejects missing/other hosts to block DNS rebinding).
+/// - Rejects any `Origin` header and any `Sec-Fetch-Site` other than `none` (no CORS headers).
+/// - Constant-time `Authorization: Bearer` check in `check_head` (before buffering bodies)
+///   and again on dispatch; accepts the session's `bda_` token or `bdp_` code.
+/// - Writes `local-mcp.json` (mode `0600`, `O_NOFOLLOW`, atomic rename) in `host_data_dir()`
+///   for `bleed mcp --local`, and removes it on revoke/expiry/quit when owned by this instance.
+namespace bleed_desktop
+
+priv const LM_LOOPBACK_IPV4: u32 = 0x7f00_0001u32
+priv const LM_DEFAULT_PORT: u16 = 48996u16
+priv const LM_MAX_BODY_BYTES: u64 = 37_748_736u64
+priv const LM_MAX_WORKER_RESP_BYTES: u64 = 524_288u64
+priv const LM_MAX_STREAM_TOTAL_BYTES: u64 = 134_217_728u64
+priv const LM_STREAM_CHUNK_BYTES: u64 = 65_536u64
+priv const LM_MAX_INFLIGHT: u64 = 32u64
+priv const LM_MAX_JSON_DEPTH: u64 = 64u64
+priv const LM_RPC_TIMEOUT_MS: u64 = 90_000u64
+priv const LM_STREAM_TTL_MS: u64 = 120_000u64
+priv const LM_STOP_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const LM_DESC_FILE: str = "local-mcp.json"
+priv const LM_MODE_FILE: str = "agent-transport"
+
+priv const LM_ROUTE_HEALTHZ: u32 = 1u32
+priv const LM_ROUTE_INFO: u32 = 2u32
+priv const LM_ROUTE_AGENT_MCP: u32 = 3u32
+priv const LM_ROUTE_AGENT_RPC: u32 = 4u32
+priv const LM_ROUTE_MCP_POST: u32 = 5u32
+priv const LM_ROUTE_MCP_GET: u32 = 6u32
+priv const LM_ROUTE_MCP_DEL: u32 = 7u32
+
+/// Sentinel lane stored in `HostServices.sockets` for in-process local agent sockets.
+priv const HS_LOCAL_WS: u64 = 100u64
+
+@derive(Eq, Show)
+priv struct LmSession {
+    pub ws_id: u32
+    pub sid: str
+    pub token_sha256: str = ""
+    pub code_sha256: str = ""
+    pub scope: str = ""
+    pub name: str = ""
+    pub expires_ms: u64 = 0u64
+    pub registered: bool = false
+}
+
+priv linear struct LmPending {
+    pub req_id: u64
+    pub http_req_id: u64
+    pub ws_id: u32
+    pub sid: str
+    pub is_mcp: bool
+    pub notification: bool
+    pub e2ee_passthrough: bool
+    pub mcp_modern: bool
+    pub deadline_ms: u64
+    pub job: http.OffloadJob<http.Outcome>
+}
+
+priv struct LmReplyStream {
+    pub body: http.Body
+    pub offset: u64 = 0u64
+    pub deadline_ms: u64
+}
+
+priv linear struct LmShared {
+    pub port: u16 = 0u16
+    pub next_req_id: u64 = 1u64
+    pub sessions: Vec<LmSession> = []
+    pub pending: Vec<LmPending>
+    pub streams: Map<u64, LmReplyStream> = Map.new<u64, LmReplyStream>()
+    pub stream_bytes: u64 = 0u64
+}
+
+priv fn lm_shared_new() -> LmShared {
+    LmShared { pending: Vec.new_linear<LmPending>() }
+}
+
+priv fn lm_shared_release(move st: LmShared) {
+    let LmShared { pending, .. } = move st
+    std.Vec.drain_with(move pending) { move p =>
+        let LmPending { job, .. } = move p
+        let _ = job.complete(.Abort)
+    }
+}
+
+priv enum LmCmd {
+    Start { prefer_port: u16 }
+    Stop
+}
+
+priv enum LmReady {
+    Started { port: u16, handle: http.ServerHandle }
+    Failed { err: str }
+}
+
+priv fn lm_drop_ready(move r: LmReady) {
+    match move r {
+        .Started { port: _, handle } => {
+            handle.shutdown()
+            http.ServerHandle.release(move handle)
+        }
+        .Failed { err: _ } => (),
+    }
+}
+
+priv struct LmLaneState {
+    pub reactor_id: Option<u64> = .None
+    pub queue: Option<http.OffloadQueue<http.Outcome>> = .None
+    pub closed: bool = false
+}
+
+/// Window-thread controller for the lazy loopback MCP server and `local-mcp.json`.
+priv linear struct LmCtrl {
+    pub local_mode: bool = true
+    pub port: u16 = 0u16
+    pub starting: bool = false
+    pub pending_create: bool = false
+    pub handle: Option<http.ServerHandle> = .None
+    pub instance: str = ""
+    pub last_pub: str = ""
+    pub cli_path: str = "bleed"
+}
+
+// ---- Pure helpers -----------------------------------------------------------
+
+priv fn lm_wall_ms() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 { 0u64 } else { (ts.ns / 1_000_000i64).to_u64() }
+}
+
+priv fn lm_sat_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn lm_sha256_hex(token: str) -> str {
+    let bs = std.bytes.Bytes.from_vec(std.bytes.of_str(token))
+    let digest = std.crypto.sha256(bs.view_of())
+    bs.zeroize()
+    std.enc.hex_32(digest)
+}
+
+priv fn lm_ct_verify(token_hex: str, token_non_empty: bool, expected_hex: str) -> bool {
+    let exp_lo = std.text.ascii_lower_str(expected_hex)
+    let got_b = std.bytes.of_str(token_hex)
+    let exp_b = std.bytes.of_str(exp_lo)
+    let eq = std.crypto.ct_eq(got_b.view_of(), exp_b.view_of())
+    eq && token_non_empty && expected_hex.len() == 64u64
+}
+
+priv fn lm_valid_sid(s: str) -> bool {
+    if s.is_empty() || s.len() > 128u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn lm_is_allowed_host(host: str, port: u16) -> bool {
+    if port == 0u16 { return false }
+    let h = std.text.ascii_lower_str(host.trim())
+    h == "127.0.0.1:$port"
+}
+
+priv fn lm_is_browser_request(origin: Option<str>, sec_fetch_site: Option<str>) -> bool {
+    if origin is .Some(_) { return true }
+    if sec_fetch_site is .Some(v) {
+        let lo = std.text.ascii_lower_str(v.trim())
+        if lo != "none" { return true }
+    }
+    false
+}
+
+priv fn lm_json_resp(status: u16, move body: str) -> http.Response {
+    let r = http.Response.text(status, move body)
+    let r = http.Response.with_content_type(move r, "application/json")
+    let r = http.Response.with_header(move r, "Cache-Control", "no-store")
+    http.Response.with_header(move r, "X-Content-Type-Options", "nosniff")
+}
+
+priv fn lm_err_resp(status: u16, code: str, msg: str) -> http.Response {
+    let out = std.bytes.Bytes.with_capacity(code.len() + msg.len() + 48u64)
+    out.push_str("{\"ok\":false,\"error\":{\"code\":")
+    doc.push_json_str(mut out, code)
+    out.push_str(",\"message\":")
+    doc.push_json_str(mut out, msg)
+    out.push_str("}}")
+    let r = lm_json_resp(status, std.bytes.Bytes.into_str_lossy(move out))
+    if status == 401u16 { http.Response.with_header(move r, "WWW-Authenticate", "Bearer") } else { move r }
+}
+
+priv fn lm_empty_resp(status: u16) -> http.Response {
+    let r = http.Response.empty(status)
+    let r = http.Response.with_header(move r, "Cache-Control", "no-store")
+    http.Response.with_header(move r, "X-Content-Type-Options", "nosniff")
+}
+
+priv fn lm_route_needs_auth(route_id: u32) -> bool {
+    route_id == LM_ROUTE_INFO
+        || route_id == LM_ROUTE_AGENT_MCP
+        || route_id == LM_ROUTE_AGENT_RPC
+        || route_id == LM_ROUTE_MCP_POST
+        || route_id == LM_ROUTE_MCP_DEL
+}
+
+priv fn lm_route_is_worker(route_id: u32) -> bool {
+    route_id == LM_ROUTE_AGENT_MCP || route_id == LM_ROUTE_AGENT_RPC || route_id == LM_ROUTE_MCP_POST
+}
+
+priv fn lm_check_guard(shared: std.sync.Shared<std.sync.Mutex<LmShared>>, req: http.Request) -> Option<http.Response> {
+    let port = std.sync.Shared.with_mutex(shared) { st => st.port }
+    let .Some(host) = req.header("Host") else {
+        return .Some(lm_err_resp(403u16, "forbidden_host", "Missing Host header"))
+    }
+    if !lm_is_allowed_host(host, port) {
+        return .Some(lm_err_resp(403u16, "forbidden_host", "Host must be 127.0.0.1:$port"))
+    }
+    if lm_is_browser_request(req.header("Origin"), req.header("Sec-Fetch-Site")) {
+        return .Some(lm_err_resp(403u16, "forbidden_origin", "Browser-origin requests are not allowed on local MCP"))
+    }
+    .None
+}
+
+/// Constant-time lookup across active local sessions. When `want_sid` is empty
+/// (for `/mcp`), matches by bearer token alone without short-circuiting.
+priv fn lm_auth_request(
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    route_id: u32,
+    req: http.Request,
+    now_ms: u64,
+) -> Result<LmSession, http.Response> {
+    let want_sid = if route_id == LM_ROUTE_INFO || route_id == LM_ROUTE_AGENT_MCP || route_id == LM_ROUTE_AGENT_RPC {
+        let .Some(raw) = req.param(0u64) else {
+            return .Err(lm_err_resp(400u16, "bad_sid", "Missing session ID"))
+        }
+        if !lm_valid_sid(raw) {
+            return .Err(lm_err_resp(400u16, "bad_sid", "Invalid session ID"))
+        }
+        raw.clone()
+    } else {
+        ""
+    }
+    let token = (req.bearer() ?? "").trim().clone()
+    let non_empty = !token.is_empty()
+    let tok_hex = lm_sha256_hex(token)
+    let matched: Option<LmSession> = std.sync.Shared.with_mutex(shared) { st =>
+        let found: Option<LmSession> = .None
+        for i in 0u64..st.sessions.len() {
+            let s = st.sessions[i]
+            if !s.registered { continue }
+            let ok_tok = lm_ct_verify(tok_hex, non_empty, s.token_sha256)
+            let ok_code = lm_ct_verify(tok_hex, non_empty, s.code_sha256)
+            let sid_ok = want_sid.is_empty() || s.sid == want_sid
+            if (ok_tok || ok_code) && sid_ok {
+                found = .Some(s.clone())
+            }
+        }
+        move found
+    }
+    let .Some(sess) = move matched else {
+        return .Err(lm_err_resp(401u16, "unauthorized", "Invalid or missing local agent token"))
+    }
+    if sess.expires_ms > 0u64 && now_ms >= sess.expires_ms {
+        return .Err(lm_err_resp(410u16, "session_gone", "Agent session expired or revoked"))
+    }
+    .Ok(move sess)
+}
+
+/// Fast split for `crdt.format_agent_reply`'s exact `{"id":<u64>,"body":<json>}`
+/// frame so multi-megabyte `render_png` replies are not re-parsed or re-encoded.
+priv fn lm_split_reply_frame(text: str) -> Option<(u64, str)> {
+    let pfx = "{\"id\":"
+    let mid = ",\"body\":"
+    if !text.starts_with(pfx) || !text.ends_with("}") { return .None }
+    let i = pfx.len()
+    let n = text.len()
+    while i < n && text.byte(i) >= '0' && text.byte(i) <= '9' { i += 1u64 }
+    if i == pfx.len() || i + mid.len() + 1u64 > n { return .None }
+    if text[i..(i + mid.len())] != mid { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(text[pfx.len()..i])
+    let .Some(id) = parsed else { return .None }
+    let body = text[(i + mid.len())..(n - 1u64)].clone()
+    .Some((id, move body))
+}
+
+priv fn lm_extract_ws_sid(url: str, prefix: str) -> Option<str> {
+    if prefix.is_empty() || !url.starts_with(prefix) { return .None }
+    let sid = url[prefix.len()..url.len()].clone()
+    if lm_valid_sid(sid) { .Some(move sid) } else { .None }
+}
+
+priv fn lm_is_local_agent_ws(url: str) -> bool {
+    url.starts_with("ws://127.0.0.1:") && url.contains("/ws/agent/")
+}
+
+priv fn lm_build_forward_env(req_id: u64, kind: str, body_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(lm_sat_add(body_json.len(), 64u64))
+    out.push_str("{\"id\":")
+    out.push_u64(req_id)
+    out.push_str(",\"kind\":")
+    doc.push_json_str(mut out, kind)
+    out.push_str(",\"body\":")
+    out.push_str(body_json)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn lm_is_mcp_notification(root: std.json.DocNode) -> bool {
+    if !root.is_object() || (root.get("__bd_e2ee") is .Some(_)) { return false }
+    if root.get("id") is .Some(iv) && !iv.is_null() { return false }
+    if root.get("method") is .Some(mv) && mv.as_str() is .Some(m) {
+        return m.starts_with("notifications/")
+    }
+    false
+}
+
+/// Resolves the bundled `bleed` CLI path next to the running desktop binary,
+/// or falls back to `"bleed"` (for dev builds or translocated macOS bundles).
+priv fn lm_cli_candidate(exe: str, is_mac: bool, is_win: bool) -> str {
+    if exe.is_empty() { return "" }
+    if is_mac {
+        let suf = "/Contents/MacOS/Bleed"
+        if exe.ends_with(suf) && !exe.contains("/AppTranslocation/") {
+            let bundle = exe[0u64..(exe.len() - suf.len())]
+            return "$bundle/Contents/Helpers/bleed"
+        }
+        return ""
+    }
+    if is_win {
+        let lo = std.text.ascii_lower_str(exe)
+        if lo.ends_with("\\bleed.exe") {
+            let dir = exe[0u64..(exe.len() - 10u64)]
+            return "$dir\\cli\\bleed.exe"
+        }
+        if lo.ends_with("/bleed.exe") {
+            let dir = exe[0u64..(exe.len() - 10u64)]
+            return "$dir/cli/bleed.exe"
+        }
+        return ""
+    }
+    let suf = "/bleed-desktop"
+    if exe.ends_with(suf) {
+        let dir = exe[0u64..(exe.len() - suf.len())]
+        return "$dir/bleed"
+    }
+    ""
+}
+
+priv fn lm_resolve_cli_path(assets_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let exe = upd_resolve_exe(assets_dir)
+    let cand = lm_cli_candidate(exe, std.os.macos(), std.os.windows())
+    if !cand.is_empty() && (try std.sys.Fs.stat(cand)) is .Ok(st) && (st.kind is .File) {
+        return cand
+    }
+    "bleed"
+}
+
+// ---- HTTP server layers & worker -------------------------------------------
+
+priv fn lm_close_stream(mut st: LmShared, http_req_id: u64) {
+    if st.streams.remove(http_req_id) is .Some(s) {
+        let len = s.body.len()
+        st.stream_bytes = if st.stream_bytes >= len { st.stream_bytes - len } else { 0u64 }
+    }
+}
+
+priv fn lm_take_pending_by_http(mut st: LmShared, http_req_id: u64) -> Option<LmPending> {
+    for i in 0u64..st.pending.len() {
+        if st.pending[i].http_req_id == http_req_id {
+            return (try st.pending.swap_remove(i)).ok()
+        }
+    }
+    .None
+}
+
+priv fn lm_take_pending_by_req(mut st: LmShared, ws_id: u32, req_id: u64) -> Option<LmPending> {
+    for i in 0u64..st.pending.len() {
+        if st.pending[i].req_id == req_id && st.pending[i].ws_id == ws_id {
+            return (try st.pending.swap_remove(i)).ok()
+        }
+    }
+    .None
+}
+
+priv fn lm_drain_pending_for_ws(shared: std.sync.Shared<std.sync.Mutex<LmShared>>, ws_id: u32, all: bool) {
+    let gone = std.sync.Shared.with_mutex<LmShared, Vec<LmPending>>(shared) { mut st =>
+        let out = Vec.new_linear<LmPending>()
+        let i = st.pending.len()
+        while i > 0u64 {
+            i -= 1u64
+            if all || st.pending[i].ws_id == ws_id {
+                if (try st.pending.swap_remove(i)) is .Ok(p) { out.push(move p) }
+            }
+        }
+        if all {
+            st.streams.clear()
+            st.stream_bytes = 0u64
+        }
+        move out
+    }
+    std.Vec.drain_with(move gone) { move p =>
+        let LmPending { job, .. } = move p
+        let _ = job.complete(.Reply(lm_err_resp(410u16, "session_gone", "Local agent session ended")))
+    }
+}
+
+priv fn lm_complete_pending(
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    move p: LmPending,
+    move body: str,
+    now_ms: u64,
+) {
+    let LmPending { http_req_id, is_mcp, notification, e2ee_passthrough, mcp_modern, job, .. } = move p
+    let trimmed = body.trim()
+    let resp = if e2ee_passthrough {
+        if trimmed.is_empty() || trimmed == "null" {
+            lm_err_resp(502u16, "bad_e2ee_reply", "Empty encrypted reply from editor")
+        } else {
+            lm_json_resp(200u16, move body)
+        }
+    } else if is_mcp && notification && (trimmed.is_empty() || trimmed == "null" || trimmed == "{}") {
+        lm_empty_resp(202u16)
+    } else if is_mcp && trimmed.is_empty() {
+        lm_empty_resp(202u16)
+    } else if trimmed.is_empty() {
+        lm_json_resp(200u16, "{}")
+    } else if is_mcp && mcp_modern && trimmed.starts_with("{") {
+        let wrapped = editor.desktop_ensure_mcp_modern_result(body)
+        lm_json_resp(200u16, move wrapped)
+    } else {
+        lm_json_resp(200u16, move body)
+    }
+
+    let len = resp.body.len()
+    if len <= LM_MAX_WORKER_RESP_BYTES {
+        let _ = job.complete(.Reply(move resp))
+        return
+    }
+    let outcome: http.Outcome = std.sync.Shared.with_mutex<LmShared, http.Outcome>(shared) { mut st =>
+        if st.stream_bytes + len > LM_MAX_STREAM_TOTAL_BYTES {
+            return .Reply(lm_err_resp(503u16, "overloaded", "Local MCP response buffer is full"))
+        }
+        let head = http.ResponseHead.new(resp.status)
+        let _ = try head.headers.set("Content-Type", resp.content_type)
+        let _ = try head.headers.set("Cache-Control", "no-store")
+        let _ = try head.headers.set("X-Content-Type-Options", "nosniff")
+        st.stream_bytes += len
+        st.streams.insert(http_req_id, LmReplyStream {
+            body: move resp.body,
+            offset: 0u64,
+            deadline_ms: lm_sat_add(now_ms, LM_STREAM_TTL_MS),
+        })
+        .Pull { head: move head, flight: http.FlightId.new(http_req_id) }
+    }
+    if job.complete(move outcome) is .Err(_) {
+        std.sync.Shared.with_mutex(shared) { mut st => lm_close_stream(mut st, http_req_id) }
+    }
+}
+
+priv fn lm_submit_call(
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    results: std.sync.Sink<HsPacket>,
+    meta: http.RequestMeta,
+    req: http.Request,
+    move job: http.OffloadJob<http.Outcome>,
+) needs { std.sys.Clock } {
+    if lm_check_guard(shared, req) is .Some(resp) {
+        let _ = job.complete(.Reply(move resp))
+        return
+    }
+    let now_ms = lm_wall_ms()
+    let sess = match lm_auth_request(shared, meta.route_id, req, now_ms) {
+        .Ok(s) => move s,
+        .Err(resp) => { let _ = job.complete(.Reply(move resp)); return }
+    }
+    let raw = std.bytes.trim_ascii(req.body_bytes())
+    if raw.is_empty() {
+        let _ = job.complete(.Reply(lm_err_resp(400u16, "bad_json", "Request body is empty")))
+        return
+    }
+    let .Ok(body_text) = (try std.bytes.to_str(raw)) else {
+        let _ = job.complete(.Reply(lm_err_resp(400u16, "bad_json", "Request body is not valid UTF-8")))
+        return
+    }
+    let .Ok(parsed) = (try std.json.Doc.parse_with(body_text, std.json.ParseOptions { max_depth: LM_MAX_JSON_DEPTH })) else {
+        let _ = job.complete(.Reply(lm_err_resp(400u16, "bad_json", "Request body is not valid JSON")))
+        return
+    }
+    let root = parsed.root()
+    let is_mcp = meta.route_id == LM_ROUTE_AGENT_MCP || meta.route_id == LM_ROUTE_MCP_POST
+    let e2ee_passthrough = root.is_object() && (root.get("__bd_e2ee") is .Some(_))
+    let notification = is_mcp && lm_is_mcp_notification(root)
+    let proto_hdr = (req.header("MCP-Protocol-Version") ?? "").trim()
+    let mcp_modern = is_mcp && !e2ee_passthrough && editor.desktop_is_modern_mcp_version(proto_hdr)
+    let kind = if is_mcp { "mcp" } else { "rpc" }
+
+    let ws_id = sess.ws_id
+    let sid = sess.sid.clone()
+    let held: Option<http.OffloadJob<http.Outcome>> = .Some(move job)
+    let req_id_opt: Option<u64> = std.sync.Shared.with_mutex<LmShared, Option<u64>>(shared) { mut st =>
+        let still_live = false
+        for i in 0u64..st.sessions.len() {
+            if st.sessions[i].ws_id == ws_id && st.sessions[i].registered { still_live = true; break }
+        }
+        if !still_live { return .None }
+        let .Some(owned_job) = std.mem.replace<Option<http.OffloadJob<http.Outcome>>>(mut held, .None) else {
+            return .None
+        }
+        let rid = st.next_req_id
+        st.next_req_id = if rid == std.u64.MAX { 1u64 } else { rid + 1u64 }
+        st.pending.push(LmPending {
+            req_id: rid,
+            http_req_id: meta.request_id,
+            ws_id,
+            sid: sid.clone(),
+            is_mcp,
+            notification,
+            e2ee_passthrough,
+            mcp_modern,
+            deadline_ms: lm_sat_add(now_ms, LM_RPC_TIMEOUT_MS),
+            job: move owned_job,
+        })
+        .Some(rid)
+    }
+    if move held is .Some(unused) {
+        let _ = unused.complete(.Reply(lm_err_resp(410u16, "session_gone", "Local agent session ended")))
+        return
+    }
+    let .Some(rid) = req_id_opt else { return }
+    let env = lm_build_forward_env(rid, kind, body_text)
+    let pkt = HsPacket { op: "ext", text: "{\"op\":\"ws.msg\",\"id\":$ws_id,\"text\":${doc.json_escape(env)}}" }
+    if results.try_send(move pkt) is .Err(_) {
+        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
+            lm_take_pending_by_req(mut st, ws_id, rid)
+        }
+        if move taken is .Some(p) {
+            let LmPending { job: j, .. } = move p
+            let _ = j.complete(.Reply(lm_err_resp(503u16, "shutting_down", "Bleed desktop is closing")))
+        }
+    }
+}
+
+priv layer LmWorkerLane(
+    lane: std.sync.Shared<std.sync.Mutex<LmLaneState>>,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    results: std.sync.Sink<HsPacket>,
+): http.WorkerLane needs { std.sys.Clock } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        std.sync.Shared.with_mutex(lane) { st => st.closed }
+    }
+    fn max_response_bytes() -> u64 { LM_MAX_WORKER_RESP_BYTES }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let pending: Option<http.OffloadWake> = .Some(move wake)
+        let (ok, old) = std.sync.Shared.with_mutex<LmLaneState, (bool, Option<http.OffloadQueue<http.Outcome>>)>(lane) { mut st =>
+            if st.closed || st.reactor_id is .Some(_) {
+                return (!st.closed && st.reactor_id == .Some(reactor_id), Option.None)
+            }
+            let .Some(owned) = std.mem.replace<Option<http.OffloadWake>>(mut pending, .None) else {
+                return (false, Option.None)
+            }
+            let opts = http.OffloadOptions { max_in_flight: LM_MAX_INFLIGHT, retry_after_secs: .Some(1u64) }
+            st.reactor_id = .Some(reactor_id)
+            let queue = http.OffloadQueue.with_wake<http.Outcome>(opts, move owned)
+            let prev = std.mem.replace<Option<http.OffloadQueue<http.Outcome>>>(mut st.queue, .Some(move queue))
+            (true, move prev)
+        }
+        if move pending is .Some(unused) { unused.release() }
+        if move old is .Some(q) { q.release() }
+        ok
+    }
+    fn release_reactor(reactor_id: u64) {
+        std.sync.Shared.with_mutex(lane) { mut st =>
+            if st.reactor_id == .Some(reactor_id) {
+                st.closed = true
+                if st.queue is .Some(q) { q.close() }
+            }
+        }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let result: Result<http.OffloadJob<http.Outcome>, http.Overloaded> = std.sync.Shared.with_mutex<LmLaneState, Result<http.OffloadJob<http.Outcome>, http.Overloaded>>(lane) { st =>
+            if !st.closed && st.reactor_id == .Some(reactor_id) && st.queue is .Some(q) {
+                return (try q.try_submit(conn))
+            }
+            .Err(http.Overloaded { in_flight: 0u64, max_in_flight: 0u64, retry_after_secs: .Some(1u64) })
+        }
+        match move result {
+            .Err(err) => .Err((err, move req)),
+            .Ok(job) => {
+                lm_submit_call(shared, results, meta, req, move job)
+                req.rx.zeroize()
+                .Ok(())
+            }
+        }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        std.sync.Shared.with_mutex(lane) { st =>
+            if st.reactor_id == .Some(reactor_id) && st.queue is .Some(q) {
+                q.drain_into(mut out)
+            } else { 0u64 }
+        }
+    }
+    fn in_flight() -> u64 {
+        std.sync.Shared.with_mutex(lane) { st =>
+            if st.queue is .Some(q) { q.in_flight() } else { 0u64 }
+        }
+    }
+}
+
+priv layer LmExchange(shared: std.sync.Shared<std.sync.Mutex<LmShared>>): http.Exchange
+    needs { std.sys.Clock }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let worker_post = http.BodyPlan.Worker { max_bytes: .Some(LM_MAX_BODY_BYTES) }
+        b.add_with_plan(.Get, "/healthz", LM_ROUTE_HEALTHZ, .Discard)?
+        b.add_with_plan(.Get, "/agent/{sid}/info", LM_ROUTE_INFO, .Discard)?
+        b.add_with_plan(.Post, "/agent/{sid}/mcp", LM_ROUTE_AGENT_MCP, worker_post)?
+        b.add_with_plan(.Post, "/agent/{sid}/rpc", LM_ROUTE_AGENT_RPC, worker_post)?
+        b.add_with_plan(.Post, "/mcp", LM_ROUTE_MCP_POST, worker_post)?
+        b.add_with_plan(.Get, "/mcp", LM_ROUTE_MCP_GET, .Discard)?
+        b.add_with_plan(.Delete, "/mcp", LM_ROUTE_MCP_DEL, .Discard)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if lm_check_guard(shared, req) is .Some(resp) { return .Reply(move resp) }
+        if lm_route_needs_auth(meta.route_id) {
+            if lm_auth_request(shared, meta.route_id, req, lm_wall_ms()) is .Err(resp) {
+                return .Reply(move resp)
+            }
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if lm_check_guard(shared, req) is .Some(resp) { return .Reply(move resp) }
+        if http.unmatched_response(req) is .Some(r) { return .Reply(move r) }
+        if meta.route_id == LM_ROUTE_HEALTHZ {
+            return .Reply(lm_json_resp(200u16, "{\"ok\":true,\"local\":true}"))
+        }
+        if meta.route_id == LM_ROUTE_MCP_GET {
+            return .Reply(http.Response.wrong_method("POST, DELETE"))
+        }
+        if meta.route_id == LM_ROUTE_MCP_DEL {
+            if lm_auth_request(shared, meta.route_id, req, lm_wall_ms()) is .Err(resp) {
+                return .Reply(move resp)
+            }
+            return .Reply(lm_empty_resp(204u16))
+        }
+        if meta.route_id == LM_ROUTE_INFO {
+            let sess = match lm_auth_request(shared, meta.route_id, req, lm_wall_ms()) {
+                .Ok(s) => move s,
+                .Err(resp) => return .Reply(move resp),
+            }
+            let out = std.bytes.Bytes.with_capacity(192u64)
+            out.push_str("{\"active\":true,\"local\":true,\"sid\":")
+            doc.push_json_str(mut out, sess.sid)
+            out.push_str(",\"scope\":")
+            doc.push_json_str(mut out, sess.scope)
+            out.push_str(",\"name\":")
+            doc.push_json_str(mut out, sess.name)
+            out.push_str(",\"expires_ms\":")
+            out.push_u64(sess.expires_ms)
+            out.push_byte('}')
+            return .Reply(lm_json_resp(200u16, std.bytes.Bytes.into_str_lossy(move out)))
+        }
+        .Reply(lm_err_resp(404u16, "not_found", "Not found"))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let now_ms = lm_wall_ms()
+        let id = flight.raw()
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            let .Some(stream) = st.streams.remove(id) else { return .Abort }
+            let len = stream.body.len()
+            if now_ms >= stream.deadline_ms {
+                st.stream_bytes = if st.stream_bytes >= len { st.stream_bytes - len } else { 0u64 }
+                return .Abort
+            }
+            let rem = len - stream.offset
+            let take = if rem < LM_STREAM_CHUNK_BYTES { rem } else { LM_STREAM_CHUNK_BYTES }
+            let end = stream.offset + take
+            out.push_bytes(stream.body.as_bytes()[stream.offset..end])
+            if end == len {
+                st.stream_bytes = if st.stream_bytes >= len { st.stream_bytes - len } else { 0u64 }
+                return .Done
+            }
+            stream.offset = end
+            st.streams.insert(id, move stream)
+            .More
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if !lm_route_is_worker(meta.route_id) { return }
+        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
+            lm_close_stream(mut st, meta.request_id)
+            lm_take_pending_by_http(mut st, meta.request_id)
+        }
+        if move taken is .Some(p) {
+            let LmPending { job, .. } = move p
+            let _ = job.complete(.Abort)
+        }
+    }
+}
+
+priv fn lm_server_cfg(port: u16) -> http.ServerConfig {
+    http.ServerConfig {
+        addr: LM_LOOPBACK_IPV4,
+        port,
+        config: http.Config {
+            max_body: LM_MAX_BODY_BYTES,
+            max_headers: 64u64,
+            max_head: 16_384u64,
+            idle_ms: 60_000u64,
+            read_progress_ms: 15_000u64,
+            write_ms: 120_000u64,
+            linger_ms: 500u64,
+        },
+        max_conns: 64u64,
+        drain_ms: 250u64,
+    }
+}
+
+priv fn lm_bind(prefer_port: u16) -> Result<(http.BoundServer, http.ServerHandle), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if prefer_port != 0u16 {
+        if (try http.BoundServer.bind(lm_server_cfg(prefer_port))) is .Ok(pair) {
+            return .Ok(move pair)
+        }
+    }
+    match try http.BoundServer.bind(lm_server_cfg(0u16)) {
+        .Ok(pair) => .Ok(move pair),
+        .Err(e) => .Err("failed to bind 127.0.0.1: $e"),
+    }
+}
+
+priv fn lm_server_worker(
+    cmd_ch: std.sync.Channel<LmCmd>,
+    ready_ch: std.sync.Channel<LmReady>,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    results: std.sync.Sink<HsPacket>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let cmd = match try cmd_ch.recv() {
+            .Ok(c) => move c,
+            .Err(_) => return,
+        }
+        match move cmd {
+            .Stop => return,
+            .Start { prefer_port } => {
+                match lm_bind(prefer_port) {
+                    .Err(err) => {
+                        let sr = ready_ch.send(.Failed { err })
+                        if move sr is .Err(se) {
+                            match move se { .Full { item } | .Closed { item } => lm_drop_ready(move item) }
+                            return
+                        }
+                    }
+                    .Ok((srv, handle)) => {
+                        let port = srv.port()
+                        std.sync.Shared.with_mutex(shared) { mut st => st.port = port }
+                        let sr = ready_ch.send(.Started { port, handle: move handle })
+                        if move sr is .Err(se) {
+                            match move se { .Full { item } | .Closed { item } => lm_drop_ready(move item) }
+                            std.sync.Shared.with_mutex(shared) { mut st => st.port = 0u16 }
+                            http.BoundServer.close(move srv)
+                            return
+                        }
+                        let lane = std.sync.Shared.new_mutex<LmLaneState>(LmLaneState {})
+                        provide {
+                            http.SseHub.None,
+                            LmWorkerLane(lane, shared, results),
+                            http.Ticker.None,
+                            http.PipeLane.None,
+                            LmExchange(shared),
+                        } {
+                            let _: () = try {
+                                http.BoundServer.run(move srv)?
+                            } catch {
+                                _ => (),
+                            }
+                        }
+                        // Drain all outstanding OffloadJobs before releasing the queue.
+                        lm_drain_pending_for_ws(shared, 0u32, true)
+                        std.sync.Shared.with_mutex(shared) { mut st => st.port = 0u16 }
+                        std.sync.Shared.release_mutex_with(move lane) { move ls =>
+                            if move ls.queue is .Some(q) { q.release() }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- Window-thread virtual-socket & discovery-file lifecycle ----------------
+
+priv fn lm_origin(lm: LmCtrl) -> str {
+    if lm.port == 0u16 { "" } else { "http://127.0.0.1:${lm.port}" }
+}
+
+priv fn lm_ctrl_new(root: str, assets_dir: str, headless: bool) -> LmCtrl
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Random }
+{
+    let local_mode = true
+    if !headless && !root.is_empty() && hst_read(root, LM_MODE_FILE, 16u64) is .Some(raw) {
+        let txt = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw.view_of()).trim())
+        if txt == "relay" { local_mode = false }
+    }
+    let inst = if (try std.sys.Random.bytes(16u64)) is .Ok(rb) {
+        std.enc.hex_str(rb.view_of())
+    } else {
+        "local"
+    }
+    LmCtrl {
+        local_mode,
+        instance: move inst,
+        cli_path: lm_resolve_cli_path(assets_dir),
+    }
+}
+
+priv fn lm_set_mode(mut lm: LmCtrl, root: str, headless: bool, ed_h: u64, is_local: bool)
+    needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random }
+{
+    lm.local_mode = is_local
+    if !headless && !root.is_empty() {
+        let val = if is_local { "local\n" } else { "relay\n" }
+        let _ = hst_write(root, LM_MODE_FILE, std.bytes.of_str(val).view_of())
+    }
+    editor.desktop_set_local_agent(ed_h, is_local, lm_origin(lm))
+}
+
+priv fn lm_remove_discovery(mut lm: LmCtrl, root: str) needs { std.os.Libc, std.sys.Fs } {
+    if lm.last_pub.is_empty() { return }
+    lm.last_pub = ""
+    if root.is_empty() { return }
+    // Only delete `local-mcp.json` if it still belongs to this desktop instance.
+    if hst_read(root, LM_DESC_FILE, 4_096u64) is .Some(raw) {
+        let txt = std.text.from_utf8_lossy(raw.view_of())
+        if (try std.json.Doc.parse_with(txt, std.json.ParseOptions { max_depth: 8u64 })) is .Ok(jd) {
+            if hs_str(jd.root(), "instance") == lm.instance {
+                let _ = hst_remove(root, LM_DESC_FILE)
+            }
+        }
+    }
+}
+
+priv fn lm_stop_server(
+    mut lm: LmCtrl,
+    mut hs: HostServices,
+    ed_h: u64,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+) needs { std.os.Libc, std.sys.Fs } {
+    lm_remove_discovery(mut lm, hs.root)
+    lm.port = 0u16
+    hs.local_ws_prefix = ""
+    if ed_h != 0u64 {
+        editor.desktop_set_local_agent(ed_h, lm.local_mode, "")
+    }
+    lm_drain_pending_for_ws(shared, 0u32, true)
+    std.sync.Shared.with_mutex(shared) { mut st => st.sessions.clear() }
+    if std.mem.replace<Option<http.ServerHandle>>(mut lm.handle, .None) is .Some(h) {
+        h.shutdown()
+        let _ = h.wait_timeout(LM_STOP_TIMEOUT_NS)
+        http.ServerHandle.release(move h)
+    }
+}
+
+priv fn lm_ctrl_shutdown(
+    move lm: LmCtrl,
+    root: str,
+    ready_ch: std.sync.Channel<LmReady>,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+) needs { std.os.Libc, std.sys.Fs } {
+    lm_remove_discovery(mut lm, root)
+    let LmCtrl { starting, handle, .. } = move lm
+    if move handle is .Some(h) {
+        h.shutdown()
+        let _ = h.wait_timeout(LM_STOP_TIMEOUT_NS)
+        http.ServerHandle.release(move h)
+    } else if starting {
+        if (try ready_ch.recv()) is .Ok(r) {
+            lm_drop_ready(move r)
+        }
+    }
+    lm_drain_pending_for_ws(shared, 0u32, true)
+    std.sync.Shared.with_mutex(shared) { mut st => st.sessions.clear() }
+}
+
+priv fn lm_on_ws_open(
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    mut hs: HostServices,
+    wid: u32,
+    url: str,
+) {
+    let .Some(sid) = lm_extract_ws_sid(url, hs.local_ws_prefix) else {
+        let _ = hs.sockets.remove(wid)
+        let _ = hs.results.try_send(HsPacket {
+            op: "ws.end", id: wid,
+            text: "{\"op\":\"ws.close\",\"id\":$wid,\"code\":4002,\"reason\":\"local server stopped\"}",
+        })
+        hs.poll_more = true
+        return
+    }
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        let i = st.sessions.len()
+        while i > 0u64 {
+            i -= 1u64
+            if st.sessions[i].ws_id == wid || st.sessions[i].sid == sid {
+                let _ = try st.sessions.swap_remove(i)
+            }
+        }
+        st.sessions.push(LmSession { ws_id: wid, sid })
+    }
+    let _ = hs.results.try_send(HsPacket { op: "ext", text: "{\"op\":\"ws.open\",\"id\":$wid}" })
+    hs.poll_more = true
+}
+
+priv fn lm_on_ws_close(shared: std.sync.Shared<std.sync.Mutex<LmShared>>, wid: u32) {
+    std.sync.Shared.with_mutex(shared) { mut st =>
+        let i = st.sessions.len()
+        while i > 0u64 {
+            i -= 1u64
+            if st.sessions[i].ws_id == wid {
+                let _ = try st.sessions.swap_remove(i)
+            }
+        }
+    }
+    lm_drain_pending_for_ws(shared, wid, false)
+}
+
+priv fn lm_on_ws_send(
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    results: std.sync.Channel<HsPacket>,
+    wid: u32,
+    text: str,
+    now_ms: u64,
+) -> bool {
+    if lm_split_reply_frame(text) is .Some((rid, body)) {
+        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
+            lm_take_pending_by_req(mut st, wid, rid)
+        }
+        if move taken is .Some(p) {
+            lm_complete_pending(shared, move p, move body, now_ms)
+        }
+        return false
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(text, std.json.ParseOptions { max_depth: LM_MAX_JSON_DEPTH })) else {
+        return false
+    }
+    let root = jd.root()
+    let ty = hs_str(root, "type")
+    if ty == "register" {
+        let tok_sha = hs_str(root, "token_sha256")
+        let scope = hs_str(root, "scope")
+        let name = hs_str(root, "name")
+        let exp = if root.get("expires_ms") is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+        let ok = std.sync.Shared.with_mutex(shared) { mut st =>
+            for i in 0u64..st.sessions.len() {
+                if st.sessions[i].ws_id == wid {
+                    st.sessions[i].token_sha256 = tok_sha.clone()
+                    st.sessions[i].scope = scope.clone()
+                    st.sessions[i].name = name.clone()
+                    st.sessions[i].expires_ms = exp
+                    st.sessions[i].registered = tok_sha.len() == 64u64
+                    return st.sessions[i].registered
+                }
+            }
+            false
+        }
+        if ok {
+            let _ = results.try_send(HsPacket {
+                op: "ext",
+                text: "{\"op\":\"ws.msg\",\"id\":$wid,\"text\":\"{\\\"type\\\":\\\"registered\\\"}\"}",
+            })
+            return true
+        }
+        return false
+    }
+    if ty == "revoke" {
+        lm_on_ws_close(shared, wid)
+        return true
+    }
+    if root.get("id") is .Some(iv) && iv.as_u64() is .Some(rid) && root.get("body") is .Some(bv) {
+        let taken = std.sync.Shared.with_mutex<LmShared, Option<LmPending>>(shared) { mut st =>
+            lm_take_pending_by_req(mut st, wid, rid)
+        }
+        if move taken is .Some(p) {
+            lm_complete_pending(shared, move p, bv.encode(), now_ms)
+        }
+    }
+    false
+}
+
+priv fn lm_sync_sessions(
+    mut lm: LmCtrl,
+    mut hs: HostServices,
+    ed_h: u64,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+    now_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    if lm.port == 0u16 { return false }
+    let list = editor.desktop_local_sessions(ed_h)
+    let any_alive = false
+    let best_idx: Option<u64> = .None
+    for i in 0u64..list.len() {
+        let s = list[i]
+        if s.expires_ms > 0u64 && now_ms >= s.expires_ms { continue }
+        any_alive = true
+        if s.state == "active" && !s.token.is_empty() {
+            best_idx = .Some(i)
+        }
+    }
+    // Populate `code_sha256` so `Bearer bdp_...` also works on local sessions.
+    if !list.is_empty() {
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            for i in 0u64..st.sessions.len() {
+                if !st.sessions[i].code_sha256.is_empty() { continue }
+                for j in 0u64..list.len() {
+                    if list[j].sid == st.sessions[i].sid && !list[j].code.is_empty() {
+                        st.sessions[i].code_sha256 = lm_sha256_hex(list[j].code)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !any_alive && !lm.pending_create && hs.lm_out.is_empty() {
+        lm_stop_server(mut lm, mut hs, ed_h, shared)
+        return true
+    }
+    if best_idx is .Some(bi) && !hs.root.is_empty() {
+        let s = list[bi]
+        let sig = "${lm.port}:${s.sid}:${s.token_sha256}:${s.expires_ms}"
+        if sig != lm.last_pub {
+            let w = std.json.Writer.with_capacity(256u64)
+            w.begin_object()
+            w.field_u64("v", 1u64)
+            w.field_str("instance", lm.instance)
+            w.field_u64("port", lm.port.to_u64())
+            w.field_str("sid", s.sid)
+            w.field_str("token", s.token)
+            w.field_str("scope", s.scope)
+            w.field_str("name", s.name)
+            w.field_u64("expires_ms", s.expires_ms)
+            w.end_object()
+            let json = "${w.finish()}\n"
+            let jb = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
+            if hst_write(hs.root, LM_DESC_FILE, jb.view_of()) {
+                lm.last_pub = sig
+            }
+            jb.zeroize()
+        }
+    } else {
+        lm_remove_discovery(mut lm, hs.root)
+    }
+    false
+}
+
+/// Drains `lm_ready` and `hs.lm_out`, handles UI asks, and keeps `local-mcp.json` in sync.
+priv fn lm_pump(
+    mut lm: LmCtrl,
+    mut hs: HostServices,
+    mut app: DesktopApp,
+    ed_h: u64,
+    cmd_ch: std.sync.Channel<LmCmd>,
+    ready_ch: std.sync.Channel<LmReady>,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock, OsHost, editor.BdHost } {
+    let dirty = false
+    if std.mem.replace<Option<bool>>(mut app.agent_transport_ask, .None) is .Some(want_local) {
+        lm_set_mode(mut lm, hs.root, hs.headless, ed_h, want_local)
+        app.local_mcp_copied = false
+        dirty = true
+    }
+    if app.local_mcp_copy_ask {
+        app.local_mcp_copy_ask = false
+        let snippet = editor.desktop_local_mcp_snippet(lm.cli_path)
+        if !hs.headless {
+            let _ = OsHost.clip_write(std.bytes.of_str(snippet).view_of(), [], [], [])
+        }
+        app.local_mcp_copied = true
+        editor.desktop_push_toast(ed_h, "Copied local MCP config", false)
+        dirty = true
+    }
+    while ready_ch.try_recv() is .Ok(ev) {
+        lm.starting = false
+        match move ev {
+            .Started { port, handle } => {
+                if std.mem.replace<Option<http.ServerHandle>>(mut lm.handle, .Some(move handle)) is .Some(old) {
+                    old.shutdown()
+                    http.ServerHandle.release(move old)
+                }
+                lm.port = port
+                hs.local_ws_prefix = "ws://127.0.0.1:$port/ws/agent/"
+                editor.desktop_set_local_agent(ed_h, lm.local_mode, lm_origin(lm))
+                if lm.pending_create {
+                    lm.pending_create = false
+                    if lm.local_mode {
+                        let _ = editor.desktop_dispatch(ed_h, .CreateAgentSession)
+                        hs.poll_more = true
+                    }
+                }
+                dirty = true
+            }
+            .Failed { err: _ } => {
+                lm.pending_create = false
+                lm.port = 0u16
+                hs.local_ws_prefix = ""
+                editor.desktop_set_local_agent(ed_h, lm.local_mode, "")
+                editor.desktop_push_toast(ed_h, "Could not start local MCP server", true)
+                dirty = true
+            }
+        }
+    }
+    let now_ms = lm_wall_ms()
+    if !hs.lm_out.is_empty() {
+        let pkts = std.mem.replace(mut hs.lm_out, [])
+        for i in 0u64..pkts.len() {
+            let p = pkts[i]
+            match p.op {
+                "local_mcp.ensure" => {
+                    if p.ok { lm.pending_create = true }
+                    if lm.port != 0u16 {
+                        editor.desktop_set_local_agent(ed_h, lm.local_mode, lm_origin(lm))
+                        if lm.pending_create && lm.local_mode {
+                            lm.pending_create = false
+                            let _ = editor.desktop_dispatch(ed_h, .CreateAgentSession)
+                            hs.poll_more = true
+                        }
+                        dirty = true
+                    } else if !lm.starting {
+                        if cmd_ch.try_send(.Start { prefer_port: LM_DEFAULT_PORT }) is .Ok(()) {
+                            lm.starting = true
+                            hs.poll_more = true
+                        } else {
+                            lm.pending_create = false
+                            editor.desktop_push_toast(ed_h, "Could not start local MCP server", true)
+                            dirty = true
+                        }
+                    }
+                }
+                "ws.open" => {
+                    lm_on_ws_open(shared, mut hs, p.id, p.text)
+                    dirty = true
+                }
+                "ws.send_text" => {
+                    if lm_on_ws_send(shared, hs.results, p.id, p.text, now_ms) {
+                        hs.poll_more = true
+                        dirty = true
+                    }
+                }
+                "ws.close" => {
+                    lm_on_ws_close(shared, p.id)
+                    dirty = true
+                }
+                _ => (),
+            }
+        }
+    }
+    if lm.port != 0u16 && lm_sync_sessions(mut lm, mut hs, ed_h, shared, now_ms) {
+        dirty = true
+    }
+    if app.local_mcp_port != lm.port {
+        app.local_mcp_port = lm.port
+        dirty = true
+    }
+    dirty
+}
+
+/// Periodic 1-second sweep for timed-out local MCP calls, stale streams, and expired sessions.
+priv fn lm_tick(
+    mut lm: LmCtrl,
+    mut hs: HostServices,
+    mut app: DesktopApp,
+    ed_h: u64,
+    shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
+) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock } {
+    if lm.port == 0u16 { return false }
+    let now_ms = lm_wall_ms()
+    let timed_out = std.sync.Shared.with_mutex<LmShared, Vec<LmPending>>(shared) { mut st =>
+        let out = Vec.new_linear<LmPending>()
+        let i = st.pending.len()
+        while i > 0u64 {
+            i -= 1u64
+            if now_ms >= st.pending[i].deadline_ms {
+                if (try st.pending.swap_remove(i)) is .Ok(p) { out.push(move p) }
+            }
+        }
+        let exp_s: Vec<u64> = []
+        {
+            let ks = st.streams.keys_view()
+            let vs = st.streams.values_view()
+            for k in 0u64..ks.len() {
+                if now_ms >= vs[k].deadline_ms { exp_s.push(ks[k]) }
+            }
+        }
+        for id in exp_s { lm_close_stream(mut st, id) }
+        let si = st.sessions.len()
+        while si > 0u64 {
+            si -= 1u64
+            if st.sessions[si].expires_ms > 0u64 && now_ms >= st.sessions[si].expires_ms {
+                let _ = try st.sessions.swap_remove(si)
+            }
+        }
+        move out
+    }
+    std.Vec.drain_with(move timed_out) { move p =>
+        let LmPending { job, .. } = move p
+        let _ = job.complete(.Reply(lm_err_resp(504u16, "gateway_timeout", "Local MCP request timed out")))
+    }
+    let changed = lm_sync_sessions(mut lm, mut hs, ed_h, shared, now_ms)
+    if app.local_mcp_port != lm.port { app.local_mcp_port = lm.port; return true }
+    changed
+}
+
+// ---- Inline tests -----------------------------------------------------------
+
+test "local MCP: host/origin guards, frame split, CLI path, and live loopback round-trip" {
+    assert lm_is_allowed_host("127.0.0.1:48996", 48996u16)
+    assert lm_is_allowed_host(" 127.0.0.1:48996 ", 48996u16)
+    assert !lm_is_allowed_host("localhost:48996", 48996u16)
+    assert !lm_is_allowed_host("127.0.0.1:48995", 48996u16)
+    assert !lm_is_allowed_host("127.0.0.1.evil.test:48996", 48996u16)
+    assert !lm_is_allowed_host("127.0.0.1:48996", 0u16)
+    assert !lm_is_browser_request(.None, .None)
+    assert !lm_is_browser_request(.None, .Some("none"))
+    assert lm_is_browser_request(.Some("https://evil.test"), .None)
+    assert lm_is_browser_request(.Some("null"), .None)
+    assert lm_is_browser_request(.Some("http://127.0.0.1:48996"), .None)
+    assert lm_is_browser_request(.None, .Some("cross-site"))
+
+    assert lm_split_reply_frame("{\"id\":42,\"body\":{\"ok\":true}}") == .Some((42u64, "{\"ok\":true}"))
+    assert lm_split_reply_frame("{\"type\":\"register\"}") is .None
+    assert lm_cli_candidate("/Applications/Bleed.app/Contents/MacOS/Bleed", true, false) == "/Applications/Bleed.app/Contents/Helpers/bleed"
+    assert lm_cli_candidate("/private/var/folders/x/AppTranslocation/y/Bleed.app/Contents/MacOS/Bleed", true, false) == ""
+    assert lm_cli_candidate("C:\\Bleed\\Bleed.exe", false, true) == "C:\\Bleed\\cli\\bleed.exe"
+    assert lm_cli_candidate("/opt/Bleed.AppDir/usr/bin/bleed-desktop", false, false) == "/opt/Bleed.AppDir/usr/bin/bleed"
+
+    let tok = "bda_local_test_secret_token_0123456789"
+    let code = "bdp_local_test_code_0123456789"
+    let tok_sha = lm_sha256_hex(tok)
+    let code_sha = lm_sha256_hex(code)
+    assert lm_ct_verify(lm_sha256_hex(tok), true, tok_sha)
+    assert !lm_ct_verify(lm_sha256_hex("wrong"), true, tok_sha)
+    assert !lm_ct_verify(lm_sha256_hex(""), false, tok_sha)
+
+    // Live loopback HTTP server round-trip (auth, Origin/Host rejection, MCP 200/202, >512 KiB Pull, /mcp, revoke).
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cmd_ch = std.sync.Channel.new<LmCmd>(4u64)
+        let ready_ch = std.sync.Channel.new<LmReady>(4u64)
+        let res_ch = std.sync.Channel.unbounded<HsPacket>()
+        let res_tx = res_ch.sink()
+        let shared = std.sync.Shared.new_mutex<LmShared>(lm_shared_new())
+        let now = lm_wall_ms()
+        std.sync.Shared.with_mutex(shared) { mut st =>
+            st.sessions.push(LmSession {
+                ws_id: 7u32, sid: "sid_local_1",
+                token_sha256: tok_sha.clone(), code_sha256: code_sha.clone(),
+                scope: "edit", name: "TestAgent",
+                expires_ms: now + 60_000u64, registered: true,
+            })
+        }
+        scope {
+            let t_srv = fork { lm_server_worker(cmd_ch, ready_ch, shared, res_tx) }
+            let t_echo = fork {
+                while (try res_ch.recv()) is .Ok(pkt) {
+                    if pkt.op != "ext" { continue }
+                    let .Ok(od) = (try std.json.Doc.parse(pkt.text)) else { continue }
+                    let inner = hs_str(od.root(), "text")
+                    let .Ok(id_doc) = (try std.json.Doc.parse(inner)) else { continue }
+                    let ir = id_doc.root()
+                    let .Some(rid_n) = ir.get("id") else { continue }
+                    let .Some(rid) = rid_n.as_u64() else { continue }
+                    let method = if ir.get("body") is .Some(bv) { hs_str(bv, "method") } else { "" }
+                    let reply_body = if method == "notifications/initialized" {
+                        "null"
+                    } else if method == "big" {
+                        let pad = std.text.repeat("a", 600_000u64)
+                        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"pad\":\"$pad\"}}"
+                    } else {
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+                    }
+                    let frame = "{\"id\":$rid,\"body\":$reply_body}"
+                    let _ = lm_on_ws_send(shared, res_ch, 7u32, frame, lm_wall_ms())
+                }
+            }
+            assert cmd_ch.try_send(.Start { prefer_port: 0u16 }) is .Ok(())
+            let .Ok(ev) = (try ready_ch.recv()) else { assert false; return }
+            let (port, handle) = match move ev {
+                .Started { port, handle } => (port, move handle),
+                .Failed { err: _ } => { assert false; return }
+            }
+            let base = "http://127.0.0.1:$port"
+            // 1. Healthz ok, no CORS header.
+            let .Some(rh) = hn_execute(http.ClientRequest.get("$base/healthz"), true, 4096u64, true) else { assert false; return }
+            assert rh.status == 200u16 && rh.headers.get("Access-Control-Allow-Origin") is .None
+            // 2. Origin header rejected (403).
+            let .Ok(ro_req) = (try http.ClientRequest.with_header(http.ClientRequest.get("$base/healthz"), "Origin", "https://evil.test")) else { assert false; return }
+            let .Some(ro) = hn_execute(move ro_req, true, 4096u64, true) else { assert false; return }
+            assert ro.status == 403u16
+            // 3. Sec-Fetch-Site: cross-site rejected (403); non-127.0.0.1 Host (localhost) rejected (403 when reachable).
+            let .Ok(rs_req) = (try http.ClientRequest.with_header(http.ClientRequest.get("$base/healthz"), "Sec-Fetch-Site", "cross-site")) else { assert false; return }
+            let .Some(rs) = hn_execute(move rs_req, true, 4096u64, true) else { assert false; return }
+            assert rs.status == 403u16
+            if hn_execute(http.ClientRequest.get("http://localhost:$port/healthz"), true, 4096u64, true) is .Some(rlh) {
+                assert rlh.status == 403u16
+            }
+            // 4. Missing/wrong bearer rejected (401).
+            let .Some(ru) = hn_execute(http.ClientRequest.get("$base/agent/sid_local_1/info"), true, 4096u64, true) else { assert false; return }
+            assert ru.status == 401u16
+            let .Ok(rb_req) = (try http.ClientRequest.with_bearer(http.ClientRequest.get("$base/agent/sid_local_1/info"), "wrong")) else { assert false; return }
+            let .Some(rb) = hn_execute(move rb_req, true, 4096u64, true) else { assert false; return }
+            assert rb.status == 401u16
+            // 5. Valid bearer on /info (200).
+            let .Ok(ri_req) = (try http.ClientRequest.with_bearer(http.ClientRequest.get("$base/agent/sid_local_1/info"), tok)) else { assert false; return }
+            let .Some(ri) = hn_execute(move ri_req, true, 4096u64, true) else { assert false; return }
+            assert ri.status == 200u16 && std.text.from_utf8_lossy(ri.body.view_of()).contains("\"local\":true")
+            // 6. POST /agent/{sid}/mcp with modern MCP header -> 200 + resultType.
+            let .Ok(rm0) = (try http.ClientRequest.with_bearer(http.ClientRequest.post("$base/agent/sid_local_1/mcp"), tok)) else { assert false; return }
+            let .Ok(rm1) = (try http.ClientRequest.with_header(move rm0, "MCP-Protocol-Version", "2026-07-28")) else { assert false; return }
+            let rm2 = http.ClientRequest.with_json_body(move rm1, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+            let .Some(rm) = hn_execute(move rm2, true, 65_536u64, true) else { assert false; return }
+            let rm_txt = std.text.from_utf8_lossy(rm.body.view_of())
+            assert rm.status == 200u16 && rm_txt.contains("\"ok\":true") && rm_txt.contains("\"resultType\":\"complete\"")
+            // 7. POST /mcp with bdp_ code -> 200, notification -> 202.
+            let .Ok(rc0) = (try http.ClientRequest.with_bearer(http.ClientRequest.post("$base/mcp"), code)) else { assert false; return }
+            let rc1 = http.ClientRequest.with_json_body(move rc0, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            let .Some(rc) = hn_execute(move rc1, true, 65_536u64, true) else { assert false; return }
+            assert rc.status == 202u16
+            // 8. >512 KiB reply streams cleanly via Outcome.Pull.
+            let .Ok(rg0) = (try http.ClientRequest.with_bearer(http.ClientRequest.post("$base/mcp"), tok)) else { assert false; return }
+            let rg1 = http.ClientRequest.with_json_body(move rg0, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"big\"}")
+            let .Some(rg) = hn_execute(move rg1, true, 2_000_000u64, false) else { assert false; return }
+            assert rg.status == 200u16 && rg.body.len() > 600_000u64
+            // 9. Revoke -> 401 on subsequent request.
+            lm_on_ws_close(shared, 7u32)
+            let .Ok(rr_req) = (try http.ClientRequest.with_bearer(http.ClientRequest.get("$base/agent/sid_local_1/info"), tok)) else { assert false; return }
+            let .Some(rr) = hn_execute(move rr_req, true, 4096u64, true) else { assert false; return }
+            assert rr.status == 401u16
+
+            handle.shutdown()
+            let _ = handle.wait_timeout(LM_STOP_TIMEOUT_NS)
+            http.ServerHandle.release(move handle)
+            cmd_ch.close()
+            res_ch.close()
+            std.tasks.Task.join_ok<()>(move t_srv)
+            std.tasks.Task.join_ok<()>(move t_echo)
+        }
+        std.sync.Sink.release(move res_tx)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Channel.close_drain(move ready_ch) { move r => lm_drop_ready(move r) }
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Shared.release_mutex_with(move shared) { move st => lm_shared_release(move st) }
+    }
+}

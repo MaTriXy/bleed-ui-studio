@@ -3317,13 +3317,50 @@ priv fn hi_has_agent_ws(rt: EditorRuntime, sid: str) -> bool {
     false
 }
 
+/// Converts a strict `http://127.0.0.1:<port>` loopback origin to `ws://127.0.0.1:<port>`.
+/// Returns `""` for any other host or scheme so local sessions can never reach a remote relay.
+priv fn hi_local_ws_origin(http_origin: str) -> str {
+    let prefix = "http://127.0.0.1:"
+    if !http_origin.starts_with(prefix) || http_origin.len() <= prefix.len() { return "" }
+    let port_s = http_origin[prefix.len()..http_origin.len()]
+    if port_s.len() > 5u64 { return "" }
+    for i in 0u64..port_s.len() {
+        let b = port_s.byte(i)
+        if b < '0' || b > '9' { return "" }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(port_s)
+    let .Some(p) = parsed else { return "" }
+    if p == 0u64 || p > 65535u64 { return "" }
+    "ws://127.0.0.1:$p"
+}
+
+/// Returns the HTTP base origin belonging to `s` (its pinned loopback origin when local).
+priv fn hi_session_base(s: AgentSessionUi, fallback: str) -> str {
+    if !s.is_local { return fallback.clone() }
+    let suf = "/agent/${s.sid}"
+    if s.url.ends_with(suf) && s.url.len() > suf.len() {
+        return s.url[0u64..(s.url.len() - suf.len())].clone()
+    }
+    ""
+}
+
+priv fn hi_session_is_local(rt: EditorRuntime, sid: str) -> bool {
+    if hi_agent_ui_idx(rt, sid) is .Some(i) { rt.app.agent_sessions[i].is_local } else { false }
+}
+
 /// Opens (or reopens) a session's relay socket while its grant and owner token are still good.
 priv fn hi_open_agent_ws(mut rt: EditorRuntime, sid: str, mut cmds: web.Cmds<Msg>) -> bool {
     if rt.agent_owner_tokens.lookup_str(sid) is .None { return false }
     let .Some(i) = hi_agent_ui_idx(rt, sid) else { return false }
     let st = rt.app.agent_sessions[i].state.clone()
     if st == "revoked" || st == "expired" || rt.app.now_ms >= rt.app.agent_sessions[i].expires_ms { return false }
-    let ws_url = crdt.build_agent_ws_url(rt.app.ws_origin, sid, "")
+    let ws_orig = if rt.app.agent_sessions[i].is_local {
+        hi_local_ws_origin(hi_session_base(rt.app.agent_sessions[i], ""))
+    } else {
+        rt.app.ws_origin.clone()
+    }
+    if ws_orig.is_empty() { return false }
+    let ws_url = crdt.build_agent_ws_url(ws_orig, sid, "")
     if ws_url.is_empty() { return false }
     let wid = hi_next_ws(mut rt)
     rt.pending_agent_ws.insert(wid, sid.clone())
@@ -3430,7 +3467,13 @@ priv fn hi_create_agent_session(
     qa_req_id: str,
     require_e2ee: bool,
     mut cmds: web.Cmds<Msg>,
+    is_local: bool = false,
 ) -> str needs { BdHost } {
+    let local_ws = if is_local { hi_local_ws_origin(rt.app.local_agent_origin) } else { "" }
+    if is_local && local_ws.is_empty() {
+        rt.app.push_toast("Could not start local MCP server", .Danger)
+        return ""
+    }
     hi_refresh_now(mut rt)
     hi_sync_doc_gen(mut rt, true, mut cmds)
     hi_materialize_doc_id(mut rt, mut cmds)
@@ -3469,9 +3512,16 @@ priv fn hi_create_agent_session(
     rt.agent_e2ee_keys.insert(sid.clone(), e2ee_key)
     if require_e2ee { let _ = rt.agent_e2ee_locked.insert(sid.clone()) }
 
-    let base = if rt.app.origin.is_empty() { "http://127.0.0.1:48995" } else { rt.app.origin.clone() }
+    let base = if is_local {
+        rt.app.local_agent_origin.clone()
+    } else if rt.app.origin.is_empty() {
+        "http://127.0.0.1:48995"
+    } else {
+        rt.app.origin.clone()
+    }
+    let ws_orig = if is_local { local_ws } else { rt.app.ws_origin.clone() }
     let url = "$base/agent/$sid"
-    let has_relay = !crdt.build_agent_ws_url(rt.app.ws_origin, sid, "").is_empty()
+    let has_relay = !ws_orig.is_empty() && !crdt.build_agent_ws_url(ws_orig, sid, "").is_empty()
     let init_state = if has_relay { "connecting" } else { "local" }
     rt.sessions.set_state(sid, init_state)
 
@@ -3490,6 +3540,7 @@ priv fn hi_create_agent_session(
         peer_id: agent_peer,
         created_ms: rt.app.now_ms,
         expires_ms,
+        is_local,
     })
     rt.app.chrome_dirty = true
 
@@ -3801,7 +3852,12 @@ priv fn hi_on_doc_switched(mut rt: EditorRuntime, clear_hash: bool, inherit_asse
         for i in 0u64..resumed.len() {
             let sid = resumed[i]
             let live = rt.agent_ws_live.contains(sid)
-            let next = if live { "active" } else if rt.app.ws_origin.is_empty() { "local" } else { "reconnecting" }
+            let has_ws = if hi_session_is_local(rt, sid) {
+                if hi_agent_ui_idx(rt, sid) is .Some(si) { !hi_local_ws_origin(hi_session_base(rt.app.agent_sessions[si], "")).is_empty() } else { false }
+            } else {
+                !rt.app.ws_origin.is_empty()
+            }
+            let next = if live { "active" } else if !has_ws { "local" } else { "reconnecting" }
             hi_set_agent_state(mut rt, sid, next)
             if next == "reconnecting" && !hi_has_agent_ws(rt, sid) && (rt.agent_ws_reconnect.lookup_str(sid) is .None) {
                 rt.agent_ws_reconnect.insert(sid.clone(), (0u32, rt.app.now_ms + crdt.reconnect_delay_ms(0u32).to_u64()))
@@ -8632,7 +8688,16 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                 let ttl_ms = rt.app.agent_ttl_min.to_u64() * 60_000u64
                 let nm = rt.app.agent_name_draft.clone()
                 let sc = rt.app.agent_scope
-                let _ = hi_create_agent_session(mut rt, nm, sc, ttl_ms, "", true, mut cmds)
+                if rt.app.agent_local_mode {
+                    if hi_local_ws_origin(rt.app.local_agent_origin).is_empty() {
+                        // Ask the desktop host to bind its 127.0.0.1 MCP server before minting.
+                        cmds.ext(0u32, "{\"op\":\"local_mcp.ensure\",\"create\":true}")
+                    } else {
+                        let _ = hi_create_agent_session(mut rt, nm, sc, ttl_ms, "", false, mut cmds, true)
+                    }
+                } else {
+                    let _ = hi_create_agent_session(mut rt, nm, sc, ttl_ms, "", true, mut cmds, false)
+                }
             }
             .MarkAgentTurnUndone(turn_id) => {
                 // Revert any still-applied tile undo groups for this turn (idempotent via `is_undone`).
@@ -8666,15 +8731,25 @@ pub fn flush_side_reqs(mut rt: EditorRuntime, mut reqs: Vec<SideReq>, mut cmds: 
                 let u = sidx.to_u64()
                 if u < rt.app.agent_sessions.len() {
                     let s = rt.app.agent_sessions[u]
-                    let base = rt.app.origin.clone()
-                    // The relay token alone cannot reach an encrypted session; the code can.
-                    let bearer = if !s.code.is_empty() { s.code.clone() } else { s.token.clone() }
-                    let txt = match kind {
-                        0u32 => agent.snippet_prompt(base, s.sid, s.token, hi_scope_to_agent(s.scope), rt.app.fmt_ttl_remaining(s.expires_ms), s.code),
-                        1u32 => agent.snippet_curl(base, s.sid, bearer),
-                        2u32 => agent.snippet_mcp_json(base, s.sid, bearer),
-                        4u32 => s.code.clone(),
-                        _ => agent.snippet_cli(base, s.sid, s.token, s.code),
+                    let base = hi_session_base(s, rt.app.origin)
+                    let txt = if s.is_local {
+                        match kind {
+                            0u32 => agent.snippet_local_prompt(base, s.sid, s.token, hi_scope_to_agent(s.scope), rt.app.fmt_ttl_remaining(s.expires_ms)),
+                            1u32 => agent.snippet_curl(base, s.sid, s.token),
+                            2u32 => agent.snippet_mcp_json(base, s.sid, s.token),
+                            4u32 => s.code.clone(),
+                            _ => agent.snippet_cli(base, s.sid, s.token, ""),
+                        }
+                    } else {
+                        // The relay token alone cannot reach an encrypted session; the code can.
+                        let bearer = if !s.code.is_empty() { s.code.clone() } else { s.token.clone() }
+                        match kind {
+                            0u32 => agent.snippet_prompt(base, s.sid, s.token, hi_scope_to_agent(s.scope), rt.app.fmt_ttl_remaining(s.expires_ms), s.code),
+                            1u32 => agent.snippet_curl(base, s.sid, bearer),
+                            2u32 => agent.snippet_mcp_json(base, s.sid, bearer),
+                            4u32 => s.code.clone(),
+                            _ => agent.snippet_cli(base, s.sid, s.token, s.code),
+                        }
                     }
                     cmds.clipboard_write(txt)
                 }
@@ -9215,7 +9290,11 @@ priv fn hi_open_e2ee_request(mut rt: EditorRuntime, ws_id: u32, sid: str, kind: 
     let refused = hi_record_e2ee_nonce(mut seen, nonce, HI_MAX_AGENT_NONCES)
     rt.agent_e2ee_nonces.insert(sid.clone(), move seen)
     if refused is .Some(why) { return .Err(why) }
-    let _ = rt.agent_e2ee_locked.insert(sid.clone())
+    // Relay sessions lock to E2EE on the first sealed frame; in-process local
+    // desktop sessions keep accepting loopback Bearer calls alongside `--code`.
+    if !hi_session_is_local(rt, sid) {
+        let _ = rt.agent_e2ee_locked.insert(sid.clone())
+    }
     // Re-encoded from the parsed root, so decrypted text can never add fields to the auth envelope.
     let .Ok(pd) = (try std.json.Doc.parse(plain)) else {
         return .Err(("bad_e2ee", "Decrypted request is not JSON"))
@@ -11290,6 +11369,16 @@ test "hi_splice_render_reply preserves MCP render metadata and strips __bd_rende
     let own = "https://bleed.build/app${crdt.format_pair_hash(pid, sec, "A")}"
     assert hi_is_own_pair_url("https://bleed.build", own, pid) && !hi_is_own_pair_url("https://bleed.build", own, "other")
     assert !hi_is_own_pair_url("https://bleed.build", own.replace("bleed.build/", "bleed.build.example/"), pid)
+    assert hi_local_ws_origin("http://127.0.0.1:48996") == "ws://127.0.0.1:48996"
+    assert hi_local_ws_origin("http://127.0.0.1:0") == ""
+    assert hi_local_ws_origin("http://127.0.0.1:70000") == ""
+    assert hi_local_ws_origin("http://127.0.0.1:48996/x") == ""
+    assert hi_local_ws_origin("https://bleed.build") == ""
+    assert hi_local_ws_origin("http://localhost:48996") == ""
+    let lsess = AgentSessionUi { sid: "s1", name: "A", url: "http://127.0.0.1:48996/agent/s1", is_local: true }
+    assert hi_session_base(lsess, "https://bleed.build") == "http://127.0.0.1:48996"
+    let rsess = AgentSessionUi { sid: "s2", name: "B", url: "https://bleed.build/agent/s2", is_local: false }
+    assert hi_session_base(rsess, "https://bleed.build") == "https://bleed.build"
     assert !hi_is_own_pair_url("", own, pid)
     assert hi_clean_doc_name(" a\nb ") == "ab" && hi_clean_doc_name("\u{7f}") == "Untitled"
     let mcp_no = hi_fmt_agent_refusal(true, "7", "e2ee_required", "-32003", "x")

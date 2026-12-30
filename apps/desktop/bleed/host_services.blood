@@ -82,6 +82,8 @@ pub linear struct HostServices {
     pub poll_more: bool = false
     pub te: HsTextEdit = HsTextEdit {}
     priv upd_events: Vec<HsPacket> = []
+    priv local_ws_prefix: str = ""
+    priv lm_out: Vec<HsPacket> = []
 }
 
 priv const HS_POLL_BUDGET_NS: u64 = 10_000_000u64
@@ -357,15 +359,31 @@ priv fn hs_json(mut hs: HostServices, ed: u64, host: u64, json: str) -> bool nee
             hs_send(hs, HS_RTC, HsPacket { op, id: key, text: hs_str(m, "sdp") }),
         "blob.get" | "blob.head" | "blob.claim" | "pair.claim" | "browser.revoke" | "feedback.send" =>
             hs_send(hs, HS_HTTP, HsPacket { op, text: json.clone() }),
+        "local_mcp.ensure" => {
+            hs.lm_out.push(HsPacket { op, ok: hs_bool(m, "create") })
+            hs.poll_more = true
+        }
         "ws.open" => {
             let url = hs_str(m, "url")
-            let lane = if url.contains("/ws/agent/") { HS_AGENT } else if url.contains("/ws/browser/") { HS_BROWSER } else { HS_ROOM }
-            hs.sockets.insert(key, lane)
-            hs_send(hs, lane, HsPacket { op, id: key, text: url })
+            if lm_is_local_agent_ws(url) {
+                hs.sockets.insert(key, HS_LOCAL_WS)
+                hs.lm_out.push(HsPacket { op, id: key, text: url })
+                hs.poll_more = true
+            } else {
+                let lane = if url.contains("/ws/agent/") { HS_AGENT } else if url.contains("/ws/browser/") { HS_BROWSER } else { HS_ROOM }
+                hs.sockets.insert(key, lane)
+                hs_send(hs, lane, HsPacket { op, id: key, text: url })
+            }
         }
         "ws.close" | "ws.send_text" => {
             if (try hs.sockets.get(key)) is .Ok(lane) {
-                hs_send(hs, lane, HsPacket { op: op.clone(), id: key, text: hs_str(m, "text"), name: hs_str(m, "reason"), w: hs_num(m, "code") })
+                let pkt = HsPacket { op: op.clone(), id: key, text: hs_str(m, "text"), name: hs_str(m, "reason"), w: hs_num(m, "code") }
+                if lane == HS_LOCAL_WS {
+                    hs.lm_out.push(move pkt)
+                    hs.poll_more = true
+                } else {
+                    hs_send(hs, lane, move pkt)
+                }
             }
             if op == "ws.close" { let _ = hs.sockets.remove(key) }
         }
@@ -508,6 +526,9 @@ priv fn hs_run(opts: CliOpts, assets: str) -> u8 needs {
     let hs = HostServices.new(assets, root)
     let tx = hs.results.sink()
     hs.headless = !opts.capture_path.is_empty()
+    let lm_cmd = std.sync.Channel.new<LmCmd>(4u64)
+    let lm_ready = std.sync.Channel.new<LmReady>(4u64)
+    let lm_shared = std.sync.Shared.new_mutex<LmShared>(lm_shared_new())
     let receivers = Vec.new_linear<std.sync.Receiver<HsPacket>>()
     for lane in 0u64..hs.jobs.len() { receivers.push(hs_receiver(hs, lane)) }
     let code = scope {
@@ -527,11 +548,17 @@ priv fn hs_run(opts: CliOpts, assets: str) -> u8 needs {
                 hs_release(move w)
             })
         }
-        let rc = run_app(mut hs, opts, assets)
+        let t_lm = fork { lm_server_worker(lm_cmd, lm_ready, lm_shared, tx) }
+        let rc = run_app(mut hs, opts, assets, lm_cmd, lm_ready, lm_shared)
+        lm_cmd.close()
         hs.shutdown()
+        std.tasks.Task.join_ok<()>(move t_lm)
         std.Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok<()>(move t) }
         rc
     }
+    std.sync.Channel.close_drain(move lm_ready) { move r => lm_drop_ready(move r) }
+    std.sync.Channel.release(move lm_cmd)
+    std.sync.Shared.release_mutex_with(move lm_shared) { move st => lm_shared_release(move st) }
     std.sync.Sink.release(move tx)
     std.Vec.drain_with(move receivers) { move r => std.sync.Receiver.release(move r) }
     HostServices.release(move hs)
