@@ -80,7 +80,7 @@ Then, in the editor, choose **Agents → Connect agent** and give your agent the
 - **You set the access.** Read, comment, or edit, for 15 minutes to 24 hours. The default is 4 hours.
 - **It sees what it made.** Renders can number every layer, with an ID and a box for each.
 - **You can take it back.** Undo a whole agent turn in one click.
-- **It has the full tool.** 83 document tools, 7 project tools, and 319 RPC commands. 157 design rules check an agent's work and never apply to people.
+- **It has the full tool.** 83 document tools, 7 project tools, and 325 RPC commands. 157 design rules check an agent's work and never apply to people.
 
 To work without a browser open, use `bleed mcp` from the [command line](#command-line). The agent skill is in [`skills/bleed-design/SKILL.md`](skills/bleed-design/SKILL.md).
 

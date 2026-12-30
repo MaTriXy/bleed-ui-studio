@@ -5,7 +5,7 @@ description: Design and recreate high-craft graphic design (posters, multi-image
 
 # Designing & Recreating in Bleed
 
-A disciplined, repeatable workflow for producing print-, agency-, and museum-grade `.bleed` files through Bleed's RPC/MCP API (**319 RPC commands, 83 document MCP tools**, plus **7 project tools** on `/mcp` and `bleed mcp`). Every command and parameter below matches `pkg/agent/{rpc,rpc_parity,rpc_pro,rpc_roto,rpc_rules}.blood`. When in doubt about a live build's surface, call `agent.commands` with `{ "namespace": "mask" }` (or `agent.schema` with `{}` and filter client-side).
+A disciplined, repeatable workflow for producing print-, agency-, and museum-grade `.bleed` files through Bleed's RPC/MCP API (**325 RPC commands, 83 document MCP tools**, plus **7 project tools** on `/mcp` and `bleed mcp`). Every command and parameter below matches `pkg/agent/{rpc,rpc_parity,rpc_pro,rpc_roto,rpc_rules}.blood`. When in doubt about a live build's surface, call `agent.commands` with `{ "namespace": "mask" }` (or `agent.schema` with `{}` and filter client-side).
 
 ## Connecting
 
