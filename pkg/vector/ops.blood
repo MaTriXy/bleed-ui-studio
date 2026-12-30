@@ -1,0 +1,1244 @@
+/// Pure-Blood vector editing operations: multi-anchor alignment, distribution,
+/// translation and deletion, open-endpoint joining (straight and G1-blended),
+/// and segment listing, extraction, movement, and deletion.
+namespace vector
+
+priv const OP_MERGE_EPS_SQ: f64 = 1.0e-8
+priv const OP_MOVE_EPS: f64 = 1.0e-12
+priv const OP_TAN_EPS_SQ: f64 = 1.0e-12
+
+/// Alignment and distribution modes for a selection of vector anchors.
+///
+/// - `Left`, `CenterH`, `Right`: align `pos.x` to min, midpoint, or max X of the selection bounds.
+/// - `Top`, `CenterV`, `Bottom`: align `pos.y` to min, midpoint, or max Y of the selection bounds.
+/// - `CenterBoth`: snap both `(x, y)` to the selection bounding-box center.
+/// - `AverageX`, `AverageY`, `AverageBoth`: snap `x`, `y`, or both to the arithmetic mean.
+/// - `DistributeH`, `DistributeV`: space 3 or more anchors evenly along X or Y between extremes.
+@derive(Copy, Eq, Show)
+pub enum AnchorAlign {
+    Left
+    CenterH
+    Right
+    Top
+    CenterV
+    Bottom
+    CenterBoth
+    AverageX
+    AverageY
+    AverageBoth
+    DistributeH
+    DistributeV
+}
+
+pub fn AnchorAlign.tag(m: AnchorAlign) -> str {
+    match m {
+        .Left => "left",
+        .CenterH => "center-h",
+        .Right => "right",
+        .Top => "top",
+        .CenterV => "center-v",
+        .Bottom => "bottom",
+        .CenterBoth => "center-both",
+        .AverageX => "average-x",
+        .AverageY => "average-y",
+        .AverageBoth => "average-both",
+        .DistributeH => "distribute-h",
+        .DistributeV => "distribute-v",
+    }
+}
+
+pub fn AnchorAlign.from_tag(s: str) -> AnchorAlign {
+    match s {
+        "center-h" => .CenterH,
+        "right" => .Right,
+        "top" => .Top,
+        "center-v" => .CenterV,
+        "bottom" => .Bottom,
+        "center-both" => .CenterBoth,
+        "average-x" => .AverageX,
+        "average-y" => .AverageY,
+        "average-both" => .AverageBoth,
+        "distribute-h" => .DistributeH,
+        "distribute-v" => .DistributeV,
+        _ => .Left,
+    }
+}
+
+pub fn AnchorAlign.label(m: AnchorAlign) -> str {
+    match m {
+        .Left => "Align left",
+        .CenterH => "Align horizontal center",
+        .Right => "Align right",
+        .Top => "Align top",
+        .CenterV => "Align vertical center",
+        .Bottom => "Align bottom",
+        .CenterBoth => "Center both",
+        .AverageX => "Average X",
+        .AverageY => "Average Y",
+        .AverageBoth => "Average both",
+        .DistributeH => "Distribute horizontally",
+        .DistributeV => "Distribute vertically",
+    }
+}
+
+/// Bridge style when joining two open path endpoints.
+@derive(Copy, Eq, Show)
+pub enum JoinMode {
+    Straight
+    Blended
+}
+
+pub fn JoinMode.tag(m: JoinMode) -> str {
+    match m {
+        .Straight => "straight",
+        .Blended => "blended",
+    }
+}
+
+pub fn JoinMode.from_tag(s: str) -> JoinMode {
+    match s {
+        "blended" => .Blended,
+        _ => .Straight,
+    }
+}
+
+pub fn JoinMode.label(m: JoinMode) -> str {
+    match m {
+        .Straight => "Straight",
+        .Blended => "Blended",
+    }
+}
+
+/// Reference to a directed segment between adjacent anchors `i0 -> i1` inside `contour`.
+@derive(Copy, Eq, Show)
+pub struct SegRef {
+    pub i0: u64
+    pub i1: u64
+    pub contour: u32
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Returns sorted, deduplicated, in-bounds anchor indices from `sel`.
+priv fn op_dedup_sel(sel: [u64], n: u64) -> Vec<u64> {
+    let raw: Vec<u64> = Vec.with_capacity(sel.len())
+    for i in 0u64..sel.len() {
+        let ix = sel[i]
+        if ix < n { raw.push(ix) }
+    }
+    if raw.len() <= 1u64 { return raw }
+    raw.sort()
+    let out: Vec<u64> = Vec.with_capacity(raw.len())
+    let prev = raw[0u64]
+    out.push(prev)
+    for i in 1u64..raw.len() {
+        let cur = raw[i]
+        if cur != prev {
+            out.push(cur)
+            prev = cur
+        }
+    }
+    out
+}
+
+@inline
+priv fn op_shift_pt(p: geom.Pt, dx: f64, dy: f64) -> geom.Pt {
+    if !vec_finite_pt(p) { return p }
+    geom.Pt.new(vec_clamp_coord(p.x + dx), vec_clamp_coord(p.y + dy))
+}
+
+@inline
+priv fn op_shift_anchor(a_in: Anchor, dx: f64, dy: f64) -> (Anchor, bool) {
+    if !vec_finite_pt(a_in.pos) { return (a_in, false) }
+    let np = op_shift_pt(a_in.pos, dx, dy)
+    let adx = np.x - a_in.pos.x
+    let ady = np.y - a_in.pos.y
+    if std.f64.abs(adx) <= OP_MOVE_EPS && std.f64.abs(ady) <= OP_MOVE_EPS {
+        return (a_in, false)
+    }
+    let a = a_in
+    a.pos = np
+    a.in_h = if vec_finite_pt(a.in_h) { op_shift_pt(a.in_h, adx, ady) } else { np }
+    a.out_h = if vec_finite_pt(a.out_h) { op_shift_pt(a.out_h, adx, ady) } else { np }
+    (a, true)
+}
+
+priv fn op_find_contour(ranges: [(u64, u64, bool)], idx: u64) -> Option<u64> {
+    for ci in 0u64..ranges.len() {
+        let (s, e, _) = ranges[ci]
+        if idx >= s && idx < e { return .Some(ci) }
+    }
+    .None
+}
+
+priv fn op_copy_slice(anchors: [Anchor], s: u64, e: u64) -> Vec<Anchor> {
+    let out: Vec<Anchor> = Vec.with_capacity(e - s)
+    for i in s..e { out.push(anchors[i]) }
+    out
+}
+
+priv fn op_reverse_contour(mut c: Vec<Anchor>) {
+    c.reverse()
+    for i in 0u64..c.len() {
+        let a = c[i]
+        let ih = a.in_h
+        let hi = a.has_in
+        a.in_h = a.out_h
+        a.has_in = a.has_out
+        a.out_h = ih
+        a.has_out = hi
+        c[i] = a
+    }
+}
+
+priv fn op_push_contour(mut out: Vec<Anchor>, c: [Anchor], closed: bool, mut next_cid: u32) {
+    let len = c.len()
+    if len == 0u64 { return }
+    let eff_closed = closed && len >= 2u64
+    let cid = next_cid
+    next_cid += 1u32
+    for i in 0u64..len {
+        let a = c[i]
+        a.contour = cid
+        a.closed = eff_closed
+        if !eff_closed {
+            if i == 0u64 {
+                a.in_h = a.pos
+                a.has_in = false
+            }
+            if i + 1u64 == len {
+                a.out_h = a.pos
+                a.has_out = false
+            }
+        }
+        out.push(a)
+    }
+}
+
+/// Computes smooth G1 cubic bridge handles `(out_h, has_out, in_h, has_in)` from `end_a` to `start_b`.
+priv fn op_blend_handles(
+    end_a: Anchor,
+    prev_a: Option<geom.Pt>,
+    start_b: Anchor,
+    next_b: Option<geom.Pt>,
+) -> (geom.Pt, bool, geom.Pt, bool) {
+    let p0 = end_a.pos
+    let p3 = start_b.pos
+    if !vec_finite_pt(p0) || !vec_finite_pt(p3) {
+        return (p0, false, p3, false)
+    }
+    let chord = p3.sub(p0)
+    let dist = chord.len()
+    if !std.f64.is_finite(dist) || dist <= 1.0e-9 {
+        return (p0, false, p3, false)
+    }
+    let u_chord = chord.scale(1.0 / dist)
+
+    // Outward tangent leaving end_a.
+    let t0 = u_chord
+    if end_a.has_out && vec_finite_pt(end_a.out_h) && end_a.out_h.dist_sq(p0) > OP_TAN_EPS_SQ {
+        t0 = end_a.out_h.sub(p0).norm()
+    } else if end_a.has_in && vec_finite_pt(end_a.in_h) && p0.dist_sq(end_a.in_h) > OP_TAN_EPS_SQ {
+        t0 = p0.sub(end_a.in_h).norm()
+    } else if prev_a is .Some(pa) {
+        if vec_finite_pt(pa) && p0.dist_sq(pa) > OP_TAN_EPS_SQ {
+            t0 = p0.sub(pa).norm()
+        }
+    }
+
+    // Backward-pointing tangent from start_b into the bridge (curve arrives along -t1_back).
+    let t1_back = u_chord.scale(-1.0)
+    if start_b.has_in && vec_finite_pt(start_b.in_h) && start_b.in_h.dist_sq(p3) > OP_TAN_EPS_SQ {
+        t1_back = start_b.in_h.sub(p3).norm()
+    } else if start_b.has_out && vec_finite_pt(start_b.out_h) && p3.dist_sq(start_b.out_h) > OP_TAN_EPS_SQ {
+        t1_back = p3.sub(start_b.out_h).norm()
+    } else if next_b is .Some(nb) {
+        if vec_finite_pt(nb) && p3.dist_sq(nb) > OP_TAN_EPS_SQ {
+            t1_back = p3.sub(nb).norm()
+        }
+    }
+
+    // Scale handle length gracefully around ~0.35 * dist to avoid loops on sharp reversals
+    // while giving nearly circular arcs on 90-degree corners and smooth U-turns on parallels.
+    let d0 = geom.clamp_f64(t0.dot(u_chord), -1.0, 1.0)
+    let d1 = geom.clamp_f64(t1_back.dot(u_chord.scale(-1.0)), -1.0, 1.0)
+    let f0 = if d0 >= 0.0 { 0.35 + 0.09 * (1.0 - d0) } else { geom.max_f64(0.22, 0.35 + 0.13 * d0) }
+    let f1 = if d1 >= 0.0 { 0.35 + 0.09 * (1.0 - d1) } else { geom.max_f64(0.22, 0.35 + 0.13 * d1) }
+    let l0 = geom.clamp_f64(dist * f0, 0.0, dist * 0.5)
+    let l1 = geom.clamp_f64(dist * f1, 0.0, dist * 0.5)
+
+    let c1 = op_shift_pt(p0, t0.x * l0, t0.y * l0)
+    let c2 = op_shift_pt(p3, t1_back.x * l1, t1_back.y * l1)
+    let ho = c1.dist_sq(p0) > OP_TAN_EPS_SQ
+    let hi = c2.dist_sq(p3) > OP_TAN_EPS_SQ
+    (if ho { c1 } else { p0 }, ho, if hi { c2 } else { p3 }, hi)
+}
+
+/// Validates that `(i0, i1)` is an adjacent segment in `anchors` and returns
+/// `(contour_idx, start, end, closed, canon_i0, canon_i1)` oriented forward along the contour.
+/// Forward order is checked first so both edges of a 2-anchor closed contour remain distinct.
+priv fn op_resolve_seg(
+    ranges: [(u64, u64, bool)],
+    i0: u64,
+    i1: u64,
+) -> Option<(u64, u64, u64, bool, u64, u64)> {
+    if i0 == i1 { return .None }
+    let ci_opt = op_find_contour(ranges, i0)
+    if ci_opt is .Some(ci) {
+        let (s, e, closed) = ranges[ci]
+        if e - s < 2u64 || i1 < s || i1 >= e { return .None }
+        if i0 + 1u64 == i1 { return .Some((ci, s, e, closed, i0, i1)) }
+        if closed && i0 + 1u64 == e && i1 == s { return .Some((ci, s, e, closed, i0, i1)) }
+        if i1 + 1u64 == i0 { return .Some((ci, s, e, closed, i1, i0)) }
+        if closed && i1 + 1u64 == e && i0 == s { return .Some((ci, s, e, closed, i1, i0)) }
+    }
+    .None
+}
+
+@inline
+priv fn op_emit_seg(mut b: PathBuilder, u: Anchor, w: Anchor) {
+    if u.has_out || w.has_in {
+        let c1 = if u.has_out { u.out_h } else { u.pos }
+        let c2 = if w.has_in { w.in_h } else { w.pos }
+        b.cubic_to(c1.x, c1.y, c2.x, c2.y, w.pos.x, w.pos.y)
+    } else {
+        b.line_to(w.pos.x, w.pos.y)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-anchor selection helpers
+// ---------------------------------------------------------------------------
+
+/// Returns `(start, end, closed)` for each contiguous contour run in `anchors`.
+pub fn contour_ranges(anchors: [Anchor]) -> Vec<(u64, u64, bool)> {
+    let out: Vec<(u64, u64, bool)> = []
+    let n = anchors.len()
+    let s: u64 = 0u64
+    while s < n {
+        let cid = anchors[s].contour
+        let e = s + 1u64
+        let closed = anchors[s].closed
+        while e < n && anchors[e].contour == cid {
+            if anchors[e].closed { closed = true }
+            e += 1u64
+        }
+        out.push((s, e, closed))
+        s = e
+    }
+    out
+}
+
+/// Returns `true` iff `idx` is the start or end anchor of an open contour with at least 1 anchor.
+pub fn is_open_endpoint(anchors: [Anchor], idx: u64) -> bool {
+    let n = anchors.len()
+    if idx >= n { return false }
+    let cid = anchors[idx].contour
+    let s = idx
+    while s > 0u64 && anchors[s - 1u64].contour == cid { s -= 1u64 }
+    let e = idx + 1u64
+    while e < n && anchors[e].contour == cid { e += 1u64 }
+    if e - s < 1u64 { return false }
+    for i in s..e {
+        if anchors[i].closed { return false }
+    }
+    idx == s || idx + 1u64 == e
+}
+
+/// Aligns or distributes the selected anchors, translating each anchor's `pos`, `in_h`, and
+/// `out_h` by the same `(dx, dy)` to preserve handle geometry.
+/// Returns `false` if fewer than 2 valid unique anchors are selected (fewer than 3 for
+/// `DistributeH`/`DistributeV`) or if no anchor moved.
+pub fn align_anchors(mut anchors: Vec<Anchor>, sel: [u64], mode: AnchorAlign) -> bool {
+    let raw = op_dedup_sel(sel, anchors.len())
+    let uniq: Vec<u64> = Vec.with_capacity(raw.len())
+    for i in 0u64..raw.len() {
+        let ix = raw[i]
+        if vec_finite_pt(anchors[ix].pos) { uniq.push(ix) }
+    }
+    let m = uniq.len()
+    let is_dist = mode is .DistributeH || mode is .DistributeV
+    if m < 2u64 || (is_dist && m < 3u64) { return false }
+
+    if mode is .DistributeH {
+        let order = uniq.clone()
+        order.sort_by { a, b =>
+            let pa = anchors[a].pos
+            let pb = anchors[b].pos
+            if pa.x < pb.x { .Less }
+            else if pa.x > pb.x { .Greater }
+            else if pa.y < pb.y { .Less }
+            else if pa.y > pb.y { .Greater }
+            else if a < b { .Less }
+            else if a > b { .Greater }
+            else { .Equal }
+        }
+        let lo = anchors[order[0u64]].pos.x
+        let hi = anchors[order[m - 1u64]].pos.x
+        let span = hi - lo
+        if !std.f64.is_finite(span) { return false }
+        let denom = (m - 1u64).to_f64()
+        let changed = false
+        for k in 1u64..(m - 1u64) {
+            let ix = order[k]
+            let target_x = lo + span * (k.to_f64() / denom)
+            let dx = target_x - anchors[ix].pos.x
+            let (na, moved) = op_shift_anchor(anchors[ix], dx, 0.0)
+            if moved {
+                anchors[ix] = na
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    if mode is .DistributeV {
+        let order = uniq.clone()
+        order.sort_by { a, b =>
+            let pa = anchors[a].pos
+            let pb = anchors[b].pos
+            if pa.y < pb.y { .Less }
+            else if pa.y > pb.y { .Greater }
+            else if pa.x < pb.x { .Less }
+            else if pa.x > pb.x { .Greater }
+            else if a < b { .Less }
+            else if a > b { .Greater }
+            else { .Equal }
+        }
+        let lo = anchors[order[0u64]].pos.y
+        let hi = anchors[order[m - 1u64]].pos.y
+        let span = hi - lo
+        if !std.f64.is_finite(span) { return false }
+        let denom = (m - 1u64).to_f64()
+        let changed = false
+        for k in 1u64..(m - 1u64) {
+            let ix = order[k]
+            let target_y = lo + span * (k.to_f64() / denom)
+            let dy = target_y - anchors[ix].pos.y
+            let (na, moved) = op_shift_anchor(anchors[ix], 0.0, dy)
+            if moved {
+                anchors[ix] = na
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    let p0 = anchors[uniq[0u64]].pos
+    let min_x = p0.x
+    let max_x = p0.x
+    let min_y = p0.y
+    let max_y = p0.y
+    let sum_dx = 0.0
+    let sum_dy = 0.0
+    for k in 1u64..m {
+        let p = anchors[uniq[k]].pos
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+        sum_dx += p.x - p0.x
+        sum_dy += p.y - p0.y
+    }
+    let mid_x = min_x + (max_x - min_x) * 0.5
+    let mid_y = min_y + (max_y - min_y) * 0.5
+    let avg_x = p0.x + sum_dx / m.to_f64()
+    let avg_y = p0.y + sum_dy / m.to_f64()
+
+    let use_x = false
+    let use_y = false
+    let tx = 0.0
+    let ty = 0.0
+    match mode {
+        .Left => { use_x = true; tx = min_x },
+        .CenterH => { use_x = true; tx = mid_x },
+        .Right => { use_x = true; tx = max_x },
+        .Top => { use_y = true; ty = min_y },
+        .CenterV => { use_y = true; ty = mid_y },
+        .Bottom => { use_y = true; ty = max_y },
+        .CenterBoth => { use_x = true; use_y = true; tx = mid_x; ty = mid_y },
+        .AverageX => { use_x = true; tx = avg_x },
+        .AverageY => { use_y = true; ty = avg_y },
+        .AverageBoth => { use_x = true; use_y = true; tx = avg_x; ty = avg_y },
+        .DistributeH => {},
+        .DistributeV => {},
+    }
+    if (use_x && !std.f64.is_finite(tx)) || (use_y && !std.f64.is_finite(ty)) {
+        return false
+    }
+
+    let changed = false
+    for k in 0u64..m {
+        let ix = uniq[k]
+        let p = anchors[ix].pos
+        let dx = if use_x { tx - p.x } else { 0.0 }
+        let dy = if use_y { ty - p.y } else { 0.0 }
+        let (na, moved) = op_shift_anchor(anchors[ix], dx, dy)
+        if moved {
+            anchors[ix] = na
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Translates `pos`, `in_h`, and `out_h` of all valid unique selected anchors by `(dx, dy)`.
+/// Returns `false` if `(dx, dy)` is non-finite or no anchor moved.
+pub fn move_anchors(mut anchors: Vec<Anchor>, sel: [u64], dx: f64, dy: f64) -> bool {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return false }
+    if std.f64.abs(dx) <= OP_MOVE_EPS && std.f64.abs(dy) <= OP_MOVE_EPS { return false }
+    let uniq = op_dedup_sel(sel, anchors.len())
+    let changed = false
+    for k in 0u64..uniq.len() {
+        let ix = uniq[k]
+        let (na, moved) = op_shift_anchor(anchors[ix], dx, dy)
+        if moved {
+            anchors[ix] = na
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Removes all selected anchors, drops empty contours, opens any closed contour left with fewer
+/// than 2 anchors, clears dangling handles on new open endpoints, and renumbers `contour` IDs `0..k`.
+pub fn delete_anchors(anchors: [Anchor], sel: [u64]) -> Vec<Anchor> {
+    let n = anchors.len()
+    if n == 0u64 { return [] }
+    let kill: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..sel.len() {
+        let ix = sel[i]
+        if ix < n { kill[ix] = true }
+    }
+    let ranges = contour_ranges(anchors)
+    let out: Vec<Anchor> = Vec.with_capacity(n)
+    let next_cid: u32 = 0u32
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        let kept: Vec<Anchor> = []
+        for i in s..e {
+            if !kill[i] { kept.push(anchors[i]) }
+        }
+        if kept.len() > 0u64 {
+            op_push_contour(mut out, kept.view_of(), closed, mut next_cid)
+        }
+    }
+    out
+}
+
+/// Returns indices of anchors whose `xf.apply(pos)` is finite and lies inside `rect`.
+pub fn anchors_in_rect(anchors: [Anchor], xf: geom.Affine, rect: geom.Rect) -> Vec<u64> {
+    let r = rect.normalize()
+    let out: Vec<u64> = []
+    if !r.is_valid() { return out }
+    for i in 0u64..anchors.len() {
+        let p = xf.apply(anchors[i].pos)
+        if vec_finite_pt(p) && r.contains(p) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 2. Join open path endpoints (Straight & Blended)
+// ---------------------------------------------------------------------------
+
+/// Joins two open-contour endpoints `idx_a` and `idx_b`.
+/// - Same open contour (`len >= 2`): closes the contour (merging coincident endpoints within `1e-4`
+///   when `len >= 3`).
+/// - Distinct open contours: reverses either contour as needed so `A` ends at `idx_a` and `B`
+///   starts at `idx_b`, bridges them (merging coincident endpoints within `1e-4`), preserves all
+///   other contours, and renumbers contour IDs `0..k`.
+/// Returns `.None` if either index is invalid, equal, on a closed contour, or not an endpoint.
+pub fn join_anchor_endpoints(
+    anchors: [Anchor],
+    idx_a: u64,
+    idx_b: u64,
+    mode: JoinMode,
+) -> Option<Vec<Anchor>> {
+    let n = anchors.len()
+    if idx_a >= n || idx_b >= n || idx_a == idx_b { return .None }
+    let ranges = contour_ranges(anchors)
+    let ca = match op_find_contour(ranges.view_of(), idx_a) { .Some(v) => v, .None => return .None }
+    let cb = match op_find_contour(ranges.view_of(), idx_b) { .Some(v) => v, .None => return .None }
+    let (sa, ea, closed_a) = ranges[ca]
+    let (sb, eb, closed_b) = ranges[cb]
+    if closed_a || closed_b { return .None }
+    if idx_a != sa && idx_a + 1u64 != ea { return .None }
+    if idx_b != sb && idx_b + 1u64 != eb { return .None }
+
+    let out: Vec<Anchor> = Vec.with_capacity(n)
+    let next_cid: u32 = 0u32
+
+    if ca == cb {
+        let len = ea - sa
+        if len < 2u64 { return .None }
+        let c = op_copy_slice(anchors, sa, ea)
+        let last_i = len - 1u64
+        let end_a = c[last_i]
+        let start_b = c[0u64]
+        let coincident = vec_finite_pt(end_a.pos) && vec_finite_pt(start_b.pos)
+            && end_a.pos.dist_sq(start_b.pos) <= OP_MERGE_EPS_SQ
+        if coincident && len >= 3u64 {
+            let m0 = start_b
+            m0.in_h = end_a.in_h
+            m0.has_in = end_a.has_in
+            c[0u64] = m0
+            c.truncate(last_i)
+        } else if mode is .Straight {
+            let ea_m = end_a
+            ea_m.out_h = ea_m.pos
+            ea_m.has_out = false
+            let sb_m = start_b
+            sb_m.in_h = sb_m.pos
+            sb_m.has_in = false
+            c[last_i] = ea_m
+            c[0u64] = sb_m
+        } else {
+            let prev_a: Option<geom.Pt> = if len >= 2u64 { .Some(c[last_i - 1u64].pos) } else { .None }
+            let next_b: Option<geom.Pt> = if len >= 2u64 { .Some(c[1u64].pos) } else { .None }
+            let (oh, ho, ih, hi) = op_blend_handles(end_a, prev_a, start_b, next_b)
+            let ea_m = end_a
+            ea_m.out_h = oh
+            ea_m.has_out = ho
+            let sb_m = start_b
+            sb_m.in_h = ih
+            sb_m.has_in = hi
+            c[last_i] = ea_m
+            c[0u64] = sb_m
+        }
+        for ci in 0u64..ranges.len() {
+            if ci == ca {
+                op_push_contour(mut out, c.view_of(), true, mut next_cid)
+            } else {
+                let (s, e, cl) = ranges[ci]
+                op_push_contour(mut out, anchors[s..e], cl, mut next_cid)
+            }
+        }
+        return .Some(out)
+    }
+
+    // Two distinct open contours: orient A to end at idx_a and B to start at idx_b.
+    let part_a = op_copy_slice(anchors, sa, ea)
+    if idx_a == sa && part_a.len() > 1u64 {
+        op_reverse_contour(mut part_a)
+    }
+    let part_b = op_copy_slice(anchors, sb, eb)
+    if idx_b + 1u64 == eb && part_b.len() > 1u64 {
+        op_reverse_contour(mut part_b)
+    }
+
+    let la = part_a.len()
+    let lb = part_b.len()
+    let end_a = part_a[la - 1u64]
+    let start_b = part_b[0u64]
+    let coincident = vec_finite_pt(end_a.pos) && vec_finite_pt(start_b.pos)
+        && end_a.pos.dist_sq(start_b.pos) <= OP_MERGE_EPS_SQ
+
+    let merged: Vec<Anchor> = Vec.with_capacity(la + lb)
+    for i in 0u64..(la - 1u64) { merged.push(part_a[i]) }
+    if coincident {
+        let mid = end_a
+        mid.out_h = start_b.out_h
+        mid.has_out = start_b.has_out
+        merged.push(mid)
+        for i in 1u64..lb { merged.push(part_b[i]) }
+    } else if mode is .Straight {
+        let ea_m = end_a
+        ea_m.out_h = ea_m.pos
+        ea_m.has_out = false
+        let sb_m = start_b
+        sb_m.in_h = sb_m.pos
+        sb_m.has_in = false
+        merged.push(ea_m)
+        merged.push(sb_m)
+        for i in 1u64..lb { merged.push(part_b[i]) }
+    } else {
+        let prev_a: Option<geom.Pt> = if la >= 2u64 { .Some(part_a[la - 2u64].pos) } else { .None }
+        let next_b: Option<geom.Pt> = if lb >= 2u64 { .Some(part_b[1u64].pos) } else { .None }
+        let (oh, ho, ih, hi) = op_blend_handles(end_a, prev_a, start_b, next_b)
+        let ea_m = end_a
+        ea_m.out_h = oh
+        ea_m.has_out = ho
+        let sb_m = start_b
+        sb_m.in_h = ih
+        sb_m.has_in = hi
+        merged.push(ea_m)
+        merged.push(sb_m)
+        for i in 1u64..lb { merged.push(part_b[i]) }
+    }
+
+    for ci in 0u64..ranges.len() {
+        if ci == ca {
+            op_push_contour(mut out, merged.view_of(), false, mut next_cid)
+        } else if ci == cb {
+            continue
+        } else {
+            let (s, e, cl) = ranges[ci]
+            op_push_contour(mut out, anchors[s..e], cl, mut next_cid)
+        }
+    }
+    .Some(out)
+}
+
+priv fn op_collect_open_endpoints(anchors: [Anchor]) -> Vec<u64> {
+    let ranges = contour_ranges(anchors)
+    let out: Vec<u64> = []
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        if closed || e <= s { continue }
+        out.push(s)
+        if e - s >= 2u64 { out.push(e - 1u64) }
+    }
+    out
+}
+
+/// Joins two separate `VectorData` paths (already in a shared coordinate space) at open endpoints
+/// `end_a` and `end_b`. When either is `.None`, selects the closest valid open-endpoint pair.
+pub fn join_two_paths(
+    a: doc.VectorData,
+    b: doc.VectorData,
+    end_a: Option<u64>,
+    end_b: Option<u64>,
+    mode: JoinMode,
+) -> Option<doc.VectorData> {
+    let aa = extract_anchors(a)
+    let ab = extract_anchors(b)
+    if aa.len() == 0u64 || ab.len() == 0u64 { return .None }
+
+    let cands_a: Vec<u64> = []
+    if end_a is .Some(ia) {
+        if !is_open_endpoint(aa.view_of(), ia) { return .None }
+        cands_a.push(ia)
+    } else {
+        cands_a = op_collect_open_endpoints(aa.view_of())
+    }
+
+    let cands_b: Vec<u64> = []
+    if end_b is .Some(ib) {
+        if !is_open_endpoint(ab.view_of(), ib) { return .None }
+        cands_b.push(ib)
+    } else {
+        cands_b = op_collect_open_endpoints(ab.view_of())
+    }
+    if cands_a.len() == 0u64 || cands_b.len() == 0u64 { return .None }
+
+    let best_a = cands_a[0u64]
+    let best_b = cands_b[0u64]
+    let best_d2 = std.f64.INFINITY
+    for i in 0u64..cands_a.len() {
+        let ia = cands_a[i]
+        let pa = aa[ia].pos
+        if !vec_finite_pt(pa) { continue }
+        for j in 0u64..cands_b.len() {
+            let ib = cands_b[j]
+            let pb = ab[ib].pos
+            if !vec_finite_pt(pb) { continue }
+            let d2 = pa.dist_sq(pb)
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_a = ia
+                best_b = ib
+            }
+        }
+    }
+    if !std.f64.is_finite(best_d2) { return .None }
+
+    let combined: Vec<Anchor> = Vec.with_capacity(aa.len() + ab.len())
+    let next_cid: u32 = 0u32
+    let ra = contour_ranges(aa.view_of())
+    for ci in 0u64..ra.len() {
+        let (s, e, cl) = ra[ci]
+        op_push_contour(mut combined, aa.view_of()[s..e], cl, mut next_cid)
+    }
+    let off_b = combined.len()
+    let rb = contour_ranges(ab.view_of())
+    for ci in 0u64..rb.len() {
+        let (s, e, cl) = rb[ci]
+        op_push_contour(mut combined, ab.view_of()[s..e], cl, mut next_cid)
+    }
+
+    if join_anchor_endpoints(combined.view_of(), best_a, off_b + best_b, mode) is .Some(joined) {
+        .Some(anchors_to_path(joined.view_of(), a.fill_rule))
+    } else {
+        .None
+    }
+}
+
+/// Automatically joins open endpoints:
+/// - If `sel` is non-empty and contains exactly 2 unique open endpoints, joins those two.
+/// - If `sel` is empty and there are 2+ open contours, joins the closest pair across distinct
+///   open contours; if there is exactly 1 open contour (`len >= 2`), closes it.
+pub fn join_open_paths_auto(anchors: [Anchor], sel: [u64], mode: JoinMode) -> Option<Vec<Anchor>> {
+    if sel.len() > 0u64 {
+        let uniq = op_dedup_sel(sel, anchors.len())
+        let eps: Vec<u64> = []
+        for i in 0u64..uniq.len() {
+            if is_open_endpoint(anchors, uniq[i]) { eps.push(uniq[i]) }
+        }
+        if eps.len() == 2u64 {
+            return join_anchor_endpoints(anchors, eps[0u64], eps[1u64], mode)
+        }
+        return .None
+    }
+
+    let ranges = contour_ranges(anchors)
+    let open_cs: Vec<(u64, u64)> = []
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        if !closed && e > s { open_cs.push((s, e)) }
+    }
+    if open_cs.len() == 0u64 { return .None }
+    if open_cs.len() == 1u64 {
+        let (s, e) = open_cs[0u64]
+        if e - s < 2u64 { return .None }
+        return join_anchor_endpoints(anchors, s, e - 1u64, mode)
+    }
+
+    let best_a: u64 = 0u64
+    let best_b: u64 = 0u64
+    let best_d2 = std.f64.INFINITY
+    for i in 0u64..open_cs.len() {
+        let (sa, ea) = open_cs[i]
+        let na: u64 = if ea - sa >= 2u64 { 2u64 } else { 1u64 }
+        for j in (i + 1u64)..open_cs.len() {
+            let (sb, eb) = open_cs[j]
+            let nb: u64 = if eb - sb >= 2u64 { 2u64 } else { 1u64 }
+            for ai in 0u64..na {
+                let ia = if ai == 0u64 { sa } else { ea - 1u64 }
+                let pa = anchors[ia].pos
+                if !vec_finite_pt(pa) { continue }
+                for bi in 0u64..nb {
+                    let ib = if bi == 0u64 { sb } else { eb - 1u64 }
+                    let pb = anchors[ib].pos
+                    if !vec_finite_pt(pb) { continue }
+                    let d2 = pa.dist_sq(pb)
+                    if d2 < best_d2 {
+                        best_d2 = d2
+                        best_a = ia
+                        best_b = ib
+                    }
+                }
+            }
+        }
+    }
+    if !std.f64.is_finite(best_d2) { return .None }
+    join_anchor_endpoints(anchors, best_a, best_b, mode)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Segment operations
+// ---------------------------------------------------------------------------
+
+/// Lists every directed segment (including closing segments of closed contours) in `anchors`.
+pub fn list_segments(anchors: [Anchor]) -> Vec<SegRef> {
+    let ranges = contour_ranges(anchors)
+    let out: Vec<SegRef> = []
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        if e - s < 2u64 { continue }
+        let cid = anchors[s].contour
+        for i in s..(e - 1u64) {
+            out.push(SegRef { i0: i, i1: i + 1u64, contour: cid })
+        }
+        if closed {
+            out.push(SegRef { i0: e - 1u64, i1: s, contour: cid })
+        }
+    }
+    out
+}
+
+/// Extracts a single adjacent segment `i0 -> i1` (line or cubic, including a closed contour's
+/// closing edge) as an open 2-anchor `VectorData`, normalized to `(0, 0)` with its original bounds.
+pub fn extract_segment_path(
+    anchors: [Anchor],
+    i0: u64,
+    i1: u64,
+) -> Option<(doc.VectorData, geom.Rect)> {
+    let ranges = contour_ranges(anchors)
+    let res = match op_resolve_seg(ranges.view_of(), i0, i1) { .Some(v) => v, .None => return .None }
+    let (_, _, _, _, a, b_ix) = res
+    let u = anchors[a]
+    let w = anchors[b_ix]
+    if !vec_finite_pt(u.pos) || !vec_finite_pt(w.pos) { return .None }
+    let pb = PathBuilder.new()
+    pb.move_to(u.pos.x, u.pos.y)
+    op_emit_seg(mut pb, u, w)
+    .Some(normalize_path(pb.build()))
+}
+
+/// Extracts one or more selected segments, chaining contiguous segments (including across a closed
+/// contour's seam) into continuous contours, and returns `(normalized_path, orig_bounds)`.
+/// If every segment of a closed contour is selected, that contour stays closed.
+pub fn extract_segments_path(
+    anchors: [Anchor],
+    segs: [SegRef],
+) -> Option<(doc.VectorData, geom.Rect)> {
+    let n = anchors.len()
+    if n < 2u64 || segs.len() == 0u64 { return .None }
+    let ranges = contour_ranges(anchors)
+    // Mark selected segments by their canonical start anchor index `a` (unique per directed edge).
+    let picked: Vec<bool> = Vec.filled(n, false)
+    let any = false
+    for i in 0u64..segs.len() {
+        if op_resolve_seg(ranges.view_of(), segs[i].i0, segs[i].i1) is .Some(res) {
+            let (_, _, _, _, a, _) = res
+            picked[a] = true
+            any = true
+        }
+    }
+    if !any { return .None }
+
+    let pb = PathBuilder.new()
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        let len = e - s
+        if len < 2u64 { continue }
+        let nseg = if closed { len } else { len - 1u64 }
+
+        if closed {
+            // Find the first unselected segment so any run wrapping the seam stays unbroken.
+            let gap = nseg
+            for k in 0u64..nseg {
+                if !picked[s + k] { gap = k; break }
+            }
+            if gap == nseg {
+                // Entire closed contour selected.
+                pb.move_to(anchors[s].pos.x, anchors[s].pos.y)
+                for k in 0u64..(len - 1u64) {
+                    op_emit_seg(mut pb, anchors[s + k], anchors[s + k + 1u64])
+                }
+                let u = anchors[e - 1u64]
+                let w = anchors[s]
+                if u.has_out || w.has_in {
+                    op_emit_seg(mut pb, u, w)
+                }
+                pb.close()
+                continue
+            }
+            let in_run = false
+            for step in 1u64..nseg {
+                let k = (gap + step) % nseg
+                let a = s + k
+                let b_ix = s + ((k + 1u64) % len)
+                if picked[a] {
+                    if !in_run {
+                        pb.move_to(anchors[a].pos.x, anchors[a].pos.y)
+                        in_run = true
+                    }
+                    op_emit_seg(mut pb, anchors[a], anchors[b_ix])
+                } else {
+                    in_run = false
+                }
+            }
+        } else {
+            let in_run = false
+            for k in 0u64..nseg {
+                let a = s + k
+                let b_ix = a + 1u64
+                if picked[a] {
+                    if !in_run {
+                        pb.move_to(anchors[a].pos.x, anchors[a].pos.y)
+                        in_run = true
+                    }
+                    op_emit_seg(mut pb, anchors[a], anchors[b_ix])
+                } else {
+                    in_run = false
+                }
+            }
+        }
+    }
+    if pb.is_empty() { return .None }
+    .Some(normalize_path(pb.build()))
+}
+
+/// Translates both endpoints of adjacent segment `i0 -> i1` (and their handles) by `(dx, dy)`.
+pub fn move_segment(mut anchors: Vec<Anchor>, i0: u64, i1: u64, dx: f64, dy: f64) -> bool {
+    let ranges = contour_ranges(anchors.view_of())
+    let res = match op_resolve_seg(ranges.view_of(), i0, i1) { .Some(v) => v, .None => return false }
+    let (_, _, _, _, a, b_ix) = res
+    let pair: Vec<u64> = [a, b_ix]
+    move_anchors(mut anchors, pair.view_of(), dx, dy)
+}
+
+/// Deletes adjacent segment `i0 -> i1`.
+/// - Closed contour: opens it by rotating so `i1` is start and `i0` is end, clearing the deleted
+///   segment's handles.
+/// - Open contour: splits into up to two open contours, dropping isolated 1-anchor remnants so
+///   deleting an end segment cleanly trims it.
+/// Renumbers `contour` IDs compactly `0..k`.
+pub fn delete_segment(anchors: [Anchor], i0: u64, i1: u64) -> Option<Vec<Anchor>> {
+    let ranges = contour_ranges(anchors)
+    let res = match op_resolve_seg(ranges.view_of(), i0, i1) { .Some(v) => v, .None => return .None }
+    let (target_ci, s, e, closed, a, b_ix) = res
+
+    let out: Vec<Anchor> = Vec.with_capacity(anchors.len())
+    let next_cid: u32 = 0u32
+    for ci in 0u64..ranges.len() {
+        if ci != target_ci {
+            let (cs, ce, ccl) = ranges[ci]
+            op_push_contour(mut out, anchors[cs..ce], ccl, mut next_cid)
+            continue
+        }
+        if closed {
+            let len = e - s
+            let rot: Vec<Anchor> = Vec.with_capacity(len)
+            let start_off = b_ix - s
+            for k in 0u64..len {
+                rot.push(anchors[s + ((start_off + k) % len)])
+            }
+            op_push_contour(mut out, rot.view_of(), false, mut next_cid)
+        } else {
+            // Canonical forward on open contour guarantees b_ix == a + 1.
+            let left_len = (a - s) + 1u64
+            if left_len >= 2u64 {
+                op_push_contour(mut out, anchors[s..(a + 1u64)], false, mut next_cid)
+            }
+            let right_len = e - b_ix
+            if right_len >= 2u64 {
+                op_push_contour(mut out, anchors[b_ix..e], false, mut next_cid)
+            }
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn op_test_anchor(x: f64, y: f64, cid: u32, closed: bool) -> Anchor {
+    let p = geom.Pt.new(x, y)
+    Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: cid, closed }
+}
+
+test "ops: align, distribute, move, delete anchors and rect hit" {
+    let a: Vec<Anchor> = [
+        Anchor {
+            pos: geom.Pt.new(10.0, 20.0),
+            in_h: geom.Pt.new(5.0, 20.0),
+            out_h: geom.Pt.new(15.0, 25.0),
+            has_in: true, has_out: true, contour: 0u32, closed: false,
+        },
+        op_test_anchor(30.0, 80.0, 0u32, false),
+        op_test_anchor(90.0, 50.0, 0u32, false),
+    ]
+    // Tag round-trip.
+    assert AnchorAlign.from_tag(AnchorAlign.AverageBoth.tag()) == .AverageBoth
+    assert AnchorAlign.from_tag(AnchorAlign.DistributeV.tag()) == .DistributeV
+    assert AnchorAlign.CenterH.label().len() > 0u64
+    assert JoinMode.from_tag(JoinMode.Blended.tag()) == .Blended
+
+    // Duplicate and out-of-bounds indices are ignored; <2 unique returns false.
+    let bad_sel: Vec<u64> = [0u64, 0u64, 99u64]
+    assert !align_anchors(mut a, bad_sel.view_of(), .Left)
+
+    // Align Right preserves handle offsets on anchor 0.
+    let all_sel: Vec<u64> = [0u64, 1u64, 2u64, 1u64]
+    let ar = a.clone()
+    assert align_anchors(mut ar, all_sel.view_of(), .Right)
+    assert geom.approx_eq(ar[0u64].pos.x, 90.0, 1.0e-9)
+    assert geom.approx_eq(ar[0u64].in_h.x, 85.0, 1.0e-9)
+    assert geom.approx_eq(ar[0u64].out_h.x, 95.0, 1.0e-9)
+    assert geom.approx_eq(ar[0u64].out_h.y, 25.0, 1.0e-9)
+    assert !align_anchors(mut ar, all_sel.view_of(), .Right)
+
+    // AverageX = (10 + 30 + 90) / 3, CenterBoth = (50, 50).
+    let aa = a.clone()
+    assert align_anchors(mut aa, all_sel.view_of(), .AverageX)
+    assert geom.approx_eq(aa[1u64].pos.x, 130.0 / 3.0, 1.0e-9)
+    let ac = a.clone()
+    assert align_anchors(mut ac, all_sel.view_of(), .CenterBoth)
+    assert geom.approx_eq(ac[2u64].pos.x, 50.0, 1.0e-9)
+    assert geom.approx_eq(ac[2u64].pos.y, 50.0, 1.0e-9)
+    let ay = a.clone()
+    assert align_anchors(mut ay, all_sel.view_of(), .AverageBoth)
+    assert geom.approx_eq(ay[0u64].pos.y, 50.0, 1.0e-9)
+
+    // DistributeH needs >= 3 anchors and spaces middle anchor to 50.
+    let two: Vec<u64> = [0u64, 2u64]
+    let ad = a.clone()
+    assert !align_anchors(mut ad, two.view_of(), .DistributeH)
+    assert align_anchors(mut ad, all_sel.view_of(), .DistributeH)
+    assert geom.approx_eq(ad[0u64].pos.x, 10.0, 1.0e-9)
+    assert geom.approx_eq(ad[1u64].pos.x, 50.0, 1.0e-9)
+    assert geom.approx_eq(ad[2u64].pos.x, 90.0, 1.0e-9)
+
+    // DistributeV moves middle-Y anchor (index 2, y=50 is already mid of 20..80 -> false; move first).
+    let adv = a.clone()
+    adv[2u64].pos.y = 35.0
+    assert align_anchors(mut adv, all_sel.view_of(), .DistributeV)
+    assert geom.approx_eq(adv[2u64].pos.y, 50.0, 1.0e-9)
+
+    // move_anchors rejects NaN/Inf and deduplicates.
+    let am = a.clone()
+    assert !move_anchors(mut am, all_sel.view_of(), std.f64.NAN, 0.0)
+    assert !move_anchors(mut am, all_sel.view_of(), 0.0, std.f64.INFINITY)
+    assert move_anchors(mut am, all_sel.view_of(), 5.0, -3.0)
+    assert geom.approx_eq(am[0u64].pos.x, 15.0, 1.0e-9)
+    assert geom.approx_eq(am[0u64].out_h.x, 20.0, 1.0e-9)
+    assert geom.approx_eq(am[1u64].pos.x, 35.0, 1.0e-9)
+
+    // anchors_in_rect with affine transform.
+    let hits = anchors_in_rect(a.view_of(), geom.Affine.translate(100.0, 0.0), geom.Rect.new(105.0, 10.0, 30.0, 80.0))
+    assert hits.len() == 2u64 && hits[0u64] == 0u64 && hits[1u64] == 1u64
+
+    // delete_anchors: drops empty contour, opens closed contour left with 1 anchor, clears handles, renumbers.
+    let multi: Vec<Anchor> = [
+        op_test_anchor(0.0, 0.0, 2u32, false),
+        Anchor {
+            pos: geom.Pt.new(10.0, 0.0), in_h: geom.Pt.new(5.0, 0.0), out_h: geom.Pt.new(15.0, 0.0),
+            has_in: true, has_out: true, contour: 5u32, closed: true,
+        },
+        op_test_anchor(20.0, 10.0, 5u32, true),
+        op_test_anchor(0.0, 50.0, 9u32, false),
+        Anchor {
+            pos: geom.Pt.new(10.0, 50.0), in_h: geom.Pt.new(5.0, 45.0), out_h: geom.Pt.new(15.0, 55.0),
+            has_in: true, has_out: true, contour: 9u32, closed: false,
+        },
+    ]
+    let del_sel: Vec<u64> = [0u64, 2u64, 3u64]
+    let rem = delete_anchors(multi.view_of(), del_sel.view_of())
+    assert rem.len() == 2u64
+    assert rem[0u64].contour == 0u32 && !rem[0u64].closed && !rem[0u64].has_in && !rem[0u64].has_out
+    assert rem[1u64].contour == 1u32 && !rem[1u64].closed && !rem[1u64].has_in && !rem[1u64].has_out
+}
+
+test "ops: join open endpoints (same contour, two contours, two paths, coincident, auto)" {
+    // Same open contour: straight close & blended close.
+    let tri: Vec<Anchor> = [
+        op_test_anchor(0.0, 0.0, 0u32, false),
+        op_test_anchor(100.0, 0.0, 0u32, false),
+        op_test_anchor(100.0, 80.0, 0u32, false),
+    ]
+    assert is_open_endpoint(tri.view_of(), 0u64)
+    assert !is_open_endpoint(tri.view_of(), 1u64)
+    assert is_open_endpoint(tri.view_of(), 2u64)
+    assert join_anchor_endpoints(tri.view_of(), 0u64, 1u64, .Straight) is .None
+    assert join_anchor_endpoints(tri.view_of(), 0u64, 0u64, .Straight) is .None
+
+    if join_anchor_endpoints(tri.view_of(), 0u64, 2u64, .Straight) is .Some(v) {
+        assert v.len() == 3u64 && v[0u64].closed && !v[2u64].has_out && !v[0u64].has_in
+        assert !is_open_endpoint(v.view_of(), 0u64)
+        assert join_anchor_endpoints(v.view_of(), 0u64, 2u64, .Straight) is .None
+    } else { assert false }
+
+    if join_anchor_endpoints(tri.view_of(), 2u64, 0u64, .Blended) is .Some(vb) {
+        assert vb.len() == 3u64 && vb[0u64].closed && vb[2u64].has_out && vb[0u64].has_in
+        // Outgoing handle at (100, 80) continues downward along (100, 0) -> (100, 80).
+        assert vb[2u64].out_h.y > 80.0 && geom.approx_eq(vb[2u64].out_h.x, 100.0, 1.0e-6)
+        // Incoming handle at (0, 0) extends left along (100, 0) -> (0, 0).
+        assert vb[0u64].in_h.x < 0.0 && geom.approx_eq(vb[0u64].in_h.y, 0.0, 1.0e-6)
+    } else { assert false }
+
+    // Coincident same-contour merge keeps handles and drops duplicate anchor.
+    let coin: Vec<Anchor> = [
+        Anchor { pos: geom.Pt.new(0.0, 0.0), in_h: geom.Pt.new(0.0, 0.0), out_h: geom.Pt.new(20.0, 0.0), has_in: false, has_out: true, contour: 0u32, closed: false },
+        op_test_anchor(50.0, 0.0, 0u32, false),
+        op_test_anchor(50.0, 50.0, 0u32, false),
+        Anchor { pos: geom.Pt.new(0.0, 5.0e-5), in_h: geom.Pt.new(0.0, 20.0), out_h: geom.Pt.new(0.0, 0.0), has_in: true, has_out: false, contour: 0u32, closed: false },
+    ]
+    if join_anchor_endpoints(coin.view_of(), 0u64, 3u64, .Straight) is .Some(vm) {
+        assert vm.len() == 3u64 && vm[0u64].closed && vm[0u64].has_in && vm[0u64].has_out
+        assert geom.approx_eq(vm[0u64].in_h.y, 20.0, 1.0e-9)
+    } else { assert false }
+
+    // Two distinct contours needing reversal of A (join start of A to end of B), plus untouched 3rd contour.
+    let two: Vec<Anchor> = [
+        op_test_anchor(40.0, 0.0, 0u32, false),
+        op_test_anchor(0.0, 0.0, 0u32, false),
+        op_test_anchor(120.0, 40.0, 1u32, false),
+        op_test_anchor(80.0, 40.0, 1u32, false),
+        op_test_anchor(200.0, 200.0, 2u32, true),
+        op_test_anchor(220.0, 200.0, 2u32, true),
+    ]
+    if join_anchor_endpoints(two.view_of(), 0u64, 3u64, .Blended) is .Some(vj) {
+        let jr = contour_ranges(vj.view_of())
+        assert jr.len() == 2u64
+        assert jr[0u64].0 == 0u64 && jr[0u64].1 == 4u64 && !jr[0u64].2
+        assert jr[1u64].2 && vj[4u64].contour == 1u32
+        assert geom.approx_eq(vj[0u64].pos.x, 0.0, 1.0e-9)
+        assert geom.approx_eq(vj[1u64].pos.x, 40.0, 1.0e-9)
+        assert geom.approx_eq(vj[2u64].pos.x, 80.0, 1.0e-9)
+        assert geom.approx_eq(vj[3u64].pos.x, 120.0, 1.0e-9)
+        // G1 continuation: A leaves (40,0) heading +X, B arrives at (80,40) from -X.
+        assert vj[1u64].has_out && vj[1u64].out_h.x > 40.0 && geom.approx_eq(vj[1u64].out_h.y, 0.0, 1.0e-6)
+        assert vj[2u64].has_in && vj[2u64].in_h.x < 80.0 && geom.approx_eq(vj[2u64].in_h.y, 40.0, 1.0e-6)
+    } else { assert false }
+
+    // Auto join with empty selection picks closest pair (0 and 3) across contours 0 and 1.
+    let empty_sel: Vec<u64> = []
+    if join_open_paths_auto(two.view_of(), empty_sel.view_of(), .Straight) is .Some(vja) {
+        assert contour_ranges(vja.view_of()).len() == 2u64
+    } else { assert false }
+    // Auto join on single open contour closes it.
+    if join_open_paths_auto(tri.view_of(), empty_sel.view_of(), .Straight) is .Some(vjc) {
+        assert vjc[0u64].closed
+    } else { assert false }
+
+    // join_two_paths picks closest endpoints and merges coincident ones.
+    let pa = parse_svg_d("M 0 0 L 50 0")
+    let pb = parse_svg_d("M 100 0 L 50 0")
+    if join_two_paths(pa, pb, .None, .None, .Straight) is .Some(vd) {
+        let jpa = extract_anchors(vd)
+        assert jpa.len() == 3u64 && !vd.closed
+        assert geom.approx_eq(jpa[0u64].pos.x, 0.0, 1.0e-9)
+        assert geom.approx_eq(jpa[1u64].pos.x, 50.0, 1.0e-9)
+        assert geom.approx_eq(jpa[2u64].pos.x, 100.0, 1.0e-9)
+    } else { assert false }
+}
+
+test "ops: segment list, extract, chain, move, and delete" {
+    let rect = parse_svg_d("M 10 20 L 110 20 L 110 70 L 10 70 Z")
+    let a = extract_anchors(rect)
+    let segs = list_segments(a.view_of())
+    assert segs.len() == 4u64
+    assert segs[3u64].i0 == 3u64 && segs[3u64].i1 == 0u64
+
+    // Extract closing segment (3 -> 0): x=10, y=20..70.
+    if extract_segment_path(a.view_of(), 3u64, 0u64) is .Some((evd, ebb)) {
+        assert !evd.closed
+        assert geom.approx_eq(ebb.x, 10.0, 1.0e-9) && geom.approx_eq(ebb.y, 20.0, 1.0e-9)
+        assert geom.approx_eq(ebb.w, 0.0, 1.0e-9) && geom.approx_eq(ebb.h, 50.0, 1.0e-9)
+        let enb = path_bounds(evd)
+        assert geom.approx_eq(enb.x, 0.0, 1.0e-9) && geom.approx_eq(enb.y, 0.0, 1.0e-9)
+    } else { assert false }
+
+    // Extract two segments wrapping across the closing seam -> ONE open 3-anchor contour.
+    let wrap_segs: Vec<SegRef> = [segs[0u64], segs[3u64]]
+    if extract_segments_path(a.view_of(), wrap_segs.view_of()) is .Some((wvd, wbb)) {
+        assert !wvd.closed
+        let wa = extract_anchors(wvd)
+        assert wa.len() == 3u64 && contour_ranges(wa.view_of()).len() == 1u64
+        assert geom.approx_eq(wbb.w, 100.0, 1.0e-9) && geom.approx_eq(wbb.h, 50.0, 1.0e-9)
+    } else { assert false }
+
+    // Move top segment (0 -> 1) up by 10.
+    let am = a.clone()
+    assert move_segment(mut am, 0u64, 1u64, 0.0, -10.0)
+    assert geom.approx_eq(am[0u64].pos.y, 10.0, 1.0e-9)
+    assert geom.approx_eq(am[1u64].pos.y, 10.0, 1.0e-9)
+    assert geom.approx_eq(am[2u64].pos.y, 70.0, 1.0e-9)
+    assert !move_segment(mut am, 0u64, 2u64, 5.0, 0.0)
+
+    // Delete segment (1 -> 2) on closed rect opens it rotated: 2, 3, 0, 1.
+    if delete_segment(a.view_of(), 1u64, 2u64) is .Some(opened) {
+        assert opened.len() == 4u64 && !opened[0u64].closed
+        assert geom.approx_eq(opened[0u64].pos.x, 110.0, 1.0e-9) && geom.approx_eq(opened[0u64].pos.y, 70.0, 1.0e-9)
+        assert geom.approx_eq(opened[3u64].pos.x, 110.0, 1.0e-9) && geom.approx_eq(opened[3u64].pos.y, 20.0, 1.0e-9)
+
+        // Delete middle segment (1 -> 2) on 4-anchor open path splits into two 2-anchor contours.
+        if delete_segment(opened.view_of(), 1u64, 2u64) is .Some(split) {
+            let sr = contour_ranges(split.view_of())
+            assert sr.len() == 2u64 && sr[0u64].1 - sr[0u64].0 == 2u64 && sr[1u64].1 - sr[1u64].0 == 2u64
+        } else { assert false }
+
+        // Delete end segment (0 -> 1) on 4-anchor open path trims orphan anchor 0 -> 3 anchors.
+        if delete_segment(opened.view_of(), 0u64, 1u64) is .Some(trimmed) {
+            assert trimmed.len() == 3u64 && contour_ranges(trimmed.view_of()).len() == 1u64
+        } else { assert false }
+    } else { assert false }
+}

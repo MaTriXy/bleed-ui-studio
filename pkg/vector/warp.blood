@@ -1,0 +1,1309 @@
+/// Pure-Blood vector warp (15 envelope presets) and distort suite (Pucker & Bloat,
+/// Roughen, Zig Zag, Twist, Tweak, Free Distort).
+///
+/// Nonlinear maps promote lines/quads (including implicit closing edges) to cubics,
+/// adaptively subdivide bounded by `MAX_WARP_SEGS`, and fit mapped cubics through
+/// `F(B(0)), F(B(1/3)), F(B(2/3)), F(B(1))` for O(h^4) accuracy without handle overshoot.
+namespace vector
+
+/// Hard cap on total emitted segments from any single warp or distort operation.
+pub const MAX_WARP_SEGS: u64 = 16384u64
+
+priv const WP_EPS_SQ: f64 = 1.0e-12
+priv const WP_ARC_LUT_N: u64 = 16u64
+
+/// The 15 parametric envelope warp presets.
+@derive(Copy, Eq, Show)
+pub enum WarpKind {
+    Arc
+    ArcLower
+    ArcUpper
+    Arch
+    Bulge
+    ShellLower
+    ShellUpper
+    Flag
+    Wave
+    Fish
+    Rise
+    Fisheye
+    Inflate
+    Squeeze
+    Twist
+}
+
+pub fn WarpKind.tag(k: WarpKind) -> str {
+    match k {
+        .Arc => "arc",
+        .ArcLower => "arc-lower",
+        .ArcUpper => "arc-upper",
+        .Arch => "arch",
+        .Bulge => "bulge",
+        .ShellLower => "shell-lower",
+        .ShellUpper => "shell-upper",
+        .Flag => "flag",
+        .Wave => "wave",
+        .Fish => "fish",
+        .Rise => "rise",
+        .Fisheye => "fisheye",
+        .Inflate => "inflate",
+        .Squeeze => "squeeze",
+        .Twist => "twist",
+    }
+}
+
+pub fn WarpKind.from_tag(s: str) -> WarpKind {
+    match s {
+        "arc-lower" => .ArcLower,
+        "arc-upper" => .ArcUpper,
+        "arch" => .Arch,
+        "bulge" => .Bulge,
+        "shell-lower" => .ShellLower,
+        "shell-upper" => .ShellUpper,
+        "flag" => .Flag,
+        "wave" => .Wave,
+        "fish" => .Fish,
+        "rise" => .Rise,
+        "fisheye" => .Fisheye,
+        "inflate" => .Inflate,
+        "squeeze" => .Squeeze,
+        "twist" => .Twist,
+        _ => .Arc,
+    }
+}
+
+pub fn WarpKind.label(k: WarpKind) -> str {
+    match k {
+        .Arc => "Arc",
+        .ArcLower => "Arc lower",
+        .ArcUpper => "Arc upper",
+        .Arch => "Arch",
+        .Bulge => "Bulge",
+        .ShellLower => "Shell lower",
+        .ShellUpper => "Shell upper",
+        .Flag => "Flag",
+        .Wave => "Wave",
+        .Fish => "Fish",
+        .Rise => "Rise",
+        .Fisheye => "Fisheye",
+        .Inflate => "Inflate",
+        .Squeeze => "Squeeze",
+        .Twist => "Twist",
+    }
+}
+
+/// Returns all 15 `WarpKind` variants in display order.
+pub fn all_warp_kinds() -> Vec<WarpKind> {
+    [
+        .Arc, .ArcLower, .ArcUpper, .Arch, .Bulge,
+        .ShellLower, .ShellUpper, .Flag, .Wave, .Fish,
+        .Rise, .Fisheye, .Inflate, .Squeeze, .Twist,
+    ]
+}
+
+/// Parameters for `warp_path` and `warp_path_in_bounds`.
+/// `bend`, `distort_h`, and `distort_v` are clamped to `-100.0..=100.0`.
+/// When all three are `0.0`, an exact unchanged copy of the input path is returned.
+@derive(Copy, Eq, Show)
+pub struct WarpParams {
+    pub kind: WarpKind = .Arc
+    pub bend: f64 = 50.0
+    pub distort_h: f64 = 0.0
+    pub distort_v: f64 = 0.0
+    pub vertical: bool = false
+}
+
+/// Vector distortion effect kinds.
+@derive(Copy, Eq, Show)
+pub enum DistortKind {
+    PuckerBloat
+    Roughen
+    ZigZag
+    Twist
+    Tweak
+    FreeDistort
+}
+
+pub fn DistortKind.tag(k: DistortKind) -> str {
+    match k {
+        .PuckerBloat => "pucker-bloat",
+        .Roughen => "roughen",
+        .ZigZag => "zig-zag",
+        .Twist => "twist",
+        .Tweak => "tweak",
+        .FreeDistort => "free-distort",
+    }
+}
+
+pub fn DistortKind.from_tag(s: str) -> DistortKind {
+    match s {
+        "roughen" => .Roughen,
+        "zig-zag" => .ZigZag,
+        "twist" => .Twist,
+        "tweak" => .Tweak,
+        "free-distort" => .FreeDistort,
+        _ => .PuckerBloat,
+    }
+}
+
+pub fn DistortKind.label(k: DistortKind) -> str {
+    match k {
+        .PuckerBloat => "Pucker & bloat",
+        .Roughen => "Roughen",
+        .ZigZag => "Zig zag",
+        .Twist => "Twist",
+        .Tweak => "Tweak",
+        .FreeDistort => "Free distort",
+    }
+}
+
+/// Parameters for `distort_path` and `distort_path_in_bounds`.
+///
+/// - `PuckerBloat`: `amount` in `-200..=200` (typical `-100..=100`; `< 0` pucker, `> 0` bloat).
+/// - `Roughen`: `amount` size in px (`0..=200`, or `%` of `max(w, h)` when `relative`),
+///   `detail` segments per 100 px (`1..=40`), `smooth`, `seed`.
+/// - `ZigZag`: `amount` size in px (`0..=200`, or `%` when `relative`),
+///   `detail` ridges per segment (`1..=40`), `smooth`.
+/// - `Twist`: `amount` angle in degrees (`-720..=720`).
+/// - `Tweak`: `amount` horizontal px, `amount_v` vertical px (`0..=200`, or `%` when `relative`),
+///   `move_anchors`, `move_handles`, `seed`.
+/// - `FreeDistort`: `tl`, `tr`, `br`, `bl` are **local px offsets** `(dx, dy)` from the four
+///   bounding-box corners `(x0, y0)`, `(x1, y0)`, `(x1, y1)`, `(x0, y1)`. Default `(0, 0)` is identity.
+@derive(Copy, Eq, Show)
+pub struct DistortParams {
+    pub kind: DistortKind = .PuckerBloat
+    pub amount: f64 = 0.0
+    pub amount_v: f64 = 0.0
+    pub detail: f64 = 6.0
+    pub smooth: bool = false
+    pub relative: bool = false
+    pub move_anchors: bool = true
+    pub move_handles: bool = true
+    pub seed: u32 = 1u32
+    pub tl: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub tr: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub br: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+    pub bl: geom.Pt = geom.Pt { x: 0.0, y: 0.0 }
+}
+
+// ---------------------------------------------------------------------------
+// Internal cubic contour extraction & math helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WpSeg {
+    p0: geom.Pt
+    c1: geom.Pt
+    c2: geom.Pt
+    p3: geom.Pt
+    is_line: bool
+}
+
+@derive(Eq, Show)
+priv struct WpContour {
+    start: geom.Pt
+    segs: Vec<WpSeg>
+    closed: bool
+}
+
+@derive(Copy, Eq, Show)
+priv struct WpFrame {
+    cx: f64
+    cy: f64
+    hw: f64
+    hh: f64
+    raw_w: f64
+    raw_h: f64
+}
+
+priv fn wp_make_frame(bb: geom.Rect) -> WpFrame {
+    let raw_w = geom.max_f64(0.0, geom.finite_or(bb.w, 0.0))
+    let raw_h = geom.max_f64(0.0, geom.finite_or(bb.h, 0.0))
+    let ref_w = geom.max_f64(raw_w, geom.max_f64(raw_h * 0.25, 1.0))
+    let ref_h = geom.max_f64(raw_h, geom.max_f64(raw_w * 0.25, 1.0))
+    WpFrame {
+        cx: geom.finite_or(bb.x, 0.0) + raw_w * 0.5,
+        cy: geom.finite_or(bb.y, 0.0) + raw_h * 0.5,
+        hw: ref_w * 0.5,
+        hh: ref_h * 0.5,
+        raw_w,
+        raw_h,
+    }
+}
+
+@inline
+priv fn wp_line_seg(a: geom.Pt, b: geom.Pt) -> WpSeg {
+    WpSeg { p0: a, c1: a.lerp(b, 1.0 / 3.0), c2: a.lerp(b, 2.0 / 3.0), p3: b, is_line: true }
+}
+
+@inline
+priv fn wp_eval_seg(s: WpSeg, t: f64) -> geom.Pt {
+    if s.is_line { return s.p0.lerp(s.p3, t) }
+    geom.Pt.new(
+        eval_cubic_1d(s.p0.x, s.c1.x, s.c2.x, s.p3.x, t),
+        eval_cubic_1d(s.p0.y, s.c1.y, s.c2.y, s.p3.y, t),
+    )
+}
+
+@inline
+priv fn wp_eval_seg_tan(s: WpSeg, t: f64) -> geom.Pt {
+    if s.is_line { return s.p3.sub(s.p0) }
+    let u = 1.0 - t
+    let a = 3.0 * u * u
+    let b = 6.0 * u * t
+    let c = 3.0 * t * t
+    geom.Pt.new(
+        a * (s.c1.x - s.p0.x) + b * (s.c2.x - s.c1.x) + c * (s.p3.x - s.c2.x),
+        a * (s.c1.y - s.p0.y) + b * (s.c2.y - s.c1.y) + c * (s.p3.y - s.c2.y),
+    )
+}
+
+@inline
+priv fn wp_seg_ctrl_len(s: WpSeg) -> f64 {
+    if s.is_line { s.p0.dist(s.p3) } else { s.p0.dist(s.c1) + s.c1.dist(s.c2) + s.c2.dist(s.p3) }
+}
+
+priv fn wp_finish_contour(
+    mut out: Vec<WpContour>,
+    start: geom.Pt,
+    cur: geom.Pt,
+    mut segs: Vec<WpSeg>,
+    closed: bool,
+    mut total_segs: u64,
+) {
+    if closed && cur.dist_sq(start) > WP_EPS_SQ && total_segs < MAX_WARP_SEGS {
+        segs.push(wp_line_seg(cur, start))
+        total_segs += 1u64
+    }
+    let taken = segs.clone()
+    segs.clear()
+    out.push(WpContour { start, segs: move taken, closed })
+}
+
+/// Extracts cubic-promoted contours (including explicit closing edges for closed contours),
+/// bounded by `MAX_WARP_SEGS`.
+priv fn wp_extract_contours(v: doc.VectorData) -> (Vec<WpContour>, u64) {
+    let out: Vec<WpContour> = []
+    let segs: Vec<WpSeg> = []
+    let cur = geom.Pt.zero()
+    let start = geom.Pt.zero()
+    let in_c = false
+    let pi: u64 = 0u64
+    let npts = v.pts.len()
+    let total: u64 = 0u64
+
+    for vi in 0u64..v.verbs.len() {
+        let vb = v.verbs[vi]
+        if vb == doc.VERB_MOVE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if in_c {
+                wp_finish_contour(mut out, start, cur, mut segs, v.closed, mut total)
+            }
+            if total >= MAX_WARP_SEGS { in_c = false; break }
+            start = p
+            cur = p
+            in_c = true
+        } else if vb == doc.VERB_LINE {
+            if pi >= npts { break }
+            let p = v.pts[pi]
+            pi += 1u64
+            if !vec_finite_pt(p) { continue }
+            if !in_c {
+                start = p; cur = p; in_c = true
+            } else if total < MAX_WARP_SEGS {
+                segs.push(wp_line_seg(cur, p))
+                total += 1u64
+                cur = p
+            }
+        } else if vb == doc.VERB_QUAD {
+            if pi + 2u64 > npts { break }
+            let c = v.pts[pi]
+            let p = v.pts[pi + 1u64]
+            pi += 2u64
+            if !vec_finite_pt(c) || !vec_finite_pt(p) { continue }
+            if !in_c {
+                start = p; cur = p; in_c = true
+            } else if total < MAX_WARP_SEGS {
+                segs.push(WpSeg {
+                    p0: cur,
+                    c1: cur.lerp(c, 2.0 / 3.0),
+                    c2: p.lerp(c, 2.0 / 3.0),
+                    p3: p,
+                    is_line: false,
+                })
+                total += 1u64
+                cur = p
+            }
+        } else if vb == doc.VERB_CUBIC {
+            if pi + 3u64 > npts { break }
+            let c1 = v.pts[pi]
+            let c2 = v.pts[pi + 1u64]
+            let p = v.pts[pi + 2u64]
+            pi += 3u64
+            if !vec_finite_pt(c1) || !vec_finite_pt(c2) || !vec_finite_pt(p) { continue }
+            if !in_c {
+                start = p; cur = p; in_c = true
+            } else if total < MAX_WARP_SEGS {
+                segs.push(WpSeg { p0: cur, c1, c2, p3: p, is_line: false })
+                total += 1u64
+                cur = p
+            }
+        } else if vb == doc.VERB_CLOSE {
+            if in_c {
+                wp_finish_contour(mut out, start, cur, mut segs, true, mut total)
+                in_c = false
+            }
+        }
+    }
+    if in_c {
+        wp_finish_contour(mut out, start, cur, mut segs, v.closed, mut total)
+    }
+    (out, total)
+}
+
+@inline
+priv fn wp_safe_pt(p: geom.Pt, fallback: geom.Pt) -> geom.Pt {
+    if vec_finite_pt(p) {
+        geom.Pt.new(vec_clamp_coord(p.x), vec_clamp_coord(p.y))
+    } else if vec_finite_pt(fallback) {
+        geom.Pt.new(vec_clamp_coord(fallback.x), vec_clamp_coord(fallback.y))
+    } else {
+        geom.Pt.zero()
+    }
+}
+
+/// Deterministic splitmix-style hash returning a uniform `f64` in `[-1.0, 1.0]`.
+@inline
+priv fn wp_hash_signed(seed: u32, a: u64, b: u64, ch: u64) -> f64 {
+    let z = seed.to_u64().wrapping_mul(0x9e3779b97f4a7c15u64)
+    z = z ^ a.wrapping_mul(0xbf58476d1ce4e5b9u64).wrapping_add(0x94d049bb133111ebu64)
+    z = z ^ b.wrapping_mul(0x517cc1b727220a95u64).wrapping_add(ch.wrapping_mul(0x2545f4914f6cdd1du64))
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z = z ^ (z >> 31u64)
+    let u = (z >> 11u64).to_f64() / 9007199254740992.0
+    u * 2.0 - 1.0
+}
+
+// ---------------------------------------------------------------------------
+// Point-mapping kernels (Warp, Twist, FreeDistort)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct WpQuadMap {
+    x0: f64
+    y0: f64
+    w: f64
+    h: f64
+    q0: geom.Pt
+    q1: geom.Pt
+    q2: geom.Pt
+    q3: geom.Pt
+    is_proj: bool
+    ha: f64
+    hb: f64
+    hc: f64
+    hd: f64
+    he: f64
+    hf: f64
+    hg: f64
+    hh: f64
+}
+
+priv fn wp_build_quad_map(fr: WpFrame, tl: geom.Pt, tr: geom.Pt, br: geom.Pt, bl: geom.Pt) -> WpQuadMap {
+    let x0 = fr.cx - fr.hw
+    let y0 = fr.cy - fr.hh
+    let x1 = fr.cx + fr.hw
+    let y1 = fr.cy + fr.hh
+    let q0 = geom.Pt.new(vec_clamp_coord(x0 + tl.x), vec_clamp_coord(y0 + tl.y))
+    let q1 = geom.Pt.new(vec_clamp_coord(x1 + tr.x), vec_clamp_coord(y0 + tr.y))
+    let q2 = geom.Pt.new(vec_clamp_coord(x1 + br.x), vec_clamp_coord(y1 + br.y))
+    let q3 = geom.Pt.new(vec_clamp_coord(x0 + bl.x), vec_clamp_coord(y1 + bl.y))
+
+    let c0 = vec_cross3(q0, q1, q2)
+    let c1 = vec_cross3(q1, q2, q3)
+    let c2 = vec_cross3(q2, q3, q0)
+    let c3 = vec_cross3(q3, q0, q1)
+    let area_scale = geom.max_f64(1.0, (fr.hw * 2.0) * (fr.hh * 2.0))
+    let eps = area_scale * 1.0e-5
+    let all_pos = c0 > eps && c1 > eps && c2 > eps && c3 > eps
+    let all_neg = c0 < -eps && c1 < -eps && c2 < -eps && c3 < -eps
+
+    let is_proj = false
+    let ha = 0.0; let hb = 0.0; let hc = 0.0
+    let hd = 0.0; let he = 0.0; let hf = 0.0
+    let hg = 0.0; let hh = 0.0
+
+    if all_pos || all_neg {
+        // Closed-form unit-square-to-quad 2D projective homography.
+        let dx1 = q1.x - q2.x
+        let dx2 = q3.x - q2.x
+        let sx = q0.x - q1.x + q2.x - q3.x
+        let dy1 = q1.y - q2.y
+        let dy2 = q3.y - q2.y
+        let sy = q0.y - q1.y + q2.y - q3.y
+        let det = dx1 * dy2 - dx2 * dy1
+        if std.f64.is_finite(det) && std.f64.abs(det) > eps {
+            let g = (sx * dy2 - dx2 * sy) / det
+            let h = (dx1 * sy - sx * dy1) / det
+            let w0: f64 = 1.0
+            let w1 = 1.0 + g
+            let w2 = 1.0 + g + h
+            let w3 = 1.0 + h
+            if std.f64.is_finite(g) && std.f64.is_finite(h)
+                && w0 > 0.05 && w1 > 0.05 && w2 > 0.05 && w3 > 0.05 {
+                ha = q1.x - q0.x + g * q1.x
+                hb = q3.x - q0.x + h * q3.x
+                hc = q0.x
+                hd = q1.y - q0.y + g * q1.y
+                he = q3.y - q0.y + h * q3.y
+                hf = q0.y
+                hg = g
+                hh = h
+                is_proj = true
+            }
+        }
+    }
+
+    WpQuadMap {
+        x0, y0, w: fr.hw * 2.0, h: fr.hh * 2.0,
+        q0, q1, q2, q3,
+        is_proj, ha, hb, hc, hd, he, hf, hg, hh,
+    }
+}
+
+@inline
+priv fn wp_eval_quad(qm: WpQuadMap, pt: geom.Pt) -> geom.Pt {
+    let s = (pt.x - qm.x0) / qm.w
+    let t = (pt.y - qm.y0) / qm.h
+    if qm.is_proj {
+        let denom = qm.hg * s + qm.hh * t + 1.0
+        if std.f64.is_finite(denom) && denom > 0.05 {
+            let x = (qm.ha * s + qm.hb * t + qm.hc) / denom
+            let y = (qm.hd * s + qm.he * t + qm.hf) / denom
+            return wp_safe_pt(geom.Pt.new(x, y), pt)
+        }
+    }
+    let top = qm.q0.lerp(qm.q1, s)
+    let bot = qm.q3.lerp(qm.q2, s)
+    wp_safe_pt(top.lerp(bot, t), pt)
+}
+
+priv fn wp_eval_warp(fr: WpFrame, kind: WarpKind, b: f64, dh: f64, dv: f64, vertical: bool, pt: geom.Pt) -> geom.Pt {
+    let u0 = (pt.x - fr.cx) / fr.hw
+    let v0 = (pt.y - fr.cy) / fr.hh
+
+    // Smooth horizontal/vertical perspective taper (trapezoid) before bend.
+    let uc0 = geom.clamp_f64(u0, -1.25, 1.25)
+    let vc0 = geom.clamp_f64(v0, -1.25, 1.25)
+    let ut = u0 * geom.max_f64(0.15, 1.0 + dv * 0.65 * vc0)
+    let vt = v0 * geom.max_f64(0.15, 1.0 + dh * 0.65 * uc0)
+
+    let u = if vertical { vt } else { ut }
+    let v = if vertical { ut } else { vt }
+    let ha = if vertical { fr.hh } else { fr.hw }
+    let hb = if vertical { fr.hw } else { fr.hh }
+
+    let uc = geom.clamp_f64(u, -1.5, 1.5)
+    let u1 = geom.clamp_f64(u, -1.0, 1.0)
+    let v1 = geom.clamp_f64(v, -1.0, 1.0)
+    let cu = geom.max_f64(0.0, 1.0 - u1 * u1)
+    let cv = geom.max_f64(0.0, 1.0 - v1 * v1)
+
+    let oa = u * ha
+    let ob = v * hb
+
+    match kind {
+        .Arc => {
+            // True circular-arc fan bend with smooth Taylor limit as bend -> 0.
+            let theta = b * (geom.PI * 0.5)
+            let abs_t = std.f64.abs(theta)
+            let x = u * ha
+            let y = v * hb
+            if abs_t < 1.0e-4 {
+                let u2 = u * u
+                let t2 = theta * theta
+                oa = x * (1.0 - u2 * t2 / 6.0) - y * u * theta
+                let sag = 0.25 * ha * theta
+                ob = 0.5 * ha * u2 * theta + y * (1.0 - 0.5 * u2 * t2) - sag
+            } else {
+                let sgn = if b >= 0.0 { 1.0 } else { -1.0 }
+                let r_base = ha / abs_t
+                let r_min = hb * 1.08
+                let r_eff = if r_base < r_min { r_min } else { r_base }
+                let r = geom.max_f64(hb * 0.04, r_eff - sgn * y)
+                let ang = uc * abs_t
+                let (sn, cs) = std.f64.sin_cos(ang)
+                let (_, cs_max) = std.f64.sin_cos(abs_t)
+                let sag = 0.5 * r_eff * (1.0 - cs_max)
+                oa = r * sn
+                ob = sgn * (r_eff - r * cs - sag)
+            }
+        },
+        .ArcLower => {
+            let t = geom.max_f64(0.0, (v + 1.0) * 0.5)
+            let amp = if b >= 0.0 { geom.max_f64(hb * 0.85, ha * 0.25) } else { hb * 0.85 }
+            oa = u * ha
+            ob = v * hb + b * amp * cu * t
+        },
+        .ArcUpper => {
+            let t = geom.max_f64(0.0, (1.0 - v) * 0.5)
+            let amp = if b >= 0.0 { geom.max_f64(hb * 0.85, ha * 0.25) } else { hb * 0.85 }
+            oa = u * ha
+            ob = v * hb - b * amp * cu * t
+        },
+        .Arch => {
+            let amp = geom.max_f64(hb * 0.85, ha * 0.34)
+            oa = u * ha
+            ob = v * hb - b * amp * (0.5 - u1 * u1)
+        },
+        .Bulge => {
+            oa = u * ha * geom.max_f64(0.15, 1.0 + b * 0.08 * cv)
+            ob = v * hb * geom.max_f64(0.15, 1.0 + b * 0.68 * cu)
+        },
+        .ShellLower => {
+            let t = geom.clamp_f64((v + 1.0) * 0.5, 0.0, 1.25)
+            let fan = geom.max_f64(0.18, 1.0 - 0.28 * b * (1.0 - t) + 0.24 * b * t)
+            let amp = geom.max_f64(hb * 0.72, ha * 0.22)
+            oa = u * ha * fan
+            ob = v * hb + b * amp * cu * t - b * 0.18 * hb * (u1 * u1) * t
+        },
+        .ShellUpper => {
+            let t = geom.clamp_f64((1.0 - v) * 0.5, 0.0, 1.25)
+            let fan = geom.max_f64(0.18, 1.0 - 0.28 * b * (1.0 - t) + 0.24 * b * t)
+            let amp = geom.max_f64(hb * 0.72, ha * 0.22)
+            oa = u * ha * fan
+            ob = v * hb - b * amp * cu * t + b * 0.18 * hb * (u1 * u1) * t
+        },
+        .Flag => {
+            let amp = geom.max_f64(hb * 0.65, ha * 0.22)
+            oa = u * ha
+            ob = v * hb + b * amp * std.f64.sin(geom.PI * uc)
+        },
+        .Wave => {
+            let amp = geom.max_f64(hb * 0.42, ha * 0.15)
+            let env = 0.7 + 0.3 * cu
+            oa = u * ha
+            ob = v * hb + b * amp * env * std.f64.sin(geom.TAU * uc)
+                + b * 0.14 * hb * v1 * std.f64.cos(geom.PI * 1.5 * uc)
+        },
+        .Fish => {
+            let swell = -std.f64.sin(geom.PI * u1)
+            let k = geom.max_f64(0.12, 1.0 + b * (0.68 * swell + 0.20 * u1 * u1 * u1))
+            oa = u * ha
+            ob = v * hb * k
+        },
+        .Rise => {
+            let amp = geom.max_f64(hb * 0.72, ha * 0.28)
+            let s = std.f64.sin(geom.PI * 0.5 * u1)
+            oa = u * ha
+            ob = v * hb - b * amp * s
+        },
+        .Fisheye => {
+            // Smooth, strictly monotonic radial barrel (+) / pincushion (-) lens distortion.
+            // For b > 0, (1 - 0.48 * b * r2) >= 0.04 on r2 in [0, 2], so f'(r) > 0 everywhere.
+            let r2 = geom.min_f64(u * u + v * v, 2.0)
+            let k = if b >= 0.0 {
+                (1.0 + b * 0.78) / (1.0 + b * 0.48 * r2)
+            } else {
+                let a = -b * 0.62
+                1.0 - a * (1.0 - 0.5 * r2)
+            }
+            oa = u * ha * k
+            ob = v * hb * k
+        },
+        .Inflate => {
+            // Pillow-like 2D outward puff keeping all four corners anchored.
+            let puff = cu * cv
+            let kx = geom.max_f64(0.15, 1.0 + b * (0.32 * cv + 0.10 * puff))
+            let ky = geom.max_f64(0.15, 1.0 + b * (0.50 * cu + 0.10 * puff))
+            oa = u * ha * kx
+            ob = v * hb * ky
+        },
+        .Squeeze => {
+            let kx = geom.max_f64(0.15, 1.0 - b * 0.48 * cv)
+            let ky = geom.max_f64(0.15, 1.0 + b * 0.44 * cu)
+            oa = u * ha * kx
+            ob = v * hb * ky
+        },
+        .Twist => {
+            let r2 = u * u + v * v
+            let t = geom.max_f64(0.0, 1.0 - r2 * 0.5)
+            let ang = b * geom.PI * 0.85 * t * t
+            let (sn, cs) = std.f64.sin_cos(ang)
+            let ru = u * cs - v * sn
+            let rv = u * sn + v * cs
+            oa = ru * ha
+            ob = rv * hb
+        },
+    }
+
+    let ox = if vertical { ob } else { oa }
+    let oy = if vertical { oa } else { ob }
+    wp_safe_pt(geom.Pt.new(fr.cx + ox, fr.cy + oy), pt)
+}
+
+@inline
+priv fn wp_eval_twist(fr: WpFrame, ang_rad: f64, inv_rad: f64, pt: geom.Pt) -> geom.Pt {
+    let dx = pt.x - fr.cx
+    let dy = pt.y - fr.cy
+    let rn = geom.min_f64(1.0, std.f64.sqrt(dx * dx + dy * dy) * inv_rad)
+    let f = (1.0 - rn) * (1.0 - rn)
+    let (sn, cs) = std.f64.sin_cos(ang_rad * f)
+    wp_safe_pt(geom.Pt.new(fr.cx + dx * cs - dy * sn, fr.cy + dx * sn + dy * cs), pt)
+}
+
+@derive(Copy, Eq, Show)
+priv enum WpMapKind {
+    Warp
+    Twist
+    Quad
+}
+
+@derive(Copy, Eq, Show)
+priv struct WpMapper {
+    mode: WpMapKind
+    fr: WpFrame
+    wkind: WarpKind
+    bend: f64
+    dh: f64
+    dv: f64
+    vertical: bool
+    twist_rad: f64
+    twist_inv_r: f64
+    qm: WpQuadMap
+}
+
+@inline
+priv fn wp_map_pt(mp: WpMapper, pt: geom.Pt) -> geom.Pt {
+    match mp.mode {
+        .Warp => wp_eval_warp(mp.fr, mp.wkind, mp.bend, mp.dh, mp.dv, mp.vertical, pt),
+        .Twist => wp_eval_twist(mp.fr, mp.twist_rad, mp.twist_inv_r, pt),
+        .Quad => wp_eval_quad(mp.qm, pt),
+    }
+}
+
+priv fn wp_empty_quad() -> WpQuadMap {
+    let z = geom.Pt.zero()
+    WpQuadMap {
+        x0: 0.0, y0: 0.0, w: 1.0, h: 1.0,
+        q0: z, q1: z, q2: z, q3: z,
+        is_proj: false,
+        ha: 0.0, hb: 0.0, hc: 0.0, hd: 0.0, he: 0.0, hf: 0.0, hg: 0.0, hh: 0.0,
+    }
+}
+
+/// Applies a smooth nonlinear point map to `v` via adaptive subdivision and exact 4-point
+/// cubic interpolation, preserving `fill_rule`, `bool_op`, and open/closed contours.
+priv fn wp_apply_map(
+    v: doc.VectorData,
+    mp: WpMapper,
+    density: f64,
+    max_per_seg: u64,
+) -> doc.VectorData {
+    let (contours, total_in) = wp_extract_contours(v)
+    if contours.len() == 0u64 { return v.clone() }
+    let span = geom.max_f64(1.0, geom.max_f64(mp.fr.hw * 2.0, mp.fr.hh * 2.0))
+
+    // Cap per-segment subdivision dynamically when the input path is already dense.
+    let avg_budget = if total_in > 0u64 { MAX_WARP_SEGS / total_in } else { max_per_seg }
+    let eff_max = if avg_budget == 0u64 { 1u64 } else if avg_budget < max_per_seg { avg_budget } else { max_per_seg }
+
+    let pb = PathBuilder.with_fill_rule(v.fill_rule)
+    let emitted: u64 = 0u64
+
+    for ci in 0u64..contours.len() {
+        let c = contours[ci]
+        let ms = wp_map_pt(mp, c.start)
+        pb.move_to(ms.x, ms.y)
+        for si in 0u64..c.segs.len() {
+            if emitted >= MAX_WARP_SEGS { break }
+            let seg = c.segs[si]
+            let len = wp_seg_ctrl_len(seg)
+            let rel = len / span
+            let want_f = std.f64.ceil(rel * density)
+            let k: u64 = if !std.f64.is_finite(want_f) || want_f < 1.0 { 1u64 } else { want_f.to_u64() }
+            if rel > 0.15 && k < 4u64 { k = 4u64 }
+            else if rel > 0.04 && k < 2u64 { k = 2u64 }
+            if k > eff_max { k = eff_max }
+            let rem = MAX_WARP_SEGS - emitted
+            if k > rem { k = rem }
+            if k == 0u64 { break }
+
+            let dt = 1.0 / k.to_f64()
+            let q0 = wp_map_pt(mp, seg.p0)
+            for j in 0u64..k {
+                let t0 = j.to_f64() * dt
+                let t1 = if j + 1u64 == k { 1.0 } else { (j + 1u64).to_f64() * dt }
+                let q1 = wp_map_pt(mp, wp_eval_seg(seg, t0 + dt / 3.0))
+                let q2 = wp_map_pt(mp, wp_eval_seg(seg, t0 + 2.0 * dt / 3.0))
+                let q3 = if j + 1u64 == k { wp_map_pt(mp, seg.p3) } else { wp_map_pt(mp, wp_eval_seg(seg, t1)) }
+                // Exact 4-point cubic Bezier interpolation through t = 0, 1/3, 2/3, 1.
+                let c1 = geom.Pt.new(
+                    (-5.0 * q0.x + 18.0 * q1.x - 9.0 * q2.x + 2.0 * q3.x) / 6.0,
+                    (-5.0 * q0.y + 18.0 * q1.y - 9.0 * q2.y + 2.0 * q3.y) / 6.0,
+                )
+                let c2 = geom.Pt.new(
+                    (2.0 * q0.x - 9.0 * q1.x + 18.0 * q2.x - 5.0 * q3.x) / 6.0,
+                    (2.0 * q0.y - 9.0 * q1.y + 18.0 * q2.y - 5.0 * q3.y) / 6.0,
+                )
+                let sc1 = wp_safe_pt(c1, q0.lerp(q3, 1.0 / 3.0))
+                let sc2 = wp_safe_pt(c2, q0.lerp(q3, 2.0 / 3.0))
+                pb.cubic_to(sc1.x, sc1.y, sc2.x, sc2.y, q3.x, q3.y)
+                q0 = q3
+                emitted += 1u64
+            }
+        }
+        if c.closed { pb.close() }
+    }
+    let out = pb.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Public Warp API
+// ---------------------------------------------------------------------------
+
+/// Warps `v` using its own tight bounding box.
+pub fn warp_path(v: doc.VectorData, p: WarpParams) -> doc.VectorData {
+    if v.verbs.len() == 0u64 { return v.clone() }
+    let bb = path_bounds(v)
+    if !bb.is_valid() { return v.clone() }
+    warp_path_in_bounds(v, bb, p)
+}
+
+/// Warps `v` relative to an explicit shared `bounds` (for warping multi-shape selections together).
+/// Returns an exact unchanged copy when `bend`, `distort_h`, and `distort_v` are all `0`.
+pub fn warp_path_in_bounds(v: doc.VectorData, bounds: geom.Rect, p: WarpParams) -> doc.VectorData {
+    if v.verbs.len() == 0u64 || !bounds.is_valid() { return v.clone() }
+    let bend = geom.clamp_f64(geom.finite_or(p.bend, 0.0), -100.0, 100.0) / 100.0
+    let dh = geom.clamp_f64(geom.finite_or(p.distort_h, 0.0), -100.0, 100.0) / 100.0
+    let dv = geom.clamp_f64(geom.finite_or(p.distort_v, 0.0), -100.0, 100.0) / 100.0
+    if bend == 0.0 && dh == 0.0 && dv == 0.0 {
+        return v.clone()
+    }
+    let fr = wp_make_frame(bounds)
+    let density = match p.kind {
+        .Wave => 12.0,
+        .Twist => 12.0,
+        .Fisheye => 10.0,
+        .Flag => 10.0,
+        .Fish => 10.0,
+        _ => 8.0,
+    }
+    let mp = WpMapper {
+        mode: .Warp,
+        fr,
+        wkind: p.kind,
+        bend,
+        dh,
+        dv,
+        vertical: p.vertical,
+        twist_rad: 0.0,
+        twist_inv_r: 1.0,
+        qm: wp_empty_quad(),
+    }
+    wp_apply_map(v, mp, density, 16u64)
+}
+
+// ---------------------------------------------------------------------------
+// Distort implementations
+// ---------------------------------------------------------------------------
+
+/// Emits an open or closed polyline as either sharp line segments or smooth C1 Catmull-Rom cubics.
+priv fn wp_emit_poly(mut pb: PathBuilder, pts: [geom.Pt], closed: bool, smooth: bool) {
+    let n = pts.len()
+    if n == 0u64 { return }
+    pb.move_to(pts[0u64].x, pts[0u64].y)
+    if n == 1u64 { return }
+    if !smooth || (n == 2u64 && !closed) {
+        for i in 1u64..n {
+            pb.line_to(pts[i].x, pts[i].y)
+        }
+        if closed { pb.close() }
+        return
+    }
+    let nseg = if closed { n } else { n - 1u64 }
+    let inv6 = 1.0 / 6.0
+    for i in 0u64..nseg {
+        let p1 = pts[i]
+        let p2 = pts[(i + 1u64) % n]
+        let p0 = if i == 0u64 {
+            if closed { pts[n - 1u64] } else { p1.add(p1.sub(p2)) }
+        } else {
+            pts[i - 1u64]
+        }
+        let p3 = if i + 2u64 < n {
+            pts[i + 2u64]
+        } else if closed {
+            pts[(i + 2u64) % n]
+        } else {
+            p2.add(p2.sub(p1))
+        }
+        let c1 = wp_safe_pt(p1.add(p2.sub(p0).scale(inv6)), p1.lerp(p2, 1.0 / 3.0))
+        let c2 = wp_safe_pt(p2.sub(p3.sub(p1).scale(inv6)), p1.lerp(p2, 2.0 / 3.0))
+        pb.cubic_to(c1.x, c1.y, c2.x, c2.y, p2.x, p2.y)
+    }
+    if closed { pb.close() }
+}
+
+/// Samples a cubic segment at `m` equal-arc-length parameter steps (`0..=m`), returning `t` values.
+priv fn wp_arc_len_params(seg: WpSeg, m: u64) -> Vec<f64> {
+    let ts: Vec<f64> = Vec.with_capacity(m + 1u64)
+    if seg.is_line || m <= 1u64 {
+        let inv = 1.0 / m.to_f64()
+        for k in 0u64..=m { ts.push(if k == m { 1.0 } else { k.to_f64() * inv }) }
+        return ts
+    }
+    let cum: Vec<f64> = Vec.with_capacity(WP_ARC_LUT_N + 1u64)
+    cum.push(0.0)
+    let prev = seg.p0
+    let acc = 0.0
+    for i in 1u64..=WP_ARC_LUT_N {
+        let t = i.to_f64() / WP_ARC_LUT_N.to_f64()
+        let p = wp_eval_seg(seg, t)
+        acc += prev.dist(p)
+        cum.push(acc)
+        prev = p
+    }
+    if acc <= 1.0e-12 {
+        let inv = 1.0 / m.to_f64()
+        for k in 0u64..=m { ts.push(if k == m { 1.0 } else { k.to_f64() * inv }) }
+        return ts
+    }
+    ts.push(0.0)
+    let li: u64 = 0u64
+    for k in 1u64..m {
+        let target = acc * (k.to_f64() / m.to_f64())
+        while li + 1u64 < WP_ARC_LUT_N && cum[li + 1u64] < target {
+            li += 1u64
+        }
+        let s0 = cum[li]
+        let s1 = cum[li + 1u64]
+        let frac = if s1 - s0 > 1.0e-12 { (target - s0) / (s1 - s0) } else { 0.0 }
+        ts.push((li.to_f64() + geom.clamp_f64(frac, 0.0, 1.0)) / WP_ARC_LUT_N.to_f64())
+    }
+    ts.push(1.0)
+    ts
+}
+
+priv fn wp_distort_pucker_bloat(v: doc.VectorData, fr: WpFrame, amount: f64) -> doc.VectorData {
+    let t = geom.clamp_f64(geom.finite_or(amount, 0.0), -200.0, 200.0) / 100.0
+    if t == 0.0 { return v.clone() }
+    let (contours, _) = wp_extract_contours(v)
+    if contours.len() == 0u64 { return v.clone() }
+    let c = geom.Pt.new(fr.cx, fr.cy)
+    let sa = 1.0 - t
+    let sh = 1.0 + t
+    let pb = PathBuilder.with_fill_rule(v.fill_rule)
+    for ci in 0u64..contours.len() {
+        let ct = contours[ci]
+        let ms = wp_safe_pt(c.add(ct.start.sub(c).scale(sa)), ct.start)
+        pb.move_to(ms.x, ms.y)
+        for si in 0u64..ct.segs.len() {
+            let s = ct.segs[si]
+            let c1 = wp_safe_pt(c.add(s.c1.sub(c).scale(sh)), s.c1)
+            let c2 = wp_safe_pt(c.add(s.c2.sub(c).scale(sh)), s.c2)
+            let p3 = wp_safe_pt(c.add(s.p3.sub(c).scale(sa)), s.p3)
+            pb.cubic_to(c1.x, c1.y, c2.x, c2.y, p3.x, p3.y)
+        }
+        if ct.closed { pb.close() }
+    }
+    let out = pb.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+priv fn wp_distort_zigzag(v: doc.VectorData, fr: WpFrame, p: DistortParams) -> doc.VectorData {
+    let ref_span = geom.max_f64(fr.raw_w, fr.raw_h)
+    let raw_amt = geom.clamp_f64(geom.finite_or(p.amount, 0.0), 0.0, 200.0)
+    let size = if p.relative { raw_amt * 0.01 * geom.max_f64(ref_span, 1.0) } else { raw_amt }
+    if size <= 1.0e-9 { return v.clone() }
+    let ridges = geom.clamp_f64(std.f64.round(geom.finite_or(p.detail, 6.0)), 1.0, 40.0).to_u64()
+    let want_m = ridges + 1u64
+
+    let (contours, total_in) = wp_extract_contours(v)
+    if contours.len() == 0u64 { return v.clone() }
+    let avg_budget = if total_in > 0u64 { MAX_WARP_SEGS / total_in } else { want_m }
+    let eff_m = if avg_budget < 2u64 { 1u64 } else if avg_budget < want_m { avg_budget } else { want_m }
+
+    let pb = PathBuilder.with_fill_rule(v.fill_rule)
+    let emitted: u64 = 0u64
+    for ci in 0u64..contours.len() {
+        let ct = contours[ci]
+        if ct.segs.len() == 0u64 {
+            pb.move_to(ct.start.x, ct.start.y)
+            continue
+        }
+        let pts: Vec<geom.Pt> = []
+        pts.push(ct.start)
+        for si in 0u64..ct.segs.len() {
+            if emitted >= MAX_WARP_SEGS { break }
+            let seg = ct.segs[si]
+            let rem = MAX_WARP_SEGS - emitted
+            let m = if eff_m > rem { rem } else { eff_m }
+            let ts = wp_arc_len_params(seg, m)
+            let chord_n = seg.p3.sub(seg.p0).perp().norm()
+            let sign = 1.0
+            for k in 1u64..m {
+                let t = ts[k]
+                let base = wp_eval_seg(seg, t)
+                let tan = wp_eval_seg_tan(seg, t)
+                let nrm = if tan.len_sq() > 1.0e-18 { tan.perp().norm() } else { chord_n }
+                pts.push(wp_safe_pt(base.add(nrm.scale(sign * size)), base))
+                sign = -sign
+            }
+            let is_last = si + 1u64 == ct.segs.len()
+            if !(ct.closed && is_last) {
+                pts.push(seg.p3)
+            }
+            emitted += m
+        }
+        wp_emit_poly(mut pb, pts.view_of(), ct.closed, p.smooth)
+    }
+    let out = pb.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+priv fn wp_distort_roughen(v: doc.VectorData, fr: WpFrame, p: DistortParams) -> doc.VectorData {
+    let ref_span = geom.max_f64(fr.raw_w, fr.raw_h)
+    let raw_amt = geom.clamp_f64(geom.finite_or(p.amount, 0.0), 0.0, 200.0)
+    let size = if p.relative { raw_amt * 0.01 * geom.max_f64(ref_span, 1.0) } else { raw_amt }
+    if size <= 1.0e-9 { return v.clone() }
+    let detail = geom.clamp_f64(geom.finite_or(p.detail, 6.0), 1.0, 40.0)
+
+    let (contours, total_in) = wp_extract_contours(v)
+    if contours.len() == 0u64 { return v.clone() }
+    let avg_budget = if total_in > 0u64 { MAX_WARP_SEGS / total_in } else { 40u64 }
+    let eff_max = if avg_budget == 0u64 { 1u64 } else if avg_budget < 40u64 { avg_budget } else { 40u64 }
+
+    let pb = PathBuilder.with_fill_rule(v.fill_rule)
+    let emitted: u64 = 0u64
+    for ci in 0u64..contours.len() {
+        let ct = contours[ci]
+        if ct.segs.len() == 0u64 {
+            let dx = wp_hash_signed(p.seed, ci, 0u64, 0u64) * size
+            let dy = wp_hash_signed(p.seed, ci, 0u64, 1u64) * size
+            let sp = wp_safe_pt(geom.Pt.new(ct.start.x + dx, ct.start.y + dy), ct.start)
+            pb.move_to(sp.x, sp.y)
+            continue
+        }
+        let pts: Vec<geom.Pt> = []
+        pts.push(ct.start)
+        for si in 0u64..ct.segs.len() {
+            if emitted >= MAX_WARP_SEGS { break }
+            let seg = ct.segs[si]
+            let len = wp_seg_ctrl_len(seg)
+            let want = geom.clamp_f64(std.f64.round(len * detail / 100.0), 1.0, 40.0).to_u64()
+            let m = if want > eff_max { eff_max } else { want }
+            let rem = MAX_WARP_SEGS - emitted
+            if m > rem { m = rem }
+            let ts = wp_arc_len_params(seg, m)
+            for k in 1u64..m {
+                pts.push(wp_eval_seg(seg, ts[k]))
+            }
+            let is_last = si + 1u64 == ct.segs.len()
+            if !(ct.closed && is_last) {
+                pts.push(seg.p3)
+            }
+            emitted += m
+        }
+        // Displace each unique vertex once so closed-contour seams remain strictly continuous.
+        for vi in 0u64..pts.len() {
+            let base = pts[vi]
+            let dx = wp_hash_signed(p.seed, ci, vi, 0u64) * size
+            let dy = wp_hash_signed(p.seed, ci, vi, 1u64) * size
+            pts[vi] = wp_safe_pt(geom.Pt.new(base.x + dx, base.y + dy), base)
+        }
+        wp_emit_poly(mut pb, pts.view_of(), ct.closed, p.smooth)
+    }
+    let out = pb.build()
+    out.bool_op = v.bool_op
+    out
+}
+
+priv fn wp_distort_tweak(v: doc.VectorData, fr: WpFrame, p: DistortParams) -> doc.VectorData {
+    if !p.move_anchors && !p.move_handles { return v.clone() }
+    let ref_span = geom.max_f64(geom.max_f64(fr.raw_w, fr.raw_h), 1.0)
+    let rx = geom.clamp_f64(geom.finite_or(p.amount, 0.0), 0.0, 200.0)
+    let ry = geom.clamp_f64(geom.finite_or(p.amount_v, 0.0), 0.0, 200.0)
+    let ax = if p.relative { rx * 0.01 * ref_span } else { rx }
+    let ay = if p.relative { ry * 0.01 * ref_span } else { ry }
+    if ax <= 1.0e-9 && ay <= 1.0e-9 { return v.clone() }
+
+    let anchors = extract_anchors(v)
+    if anchors.len() == 0u64 { return v.clone() }
+
+    // Promote straight edges to 1/3 and 2/3 cubic handles when tweaking handles without anchors.
+    if p.move_handles && !p.move_anchors {
+        let ranges = contour_ranges(anchors.view_of())
+        for ci in 0u64..ranges.len() {
+            let (s, e, closed) = ranges[ci]
+            let len = e - s
+            if len < 2u64 { continue }
+            let nseg = if closed { len } else { len - 1u64 }
+            for k in 0u64..nseg {
+                let i0 = s + k
+                let i1 = s + ((k + 1u64) % len)
+                let u = anchors[i0]
+                let w = anchors[i1]
+                if !u.has_out && !w.has_in {
+                    u.out_h = u.pos.lerp(w.pos, 1.0 / 3.0)
+                    u.has_out = true
+                    w.in_h = u.pos.lerp(w.pos, 2.0 / 3.0)
+                    w.has_in = true
+                    anchors[i0] = u
+                    anchors[i1] = w
+                }
+            }
+        }
+    }
+
+    for i in 0u64..anchors.len() {
+        let a = anchors[i]
+        if !vec_finite_pt(a.pos) { continue }
+        if p.move_anchors {
+            let dx = wp_hash_signed(p.seed, i, 0u64, 0u64) * ax
+            let dy = wp_hash_signed(p.seed, i, 0u64, 1u64) * ay
+            a.pos = wp_safe_pt(geom.Pt.new(a.pos.x + dx, a.pos.y + dy), a.pos)
+            a.in_h = wp_safe_pt(geom.Pt.new(a.in_h.x + dx, a.in_h.y + dy), a.pos)
+            a.out_h = wp_safe_pt(geom.Pt.new(a.out_h.x + dx, a.out_h.y + dy), a.pos)
+        }
+        if p.move_handles {
+            if a.has_in {
+                let dx = wp_hash_signed(p.seed, i, 1u64, 0u64) * ax
+                let dy = wp_hash_signed(p.seed, i, 1u64, 1u64) * ay
+                a.in_h = wp_safe_pt(geom.Pt.new(a.in_h.x + dx, a.in_h.y + dy), a.in_h)
+            }
+            if a.has_out {
+                let dx = wp_hash_signed(p.seed, i, 2u64, 0u64) * ax
+                let dy = wp_hash_signed(p.seed, i, 2u64, 1u64) * ay
+                a.out_h = wp_safe_pt(geom.Pt.new(a.out_h.x + dx, a.out_h.y + dy), a.out_h)
+            }
+        }
+        anchors[i] = a
+    }
+    let out = anchors_to_path(anchors.view_of(), v.fill_rule)
+    out.bool_op = v.bool_op
+    out
+}
+
+/// Distorts `v` using its own tight bounding box.
+pub fn distort_path(v: doc.VectorData, p: DistortParams) -> doc.VectorData {
+    if v.verbs.len() == 0u64 { return v.clone() }
+    let bb = path_bounds(v)
+    if !bb.is_valid() { return v.clone() }
+    distort_path_in_bounds(v, bb, p)
+}
+
+/// Distorts `v` relative to an explicit shared `bounds`.
+pub fn distort_path_in_bounds(v: doc.VectorData, bounds: geom.Rect, p: DistortParams) -> doc.VectorData {
+    if v.verbs.len() == 0u64 || !bounds.is_valid() { return v.clone() }
+    let fr = wp_make_frame(bounds)
+    match p.kind {
+        .PuckerBloat => wp_distort_pucker_bloat(v, fr, p.amount),
+        .Roughen => wp_distort_roughen(v, fr, p),
+        .ZigZag => wp_distort_zigzag(v, fr, p),
+        .Tweak => wp_distort_tweak(v, fr, p),
+        .Twist => {
+            let deg = geom.clamp_f64(geom.finite_or(p.amount, 0.0), -720.0, 720.0)
+            if std.f64.abs(deg) <= 1.0e-9 { return v.clone() }
+            let rad = geom.max_f64(1.0, std.f64.sqrt(fr.hw * fr.hw + fr.hh * fr.hh))
+            let density = geom.clamp_f64(8.0 + std.f64.abs(deg) / 24.0, 8.0, 32.0)
+            let mp = WpMapper {
+                mode: .Twist,
+                fr,
+                wkind: .Twist,
+                bend: 0.0, dh: 0.0, dv: 0.0, vertical: false,
+                twist_rad: deg * geom.DEG_TO_RAD,
+                twist_inv_r: 1.0 / rad,
+                qm: wp_empty_quad(),
+            }
+            wp_apply_map(v, mp, density, 32u64)
+        },
+        .FreeDistort => {
+            let tl = if vec_finite_pt(p.tl) { p.tl } else { geom.Pt.zero() }
+            let tr = if vec_finite_pt(p.tr) { p.tr } else { geom.Pt.zero() }
+            let br = if vec_finite_pt(p.br) { p.br } else { geom.Pt.zero() }
+            let bl = if vec_finite_pt(p.bl) { p.bl } else { geom.Pt.zero() }
+            if tl.len_sq() <= 1.0e-24 && tr.len_sq() <= 1.0e-24
+                && br.len_sq() <= 1.0e-24 && bl.len_sq() <= 1.0e-24 {
+                return v.clone()
+            }
+            let qm = wp_build_quad_map(fr, tl, tr, br, bl)
+            let mp = WpMapper {
+                mode: .Quad,
+                fr,
+                wkind: .Arc,
+                bend: 0.0, dh: 0.0, dv: 0.0, vertical: false,
+                twist_rad: 0.0, twist_inv_r: 1.0,
+                qm,
+            }
+            wp_apply_map(v, mp, 6.0, 12u64)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline tests
+// ---------------------------------------------------------------------------
+
+priv fn wp_all_finite(v: doc.VectorData) -> bool {
+    for i in 0u64..v.pts.len() {
+        if !vec_finite_pt(v.pts[i]) { return false }
+    }
+    true
+}
+
+priv fn wp_count_segs(v: doc.VectorData) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..v.verbs.len() {
+        let vb = v.verbs[i]
+        if vb == doc.VERB_LINE || vb == doc.VERB_QUAD || vb == doc.VERB_CUBIC { n += 1u64 }
+    }
+    n
+}
+
+test "warp: all 15 presets, identity, vertical, degenerate line, NaN safety, and cap" {
+    let rect = parse_svg_d("M 0 0 L 200 0 L 200 80 L 0 80 Z")
+    rect.fill_rule = .EvenOdd
+
+    // Exact identity when bend == distort_h == distort_v == 0.
+    let id = warp_path(rect, WarpParams { kind: .Arc, bend: 0.0, distort_h: 0.0, distort_v: 0.0, vertical: false })
+    assert id == rect
+
+    // All 15 kinds: tag round-trip, finite, closed, fill_rule preserved, distinct from input.
+    let kinds = all_warp_kinds()
+    assert kinds.len() == 15u64
+    let sigs: Vec<str> = []
+    for i in 0u64..kinds.len() {
+        let k = kinds[i]
+        assert WarpKind.from_tag(k.tag()) == k
+        assert k.label().len() > 0u64
+        let w = warp_path(rect, WarpParams { kind: k, bend: 55.0, distort_h: 0.0, distort_v: 0.0, vertical: false })
+        assert w.closed && w.fill_rule == .EvenOdd
+        assert wp_all_finite(w)
+        assert wp_count_segs(w) >= 16u64
+        let d = to_svg_d(w, 2u32)
+        for j in 0u64..sigs.len() {
+            assert sigs[j] != d
+        }
+        sigs.push(move d)
+
+        // Negative bend + vertical + perspective taper + NaN safety.
+        let wv = warp_path(rect, WarpParams { kind: k, bend: -50.0, distort_h: 25.0, distort_v: -20.0, vertical: true })
+        assert wv.closed && wp_all_finite(wv)
+    }
+
+    // ArcLower keeps top edge flat at y=0; ArcUpper keeps bottom edge flat at y=80.
+    let al = warp_path(rect, WarpParams { kind: .ArcLower, bend: 60.0 })
+    let alb = path_bounds(al)
+    assert geom.approx_eq(alb.y, 0.0, 1.0e-3) && alb.bottom() > 95.0
+    let au = warp_path(rect, WarpParams { kind: .ArcUpper, bend: 60.0 })
+    let aub = path_bounds(au)
+    assert aub.y < -15.0 && geom.approx_eq(aub.bottom(), 80.0, 1.0e-3)
+
+    // Smooth Arc limit near bend = 0.
+    let tiny = warp_path(rect, WarpParams { kind: .Arc, bend: 0.001 })
+    let tb = path_bounds(tiny)
+    assert wp_all_finite(tiny) && geom.approx_eq(tb.w, 200.0, 0.05) && geom.approx_eq(tb.h, 80.0, 0.05)
+
+    // Degenerate zero-height horizontal line still arcs and waves cleanly.
+    let line = parse_svg_d("M 0 50 L 200 50")
+    let wl = warp_path(line, WarpParams { kind: .Arc, bend: 60.0 })
+    assert !wl.closed && wp_all_finite(wl) && path_bounds(wl).h > 10.0
+    let wf = warp_path(line, WarpParams { kind: .Flag, bend: 60.0 })
+    assert !wf.closed && wp_all_finite(wf) && path_bounds(wf).h > 10.0
+
+    // NaN/Inf params fall back cleanly to identity / clamped bounds.
+    let wn = warp_path(rect, WarpParams { kind: .Fisheye, bend: std.f64.NAN, distort_h: std.f64.INFINITY, distort_v: -std.f64.INFINITY })
+    assert wn == rect
+
+    // Huge input stays strictly bounded by MAX_WARP_SEGS.
+    let hb = PathBuilder.new()
+    hb.move_to(0.0, 0.0)
+    for i in 1u64..20000u64 {
+        hb.line_to((i % 200u64).to_f64(), (i / 200u64).to_f64())
+    }
+    let hw = warp_path(hb.build(), WarpParams { kind: .Wave, bend: 80.0 })
+    assert wp_count_segs(hw) <= MAX_WARP_SEGS && wp_all_finite(hw)
+}
+
+test "warp: all 6 distorts (pucker/bloat, zigzag, roughen, twist, tweak, free distort)" {
+    let sq = parse_svg_d("M 0 0 L 100 0 L 100 100 L 0 100 Z")
+
+    // Tag round-trip.
+    assert DistortKind.from_tag(DistortKind.FreeDistort.tag()) == .FreeDistort
+    assert DistortKind.from_tag(DistortKind.ZigZag.tag()) == .ZigZag
+    assert DistortKind.PuckerBloat.label().len() > 0u64
+
+    // Pucker & Bloat identity, clover (+60), sparkle star (-60).
+    assert distort_path(sq, DistortParams { kind: .PuckerBloat, amount: 0.0 }) == sq
+    let bloat = distort_path(sq, DistortParams { kind: .PuckerBloat, amount: 60.0 })
+    assert bloat.closed && wp_count_segs(bloat) == 4u64 && wp_all_finite(bloat)
+    // Corners pulled inward to (30, 30); edge midpoints pushed outward past y=0.
+    let ba = extract_anchors(bloat)
+    assert ba.len() == 4u64 && geom.approx_eq(ba[0u64].pos.x, 30.0, 1.0e-6)
+    assert path_bounds(bloat).y < -10.0
+
+    let pucker = distort_path(sq, DistortParams { kind: .PuckerBloat, amount: -60.0 })
+    let pa = extract_anchors(pucker)
+    assert pa.len() == 4u64 && geom.approx_eq(pa[0u64].pos.x, -30.0, 1.0e-6)
+    // Concave: top midpoint (50, 0) is now outside the puckered star, center (50, 50) inside.
+    assert !point_in_path(pucker, geom.Pt.new(50.0, 5.0), 0.25)
+    assert point_in_path(pucker, geom.Pt.new(50.0, 50.0), 0.25)
+
+    // ZigZag sharp & smooth.
+    assert distort_path(sq, DistortParams { kind: .ZigZag, amount: 0.0 }) == sq
+    let zzs = distort_path(sq, DistortParams { kind: .ZigZag, amount: 8.0, detail: 4.0, smooth: false })
+    assert zzs.closed && wp_all_finite(zzs) && path_bounds(zzs).w > 110.0
+    let zzc = distort_path(sq, DistortParams { kind: .ZigZag, amount: 8.0, detail: 4.0, smooth: true })
+    assert zzc.closed && wp_all_finite(zzc)
+    let has_c = false
+    for i in 0u64..zzc.verbs.len() { if zzc.verbs[i] == doc.VERB_CUBIC { has_c = true } }
+    assert has_c
+
+    // Roughen deterministic & seed-sensitive & seam-continuous.
+    let r1 = distort_path(sq, DistortParams { kind: .Roughen, amount: 10.0, detail: 6.0, smooth: true, seed: 42u32 })
+    let r2 = distort_path(sq, DistortParams { kind: .Roughen, amount: 10.0, detail: 6.0, smooth: true, seed: 42u32 })
+    let r3 = distort_path(sq, DistortParams { kind: .Roughen, amount: 10.0, detail: 6.0, smooth: true, seed: 99u32 })
+    assert r1 == r2 && r1 != r3 && r1.closed && wp_all_finite(r1)
+
+    // Twist.
+    assert distort_path(sq, DistortParams { kind: .Twist, amount: 0.0 }) == sq
+    let tw = distort_path(sq, DistortParams { kind: .Twist, amount: 180.0 })
+    assert tw.closed && wp_all_finite(tw) && wp_count_segs(tw) >= 24u64
+
+    // Tweak handles-only promotes straight lines to cubics while keeping anchors pinned.
+    let tk = distort_path(sq, DistortParams {
+        kind: .Tweak, amount: 15.0, amount_v: 15.0,
+        move_anchors: false, move_handles: true, seed: 7u32,
+    })
+    let tka = extract_anchors(tk)
+    assert tka.len() == 4u64 && geom.approx_eq(tka[0u64].pos.x, 0.0, 1.0e-9) && tka[0u64].has_out
+
+    // FreeDistort: identity, convex projective trapezoid, and concave bilinear fallback.
+    assert distort_path(sq, DistortParams { kind: .FreeDistort }) == sq
+    let fd = distort_path(sq, DistortParams {
+        kind: .FreeDistort,
+        tl: geom.Pt.new(20.0, 10.0),
+        tr: geom.Pt.new(-20.0, 10.0),
+        br: geom.Pt.new(10.0, 0.0),
+        bl: geom.Pt.new(-10.0, 0.0),
+    })
+    assert fd.closed && wp_all_finite(fd)
+    let fdb = path_bounds(fd)
+    assert geom.approx_eq(fdb.x, -10.0, 0.05) && geom.approx_eq(fdb.right(), 110.0, 0.05)
+    assert geom.approx_eq(fdb.y, 10.0, 0.05) && geom.approx_eq(fdb.bottom(), 100.0, 0.05)
+
+    let fdc = distort_path(sq, DistortParams {
+        kind: .FreeDistort,
+        tl: geom.Pt.new(80.0, 80.0),
+    })
+    assert fdc.closed && wp_all_finite(fdc)
+}
