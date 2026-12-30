@@ -131,19 +131,27 @@ if ($LASTEXITCODE -ne 0) { throw "build-desktop: git archive failed" }
 if ($LASTEXITCODE) { throw "build-desktop: cannot unpack UI packages" }
 Remove-Item -LiteralPath $archTar -Force
 
-$patch = Join-Path $Root 'apps\desktop\patches\pkg-ui-external-tex.patch'
+$patches = @(
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-external-tex.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-magnify.patch')
+)
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
 $env:GIT_CEILING_DIRECTORIES = (Split-Path -Parent $stageAbs)
 try {
-    & git -C $stageAbs apply --unsafe-paths $patch
-    if ($LASTEXITCODE -ne 0) { throw "build-desktop: failed to apply $patch" }
+    foreach ($patch in $patches) {
+        & git -C $stageAbs apply --unsafe-paths $patch
+        if ($LASTEXITCODE -ne 0) { throw "build-desktop: failed to apply $patch" }
+    }
 } finally {
     $env:GIT_CEILING_DIRECTORIES = $prevCeil
 }
 
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\window\shell.blood') -SimpleMatch 'note_external_bound')) {
-    throw 'build-desktop: UI patch was skipped'
+    throw 'build-desktop: UI external-tex patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\host\abi.blood') -SimpleMatch 'EV_MAGNIFY')) {
+    throw 'build-desktop: UI magnify patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)

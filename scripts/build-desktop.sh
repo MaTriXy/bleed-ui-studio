@@ -2,7 +2,7 @@
 # Builds the native pure-Blood Bleed desktop binary (macOS ARM64 / Linux x86_64)
 # inside a staged workspace so apps/editor, workspace.blood, and package.lock
 # remain completely untouched for the WASM web build, and pkg/ui is fetched from
-# Blood v0.0.25 with apps/desktop/patches/pkg-ui-external-tex.patch applied.
+# Blood v0.0.25 with apps/desktop/patches/*.patch applied.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -140,12 +140,17 @@ git -C "$BLOOD_SRC" archive --format=tar --output="$archive" "$BLOOD_COMMIT" pkg
 tar -xf "$archive" -C "$STAGE_DIR"
 rm -f "$archive"
 trap - EXIT
-PATCH="${ROOT}/apps/desktop/patches/pkg-ui-external-tex.patch"
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "$PATCH"
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch; do
+    GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
+done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
     echo "error: pkg-ui-external-tex.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "EV_MAGNIFY" "${STAGE_ABS}/pkg/ui/host/abi.blood" || {
+    echo "error: pkg-ui-magnify.patch did not apply cleanly" >&2
     exit 1
 }
 
