@@ -576,10 +576,35 @@ priv fn rr_format_blocked_msg(prefix: str, rep: lint.EvalReport, repair_round: u
     std.bytes.Bytes.into_str_lossy(move msg)
 }
 
-/// Mutations return tier counts and the most important actionable findings.
-/// The evaluator orders findings by priority; rules.check retains its full report.
-priv fn rr_inline_lint_json(rep: lint.EvalReport) -> str {
-    let w = std.json.Writer.with_capacity(1024u64)
+priv fn rr_write_inline_finding(mut w: std.json.Writer, f: lint.Finding, include_bounds: bool) {
+    w.begin_object()
+    w.field_str("code", f.code)
+    w.field_str("rule", f.rule)
+    w.field_str("tier", f.tier.tag())
+    w.field_str("node_id", f.node_id.to_key())
+    w.field_str("node_name", f.node_name)
+    w.field_str("message", f.message)
+    if include_bounds {
+        w.field_str("actual", f.actual)
+        w.field_str("expected", f.expected)
+    }
+    w.field_str("suggestion", f.suggestion)
+    w.end_object()
+}
+
+/// Allowed mutations return tier counts and up to 3 hard findings (rules.check retains the full
+/// report). Blocked, rolled-back strict mutations return every blocking hard and justifiable
+/// finding (up to RR_MAX_FINDINGS_CAP) because the rejected nodes are no longer in the document.
+priv fn rr_inline_lint_json(rep: lint.EvalReport, blocked: bool = false) -> str {
+    let blocking_total = 0u64
+    if blocked {
+        for i in 0u64..rep.findings.len() {
+            let f = rep.findings[i]
+            if !f.overridden && (f.tier is .Hard | .Justifiable) { blocking_total += 1u64 }
+        }
+    }
+    let cap_hint = if blocked { 1024u64 + std.num.min(blocking_total, RR_MAX_FINDINGS_CAP) * 256u64 } else { 1024u64 }
+    let w = std.json.Writer.with_capacity(cap_hint)
     w.begin_object()
     w.field_u64("checked_nodes", rep.checked_nodes.to_u64())
     w.field_u64("hard_count", rep.hard_count.to_u64())
@@ -587,6 +612,10 @@ priv fn rr_inline_lint_json(rep: lint.EvalReport) -> str {
     w.field_u64("advisory_count", rep.advisory_count.to_u64())
     w.field_u64("overridden_count", rep.overridden_count.to_u64())
     w.field_u64("total_findings", rep.findings.len())
+    if blocked {
+        w.field_bool("rolled_back", true)
+        w.field_u64("blocking_count", blocking_total)
+    }
     w.key("genres")
     w.begin_array()
     for i in 0u64..rep.genres.len() {
@@ -599,25 +628,42 @@ priv fn rr_inline_lint_json(rep: lint.EvalReport) -> str {
     w.key("findings")
     w.begin_array()
     let shown = 0u64
-    for i in 0u64..rep.findings.len() {
-        if shown == 3u64 { break }
-        let f = rep.findings[i]
-        if f.overridden || !(f.tier is .Hard) { continue }
-        w.begin_object()
-        w.field_str("code", f.code)
-        w.field_str("rule", f.rule)
-        w.field_str("tier", f.tier.tag())
-        w.field_str("node_id", f.node_id.to_key())
-        w.field_str("node_name", f.node_name)
-        w.field_str("message", f.message)
-        w.field_str("suggestion", f.suggestion)
-        w.end_object()
-        shown += 1u64
+    if blocked {
+        for i in 0u64..rep.findings.len() {
+            if shown >= RR_MAX_FINDINGS_CAP { break }
+            let f = rep.findings[i]
+            if f.overridden || !(f.tier is .Hard) { continue }
+            rr_write_inline_finding(mut w, f, true)
+            shown += 1u64
+        }
+        for i in 0u64..rep.findings.len() {
+            if shown >= RR_MAX_FINDINGS_CAP { break }
+            let f = rep.findings[i]
+            if f.overridden || !(f.tier is .Justifiable) { continue }
+            rr_write_inline_finding(mut w, f, true)
+            shown += 1u64
+        }
+    } else {
+        for i in 0u64..rep.findings.len() {
+            if shown == 3u64 { break }
+            let f = rep.findings[i]
+            if f.overridden || !(f.tier is .Hard) { continue }
+            rr_write_inline_finding(mut w, f, false)
+            shown += 1u64
+        }
     }
     w.end_array()
-    let truncated = shown < rep.findings.len()
+    let truncated = if blocked { shown < blocking_total } else { shown < rep.findings.len() }
     w.field_bool("truncated", truncated)
-    if truncated { w.field_str("hint", "Call rules.check for the full list") }
+    if blocked {
+        if truncated {
+            w.field_str("hint", "Mutation was rolled back; showing $shown of $blocking_total blocking findings. Fix these and retry, or open a turn with agent.turn_begin to inspect with rules.check.")
+        } else {
+            w.field_str("hint", "Mutation was rolled back; all blocking findings are listed above. Fix them (or pass valid overrides for justifiable findings) and retry.")
+        }
+    } else if truncated {
+        w.field_str("hint", "Call rules.check for the full list")
+    }
     w.end_object()
     w.finish()
 }
@@ -695,9 +741,10 @@ priv fn rr_eval_mutation(
         sessions.overrides = move tmp_store
         r
     }
-    let rep_json = rr_inline_lint_json(rep)
+    let is_blocked = strict_gate && rep.blocked
+    let rep_json = rr_inline_lint_json(rep, is_blocked)
     rr_set_eval_json(mut sessions, ctx.agent_sid, rep_json)
-    if strict_gate && rep.blocked {
+    if is_blocked {
         let msg = "Mutation blocked by strict design rules (${rep.hard_count} hard, ${rep.justifiable_count} justifiable)"
         return .Err(RpcErr {
             code: "design_rules_failed",
@@ -784,9 +831,10 @@ priv fn rr_eval_mutation_pages(
     if !strict_gate || !rep.blocked {
         sessions.overrides = move work_store
     }
-    let rep_json = rr_inline_lint_json(rep)
+    let is_blocked = strict_gate && rep.blocked
+    let rep_json = rr_inline_lint_json(rep, is_blocked)
     rr_set_eval_json(mut sessions, ctx.agent_sid, rep_json)
-    if strict_gate && rep.blocked {
+    if is_blocked {
         let msg = "Mutation blocked by strict design rules (${rep.hard_count} hard, ${rep.justifiable_count} justifiable)"
         return .Err(RpcErr {
             code: "design_rules_failed",
@@ -2591,6 +2639,20 @@ test "strict batch scoping, deferred atomic lint, hidden root check, and reveal 
         mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
     )
     assert still_bad.contains(r#""code":"design_rules_failed""#)
+    assert d.live_count() == cnt_before
+
+    // A strict-mode refusal caused only by a justifiable finding includes that finding in details
+    // instead of returning findings: [] with a rules.check hint after rollback.
+    let just_bad = dispatch_rpc(
+        r##"{"v":1,"id":51,"cmd":"batch.run","params":{"commands":[{"cmd":"node.create_tree","params":{"kind":"frame","name":"Tight card","x":1900,"y":0,"w":240,"h":80,"fill":"#111111","layout":{"mode":"horizontal","pad":16,"gap":8},"children":[{"kind":"text","name":"Label","text":"Save","color":"#ffffff","size":14}]}}]}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert just_bad.contains(r#""code":"design_rules_failed""#)
+    assert just_bad.contains(r#""rolled_back":true"#)
+    assert just_bad.contains(r#""cramped-frame-margin""#)
+    assert just_bad.contains(r#""tier":"justifiable""#)
+    assert just_bad.contains(r#""truncated":false"#)
+    assert !just_bad.contains("Call rules.check for the full list")
     assert d.live_count() == cnt_before
 
     // Hidden frame: rules.check(frame_id) reports full findings including non-contrast child rules,
