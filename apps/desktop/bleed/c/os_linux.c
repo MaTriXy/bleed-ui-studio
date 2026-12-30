@@ -147,14 +147,28 @@ int32_t bd_os_next_path(uint8_t *out, size_t cap) {
     return 0;
 }
 
-static char *types[] = {"UTF8_STRING", "text/html", "image/svg+xml", "image/png", "text/plain;charset=utf-8"};
+extern uint64_t blood_linux_clipboard_write_rich(
+    uint64_t host,
+    const uint8_t *text, uint64_t tlen,
+    const uint8_t *html, uint64_t hlen,
+    const uint8_t *svg, uint64_t slen,
+    const uint8_t *png, uint64_t plen);
+extern uint64_t blood_linux_clipboard_read_kind(uint64_t host, uint32_t kind, uint8_t *out, uint64_t cap);
+
+static uint64_t g_ui_host = 0;
+
+void bd_os_set_ui_host(uint64_t ui_host) {
+    g_ui_host = ui_host;
+}
+
+static char *types[] = {"UTF8_STRING", "text/html", "image/svg+xml", "image/png", "text/plain;charset=utf-8", "text/plain"};
 typedef struct { uint8_t *bytes[4]; int lengths[4]; } Data;
 static void *clipboard(void) { return gtk_clipboard_get(gdk_atom_intern("CLIPBOARD", 0)); }
 static void provide(void *clip, void *sel, unsigned k, void *ptr) {
     (void)clip;
     Data *d = ptr;
-    if (k >= 5) return;
-    unsigned i = k == 4 ? 0 : k;
+    if (k >= 6) return;
+    unsigned i = k >= 4 ? 0 : k;
     gtk_selection_data_set(sel, gdk_atom_intern(types[k], 0), 8, d->bytes[i], d->lengths[i]);
 }
 static void clear(void *clip, void *ptr) {
@@ -165,10 +179,14 @@ static void clear(void *clip, void *ptr) {
 }
 uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, size_t h,
                           const uint8_t *svg, size_t s, const uint8_t *png, size_t p) {
+    if (g_ui_host != 0) {
+        return blood_linux_clipboard_write_rich(g_ui_host, text, (uint64_t)t, html, (uint64_t)h,
+                                               svg, (uint64_t)s, png, (uint64_t)p) != 0uLL ? 1u : 0u;
+    }
     if (!init()) return 0;
     Data *d = calloc(1, sizeof *d);
     if (!d) return 0;
-    Target targets[5];
+    Target targets[6];
     unsigned count = 0;
     const uint8_t *src[] = {text, html, svg, png};
     size_t sizes[] = {t, h, s, p};
@@ -177,16 +195,28 @@ uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, si
         memcpy(d->bytes[i], src[i], sizes[i]);
         d->lengths[i] = (int)sizes[i];
         targets[count++] = (Target){types[i], 0, i};
-        if (i == 0) targets[count++] = (Target){types[4], 0, 4};
+        if (i == 0) {
+            targets[count++] = (Target){types[4], 0, 4};
+            targets[count++] = (Target){types[5], 0, 5};
+        }
     }
-    if (count && gtk_clipboard_set_with_data(clipboard(), targets, count, provide, clear, d)) return 1;
+    if (count && gtk_clipboard_set_with_data(clipboard(), targets, count, provide, clear, d)) {
+        bd_os_pump();
+        return 1;
+    }
     clear(NULL, d);
     return 0;
 }
 uint32_t bd_os_clip_read(uint32_t kind, uint8_t *out, size_t cap) {
-    if (kind > 3 || !init()) return 0;
+    if (kind > 3) return 0;
+    if (g_ui_host != 0) {
+        uint64_t n = blood_linux_clipboard_read_kind(g_ui_host, kind, out, (uint64_t)cap);
+        return n <= UINT32_MAX ? (uint32_t)n : 0u;
+    }
+    if (!init()) return 0;
     void *sel = gtk_clipboard_wait_for_contents(clipboard(), gdk_atom_intern(types[kind], 0));
     if (!sel && !kind) sel = gtk_clipboard_wait_for_contents(clipboard(), gdk_atom_intern(types[4], 0));
+    if (!sel && !kind) sel = gtk_clipboard_wait_for_contents(clipboard(), gdk_atom_intern(types[5], 0));
     if (!sel) return 0;
     int n = gtk_selection_data_get_length(sel);
     if (n > 0 && (size_t)n <= cap) memcpy(out, gtk_selection_data_get_data(sel), n);

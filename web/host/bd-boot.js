@@ -604,7 +604,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       const meta = exportMeta.get(reqId) || { mode: "wasm" };
       exportMeta.delete(reqId);
       if (meta.mode === "download") { storage.download(meta.name || "export.png", blob, mime); return sendExt({ op: "export.done", reqId }); }
-      if (meta.mode === "clip") { try { await navigator.clipboard?.write?.([new ClipboardItem({ [mime]: blob })]); } catch {} return sendExt({ op: "export.done", reqId }); }
+      if (meta.mode === "clip") { let ok = false; try { if (navigator.clipboard?.write && typeof ClipboardItem === "function") { await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]); ok = true; } } catch {} return sendExt({ op: "export.done", reqId, ok }); }
       if (meta.mode === "rgba") {
         try {
           const bmp = await createImageBitmap(blob, { premultiplyAlpha: "premultiply" });

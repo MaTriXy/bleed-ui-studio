@@ -110,6 +110,8 @@ uint32_t bd_os_clip_read(uint32_t k, uint8_t *out, size_t cap) {
 
 void bd_os_pump(void) {}
 
+void bd_os_set_ui_host(uint64_t ui_host) { (void)ui_host; }
+
 static id tb_monitor = nil;
 static uint64_t tb_host = 0;
 static BOOL tb_armed = NO;

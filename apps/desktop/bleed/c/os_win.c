@@ -165,9 +165,23 @@ static int put_html(const uint8_t *html, size_t n) {
     return ok;
 }
 
+// Retry briefly when another process (such as a clipboard manager) holds the lock.
+static int open_clipboard(HWND hwnd) {
+    static const DWORD delays_ms[] = { 1u, 2u, 4u, 8u, 16u };
+    const size_t retries = sizeof(delays_ms) / sizeof(delays_ms[0]);
+    for (size_t attempt = 0u; ; attempt++) {
+        if (OpenClipboard(hwnd)) return 1;
+        if (attempt >= retries || GetLastError() != ERROR_ACCESS_DENIED) return 0;
+        Sleep(delays_ms[attempt]);
+    }
+}
+
+void bd_os_set_ui_host(uint64_t ui_host) { (void)ui_host; }
+
 uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, size_t h,
                           const uint8_t *svg, size_t s, const uint8_t *png, size_t p) {
-    if (!OpenClipboard(GetActiveWindow())) return 0;
+    if (!t && !h && !s && !p) return 0;
+    if (!open_clipboard(GetActiveWindow())) return 0;
     EmptyClipboard();
     int ok = 0;
     wchar_t *plain = wide(text, t);
@@ -180,7 +194,7 @@ uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, si
 }
 
 uint32_t bd_os_clip_read(uint32_t k, uint8_t *out, size_t cap) {
-    if (!OpenClipboard(NULL)) return 0;
+    if (!open_clipboard(NULL)) return 0;
     HANDLE data = GetClipboardData(format(k));
     const void *p = data ? GlobalLock(data) : NULL;
     size_t size = data ? GlobalSize(data) : 0;

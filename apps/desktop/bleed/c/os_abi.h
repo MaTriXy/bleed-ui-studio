@@ -13,6 +13,9 @@ uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, si
 // kind: plain text = 0, HTML = 1, SVG = 2, PNG = 3. Returns required byte count.
 uint32_t bd_os_clip_read(uint32_t kind, uint8_t *out, size_t cap);
 void bd_os_pump(void);
+// Binds the active pkg/ui window handle so Linux clipboard calls use the focused
+// Wayland/X11 surface (pass 0 before closing the window; no-op on macOS/Windows).
+void bd_os_set_ui_host(uint64_t ui_host);
 // macOS full-size-content titlebar double-click bridge (no-op on Windows/Linux).
 // Pass ui_host == 0 to uninstall the monitor. Writes [x, y, bar_h] (top-left pt) and returns 1.
 uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap);
