@@ -228,14 +228,24 @@ export function createStorageShim({ onDirChanged } = {}) {
     }).catch(() => { if (!done) ok(false); });
   });
 
+  const pathQueue = new Map();
+  const enqueuePath = (relPath, fn) => {
+    const prev = pathQueue.get(relPath) || Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    const done = next.then(() => {}, () => {}).then(() => { if (pathQueue.get(relPath) === done) pathQueue.delete(relPath); });
+    pathQueue.set(relPath, done);
+    return next;
+  };
+
   return {
     get kind() { return backend?.kind ?? null; },
-    read: async (relPath) => (await getBackend()).read(relPath),
-    async write(relPath, u8OrStr) {
+    read: (relPath) => enqueuePath(relPath, async () => (await getBackend()).read(relPath)),
+    write(relPath, u8OrStr) {
       if (!persisted) { persisted = true; try { navigator?.storage?.persist?.(); } catch {} }
-      return (await getBackend()).write(relPath, toU8(u8OrStr));
+      const data = toU8(u8OrStr);
+      return enqueuePath(relPath, async () => (await getBackend()).write(relPath, data));
     },
-    remove: async (relPath) => (await getBackend()).remove(relPath),
+    remove: (relPath) => enqueuePath(relPath, async () => (await getBackend()).remove(relPath)),
     exists: async (relPath) => (await getBackend()).exists(relPath),
     list: async (relDir) => (await getBackend()).list(relDir),
     supportsFsaa,

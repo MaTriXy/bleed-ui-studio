@@ -1494,6 +1494,225 @@ pub fn unpack_bleed_entries(data: [u8]) -> Result<Vec<VirtualFile>, str> {
     .Ok(move out)
 }
 
+/// Returns `true` when any live node in `d` references a non-zero pixel surface or raster mask ID.
+pub fn doc_has_pixel_surfaces(d: doc.Doc) -> bool {
+    let live = d.share_live_ids()
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !live.contains(d.nodes[i].id) { continue }
+        if d.nodes[i].pixel is .Some(pr) && (pr.surface_id != 0u64 || pr.mask_surface_id != 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bf_sig_mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    x ^ (x >> 30u64)
+}
+
+priv fn bf_collect_live_surface_ids(d: doc.Doc, store: photo.PhotoStore) -> (Vec<u64>, Vec<u64>) {
+    let live = d.share_live_ids()
+    let surf_set: Set<u64> = Set.new()
+    let mask_set: Set<u64> = Set.new()
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].deleted || !live.contains(d.nodes[i].id) { continue }
+        if d.nodes[i].pixel is .Some(pr) {
+            if pr.surface_id != 0u64 && store.surface_idx(pr.surface_id) is .Some(_) {
+                let _ = surf_set.insert(pr.surface_id)
+            }
+            if pr.mask_surface_id != 0u64 && store.mask_idx(pr.mask_surface_id) is .Some(_) {
+                let _ = mask_set.insert(pr.mask_surface_id)
+            }
+        }
+    }
+    let surf_ids: Vec<u64> = []
+    for i in 0u64..store.surfaces.len() {
+        let sid = store.surfaces[i].id
+        if surf_set.contains(sid) { surf_ids.push(sid) }
+    }
+    bf_sort_u64(mut surf_ids)
+    let mask_ids: Vec<u64> = []
+    for i in 0u64..store.masks.len() {
+        let mid = store.masks[i].id
+        if mask_set.contains(mid) { mask_ids.push(mid) }
+    }
+    bf_sort_u64(mut mask_ids)
+    (surf_ids, mask_ids)
+}
+
+/// Returns a non-zero change signature over all live pixel surfaces and raster masks referenced
+/// by `d` and present in `store`, or `0` when none are referenced.
+pub fn photo_surfaces_sig(d: doc.Doc, store: photo.PhotoStore) -> u64 {
+    let (surf_ids, mask_ids) = bf_collect_live_surface_ids(d, store)
+    if surf_ids.is_empty() && mask_ids.is_empty() { return 0u64 }
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    h = bf_sig_mix(h, surf_ids.len())
+    for i in 0u64..surf_ids.len() {
+        let sid = surf_ids[i]
+        let .Some(si) = store.surface_idx(sid) else { continue }
+        let s = store.surfaces[si]
+        h = bf_sig_mix(h, sid)
+        h = bf_sig_mix(h, (s.width.to_u64() << 32u64) | s.height.to_u64())
+        h = bf_sig_mix(h, s.rev)
+        h = bf_sig_mix(h, s.map.len())
+    }
+    h = bf_sig_mix(h, mask_ids.len())
+    for i in 0u64..mask_ids.len() {
+        let mid = mask_ids[i]
+        let .Some(mi) = store.mask_idx(mid) else { continue }
+        let m = store.masks[mi]
+        h = bf_sig_mix(h, mid)
+        h = bf_sig_mix(h, (m.width.to_u64() << 32u64) | m.height.to_u64())
+        h = bf_sig_mix(h, m.default_val.to_u64())
+        h = bf_sig_mix(h, m.rev)
+        h = bf_sig_mix(h, m.map.len())
+    }
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Encodes all live pixel surfaces and raster masks referenced by `d` into a single deterministic
+/// `BDSP` v1 binary bundle (`surfaces.json` + deduplicated `BDT1` tiles) for local project storage.
+/// Returns an empty buffer when `d` references no live surfaces or masks in `store`.
+pub fn export_surfaces_bundle(d: doc.Doc, store: photo.PhotoStore) -> Vec<u8> {
+    let (surf_ids, mask_ids) = bf_collect_live_surface_ids(d, store)
+    if surf_ids.is_empty() && mask_ids.is_empty() { return [] }
+    let ts = photo.TILE_SIZE.to_u64()
+    let tile_blobs: Map<str, Vec<u8>> = Map.new()
+    let total_refs: u64 = 0u64
+    let surf_specs: Vec<BfSurfaceSpec> = Vec.with_capacity(surf_ids.len())
+    for i in 0u64..surf_ids.len() {
+        let sid = surf_ids[i]
+        let .Some(si) = store.surface_idx(sid) else { continue }
+        let s = store.surfaces[si]
+        if s.width > BF_MAX_SURFACE_DIM || s.height > BF_MAX_SURFACE_DIM { continue }
+        let max_tx = if s.width == 0u32 { 0u64 } else { (s.width.to_u64() + ts - 1u64) / ts }
+        let max_ty = if s.height == 0u32 { 0u64 } else { (s.height.to_u64() + ts - 1u64) / ts }
+        let coords = s.tile_coords()
+        bf_sort_coords(mut coords)
+        let refs: Vec<BfTileRef> = Vec.with_capacity(coords.len())
+        for c in 0u64..coords.len() {
+            if total_refs >= BF_MAX_TILE_REFS { break }
+            let tc = coords[c]
+            // Skip stray dabs outside the surface box so reload validation never drops the bundle.
+            if tc.tx < 0i32 || tc.ty < 0i32 || tc.tx.to_u64() >= max_tx || tc.ty.to_u64() >= max_ty { continue }
+            let .Some(ti) = s.tile_idx(tc.tx, tc.ty) else { continue }
+            let blob = photo.encode_tile(s.tiles[ti].view_of(), false)
+            let hash = photo.tile_hash_hex(blob.view_of())
+            if !tile_blobs.contains(hash) {
+                tile_blobs.insert(hash.clone(), move blob)
+            }
+            refs.push(BfTileRef { tx: tc.tx, ty: tc.ty, hash: move hash })
+            total_refs += 1u64
+        }
+        surf_specs.push(BfSurfaceSpec { id: sid, w: s.width, h: s.height, tiles: move refs })
+    }
+    let mask_specs: Vec<BfMaskSpec> = Vec.with_capacity(mask_ids.len())
+    for i in 0u64..mask_ids.len() {
+        let mid = mask_ids[i]
+        let .Some(mi) = store.mask_idx(mid) else { continue }
+        let m = store.masks[mi]
+        if m.width > BF_MAX_SURFACE_DIM || m.height > BF_MAX_SURFACE_DIM { continue }
+        let max_tx = if m.width == 0u32 { 0u64 } else { (m.width.to_u64() + ts - 1u64) / ts }
+        let max_ty = if m.height == 0u32 { 0u64 } else { (m.height.to_u64() + ts - 1u64) / ts }
+        let coords = m.tile_coords()
+        bf_sort_coords(mut coords)
+        let refs: Vec<BfTileRef> = Vec.with_capacity(coords.len())
+        for c in 0u64..coords.len() {
+            if total_refs >= BF_MAX_TILE_REFS { break }
+            let tc = coords[c]
+            if tc.tx < 0i32 || tc.ty < 0i32 || tc.tx.to_u64() >= max_tx || tc.ty.to_u64() >= max_ty { continue }
+            let .Some(ti) = m.tile_idx(tc.tx, tc.ty) else { continue }
+            let blob = photo.encode_tile(m.tiles[ti].view_of(), true)
+            let hash = photo.tile_hash_hex(blob.view_of())
+            if !tile_blobs.contains(hash) {
+                tile_blobs.insert(hash.clone(), move blob)
+            }
+            refs.push(BfTileRef { tx: tc.tx, ty: tc.ty, hash: move hash })
+            total_refs += 1u64
+        }
+        mask_specs.push(BfMaskSpec { id: mid, w: m.width, h: m.height, default_val: m.default_val, tiles: move refs })
+    }
+    if surf_specs.is_empty() && mask_specs.is_empty() { return [] }
+    let sjson = bf_encode_surfaces_json(surf_specs.view_of(), mask_specs.view_of())
+    if sjson.len() > BF_MAX_MANIFEST_BYTES { return [] }
+    let hashes: Vec<str> = Vec.with_capacity(tile_blobs.len())
+    {
+        let tkv = tile_blobs.keys_view()
+        for i in 0u64..tkv.len() { hashes.push(tkv[i].clone()) }
+    }
+    hashes.sort()
+    let cap: u64 = 16u64 + sjson.len()
+    for i in 0u64..hashes.len() {
+        if tile_blobs.lookup_str(hashes[i]) is .Some(bl) {
+            cap += 6u64 + hashes[i].len() + bl.len()
+        }
+    }
+    if cap > BF_MAX_ARCHIVE_BYTES { return [] }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("BDSP")
+    out.push_u32_le(1u32)
+    out.push_u32_le(sjson.len().to_u32())
+    out.push_str(sjson)
+    out.push_u32_le(hashes.len().to_u32())
+    for i in 0u64..hashes.len() {
+        let h = hashes[i]
+        let .Some(bl) = tile_blobs.lookup_str(h) else { continue }
+        out.push_u16_le(h.len().to_u16())
+        out.push_str(h)
+        out.push_u32_le(bl.len().to_u32())
+        out.push_bytes(bl.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a `BDSP` v1 surfaces bundle into `store` and remaps `d`'s `pixel.surface_id` and
+/// `pixel.mask_surface_id` references (reusing `.bleed`'s staged validation and memory caps).
+pub fn import_surfaces_bundle(
+    data: [u8],
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+) -> Result<(u32, u32, u32), str> {
+    let n = data.len()
+    if n < 16u64 || n > BF_MAX_ARCHIVE_BYTES { return .Err("invalid surfaces bundle size") }
+    if data[0u64] != 'B' || data[1u64] != 'D' || data[2u64] != 'S' || data[3u64] != 'P' {
+        return .Err("invalid surfaces bundle magic")
+    }
+    let ver = std.bytes.load_u32_le(data, 4u64)
+    if ver != 1u32 { return .Err("unsupported surfaces bundle version") }
+    let jlen = std.bytes.load_u32_le(data, 8u64).to_u64()
+    if jlen > BF_MAX_MANIFEST_BYTES || jlen > n - 16u64 { return .Err("invalid surfaces manifest length") }
+    let sjson = std.text.from_utf8_lossy(data[12u64..12u64 + jlen])
+    let pos = 12u64 + jlen
+    let count = std.bytes.load_u32_le(data, pos).to_u64()
+    pos += 4u64
+    if count > BF_MAX_TILE_REFS { return .Err("surfaces bundle exceeds max tile count") }
+    let tile_blobs: Map<str, Vec<u8>> = Map.with_capacity(count)
+    for _i in 0u64..count {
+        if n - pos < 2u64 { return .Err("truncated surfaces bundle tile header") }
+        let hlen = std.bytes.load_u16_le(data, pos).to_u64()
+        pos += 2u64
+        if hlen == 0u64 || hlen > BF_KEY_MAX || n - pos < hlen + 4u64 {
+            return .Err("invalid surfaces bundle tile hash length")
+        }
+        let hash = std.text.from_utf8_lossy(data[pos..pos + hlen])
+        pos += hlen
+        if !bf_is_safe_tile_hash(hash) { return .Err("unsafe surfaces bundle tile hash") }
+        let blen = std.bytes.load_u32_le(data, pos).to_u64()
+        pos += 4u64
+        if blen > BF_MAX_ENTRY_BYTES || n - pos < blen {
+            return .Err("truncated surfaces bundle tile payload")
+        }
+        let blob: Vec<u8> = Vec.with_capacity(blen)
+        for k in 0u64..blen { blob.push(data[pos + k]) }
+        pos += blen
+        tile_blobs.insert(move hash, move blob)
+    }
+    if pos != n { return .Err("trailing bytes in surfaces bundle") }
+    let (ss, ms) = bf_parse_surfaces_json(sjson)?
+    let warnings: Vec<str> = []
+    bf_apply_surfaces(ss.view_of(), ms.view_of(), tile_blobs, mut d, mut store, mut warnings)
+}
 /// Loads `surfaces.json` and binary `tiles/<hash>.bdt` files into `store`, remapping `d`'s
 /// `node.pixel.surface_id` and `mask_surface_id` references (used by headless `pack`).
 pub fn import_bleed_surfaces(
@@ -1918,4 +2137,56 @@ test "import_bleed accepts legacy .bd.zip and rejects corrupt, zip-slip, and fut
     let .Ok(limp) = import_bleed(lzip.view_of(), mut lst) else { assert false; return }
     assert limp.assets.len() == 1u64
     assert limp.assets[0u64].hash == lut_hash && limp.assets[0u64].ext == "cube" && limp.assets[0u64].mime == "text/plain"
+}
+
+test "surfaces bundle round-trips pixel strokes and masks, skips OOB tiles, and rejects corruption" {
+    let store = photo.PhotoStore.new()
+    // Burn ID 1 so the kept surface gets ID 2 and reload exercises ID remapping (2 -> 1).
+    let dead = store.create_surface(64u32, 64u32)
+    store.delete_surface(dead)
+    let sid = store.create_surface(300u32, 300u32)
+    let mid = store.create_mask(300u32, 300u32, 255u8)
+    let d = doc.Doc.new("p1", "Paint", 1u64)
+    assert !doc_has_pixel_surfaces(d) && photo_surfaces_sig(d, store) == 0u64
+    let pn = doc.Node.new(geom.NodeId.none(), .Pixel, "Pixel Layer")
+    pn.w = 300.0
+    pn.h = 300.0
+    pn.pixel = .Some(doc.PixelRef { surface_id: sid, width: 300u32, height: 300u32, mask_surface_id: mid })
+    let pid = d.add_node(d.pages[0u64], move pn)
+    assert doc_has_pixel_surfaces(d)
+    let sig0 = photo_surfaces_sig(d, store)
+    assert sig0 != 0u64
+
+    let si = store.surface_idx(sid) ?? 0u64
+    store.surfaces[si].set_px(42i32, 260i32, 225u8, 38u8, 49u8, 255u8)
+    // Stray tile outside (0..300, 0..300) must not break reload.
+    let _ = store.surfaces[si].ensure_tile(-1i32, 0i32)
+    let _ = store.surfaces[si].ensure_tile(5i32, 0i32)
+    let mi = store.mask_idx(mid) ?? 0u64
+    store.masks[mi].set(42i32, 260i32, 128u8)
+    let sig1 = photo_surfaces_sig(d, store)
+    assert sig1 != 0u64 && sig1 != sig0
+
+    let bundle = export_surfaces_bundle(d, store)
+    assert bundle.len() > 16u64
+    let json = doc.encode_doc(d)
+    let .Ok(d2) = doc.decode_doc(json) else { assert false; return }
+    let store2 = photo.PhotoStore.new()
+    let .Ok((sc, mc, _tc)) = import_surfaces_bundle(bundle.view_of(), mut d2, mut store2) else { assert false; return }
+    assert sc == 1u32 && mc == 1u32
+    let .Some(rn) = d2.get_cloned(pid) else { assert false; return }
+    let .Some(rpr) = rn.pixel else { assert false; return }
+    assert rpr.surface_id != 0u64 && rpr.mask_surface_id != 0u64
+    let .Some(rsi) = store2.surface_idx(rpr.surface_id) else { assert false; return }
+    let (r, g, b, a) = store2.surfaces[rsi].get_px(42i32, 260i32)
+    assert r == 225u8 && g == 38u8 && b == 49u8 && a == 255u8
+    let .Some(rmi) = store2.mask_idx(rpr.mask_surface_id) else { assert false; return }
+    assert store2.masks[rmi].get(42i32, 260i32) == 128u8
+
+    // Corrupt/truncated bundles are rejected without mutating store3.
+    let store3 = photo.PhotoStore.new()
+    let .Ok(d3) = doc.decode_doc(json) else { assert false; return }
+    assert import_surfaces_bundle(bundle[0u64..bundle.len() - 1u64], mut d3, mut store3) is .Err(_)
+    assert store3.surfaces.is_empty() && store3.masks.is_empty()
+    assert import_surfaces_bundle("BAD!000000000000", mut d3, mut store3) is .Err(_)
 }
