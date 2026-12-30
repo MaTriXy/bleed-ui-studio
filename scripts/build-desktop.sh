@@ -126,6 +126,27 @@ cp "${ROOT}/apps/desktop/bleed/stage/editor_desktop_api.blood" "${STAGE_DIR}/app
 
 # Copy apps/desktop/bleed (excluding stage/ so Blood does not compile stage/*.blood into bleed_desktop).
 cp "${ROOT}/apps/desktop/bleed"/*.blood "${STAGE_DIR}/apps/desktop/bleed/"
+# Stamp release version and channel into the staged build_info.blood (never the repo copy).
+if [[ -n "${BLEED_VERSION:-}" || -n "${BLEED_BUILD_CHANNEL:-}" ]]; then
+    b_ver="${BLEED_VERSION:-0.1.0-dev.0}"
+    b_ch="${BLEED_BUILD_CHANNEL:-local}"
+    semver_re='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
+    [[ "$b_ver" =~ $semver_re ]] || { echo "error: invalid BLEED_VERSION '$b_ver' (expected SemVer 2.0.0 without v prefix or build metadata)" >&2; exit 2; }
+    case "$b_ch" in
+        stable|dev|local) ;;
+        *) echo "error: invalid BLEED_BUILD_CHANNEL '$b_ch' (expected stable, dev, or local)" >&2; exit 2 ;;
+    esac
+    python3 - "${STAGE_DIR}/apps/desktop/bleed/build_info.blood" "$b_ver" "$b_ch" <<'PY'
+import sys
+p, ver, ch = sys.argv[1], sys.argv[2], sys.argv[3]
+s = open(p, "r", encoding="utf-8").read()
+s = s.replace('pub const BLEED_VERSION: str = "0.1.0-dev.0"', f'pub const BLEED_VERSION: str = "{ver}"', 1)
+s = s.replace('pub const BLEED_BUILD_CHANNEL: str = "local"', f'pub const BLEED_BUILD_CHANNEL: str = "{ch}"', 1)
+assert f'"{ver}"' in s and f'"{ch}"' in s
+open(p, "w", encoding="utf-8").write(s)
+PY
+    echo "stamped build_info.blood: version=${b_ver} channel=${b_ch}"
+fi
 cp "${ROOT}/apps/desktop/packaging/windows/Bleed.ico" "${STAGE_DIR}/apps/desktop/bleed/"
 cp -R "${ROOT}/apps/desktop/bleed/c" "${STAGE_DIR}/apps/desktop/bleed/c"
 mkdir -p "${STAGE_DIR}/apps/desktop/bleed/third_party"

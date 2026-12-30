@@ -133,6 +133,14 @@ else
     install -m 755 "$bin/bleed-desktop" "$contents/MacOS/Bleed"
     install -m 755 "$bin/bleed" "$contents/Helpers/bleed"
     install -m 644 "$meta/macos/Info.plist" "$contents/"
+    if [[ -n "${BLEED_VERSION:-}" ]]; then
+        short_ver="${BLEED_VERSION%%-*}"
+        [[ "$short_ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "invalid BLEED_VERSION '$BLEED_VERSION'"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $short_ver" "$contents/Info.plist"
+        build_ver="${BLEED_BUILD_NUMBER:-$BLEED_VERSION}"
+        [[ "$build_ver" =~ ^[0-9A-Za-z.-]{1,64}$ ]] || die "invalid BLEED_BUILD_NUMBER '$build_ver'"
+        /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_ver" "$contents/Info.plist"
+    fi
     plutil -lint "$contents/Info.plist"
     install_assets "$res/public"
     install_dist "$res/dist"

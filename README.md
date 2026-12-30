@@ -86,7 +86,7 @@ To work without a browser open, use `bleed mcp` from the [command line](#command
 
 ## Your files stay with you
 
-There are no accounts, no central database, no cookies, and no client-side telemetry. The hosted server keeps aggregate daily page-view, download, and rough returning-visitor counts on the server (opt-in via `BLEED_STATS_FILE`, using keyed 31-day IP hashes in a private sidecar file, with no raw IP addresses stored in stats). No design files are stored on our server.
+There are no accounts, no central database, no cookies, and no client-side telemetry. The hosted server keeps aggregate daily page-view, download, and rough returning-visitor counts on the server (opt-in via `BLEED_STATS_FILE`, using keyed 31-day IP hashes in a private sidecar file, with no raw IP addresses stored in stats). Packaged desktop builds check `https://anoma.ly/release/bleed/desktop/<channel>.json` at launch and hourly with a plain HTTPS GET (no install ID or query string; set `BLEED_NO_UPDATE_CHECK=1` to disable). No design files are stored on our server.
 
 | Way to share | How it works |
 |---|---|

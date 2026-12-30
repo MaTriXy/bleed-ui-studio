@@ -120,6 +120,20 @@ Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\bleed\stage\editor_desktop
 $bleedDst = Join-Path $StageDir 'apps\desktop\bleed'
 New-Item -ItemType Directory -Force -Path (Join-Path $bleedDst 'third_party') | Out-Null
 Copy-Item -Path (Join-Path $Root 'apps\desktop\bleed\*.blood') -Destination $bleedDst
+# Stamp release version and channel into the staged build_info.blood (never the repo copy).
+if ($env:BLEED_VERSION -or $env:BLEED_BUILD_CHANNEL) {
+    $bVer = if ($env:BLEED_VERSION) { $env:BLEED_VERSION } else { '0.1.0-dev.0' }
+    $bCh = if ($env:BLEED_BUILD_CHANNEL) { $env:BLEED_BUILD_CHANNEL } else { 'local' }
+    $semverRe = '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*)(\.((0|[1-9][0-9]*)|[0-9]*[a-zA-Z-][0-9a-zA-Z-]*))*))?$'
+    if ($bVer -notmatch $semverRe) { throw "build-desktop: invalid BLEED_VERSION '$bVer'" }
+    if ($bCh -cnotin @('stable', 'dev', 'local')) { throw "build-desktop: invalid BLEED_BUILD_CHANNEL '$bCh'" }
+    $biPath = Join-Path $bleedDst 'build_info.blood'
+    $biTxt = [System.IO.File]::ReadAllText($biPath, $Utf8NoBom)
+    $biTxt = $biTxt.Replace('pub const BLEED_VERSION: str = "0.1.0-dev.0"', "pub const BLEED_VERSION: str = `"$bVer`"")
+    $biTxt = $biTxt.Replace('pub const BLEED_BUILD_CHANNEL: str = "local"', "pub const BLEED_BUILD_CHANNEL: str = `"$bCh`"")
+    [System.IO.File]::WriteAllText($biPath, $biTxt, $Utf8NoBom)
+    Write-Host "stamped build_info.blood: version=$bVer channel=$bCh"
+}
 Copy-Item -LiteralPath (Join-Path $Root 'apps\desktop\packaging\windows\Bleed.ico') -Destination $bleedDst
 Copy-Item -LiteralPath $cDir -Destination (Join-Path $bleedDst 'c') -Recurse
 Copy-Item -LiteralPath $DawnDir -Destination (Join-Path $bleedDst 'third_party\dawn') -Recurse

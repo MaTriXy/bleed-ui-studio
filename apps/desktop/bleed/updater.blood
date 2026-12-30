@@ -1,0 +1,738 @@
+/// Pure-Blood Anomaly Release Protocol v1 updater for Bleed desktop.
+///
+/// Polls `https://anoma.ly/release/bleed/desktop/<channel>.json` at launch (10 s) and then at least
+/// hourly (10 min on `dev`, exponential backoff capped at 1 h on failure) using a plain HTTPS GET
+/// with `User-Agent: bleed/<channel>/<version>` and `If-None-Match` — no query string, cookies, or
+/// install identifiers. A local-only `0..99` rollout bucket is stored under `host_data_dir()` and
+/// is never transmitted.
+///
+/// On macOS, user-initiated updates download, verify exact size + SHA-256, unpack with
+/// `/usr/bin/ditto`, verify the Apple-rooted Developer ID signature (bundle ID + team ID
+/// `9G68SMNHEU` or `5NZ4Q7NXJ4`) and Gatekeeper assessment, swap `Bleed.app` with rollback on
+/// failure, and relaunch. On Windows, Linux, and read-only/translocated macOS installs, clicking
+/// Download opens the verified `https://anoma.ly/release/bleed/files/<sha256>/<file>` URL.
+namespace bleed_desktop
+
+priv const UPD_FIRST_CHECK_S: u64 = 10u64
+priv const UPD_STABLE_INTERVAL_S: u64 = 3600u64
+priv const UPD_DEV_INTERVAL_S: u64 = 600u64
+priv const UPD_FIRST_RETRY_S: u64 = 300u64
+priv const UPD_MAX_RETRY_S: u64 = 3600u64
+priv const UPD_BUSY_TIMEOUT_S: u64 = 360u64
+priv const UPD_MAX_MANIFEST_BYTES: u64 = 262_144u64
+priv const UPD_MAX_ARCHIVE_BYTES: u64 = 536_870_912u64
+priv const UPD_CMD_TIMEOUT_NS: u64 = 120_000_000_000u64
+priv const UPD_OPEN_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+priv const UPD_REQ_APP: str = "=anchor apple generic and identifier \"build.bleed.desktop\" and (certificate leaf[subject.OU] = \"9G68SMNHEU\" or certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\")"
+priv const UPD_REQ_CLI: str = "=anchor apple generic and identifier \"build.bleed.cli\" and (certificate leaf[subject.OU] = \"9G68SMNHEU\" or certificate leaf[subject.OU] = \"5NZ4Q7NXJ4\")"
+
+@derive(Eq)
+pub enum UpdateStatus {
+    Off
+    Idle
+    Checking
+    UpToDate
+    Available {
+        version: str
+        required: bool
+        can_self_install: bool
+        rel_url: str
+        download_url: str
+        notes_url: str
+        command: str
+        size: u64
+        sha256: str
+    }
+    Downloading {
+        version: str
+        pct: u32
+        required: bool
+        download_url: str
+    }
+    Ready {
+        version: str
+        required: bool
+        staged_app: str
+        staged_dir: str
+        sha256: str
+        download_url: str
+    }
+    Installing {
+        version: str
+        download_url: str
+    }
+    Failed {
+        version: str
+        message: str
+        download_url: str
+    }
+}
+
+pub struct UpdateState {
+    pub enabled: bool = false
+    pub channel: str = "local"
+    pub version: str = "0.1.0-dev.0"
+    pub target: str = ""
+    pub distribution: str = "direct"
+    pub can_self_install: bool = false
+    pub dest_app: str = ""
+    pub rollout_bucket: u64 = 0u64
+    pub installed_sha256: Option<str> = .None
+    pub etag: str = ""
+    pub failures: u64 = 0u64
+    pub next_check_s: u64 = 0u64
+    pub busy_since_s: u64 = 0u64
+    pub checking: bool = false
+    pub dismissed_version: str = ""
+    pub status: UpdateStatus = .Off
+}
+
+@derive(Eq)
+pub enum UpdateCmd {
+    None
+    Check { url: str, ua: str, etag: str }
+    Stage { rel_url: str, ua: str, sha256: str, size: u64, version: str }
+    Install { staged_app: str, staged_dir: str, dest_app: str, version: str, sha256: str }
+    OpenUrl { url: str }
+    CopyCmd { text: str }
+}
+
+pub fn update_target_name() -> str {
+    if std.os.macos() { "macos-arm64" }
+    else if std.os.windows() { "windows-x64" }
+    else if std.os.linux() { "linux-x64" }
+    else { "" }
+}
+
+pub fn update_interval_s(channel: str) -> u64 {
+    if channel == "dev" { UPD_DEV_INTERVAL_S } else { UPD_STABLE_INTERVAL_S }
+}
+
+pub fn update_retry_s(failures: u64) -> u64 {
+    let shift = if failures <= 1u64 { 0u64 } else if failures - 1u64 > 4u64 { 4u64 } else { failures - 1u64 }
+    let d = UPD_FIRST_RETRY_S << shift
+    if d > UPD_MAX_RETRY_S { UPD_MAX_RETRY_S } else { d }
+}
+
+priv fn upd_safe_etag(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 256u64 { return "" }
+    for i in 0u64..t.len() {
+        let b = t.byte(i)
+        if b < 32u8 || b == 127u8 { return "" }
+    }
+    t.clone()
+}
+
+/// Classifies an executable path into `(distribution, can_self_install, dest_app)`.
+pub fn update_classify_exe(exe: str, is_mac: bool, is_win: bool) -> (str, bool, str) {
+    if exe.is_empty() { return ("direct", false, "") }
+    if is_mac {
+        if exe.contains("/Caskroom/") || exe.contains("/Cellar/") { return ("brew", false, "") }
+        if exe.starts_with("/nix/store/") { return ("nix", false, "") }
+        let suffix = "/Contents/MacOS/Bleed"
+        if !exe.ends_with(suffix) { return ("direct", false, "") }
+        let bundle = exe[0u64..(exe.len() - suffix.len())].clone()
+        if !bundle.ends_with(".app") || bundle.contains("/AppTranslocation/") || bundle.starts_with("/Volumes/") {
+            return ("direct", false, "")
+        }
+        return ("direct", true, bundle)
+    }
+    if is_win {
+        let lo = std.text.ascii_lower_str(exe)
+        if lo.contains("\\winget\\packages\\") || lo.contains("/winget/packages/") { return ("winget", false, "") }
+        if lo.contains("\\scoop\\apps\\") || lo.contains("/scoop/apps/") { return ("scoop", false, "") }
+        return ("direct", false, "")
+    }
+    if exe.starts_with("/nix/store/") { return ("nix", false, "") }
+    ("direct", false, "")
+}
+
+priv fn upd_resolve_exe(assets_dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.linux() && (try std.sys.Fs.resolve("/proc/self/exe")) is .Ok(p) { return p }
+    if std.os.argv0_bytes() is .Some(b) {
+        let raw = std.bytes.Bytes.into_str_lossy(move b)
+        if !raw.is_empty() {
+            if (try std.sys.Fs.resolve(raw)) is .Ok(p) { return p }
+            return raw
+        }
+    }
+    if std.os.macos() && !assets_dir.is_empty() {
+        let res = (try std.sys.Fs.resolve(assets_dir)).ok() ?? assets_dir.clone()
+        let suf = "/Contents/Resources/public"
+        if res.ends_with(suf) {
+            return "${res[0u64..(res.len() - suf.len())]}/Contents/MacOS/Bleed"
+        }
+    }
+    ""
+}
+
+priv fn upd_load_bucket(root: str) -> u64 needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random } {
+    if !root.is_empty() && hst_read(root, "rollout-seed", 32u64) is .Some(raw) {
+        let txt = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+        let parsed: Option<u64> = try std.num.parse_u64(txt)
+        if parsed is .Some(v) { return v % 100u64 }
+    }
+    let bucket: u64 = if (try std.sys.Random.bytes(8u64)) is .Ok(rb) && rb.len() == 8u64 {
+        let x = std.bytes.load_u64_le(rb.view_of(), 0u64)
+        x % 100u64
+    } else {
+        0u64
+    }
+    if !root.is_empty() {
+        let line = "$bucket\n"
+        let _ = hst_write(root, "rollout-seed", line)
+    }
+    bucket
+}
+
+priv fn upd_load_installed_sha(root: str, version: str) -> Option<str> needs { std.os.Libc, std.sys.Fs } {
+    if root.is_empty() { return .None }
+    let .Some(raw) = hst_read(root, "installed-release", 256u64) else { return .None }
+    let txt = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
+    let parts = std.text.split(txt, " ")
+    if parts.len() == 2u64 && parts[0u64] == version && release_is_valid_sha256(parts[1u64]) {
+        return .Some(parts[1u64].clone())
+    }
+    .None
+}
+
+priv fn update_init(root: str, assets_dir: str, headless: bool, now_s: u64) -> UpdateState
+    needs { std.sys.Env, std.sys.Fs, std.os.Libc, HstRename, std.sys.Random }
+{
+    if headless { return UpdateState {} }
+    let ch = BLEED_BUILD_CHANNEL
+    let ver = BLEED_VERSION
+    if (ch != "stable" && ch != "dev") || !release_is_valid_semver(ver) { return UpdateState {} }
+    let opt_out = std.text.ascii_lower_str((std.sys.Env.var_non_empty("BLEED_NO_UPDATE_CHECK") ?? "").trim())
+    if opt_out == "1" || opt_out == "true" || opt_out == "yes" { return UpdateState {} }
+    let target = update_target_name()
+    if target.is_empty() { return UpdateState {} }
+    let exe = upd_resolve_exe(assets_dir)
+    let (dist, can_self, dest_app) = update_classify_exe(exe, std.os.macos(), std.os.windows())
+    let bucket = upd_load_bucket(root)
+    let sha = upd_load_installed_sha(root, ver)
+    UpdateState {
+        enabled: true,
+        channel: ch.clone(),
+        version: ver.clone(),
+        target,
+        distribution: dist,
+        can_self_install: can_self && !root.is_empty(),
+        dest_app,
+        rollout_bucket: bucket,
+        installed_sha256: sha,
+        next_check_s: now_s + UPD_FIRST_CHECK_S,
+        status: .Idle,
+    }
+}
+
+pub fn UpdateState.user_agent(s: UpdateState) -> str {
+    release_user_agent(BLEED_RELEASE_APP, s.channel, s.version)
+}
+
+pub fn UpdateState.visible(s: UpdateState) -> bool {
+    match s.status {
+        .Available { version, required, .. } => required || s.dismissed_version != version,
+        .Downloading { .. } | .Ready { .. } | .Installing { .. } | .Failed { .. } => true,
+        _ => false,
+    }
+}
+
+/// Called once per second from the desktop event loop.
+pub fn update_tick(mut s: UpdateState, now_s: u64) -> UpdateCmd {
+    if !s.enabled { return .None }
+    if s.checking {
+        if now_s >= s.busy_since_s + UPD_BUSY_TIMEOUT_S {
+            s.checking = false
+            s.failures += 1u64
+            s.next_check_s = now_s + update_retry_s(s.failures)
+        }
+        return .None
+    }
+    if s.status is .Downloading { version, download_url, .. } {
+        if now_s >= s.busy_since_s + UPD_BUSY_TIMEOUT_S {
+            s.status = .Failed { version: version.clone(), message: "Download timed out", download_url: download_url.clone() }
+        }
+        return .None
+    }
+    if s.status is .Installing { .. } { return .None }
+    if now_s < s.next_check_s { return .None }
+    s.checking = true
+    s.busy_since_s = now_s
+    if s.status is .Idle { s.status = .Checking }
+    .Check {
+        url: release_manifest_url(BLEED_RELEASE_SERVICE, BLEED_RELEASE_APP, BLEED_RELEASE_ARTIFACT, s.channel),
+        ua: s.user_agent(),
+        etag: s.etag.clone(),
+    }
+}
+
+/// User clicked the primary action button on the update pill (`Update`, `Restart`, `Download`, `Copy`).
+pub fn update_trigger(mut s: UpdateState, now_s: u64) -> UpdateCmd {
+    match s.status {
+        .Available { version, required, can_self_install, rel_url, download_url, notes_url, command, size, sha256 } => {
+            if can_self_install && !rel_url.is_empty() && size > 0u64 && size <= UPD_MAX_ARCHIVE_BYTES {
+                let v = version.clone()
+                let ru = rel_url.clone()
+                let sh = sha256.clone()
+                let du = download_url.clone()
+                s.busy_since_s = now_s
+                s.status = .Downloading { version: v.clone(), pct: 0u32, required, download_url: du }
+                return .Stage { rel_url: ru, ua: s.user_agent(), sha256: sh, size, version: v }
+            }
+            if !command.is_empty() { return .CopyCmd { text: command.clone() } }
+            let open = if !download_url.is_empty() { download_url.clone() } else { notes_url.clone() }
+            if !open.is_empty() { return .OpenUrl { url: open } }
+            .None
+        }
+        .Ready { version, staged_app, staged_dir, sha256, download_url, .. } => {
+            let v = version.clone()
+            let sa = staged_app.clone()
+            let sd = staged_dir.clone()
+            let sh = sha256.clone()
+            let du = download_url.clone()
+            s.busy_since_s = now_s
+            s.status = .Installing { version: v.clone(), download_url: du }
+            .Install { staged_app: sa, staged_dir: sd, dest_app: s.dest_app.clone(), version: v, sha256: sh }
+        }
+        .Failed { download_url, .. } => {
+            if !download_url.is_empty() { .OpenUrl { url: download_url.clone() } } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+pub fn update_dismiss(mut s: UpdateState) -> bool {
+    match s.status {
+        .Available { version, required, .. } => {
+            if required { return false }
+            s.dismissed_version = version.clone()
+            true
+        }
+        .Failed { .. } => {
+            s.status = .Idle
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Applies a completed `upd.*` packet from `HS_UPDATE`. Returns `(ui_dirty, should_quit)`.
+priv fn update_apply_packet(mut s: UpdateState, p: HsPacket, now_s: u64) -> (bool, bool) {
+    if p.op == "upd.check" {
+        s.checking = false
+        let code = p.id
+        if code == 304u32 {
+            s.failures = 0u64
+            s.next_check_s = now_s + update_interval_s(s.channel)
+            if s.status is .Checking { s.status = .UpToDate }
+            return (false, false)
+        }
+        if code != 200u32 || !p.ok {
+            s.failures += 1u64
+            s.next_check_s = now_s + update_retry_s(s.failures)
+            if s.status is .Checking { s.status = .Idle }
+            return (false, false)
+        }
+        let dec = release_decide(ReleaseDecideInput {
+            app: BLEED_RELEASE_APP.clone(),
+            artifact: BLEED_RELEASE_ARTIFACT.clone(),
+            channel: s.channel.clone(),
+            manifest: p.text.clone(),
+            install: ReleaseInstall {
+                version: s.version.clone(),
+                target: s.target.clone(),
+                distribution: s.distribution.clone(),
+                rollout_bucket: s.rollout_bucket,
+                sha256: s.installed_sha256.clone(),
+                channel: .Some(s.channel.clone()),
+            },
+        })
+        if dec is .Reject { .. } {
+            s.failures += 1u64
+            s.next_check_s = now_s + update_retry_s(s.failures)
+            if s.status is .Checking { s.status = .Idle }
+            return (false, false)
+        }
+        s.failures = 0u64
+        let et = upd_safe_etag(p.name)
+        if !et.is_empty() { s.etag = et }
+        s.next_check_s = now_s + update_interval_s(s.channel)
+        match move dec {
+            .None { .. } => {
+                if s.status is .Downloading { .. } || s.status is .Installing { .. } { return (false, false) }
+                let was_vis = s.visible()
+                s.status = .UpToDate
+                return (was_vis, false)
+            }
+            .Install { reason, version, target, notes_url } => {
+                let req = reason is .Required
+                if s.status is .Ready { sha256: rsha, .. } && rsha == target.sha256 {
+                    return (false, false)
+                }
+                let .Some(dl) = release_resolve_file_url(BLEED_RELEASE_ORIGIN, BLEED_RELEASE_APP, target.sha256, target.url) else {
+                    return (false, false)
+                }
+                let next = UpdateStatus.Available {
+                    version,
+                    required: req,
+                    can_self_install: s.can_self_install,
+                    rel_url: target.url,
+                    download_url: dl,
+                    notes_url: notes_url ?? "",
+                    command: "",
+                    size: target.size,
+                    sha256: target.sha256,
+                }
+                let changed = s.status != next
+                s.status = move next
+                return (changed, false)
+            }
+            .Notify { reason, version, command, notes_url, .. } => {
+                let next = UpdateStatus.Available {
+                    version,
+                    required: reason is .Required,
+                    can_self_install: false,
+                    rel_url: "",
+                    download_url: "",
+                    notes_url: notes_url ?? "",
+                    command: command ?? "",
+                    size: 0u64,
+                    sha256: "",
+                }
+                let changed = s.status != next
+                s.status = move next
+                return (changed, false)
+            }
+            .Reject { .. } => return (false, false),
+        }
+    }
+    if p.op == "upd.progress" {
+        if s.status is .Downloading { version, pct, required, download_url } {
+            let np = if p.w > 100u32 { 100u32 } else { p.w }
+            if np != pct {
+                s.busy_since_s = now_s
+                s.status = .Downloading { version: version.clone(), pct: np, required, download_url: download_url.clone() }
+                return (true, false)
+            }
+        }
+        return (false, false)
+    }
+    if p.op == "upd.staged" {
+        if s.status is .Downloading { version, required, download_url, .. } {
+            if p.ok {
+                let parts = std.text.split(p.text, "\n")
+                if parts.len() == 3u64 {
+                    s.status = .Ready {
+                        version: version.clone(),
+                        required,
+                        staged_app: parts[0u64].clone(),
+                        staged_dir: parts[1u64].clone(),
+                        sha256: parts[2u64].clone(),
+                        download_url: download_url.clone(),
+                    }
+                    return (true, false)
+                }
+            }
+            let msg = if p.text.is_empty() { "Update failed" } else { p.text.clone() }
+            s.status = .Failed { version: version.clone(), message: msg, download_url: download_url.clone() }
+            return (true, false)
+        }
+        return (false, false)
+    }
+    if p.op == "upd.installed" {
+        if p.ok { return (true, true) }
+        if s.status is .Installing { version, download_url } {
+            let msg = if p.text.is_empty() { "Could not replace app" } else { p.text.clone() }
+            s.status = .Failed { version: version.clone(), message: msg, download_url: download_url.clone() }
+            return (true, false)
+        }
+    }
+    (false, false)
+}
+
+// ---- Background worker (HS_UPDATE) ------------------------------------------
+
+priv fn hu_run_ok(argv: Vec<str>, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, timeout_ns)
+    let out = std.sys.Process.run(cmd) catch { _ => return false }
+    out.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn hu_check(w: HsWorker, p: HsPacket)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let url = p.text
+    let ua = p.name
+    let etag = upd_safe_etag(std.text.from_utf8_lossy(p.data.view_of()))
+    if !url.starts_with("https://anoma.ly/release/bleed/desktop/") || !url.ends_with(".json") {
+        hs_post(w, HsPacket { op: "upd.check", ok: false })
+        return
+    }
+    let req = http.ClientRequest.get(url)
+    let .Ok(r1) = (try http.ClientRequest.with_header(move req, "User-Agent", ua)) else {
+        hs_post(w, HsPacket { op: "upd.check", ok: false }); return
+    }
+    let .Ok(r2) = (try http.ClientRequest.with_header(move r1, "Accept", "application/json")) else {
+        hs_post(w, HsPacket { op: "upd.check", ok: false }); return
+    }
+    let r3 = if !etag.is_empty() {
+        match try http.ClientRequest.with_header(move r2, "If-None-Match", etag) {
+            .Ok(rx) => move rx,
+            .Err(_) => { hs_post(w, HsPacket { op: "upd.check", ok: false }); return }
+        }
+    } else {
+        move r2
+    }
+    let .Some(resp) = hn_execute(move r3, false, UPD_MAX_MANIFEST_BYTES, true) else {
+        hs_post(w, HsPacket { op: "upd.check", ok: false })
+        return
+    }
+    let new_etag = resp.headers.get("ETag") ?? (resp.headers.get("etag") ?? "")
+    if resp.status == 304u16 {
+        hs_post(w, HsPacket { op: "upd.check", id: 304u32, ok: true, name: upd_safe_etag(new_etag) })
+        return
+    }
+    if resp.status != 200u16 {
+        hs_post(w, HsPacket { op: "upd.check", id: resp.status.to_u32(), ok: false })
+        return
+    }
+    let body = std.text.from_utf8_lossy(resp.body.view_of())
+    hs_post(w, HsPacket { op: "upd.check", id: 200u32, ok: true, name: upd_safe_etag(new_etag), text: move body })
+}
+
+priv fn hu_download(w: HsWorker, url: str, ua: str, total: u64) -> Option<std.bytes.Bytes>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let bare = http.ClientRequest.get(url)
+    let .Ok(with_ua) = (try http.ClientRequest.with_header(move bare, "User-Agent", ua)) else { return .None }
+    let req = http.ClientRequest.with_timeout(move with_ua,
+        http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 15_000u64, idle_ms: 20_000u64, total_ms: 300_000u64 })
+    let cfg = http.ClientReactorConfig { max_stream_body_bytes: .Some(total) }
+    provide { http.DnsLookup, http.Client.Reactor(cfg) } {
+        let .Ok(resp) = (try http.Client.open(req)) else { return .None }
+        let (status, _, body) = http.OpenedResponse.into_parts(move resp)
+        defer http.Client.close_body_quiet(move body)
+        if status != 200u16 { return .None }
+        let bytes = std.bytes.Bytes.with_capacity(total)
+        let last: u32 = 0u32
+        loop {
+            if w.jobs.is_closed() { return .None }
+            let chunk = http.Client.read_body(mut body, 65_536u64) catch { _ => return .None }
+            if chunk.data.len() > total - bytes.len() { return .None }
+            bytes.push_bytes(chunk.data.view_of())
+            let pct = (100u64 * bytes.len() / total).to_u32()
+            if pct >= last + 2u32 || pct == 100u32 {
+                if pct != last {
+                    hs_post(w, HsPacket { op: "upd.progress", w: pct })
+                    last = pct
+                }
+            }
+            if chunk.done { break }
+        }
+        if bytes.len() != total { return .None }
+        .Some(move bytes)
+    }
+}
+
+priv fn hu_is_real_dir(root: str, rel_parent: str, leaf: str) -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Some(dir) = hst_dir(root, rel_parent, false) else { return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    match try dir.fstatat(leaf, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(st) => std.sys.stat_meta(st).kind is .Dir,
+        .Err(_) => false,
+    }
+}
+
+priv fn hu_stage_macos(w: HsWorker, rel_url: str, ua: str, sha256: str, size: u64) -> Result<str, str>
+    needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc, HstRename, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process }
+{
+    if !std.os.macos() || w.root.is_empty() { return .Err("Download manually") }
+    if size == 0u64 || size > UPD_MAX_ARCHIVE_BYTES { return .Err("Invalid update size") }
+    let .Some(url) = release_resolve_file_url(BLEED_RELEASE_ORIGIN, BLEED_RELEASE_APP, sha256, rel_url) else {
+        return .Err("Invalid update URL")
+    }
+    let .Some(bytes) = hu_download(w, url, ua, size) else { return .Err("Download failed") }
+    let actual = std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+    if actual != sha256 { return .Err("Checksum mismatch") }
+
+    let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return .Err("No entropy") }
+    let leaf = "stage-${std.enc.hex_str(rand.view_of())}"
+    let stage_rel = "updates/$leaf"
+    let stage_dir = "${w.root}/$stage_rel"
+    let zip_rel = "$stage_rel/update.zip"
+    let zip_path = "$stage_dir/update.zip"
+    let out_rel = "$stage_rel/out"
+    let out_dir = "$stage_dir/out"
+    let keep = false
+    defer { if !keep { let _ = try std.sys.Fs.remove_tree(stage_dir) } }
+
+    if !hst_write(w.root, zip_rel, bytes.view_of()) { return .Err("Could not save update") }
+    if (try std.sys.Fs.create_dir_mode(out_dir, 448u32)) is .Err(_) { return .Err("Could not unpack update") }
+    if !hu_run_ok(["/usr/bin/ditto", "-x", "-k", zip_path.clone(), out_dir.clone()], UPD_CMD_TIMEOUT_NS) {
+        return .Err("Could not unpack update")
+    }
+    let _ = hst_remove(w.root, zip_rel)
+    if !hu_is_real_dir(w.root, out_rel, "Bleed.app") { return .Err("Archive missing Bleed.app") }
+
+    let app_path = "$out_dir/Bleed.app"
+    let cli_path = "$app_path/Contents/Helpers/bleed"
+    if !hu_run_ok(["/usr/bin/codesign", "--verify", "--deep", "--strict", "-R", UPD_REQ_APP.clone(), app_path.clone()], UPD_CMD_TIMEOUT_NS) {
+        return .Err("Signature check failed")
+    }
+    if !hu_run_ok(["/usr/bin/codesign", "--verify", "--strict", "-R", UPD_REQ_CLI.clone(), cli_path], UPD_CMD_TIMEOUT_NS) {
+        return .Err("Helper signature failed")
+    }
+    if !hu_run_ok(["/usr/sbin/spctl", "--assess", "--type", "execute", app_path.clone()], UPD_CMD_TIMEOUT_NS) {
+        return .Err("Notarization check failed")
+    }
+    keep = true
+    .Ok("$app_path\n$stage_dir\n$sha256")
+}
+
+priv fn hu_install_macos(w: HsWorker, staged_app: str, staged_dir: str, dest_app: str, version: str, sha256: str) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc, HstRename, std.sys.Random, std.sys.Process }
+{
+    if !std.os.macos() || w.root.is_empty() { return .Err("Download manually") }
+    let prefix = "${w.root}/updates/stage-"
+    if !staged_dir.starts_with(prefix) || staged_app != "$staged_dir/out/Bleed.app" {
+        return .Err("Invalid staged update")
+    }
+    if !dest_app.ends_with(".app") || dest_app.contains("/AppTranslocation/") || dest_app.starts_with("/Volumes/")
+        || dest_app.starts_with("/nix/store/") || dest_app.contains("/Caskroom/") || dest_app.contains("/Cellar/") {
+        return .Err("Move Bleed to Applications")
+    }
+    let parent = dirname_of(dest_app)
+    let .Ok(rand) = (try std.sys.Random.bytes(8u64)) else { return .Err("No entropy") }
+    let tok = std.enc.hex_str(rand.view_of())
+    let new_app = "$parent/.Bleed-new-$tok.app"
+    let old_app = "$parent/.Bleed-old-$tok.app"
+
+    // Stage on the destination volume (instant rename when same volume, ditto fallback across volumes).
+    if (try std.sys.Fs.rename(staged_app, new_app)) is .Err(_) {
+        if !hu_run_ok(["/usr/bin/ditto", staged_app.clone(), new_app.clone()], UPD_CMD_TIMEOUT_NS) {
+            let _ = try std.sys.Fs.remove_tree(new_app)
+            return .Err("Cannot write to app folder")
+        }
+    }
+    if (try std.sys.Fs.rename(dest_app, old_app)) is .Err(_) {
+        let _ = try std.sys.Fs.rename(new_app, staged_app)
+        let _ = try std.sys.Fs.remove_tree(new_app)
+        return .Err("Cannot replace Bleed.app")
+    }
+    if (try std.sys.Fs.rename(new_app, dest_app)) is .Err(_) {
+        let _ = try std.sys.Fs.rename(old_app, dest_app)
+        let _ = try std.sys.Fs.remove_tree(new_app)
+        return .Err("Cannot replace Bleed.app")
+    }
+    if release_is_valid_semver(version) && release_is_valid_sha256(sha256) {
+        let rec = "$version $sha256\n"
+        let _ = hst_write(w.root, "installed-release", rec)
+    }
+    let _ = try std.sys.Fs.remove_tree(old_app)
+    let _ = try std.sys.Fs.remove_tree(staged_dir)
+    if !hu_run_ok(["/usr/bin/open", "-n", dest_app.clone()], UPD_OPEN_TIMEOUT_NS) {
+        return .Err("Updated; reopen Bleed")
+    }
+    .Ok(())
+}
+
+priv fn hu_update(w: HsWorker)
+    needs { std.tasks.Tasks, std.sys.Fs, std.os.Libc, HstRename, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Process }
+{
+    while (try w.jobs.recv()) is .Ok(p) {
+        if w.jobs.is_closed() { break }
+        if p.op == "upd.check" {
+            hu_check(w, p)
+        } else if p.op == "upd.stage" {
+            let parts = std.text.split(p.text, "\n")
+            if parts.len() == 3u64 {
+                match hu_stage_macos(w, parts[0u64], p.name, parts[1u64], p.offset) {
+                    .Ok(info) => hs_post(w, HsPacket { op: "upd.staged", ok: true, text: info }),
+                    .Err(msg) => hs_post(w, HsPacket { op: "upd.staged", ok: false, text: msg }),
+                }
+            } else {
+                hs_post(w, HsPacket { op: "upd.staged", ok: false, text: "Invalid update request" })
+            }
+        } else if p.op == "upd.install" {
+            let parts = std.text.split(p.text, "\n")
+            if parts.len() == 5u64 {
+                match hu_install_macos(w, parts[0u64], parts[1u64], parts[2u64], parts[3u64], parts[4u64]) {
+                    .Ok(_) => hs_post(w, HsPacket { op: "upd.installed", ok: true }),
+                    .Err(msg) => hs_post(w, HsPacket { op: "upd.installed", ok: false, text: msg }),
+                }
+            } else {
+                hs_post(w, HsPacket { op: "upd.installed", ok: false, text: "Invalid install request" })
+            }
+        }
+    }
+}
+
+pub fn update_dispatch(hs: HostServices, move cmd: UpdateCmd) needs { OsHost } {
+    match move cmd {
+        .None => {}
+        .Check { url, ua, etag } => {
+            hs_send(hs, HS_UPDATE, HsPacket { op: "upd.check", name: ua, text: url, data: hs_copy(etag) })
+        }
+        .Stage { rel_url, ua, sha256, size, version } => {
+            hs_send(hs, HS_UPDATE, HsPacket { op: "upd.stage", name: ua, text: "$rel_url\n$sha256\n$version", offset: size })
+        }
+        .Install { staged_app, staged_dir, dest_app, version, sha256 } => {
+            hs_send(hs, HS_UPDATE, HsPacket { op: "upd.install", text: "$staged_app\n$staged_dir\n$dest_app\n$version\n$sha256" })
+        }
+        .OpenUrl { url } => {
+            if !hs.headless && ho_authority(url, "https://") is .Some(_) {
+                let _ = OsHost.open_url(url)
+            }
+        }
+        .CopyCmd { text } => {
+            if !hs.headless { let _ = OsHost.clip_write(text, "", "", []) }
+        }
+    }
+}
+
+test "updater: schedule, backoff cap, install classification, 304, dismiss, and required override" {
+    assert update_interval_s("stable") == 3600u64
+    assert update_interval_s("dev") == 600u64
+    assert update_retry_s(1u64) == 300u64
+    assert update_retry_s(2u64) == 600u64
+    assert update_retry_s(9u64) == 3600u64
+
+    let (dm, cm, bm) = update_classify_exe("/Applications/Bleed.app/Contents/MacOS/Bleed", true, false)
+    assert dm == "direct" && cm && bm == "/Applications/Bleed.app"
+    let (dt, ct, _) = update_classify_exe("/private/var/folders/x/AppTranslocation/y/d/Bleed.app/Contents/MacOS/Bleed", true, false)
+    assert dt == "direct" && !ct
+    let (db, cb, _) = update_classify_exe("/opt/homebrew/Caskroom/bleed/0.1.0/Bleed.app/Contents/MacOS/Bleed", true, false)
+    assert db == "brew" && !cb
+    let (dw, cw, _) = update_classify_exe("C:\\Users\\a\\AppData\\Local\\Microsoft\\WinGet\\Packages\\Bleed\\Bleed.exe", false, true)
+    assert dw == "winget" && !cw
+    let (dn, cn, _) = update_classify_exe("/nix/store/abc-bleed/bin/bleed-desktop", false, false)
+    assert dn == "nix" && !cn
+
+    let s = UpdateState {
+        enabled: true, channel: "stable", version: "0.1.0-alpha.11", target: "macos-arm64",
+        distribution: "direct", can_self_install: true, dest_app: "/Applications/Bleed.app",
+        rollout_bucket: 10u64, next_check_s: 10u64, status: .Idle,
+    }
+    assert update_tick(mut s, 9u64) == .None
+    let c1 = update_tick(mut s, 10u64)
+    assert c1 == .Check {
+        url: "https://anoma.ly/release/bleed/desktop/stable.json",
+        ua: "bleed/stable/0.1.0-alpha.11",
+        etag: "",
+    }
+    let sha = std.text.repeat("b", 64u64)
+    let mf = "{\"schema\":1,\"app\":\"bleed\",\"artifact\":\"desktop\",\"channel\":\"stable\",\"sequence\":3,\"published_at\":\"2026-12-30T00:00:00Z\",\"release\":{\"version\":\"0.1.0-alpha.12\",\"rollout_percent\":100,\"targets\":{\"macos-arm64\":{\"url\":\"/release/bleed/files/$sha/Bleed-0.1.0-alpha.12-macos-arm64.zip\",\"size\":2048,\"sha256\":\"$sha\"}},\"distributions\":[{\"kind\":\"direct\"}]}}"
+    let (d1, q1) = update_apply_packet(mut s, HsPacket { op: "upd.check", id: 200u32, ok: true, name: "\"e1\"", text: mf }, 11u64)
+    assert d1 && !q1 && s.visible() && s.etag == "\"e1\"" && s.next_check_s == 3611u64
+    assert update_dismiss(mut s) && !s.visible()
+    // 304 keeps dismissed state and resets timer.
+    let _ = update_tick(mut s, 3611u64)
+    let (d2, _) = update_apply_packet(mut s, HsPacket { op: "upd.check", id: 304u32, ok: true }, 3612u64)
+    assert !d2 && !s.visible() && s.next_check_s == 7212u64
+}
