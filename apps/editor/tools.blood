@@ -172,6 +172,8 @@ pub struct ToolSession {
     pub last_pressure: f32
     pub last_ptype: u32
     pub edge_pan_armed: u32
+    /// Layer to narrow a multi-selection to on pointer-up when a Move press did not drag.
+    pub pending_narrow_sel: geom.NodeId
 }
 
 pub fn ToolSession.new() -> ToolSession {
@@ -272,6 +274,7 @@ pub fn ToolSession.new() -> ToolSession {
         last_pressure: 0.0f32,
         last_ptype: 0u32,
         edge_pan_armed: 0u32,
+        pending_narrow_sel: none,
     }
 }
 
@@ -333,6 +336,39 @@ priv fn tl_cursor_for_app(a: App, t: Tool, space_pan: bool) -> u32 {
         return scene.CUR_CROSSHAIR
     }
     tl_cursor_for_tool(t, space_pan)
+}
+
+/// Returns `.Some(narrow_id)` when pressing at `wp` (which hit `hit`) with a multi-selection
+/// in Move/Scale should keep the current selection locked for dragging and only narrow to
+/// `narrow_id` on pointer-up if the pointer did not move.
+priv fn tl_multi_sel_drag_narrow(a: App, wp: geom.Pt, hit: geom.NodeId) -> Option<geom.NodeId> {
+    if a.is_selected(hit) { return .Some(hit) }
+    // 1. `hit` is a descendant of a selected container (e.g. direct-child pass-through on
+    //    a selected top-level frame/section/component).
+    for i in 0u64..a.selection.len() {
+        let sid = a.selection[i]
+        if a.d.is_ancestor(sid, hit) { return .Some(hit) }
+    }
+    // 2. `wp` lands on a selected layer (or its descendant) that scoped `hit_test` collapsed
+    //    to an unselected ancestor (e.g. mixed-parent multi-selection across two cards/groups)
+    //    or that sits beneath an overlapping unselected layer.
+    let stack = scene.hit_test_all(a.d, a.page_id, wp, a.cam.zoom)
+    for k in 0u64..stack.len() {
+        let cand = stack[k]
+        for i in 0u64..a.selection.len() {
+            let sid = a.selection[i]
+            if cand == sid || a.d.is_ancestor(sid, cand) {
+                return .Some(if k == 0u64 { sid } else { hit })
+            }
+        }
+    }
+    // 3. `wp` lies inside the combined multi-selection bounding box (e.g. grabbing the gap
+    //    between selected layers over a parent frame or sibling backdrop).
+    let sel_b = a.d.bounds_of(a.selection.view_of())
+    if sel_b.is_valid() && sel_b.contains(wp) {
+        return .Some(hit)
+    }
+    .None
 }
 
 priv fn tl_capture_selection(a: App, mut ts: ToolSession) {
@@ -1748,6 +1784,7 @@ priv fn tl_handle_down(
     ts.created_id = geom.NodeId.none()
     ts.dbl_armed = false
     ts.dbl_handled = false
+    ts.pending_narrow_sel = geom.NodeId.none()
     if button == 0u32 {
         let click_slop = if ptype == 2u32 { 24.0 } else { 5.0 }
         let same_spot = std.f64.hypot(sx - ts.last_click_screen.x, sy - ts.last_click_screen.y) <= click_slop
@@ -2030,6 +2067,11 @@ priv fn tl_handle_down(
                     } else {
                         a.selection.push(hit)
                     }
+                } else if a.selection.len() >= 2u64 && !cmd && !(a.mode is .Dev)
+                    && (a.tool is .Move || a.tool is .Scale)
+                    && tl_multi_sel_drag_narrow(a, wp, hit) is .Some(narrow)
+                {
+                    ts.pending_narrow_sel = narrow
                 } else if !a.is_selected(hit) {
                     a.selection = [hit]
                 }
@@ -3681,11 +3723,25 @@ priv fn tl_handle_up(
             a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
         }
         .Move => {
+            let narrow = ts.pending_narrow_sel
+            ts.pending_narrow_sel = geom.NodeId.none()
             if ts.moved {
                 // Reparent into drop container if dragged into a different frame/auto-layout (unless holding Space).
                 if (mods & scene.MOD_SPACE) == 0u32 && !a.selection.is_empty() {
                     let dc = scene.hit_test_drop_container(a.d, a.page_id, wp, a.selection.view_of())
                     let target_p = if dc.is_some() { dc } else { a.page_id }
+                    let sdc = scene.hit_test_drop_container(a.d, a.page_id, ts.start_world, a.selection.view_of())
+                    let start_p = if sdc.is_some() { sdc } else { a.page_id }
+                    let same_parent = true
+                    let first_p = geom.NodeId.none()
+                    let have_p = false
+                    for si in 0u64..a.selection.len() {
+                        if a.d.idx_of(a.selection[si]) is .Some(sni) && !a.d.nodes[sni].deleted {
+                            let sp = a.d.nodes[sni].parent
+                            if !have_p { first_p = sp; have_p = true }
+                            else if sp != first_p { same_parent = false; break }
+                        }
+                    }
                     let is_al = match a.d.idx_of(target_p) {
                         .Some(pi) => !(a.d.nodes[pi].layout.mode is .Free),
                         .None => false,
@@ -3694,6 +3750,12 @@ priv fn tl_handle_up(
                         let id = a.selection[i]
                         if a.d.idx_of(id) is .Some(ni) && !a.d.nodes[ni].locked {
                             let cur_p = a.d.nodes[ni].parent
+                            // Keep mixed-parent items (and group children) in their own parents when
+                            // the drag started and ended inside the same drop container.
+                            if target_p == start_p && cur_p != target_p {
+                                let in_group = a.d.idx_of(cur_p) is .Some(cpi) && a.d.nodes[cpi].kind is .Group && a.d.is_ancestor(target_p, cur_p)
+                                if !same_parent || in_group { continue }
+                            }
                             if is_al {
                                 if !(cur_p == target_p && a.d.nodes[ni].layout.abs_in_flow) {
                                     let ins = layout.auto_layout_insert_index(a.d, target_p, wp)
@@ -3726,6 +3788,14 @@ priv fn tl_handle_up(
                 a.mark_doc_changed()
                 a.rebuild_flat_layers()
                 chrome = true
+            } else if narrow.is_some() {
+                if a.d.idx_of(narrow) is .Some(nni) && !a.d.nodes[nni].deleted {
+                    a.selection = [narrow]
+                    if a.mode is .Photo { refresh_histogram(mut a) }
+                    a.rebuild_flat_layers()
+                    a.overlay_dirty = true
+                    chrome = true
+                }
             }
         }
         .Marquee => {
@@ -4379,6 +4449,7 @@ pub fn handle_pointer(
         ts.active_handle = .None
         ts.alt_duped = false
         ts.alt_orig_sel.clear()
+        ts.pending_narrow_sel = geom.NodeId.none()
         a.is_canvas_dragging = false
         a.snap_res = scene.SnapResult.empty()
         if a.text_edit is .Some(_) {
@@ -4392,7 +4463,7 @@ pub fn handle_pointer(
         a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
         return tl_pack(TL_RET_FRAME | (if cancel_chrome { TL_RET_CHROME } else { 0u32 }), a.cursor_id)
     }
-    if kind == scene.PTR_CANCEL { ts.dbl_armed = false }
+    if kind == scene.PTR_CANCEL { ts.dbl_armed = false; ts.pending_narrow_sel = geom.NodeId.none() }
     if kind == scene.PTR_UP || kind == scene.PTR_CANCEL {
         return tl_handle_up(mut a, mut ts, wp, mods, ptype, mut reqs)
     }
@@ -4867,4 +4938,154 @@ test "editor logic: viewport edge auto-pan during drag" {
     let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 1085.0, 400.0, 0.5f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
     let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 1095.0, 400.0, 0.5f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
     assert edge_pan_active(a, ts)
+}
+
+test "editor logic: multi-selection drag stays locked on child, mixed-parent, and box gap; click narrows" {
+    let a = App.new(1u64, doc.Doc.new("ms-drag", "MultiDrag", 1u64))
+    let ts = ToolSession.new()
+    let reqs: Vec<SideReq> = []
+    a.cam.set_viewport(1200.0, 800.0, 0.0, 0.0, 1200.0, 800.0, 1.0, false)
+    a.cam.x = 600.0; a.cam.y = 400.0; a.cam.zoom = 1.0
+    a.snap_enabled = false
+    a.tool = .Move
+    let page = a.page_id
+
+    // Case 1: two top-level frames with children; drag on C1 moves [F1, F2], click narrows to [C1].
+    let f1n = doc.Node.new(geom.NodeId.none(), .Frame, "F1")
+    f1n.x = 20.0; f1n.y = 20.0; f1n.w = 140.0; f1n.h = 140.0
+    f1n.fills = [doc.Paint.solid(geom.Color.white())]
+    let f1 = a.d.add_node(page, move f1n)
+    let c1n = doc.Node.new(geom.NodeId.none(), .Rect, "C1")
+    c1n.x = 20.0; c1n.y = 20.0; c1n.w = 100.0; c1n.h = 100.0
+    c1n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xff4444u32))]
+    let c1 = a.d.add_node(f1, move c1n)
+    let f2n = doc.Node.new(geom.NodeId.none(), .Frame, "F2")
+    f2n.x = 200.0; f2n.y = 20.0; f2n.w = 140.0; f2n.h = 140.0
+    f2n.fills = [doc.Paint.solid(geom.Color.white())]
+    let f2 = a.d.add_node(page, move f2n)
+
+    // Case 2: mixed-parent [A1, A2] inside Card1 and Card2 under F3.
+    let f3n = doc.Node.new(geom.NodeId.none(), .Frame, "F3")
+    f3n.x = 20.0; f3n.y = 220.0; f3n.w = 360.0; f3n.h = 160.0
+    f3n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xeeeeeeu32))]
+    let f3 = a.d.add_node(page, move f3n)
+    let g1n = doc.Node.new(geom.NodeId.none(), .Frame, "Card1")
+    g1n.x = 10.0; g1n.y = 10.0; g1n.w = 150.0; g1n.h = 140.0
+    g1n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xccccccu32))]
+    let g1 = a.d.add_node(f3, move g1n)
+    let a1n = doc.Node.new(geom.NodeId.none(), .Rect, "A1")
+    a1n.x = 10.0; a1n.y = 10.0; a1n.w = 80.0; a1n.h = 80.0
+    a1n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x22aa44u32))]
+    let a1 = a.d.add_node(g1, move a1n)
+    let g2n = doc.Node.new(geom.NodeId.none(), .Frame, "Card2")
+    g2n.x = 190.0; g2n.y = 10.0; g2n.w = 150.0; g2n.h = 140.0
+    g2n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xccccccu32))]
+    let g2 = a.d.add_node(f3, move g2n)
+    let a2n = doc.Node.new(geom.NodeId.none(), .Rect, "A2")
+    a2n.x = 10.0; a2n.y = 10.0; a2n.w = 80.0; a2n.h = 80.0
+    a2n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x2288ccu32))]
+    let a2 = a.d.add_node(g2, move a2n)
+
+    // Case 3 & 4: [R1, R2] inside F4 with gap over F4, unselected sibling Mid, and Outside rect.
+    let f4n = doc.Node.new(geom.NodeId.none(), .Frame, "F4")
+    f4n.x = 450.0; f4n.y = 20.0; f4n.w = 400.0; f4n.h = 200.0
+    f4n.fills = [doc.Paint.solid(geom.Color.white())]
+    let f4 = a.d.add_node(page, move f4n)
+    let r1n = doc.Node.new(geom.NodeId.none(), .Rect, "R1")
+    r1n.x = 20.0; r1n.y = 20.0; r1n.w = 60.0; r1n.h = 80.0
+    r1n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0xaa2222u32))]
+    let r1 = a.d.add_node(f4, move r1n)
+    let midn = doc.Node.new(geom.NodeId.none(), .Rect, "Mid")
+    midn.x = 110.0; midn.y = 20.0; midn.w = 40.0; midn.h = 80.0
+    midn.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x888888u32))]
+    let mid = a.d.add_node(f4, move midn)
+    let r2n = doc.Node.new(geom.NodeId.none(), .Rect, "R2")
+    r2n.x = 220.0; r2n.y = 20.0; r2n.w = 60.0; r2n.h = 80.0
+    r2n.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x2222aau32))]
+    let r2 = a.d.add_node(f4, move r2n)
+    let outn = doc.Node.new(geom.NodeId.none(), .Rect, "Outside")
+    outn.x = 920.0; outn.y = 20.0; outn.w = 60.0; outn.h = 60.0
+    outn.fills = [doc.Paint.solid(geom.Color.rgb_u32(0x333333u32))]
+    let out_r = a.d.add_node(page, move outn)
+    a.d.recompute_all_transforms()
+
+    // 1a. Drag [F1, F2] by pressing on C1 (world 90, 90).
+    a.selection = [f1, f2]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 90.0, 90.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 120.0, 110.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 120.0, 110.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 2u64
+    assert a.d.nodes[a.d.idx_of(f1) ?? 0u64].x == 50.0 && a.d.nodes[a.d.idx_of(f1) ?? 0u64].y == 40.0
+    assert a.d.nodes[a.d.idx_of(f2) ?? 0u64].x == 230.0 && a.d.nodes[a.d.idx_of(f2) ?? 0u64].y == 40.0
+    assert a.d.nodes[a.d.idx_of(c1) ?? 0u64].x == 20.0 && a.d.nodes[a.d.idx_of(c1) ?? 0u64].y == 20.0
+
+    // 1b. Plain click on C1 (now at 70..170, 60..160) narrows to [C1].
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 120.0, 110.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 120.0, 110.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == c1
+
+    // 1c. Single-selected F1 still lets user directly grab and drag child C1.
+    a.selection = [f1]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 120.0, 110.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 130.0, 115.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 130.0, 115.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == c1
+    assert a.d.nodes[a.d.idx_of(c1) ?? 0u64].x == 30.0 && a.d.nodes[a.d.idx_of(f1) ?? 0u64].x == 50.0
+
+    // 2a. Mixed-parent [A1, A2]: drag directly on A1 (world 40..120, 240..320) moves both and preserves parents.
+    a.selection = [a1, a2]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 80.0, 280.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 100.0, 295.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 100.0, 295.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 2u64
+    let a1i = a.d.idx_of(a1) ?? 0u64
+    let a2i = a.d.idx_of(a2) ?? 0u64
+    assert a.d.nodes[a1i].parent == g1 && a.d.nodes[a1i].x == 30.0 && a.d.nodes[a1i].y == 25.0
+    assert a.d.nodes[a2i].parent == g2 && a.d.nodes[a2i].x == 30.0 && a.d.nodes[a2i].y == 25.0
+    assert a.d.nodes[a.d.idx_of(g1) ?? 0u64].x == 10.0
+
+    // 2b. Plain click on A1 narrows to [A1] (not Card1).
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 100.0, 295.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 100.0, 295.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == a1
+
+    // 3. Gap over parent F4 (world 635, 80, between Mid=560..600 and R2=670..730) moves [R1, R2], not F4.
+    a.selection = [r1, r2]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 635.0, 80.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 655.0, 90.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 655.0, 90.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 2u64
+    assert a.d.nodes[a.d.idx_of(r1) ?? 0u64].x == 40.0 && a.d.nodes[a.d.idx_of(r2) ?? 0u64].x == 240.0
+    assert a.d.nodes[a.d.idx_of(f4) ?? 0u64].x == 450.0
+
+    // 4a. Unselected sibling Mid (world 560..600, 40..120) inside [R1, R2] box: drag moves [R1, R2], not Mid.
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 580.0, 80.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 590.0, 80.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 590.0, 80.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 2u64
+    assert a.d.nodes[a.d.idx_of(r1) ?? 0u64].x == 50.0 && a.d.nodes[a.d.idx_of(mid) ?? 0u64].x == 110.0
+
+    // 4b. PTR_CANCEL does not narrow; plain click on Mid selects [Mid].
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 580.0, 80.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_CANCEL, 580.0, 80.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 2u64
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 580.0, 80.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 580.0, 80.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == mid
+
+    // 4c. Cmd+drag on Mid bypasses lock and moves Mid immediately.
+    a.selection = [r1, r2]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 580.0, 80.0, 0.0f32, 0u32, 1u32, scene.MOD_META, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 595.0, 80.0, 0.0f32, 0u32, 1u32, scene.MOD_META, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 595.0, 80.0, 0.0f32, 0u32, 0u32, scene.MOD_META, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == mid
+    assert a.d.nodes[a.d.idx_of(mid) ?? 0u64].x == 125.0 && a.d.nodes[a.d.idx_of(r1) ?? 0u64].x == 50.0
+
+    // 5. Dragging Outside (920..980, 20..80) immediately selects and moves Outside.
+    a.selection = [r1, r2]
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 950.0, 50.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_MOVE, 970.0, 60.0, 0.0f32, 0u32, 1u32, 0u32, 1u32, 1u32, mut reqs)
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_UP, 970.0, 60.0, 0.0f32, 0u32, 0u32, 0u32, 1u32, 1u32, mut reqs)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == out_r
+    assert a.d.nodes[a.d.idx_of(out_r) ?? 0u64].x == 940.0 && a.d.nodes[a.d.idx_of(r1) ?? 0u64].x == 50.0
 }
