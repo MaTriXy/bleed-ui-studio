@@ -34,6 +34,7 @@ priv const CM_LOCAL_ONLY_ERR: str = "bleed mcp --local only allows literal http:
 
 @derive(Eq, Show)
 priv struct CmLocalDesc {
+    pub instance: str
     pub port: u16
     pub sid: str
     pub token: str
@@ -105,6 +106,8 @@ priv struct CmState {
     pub local_auto: bool = false
     pub local_detached: bool = false
     pub local_pinned_sid: str = ""
+    pub local_pinned_instance: str = ""
+    pub local_pinned_port: u16 = 0u16
 }
 
 // ---------------------------------------------------------------------------
@@ -948,6 +951,8 @@ priv fn cm_teardown_active(
     st.mode = .Idle
     st.local_auto = false
     st.local_pinned_sid = ""
+    st.local_pinned_instance = ""
+    st.local_pinned_port = 0u16
     st.dirty = false
     st.doc_gen += 1u64
     st.d = doc.Doc.new("idle", "Untitled", 1u64)
@@ -1791,7 +1796,7 @@ priv fn cm_handle_project_tool(
         }
         "project_status" => {
             if st.cfg.local && !st.local_detached && ((st.mode is .Idle) || st.local_auto) {
-                if cm_sync_local_desktop(mut st) is .Err(e) {
+                if cm_sync_local_desktop(mut st) is .Err(e) && e != CM_LOCAL_ENDED_MSG {
                     return agent.format_mcp_tool_err(id_raw, e)
                 }
             }
@@ -1905,6 +1910,8 @@ priv fn cm_parse_local_desc(raw: str) -> Option<CmLocalDesc> {
     let r = jd.root()
     if !r.is_object() { return .None }
     if (jdoc_u64(r, "v") ?? 0u64) != 1u64 { return .None }
+    let instance = jdoc_str(r, "instance") ?? ""
+    if instance.len() > 64u64 || !cm_is_safe_local_sid(instance) { return .None }
     let port_u = jdoc_u64(r, "port") ?? 0u64
     if port_u == 0u64 || port_u > 65535u64 { return .None }
     let sid = jdoc_str(r, "sid") ?? ""
@@ -1913,7 +1920,7 @@ priv fn cm_parse_local_desc(raw: str) -> Option<CmLocalDesc> {
     let scope = truncate_utf8(jdoc_str(r, "scope") ?? "", 32u64)
     let name = truncate_utf8(jdoc_str(r, "name") ?? "", 128u64)
     let expires_ms = jdoc_u64(r, "expires_ms") ?? 0u64
-    .Some(CmLocalDesc { port: port_u.to_u16(), sid, token, scope, name, expires_ms })
+    .Some(CmLocalDesc { instance, port: port_u.to_u16(), sid, token, scope, name, expires_ms })
 }
 
 /// Reads `local-mcp.json` from `data_dir` without following symlinks, requiring a
@@ -1953,6 +1960,15 @@ priv fn cm_read_local_desc(data_dir: str, now_ms: u64) -> Result<Option<CmLocalD
     .Ok(.Some(move desc))
 }
 
+priv fn cm_detach_local(mut st: CmState) {
+    st.mode = .Idle
+    st.local_auto = false
+    st.local_detached = true
+    st.local_pinned_sid = ""
+    st.local_pinned_instance = ""
+    st.local_pinned_port = 0u16
+}
+
 /// Attaches `st.mode` to the desktop app's `local-mcp.json` when running `bleed mcp --local`.
 /// Once attached, the session ID stays pinned until `project_disconnect` or an explicit
 /// `project_connect` (no code), so revoking a Read session cannot silently switch an
@@ -1965,19 +1981,36 @@ priv fn cm_sync_local_desktop(mut st: CmState) -> Result<(), str>
     let now_ms = wall_now_ms()
     if !st.local_pinned_sid.is_empty() {
         if st.mode is .RemoteTab { expires_ms, .. } && expires_ms > 0u64 && now_ms >= expires_ms {
-            st.mode = .Idle
-            st.local_auto = false
-            st.local_detached = true
-            st.local_pinned_sid = ""
+            cm_detach_local(mut st)
             return .Err(CM_LOCAL_ENDED_MSG)
         }
-        return .Ok(())
+        // Revalidate that the same desktop instance still owns the pinned port
+        // before sending any bearer token or body (never adopt another SID).
+        match cm_read_local_desc(cm_desktop_data_dir(), now_ms) {
+            .Ok(.Some(d)) => {
+                if d.instance == st.local_pinned_instance && d.port == st.local_pinned_port {
+                    return .Ok(())
+                }
+                cm_detach_local(mut st)
+                return .Err(CM_LOCAL_ENDED_MSG)
+            }
+            .Ok(.None) => {
+                cm_detach_local(mut st)
+                return .Err(CM_LOCAL_ENDED_MSG)
+            }
+            .Err(msg) => {
+                cm_detach_local(mut st)
+                return .Err(move msg)
+            }
+        }
     }
     match cm_read_local_desc(cm_desktop_data_dir(), now_ms) {
         .Ok(.Some(d)) => {
             let base = "http://127.0.0.1:${d.port}"
             let mcp_url = "$base/agent/${d.sid}/mcp"
             st.local_pinned_sid = d.sid.clone()
+            st.local_pinned_instance = d.instance.clone()
+            st.local_pinned_port = d.port
             st.mode = .RemoteTab {
                 base_url: move base,
                 mcp_url: move mcp_url,
@@ -2026,10 +2059,7 @@ priv fn cm_forward_remote_tab(mut st: CmState, line: str, id_raw: str, is_tool_c
     match move res {
         .Ok((status, body)) => {
             if st.local_auto && (status == 401u16 || status == 404u16 || status == 410u16) {
-                st.mode = .Idle
-                st.local_auto = false
-                st.local_detached = true
-                st.local_pinned_sid = ""
+                cm_detach_local(mut st)
                 ended_reply
             } else {
                 cm_map_remote_tab_reply(status, body, id_raw)
@@ -2037,10 +2067,7 @@ priv fn cm_forward_remote_tab(mut st: CmState, line: str, id_raw: str, is_tool_c
         }
         .Err(err) => {
             if st.local_auto {
-                st.mode = .Idle
-                st.local_auto = false
-                st.local_detached = true
-                st.local_pinned_sid = ""
+                cm_detach_local(mut st)
                 ended_reply
             } else if !id_raw.is_empty() {
                 format_jsonrpc_error(id_raw, -32000i64, "Upstream error: $err")
@@ -2572,8 +2599,9 @@ test "cli_mcp project create avoids overwrite and project list skips non-project
     assert !is_loopback_http_url("http://127.0.0.1.evil.test:48996/mcp")
     assert !is_loopback_http_url("http://10.0.0.2:48996/mcp")
     assert !is_loopback_http_url("")
-    let ok_d = cm_parse_local_desc(r#"{"v":1,"host":"evil.test","port":48996,"sid":"abc_12-Z","token":"bda_tok123","scope":"edit","name":"Agent","expires_ms":9999}"#)
-    assert ok_d == .Some(CmLocalDesc { port: 48996u16, sid: "abc_12-Z", token: "bda_tok123", scope: "edit", name: "Agent", expires_ms: 9999u64 })
+    let ok_d = cm_parse_local_desc(r#"{"v":1,"instance":"inst_01","host":"evil.test","port":48996,"sid":"abc_12-Z","token":"bda_tok123","scope":"edit","name":"Agent","expires_ms":9999}"#)
+    assert ok_d == .Some(CmLocalDesc { instance: "inst_01", port: 48996u16, sid: "abc_12-Z", token: "bda_tok123", scope: "edit", name: "Agent", expires_ms: 9999u64 })
+    assert cm_parse_local_desc(r#"{"v":1,"port":48996,"sid":"abc","token":"bda_t"}"#) is .None
     assert cm_parse_local_desc(r#"{"v":2,"port":48996,"sid":"abc","token":"bda_t"}"#) is .None
     assert cm_parse_local_desc(r#"{"v":1,"port":0,"sid":"abc","token":"bda_t"}"#) is .None
     assert cm_parse_local_desc(r#"{"v":1,"port":70000,"sid":"abc","token":"bda_t"}"#) is .None

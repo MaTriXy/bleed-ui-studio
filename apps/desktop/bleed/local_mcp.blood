@@ -27,7 +27,6 @@ priv const LM_MAX_WORKER_RESP_BYTES: u64 = 524_288u64
 priv const LM_STREAM_THRESHOLD: u64 = 262_144u64
 priv const LM_MAX_STREAM_TOTAL_BYTES: u64 = 134_217_728u64
 priv const LM_LOCK_FILE: str = "local-mcp.lock"
-priv const LM_LOCK_STALE_MS: u64 = 5_000u64
 priv const LM_STREAM_CHUNK_BYTES: u64 = 65_536u64
 priv const LM_MAX_INFLIGHT: u64 = 32u64
 priv const LM_MAX_JSON_DEPTH: u64 = 64u64
@@ -938,46 +937,48 @@ priv fn lm_set_mode(mut lm: LmCtrl, root: str, headless: bool, ed_h: u64, is_loc
     editor.desktop_set_local_agent(ed_h, is_local, lm_origin(lm))
 }
 
-/// Best-effort cross-instance `O_EXCL` lockfile serializing `local-mcp.json`
-/// publication and check-then-unlink. Stale locks older than 5 s are reclaimed.
-priv fn lm_lock_discovery(root: str, now_ms: u64, create_dir: bool) -> bool
+/// Acquires an exclusive advisory OS lock (`Fs.lock`, backed by `flock` on
+/// POSIX and `LockFileEx` on Windows) on a persistent `local-mcp.lock` file.
+/// The lock file is never unlinked (the OS releases the lock on close/exit),
+/// avoiding stale-lock races. Callers MUST skip mutations when `.None` is
+/// returned and close the returned `Fd` only after finishing the operation.
+priv fn lm_lock_discovery(root: str, create_dir: bool, attempts: u32) -> Option<std.os.Fd>
     needs { std.os.Libc, std.sys.Fs, std.sys.Clock }
 {
-    let .Some(parent) = hst_dir(root, "", create_dir) else { return false }
+    let .Some(parent) = hst_dir(root, "", create_dir) else { return .None }
     defer std.os.DirFd.close_quiet(move parent)
-    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
-    let stamp = "$now_ms\n"
-    let sb = std.bytes.of_str(stamp)
-    for attempt in 0u32..25u32 {
-        if (try parent.open_at_bytes(LM_LOCK_FILE, flags, 384u32)) is .Ok(fd) {
-            let _ = try std.os.write_all(fd, sb.view_of())
-            std.os.close_quiet(move fd)
-            return true
-        }
-        if attempt == 0u32 && hst_read(root, LM_LOCK_FILE, 64u64) is .Some(raw) {
-            let txt = std.text.from_utf8_lossy(raw.view_of()).trim().clone()
-            let ts: Option<u64> = try std.num.parse_u64(txt)
-            if ts is .Some(t) && now_ms > t && now_ms - t > LM_LOCK_STALE_MS {
-                let _ = hst_remove(root, LM_LOCK_FILE)
-                continue
-            }
-        }
-        std.time.sleep(std.time.millis(2i64))
+    if !hst_regular(parent, LM_LOCK_FILE) { return .None }
+    let flags = std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let .Ok(fd) = (try parent.open_at_bytes(LM_LOCK_FILE, flags, 384u32)) else { return .None }
+    let .Ok(st) = (try std.sys.Fs.stat_fd(fd)) else {
+        std.os.close_quiet(move fd)
+        return .None
     }
-    false
+    if !(st.kind is .File) {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    let tries = if attempts == 0u32 { 1u32 } else { attempts }
+    for i in 0u32..tries {
+        if (try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)) is .Ok(()) {
+            return .Some(move fd)
+        }
+        if i + 1u32 < tries { std.time.sleep(std.time.millis(2i64)) }
+    }
+    std.os.close_quiet(move fd)
+    .None
 }
 
-priv fn lm_unlock_discovery(root: str) needs { std.os.Libc, std.sys.Fs } {
-    let _ = hst_remove(root, LM_LOCK_FILE)
-}
-
-priv fn lm_remove_discovery(mut lm: LmCtrl, root: str) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+/// Removes `local-mcp.json` while holding `local-mcp.lock`, only if owned by
+/// this instance. Leaves `lm.last_pub` set when the lock cannot be acquired so
+/// `lm_tick` retries instead of unlinking unlocked.
+priv fn lm_remove_discovery(mut lm: LmCtrl, root: str, attempts: u32 = 25u32)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Clock }
+{
     if lm.last_pub.is_empty() { return }
-    lm.last_pub = ""
-    if root.is_empty() { return }
-    let locked = lm_lock_discovery(root, lm_wall_ms(), false)
-    defer { if locked { lm_unlock_discovery(root) } }
-    // Only delete `local-mcp.json` if it still belongs to this desktop instance.
+    if root.is_empty() { lm.last_pub = ""; return }
+    let .Some(lfd) = lm_lock_discovery(root, false, attempts) else { return }
+    defer std.os.close_quiet(move lfd)
     if hst_read(root, LM_DESC_FILE, 4_096u64) is .Some(raw) {
         let txt = std.text.from_utf8_lossy(raw.view_of())
         if (try std.json.Doc.parse_with(txt, std.json.ParseOptions { max_depth: 8u64 })) is .Ok(jd) {
@@ -986,6 +987,7 @@ priv fn lm_remove_discovery(mut lm: LmCtrl, root: str) needs { std.os.Libc, std.
             }
         }
     }
+    lm.last_pub = ""
 }
 
 priv fn lm_stop_server(
@@ -1016,7 +1018,7 @@ priv fn lm_ctrl_shutdown(
     ready_ch: std.sync.Channel<LmReady>,
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
 ) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
-    lm_remove_discovery(mut lm, root)
+    lm_remove_discovery(mut lm, root, 100u32)
     let LmCtrl { gen: want_gen, starting, handle, .. } = move lm
     if move handle is .Some(h) {
         h.shutdown()
@@ -1188,13 +1190,14 @@ priv fn lm_sync_sessions(
             w.field_u64("expires_ms", s.expires_ms)
             w.end_object()
             let json = "${w.finish()}\n"
-            let jb = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
-            let locked = lm_lock_discovery(hs.root, now_ms, true)
-            if hst_write(hs.root, LM_DESC_FILE, jb.view_of(), true) {
-                lm.last_pub = sig
+            if lm_lock_discovery(hs.root, true, 25u32) is .Some(lfd) {
+                let jb = std.bytes.Bytes.from_vec(std.bytes.of_str(json))
+                if hst_write(hs.root, LM_DESC_FILE, jb.view_of(), true) {
+                    lm.last_pub = sig
+                }
+                jb.zeroize()
+                std.os.close_quiet(move lfd)
             }
-            if locked { lm_unlock_discovery(hs.root) }
-            jb.zeroize()
         }
     } else {
         lm_remove_discovery(mut lm, hs.root)
@@ -1350,7 +1353,10 @@ priv fn lm_tick(
     ed_h: u64,
     shared: std.sync.Shared<std.sync.Mutex<LmShared>>,
 ) -> bool needs { std.os.Libc, std.sys.Fs, HstRename, std.sys.Random, std.sys.Clock } {
-    if lm.port == 0u16 { return false }
+    if lm.port == 0u16 {
+        if !lm.last_pub.is_empty() { lm_remove_discovery(mut lm, hs.root) }
+        return false
+    }
     let now_ms = lm_wall_ms()
     let timed_out = std.sync.Shared.with_mutex<LmShared, Vec<LmPending>>(shared) { mut st =>
         let out = Vec.new_linear<LmPending>()
@@ -1541,5 +1547,24 @@ test "local MCP: host/origin guards, frame split, CLI path, and live loopback ro
         std.sync.Channel.close_drain(move ready_ch) { move r => lm_drop_ready(move r) }
         std.sync.Channel.release(move cmd_ch)
         std.sync.Shared.release_mutex_with(move shared) { move st => lm_shared_release(move st) }
+    }
+
+    // Persistent OS lockfile blocks concurrent acquisition until the holder closes.
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp_base = std.sys.Env.var_non_empty("TMPDIR") ?? (if std.os.windows() { std.sys.Env.var_non_empty("TEMP") ?? "." } else { "/tmp" })
+        let .Ok(rb) = (try std.sys.Random.bytes(8u64)) else { assert false; return }
+        let leaf = "bleed-lm-lock-${std.enc.hex_str(rb.view_of())}"
+        let dir = std.path.join_in(std.path.host_flavor(), tmp_base, leaf)
+        let .Some(l1) = lm_lock_discovery(dir, true, 1u32) else { assert false; return }
+        let l2 = lm_lock_discovery(dir, false, 1u32)
+        if move l2 is .Some(bad) { std.os.close_quiet(move bad); assert false }
+        std.os.close_quiet(move l1)
+        let .Some(l3) = lm_lock_discovery(dir, false, 2u32) else { assert false; return }
+        std.os.close_quiet(move l3)
+        let _ = hst_remove(dir, LM_LOCK_FILE)
+        if hst_dir(tmp_base, "", false) is .Some(pfd) {
+            let _ = try pfd.remove_tree_at_bytes(leaf)
+            std.os.DirFd.close_quiet(move pfd)
+        }
     }
 }
