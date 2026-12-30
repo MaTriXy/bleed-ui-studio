@@ -255,7 +255,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         if (id !== undefined) {
           const m = listeners.get(id);
           if (m && m.has(kind)) {
-            if ((kind === 3 || kind === 23) && ev.preventDefault) ev.preventDefault();
+            if ((kind === 3 || kind === 21 || kind === 23) && ev.preventDefault) ev.preventDefault();
             if (inApply) {
               // Defer synchronous blur/focus/pointer events triggered while patching the DOM;
               // re-resolve the slot after apply so detached/stale bindings never fire wrong Msgs.

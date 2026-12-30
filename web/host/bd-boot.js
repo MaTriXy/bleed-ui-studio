@@ -691,7 +691,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, x, y, dx, dy, 0, mods) >>> 0), e);
   };
   on(canvasEl, "pointerdown", (e) => {
-    try { canvasEl.setPointerCapture(e.pointerId); } catch {}
+    if (e.button !== 2) { try { canvasEl.setPointerCapture(e.pointerId); } catch {} }
     if (e.pointerType === "touch") {
       touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
       if (touches.size >= 2) {
@@ -753,7 +753,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   });
   on(canvasEl, "pointerleave", (e) => { if (!pinching) sendPtr(5, e); });
   on(canvasEl, "dblclick", (e) => { if (!pinching) { sendPtr(6, e); keepTextFocus(e); } });
-  on(canvasEl, "contextmenu", (e) => { e.preventDefault(); sendPtr(7, e); });
+  on(canvasEl, "contextmenu", (e) => {
+    e.preventDefault();
+    const editing = text.isTextEditOpen();
+    sendPtr(7, e);
+    if (editing && !text.isTextEditOpen() && doc.activeElement !== canvasEl) focusCanvasPtr();
+  });
+  on(root, "contextmenu", (e) => {
+    if (!isEditable(e.target) && e.target?.closest?.(".bd-menu, .bd-scrim-hit")) e.preventDefault();
+  });
   on(canvasEl, "wheel", (e) => {
     if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
   }, { passive: false });
