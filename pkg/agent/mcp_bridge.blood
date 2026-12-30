@@ -6,6 +6,8 @@ namespace agent
 
 priv const MCP_SERVER_NAME: str = "bleed"
 priv const MCP_SERVER_VERSION: str = "0.1.0"
+priv const MCP_META_PROTO_VER: str = "io.modelcontextprotocol/protocolVersion"
+priv const MCP_META_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
 priv const MCP_SYNTH_INIT: str = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"stateless-http","version":"1.0"}}}"#
 priv const MCP_SYNTH_INITIALIZED: str = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
 
@@ -389,6 +391,180 @@ priv fn build_rpc_from_tool(name: str, args_raw: str) -> Result<str, str> {
         return .Err("Unknown MCP tool: $name")
     }
     .Ok("{\"v\":1,\"id\":1,\"cmd\":${doc.json_escape(cmd)},\"params\":$clean_args}")
+}
+
+/// True when `raw` names a modern (stateless, `2026-07-28`+) MCP protocol revision.
+pub fn is_modern_mcp_version(raw: str) -> bool {
+    if raw.is_empty() { return false }
+    match mcp.Version.parse(raw) {
+        .Some(v) => v.era() is .Modern,
+        .None => false,
+    }
+}
+
+/// True when a parsed MCP JSON-RPC request carries a modern `params._meta`
+/// `io.modelcontextprotocol/protocolVersion` (such as `2026-07-28`).
+pub fn is_modern_mcp_node(root: std.json.DocNode) -> bool {
+    if !root.is_object() { return false }
+    let .Some(pv) = root.get("params") else { return false }
+    if !pv.is_object() { return false }
+    let .Some(mv) = pv.get("_meta") else { return false }
+    if !mv.is_object() { return false }
+    let .Some(ver) = j_str(mv, MCP_META_PROTO_VER) else { return false }
+    is_modern_mcp_version(ver)
+}
+
+/// True when `msg_json` is an MCP JSON-RPC request carrying a modern (`2026-07-28`+) envelope.
+pub fn is_modern_mcp_request(msg_json: str) -> bool {
+    if !msg_json.contains("protocolVersion") && !msg_json.contains("\\u") { return false }
+    let .Ok(jd) = (try std.json.Doc.parse_with(msg_json, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return false
+    }
+    is_modern_mcp_node(jd.root())
+}
+
+priv fn mcp_bytes_eq_at(s: str, pos: u64, lit: str) -> bool {
+    let ln = lit.len()
+    if pos + ln > s.len() { return false }
+    for i in 0u64..ln {
+        if s.byte(pos + i) != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// O(1) prefix check so large replies (such as `render_png`) already stamped by `pkg/mcp` or
+/// `hi_splice_render_reply` skip a full JSON re-parse.
+priv fn mcp_has_modern_prefix(s: str) -> bool {
+    let head = "{\"jsonrpc\":\"2.0\","
+    if !mcp_bytes_eq_at(s, 0u64, head) { return false }
+    let p = head.len()
+    let n = s.len()
+    if mcp_bytes_eq_at(s, p, "\"id\":") {
+        p += 5u64
+        let lim = if n < 512u64 { n } else { 512u64 }
+        if p >= lim { return false }
+        let c0 = s.byte(p)
+        if c0 == '"' {
+            p += 1u64
+            let esc = false
+            let closed = false
+            while p < lim {
+                let ch = s.byte(p)
+                p += 1u64
+                if esc { esc = false }
+                else if ch == '\\' { esc = true }
+                else if ch == '"' { closed = true; break }
+            }
+            if !closed { return false }
+        } else {
+            let start = p
+            while p < lim {
+                let ch = s.byte(p)
+                if ch == ',' { break }
+                if !((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' || ch == '.' || ch == 'e' || ch == 'E' || ch == 'n' || ch == 'u' || ch == 'l') {
+                    return false
+                }
+                p += 1u64
+            }
+            if p == start { return false }
+        }
+        if p >= n || s.byte(p) != ',' { return false }
+        p += 1u64
+    }
+    mcp_bytes_eq_at(s, p, "\"result\":{\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":")
+}
+
+priv fn mcp_push_server_info_entry(mut out: std.bytes.Bytes) {
+    doc.push_json_str(mut out, MCP_META_SERVER_INFO)
+    out.push_str(":{\"name\":")
+    doc.push_json_str(mut out, MCP_SERVER_NAME)
+    out.push_str(",\"version\":")
+    doc.push_json_str(mut out, MCP_SERVER_VERSION)
+    out.push_byte('}')
+}
+
+/// Ensures a JSON-RPC 2.0 MCP `result` object includes the `2026-07-28` envelope fields emitted by
+/// `pkg/mcp`: `"resultType":"complete"` (when absent or non-string) and
+/// `_meta["io.modelcontextprotocol/serverInfo"]` (merged when `_meta` already exists).
+/// Leaves JSON-RPC `error` replies, non-MCP payloads, and already-stamped replies unchanged.
+pub fn ensure_mcp_modern_result(reply_json: str) -> str {
+    if !reply_json.starts_with("{") || mcp_has_modern_prefix(reply_json) {
+        return reply_json.clone()
+    }
+    let .Ok(jd) = (try std.json.Doc.parse_with(reply_json, std.json.ParseOptions { max_depth: MAX_JSON_DEPTH })) else {
+        return reply_json.clone()
+    }
+    let root = jd.root()
+    if !root.is_object() || (root.get("jsonrpc") is .None) || (root.get("error") is .Some(_)) {
+        return reply_json.clone()
+    }
+    let .Some(res) = root.get("result") else { return reply_json.clone() }
+    if !res.is_object() { return reply_json.clone() }
+
+    let has_rt = res.get("resultType") is .Some(rtv) && rtv.is_str()
+    let has_meta_obj = res.get("_meta") is .Some(mv) && mv.is_object()
+    let has_si = if res.get("_meta") is .Some(mv) && mv.is_object() {
+        mv.get(MCP_META_SERVER_INFO) is .Some(_)
+    } else {
+        false
+    }
+    if has_rt && has_si { return reply_json.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(reply_json.len() + 128u64)
+    out.push_byte('{')
+    let first = true
+    let it = root.fields()
+    while it.next(root) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        let k = f.key_str()
+        doc.push_json_str(mut out, k)
+        out.push_byte(':')
+        if k == "result" {
+            out.push_byte('{')
+            let rf = true
+            if !has_rt {
+                out.push_str("\"resultType\":\"complete\"")
+                rf = false
+            }
+            if !has_meta_obj {
+                if !rf { out.push_byte(',') }
+                out.push_str("\"_meta\":{")
+                mcp_push_server_info_entry(mut out)
+                out.push_byte('}')
+                rf = false
+            }
+            let rit = f.value.fields()
+            while rit.next(f.value) is .Some(sf) {
+                let sk = sf.key_str()
+                if sk == "resultType" && !has_rt { continue }
+                if sk == "_meta" && !has_meta_obj { continue }
+                if !rf { out.push_byte(',') }
+                rf = false
+                doc.push_json_str(mut out, sk)
+                out.push_byte(':')
+                if sk == "_meta" && !has_si {
+                    out.push_byte('{')
+                    mcp_push_server_info_entry(mut out)
+                    let mit = sf.value.fields()
+                    while mit.next(sf.value) is .Some(mf) {
+                        out.push_byte(',')
+                        doc.push_json_str(mut out, mf.key_str())
+                        out.push_byte(':')
+                        mf.value.encode_into(mut out)
+                    }
+                    out.push_byte('}')
+                } else {
+                    sf.value.encode_into(mut out)
+                }
+            }
+            out.push_byte('}')
+        } else {
+            f.value.encode_into(mut out)
+        }
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Project results can include structured content alongside human-readable text.
@@ -866,4 +1042,48 @@ test "MCP project tool results preserve IDs, escape text and omit invalid struct
     let .Ok(err) = (try std.json.Doc.parse(format_mcp_tool_err("3", "oops"))) else { assert false; return }
     let .Some(result) = err.root().get("result") else { assert false; return }
     assert j_u64(err.root(), "id") == .Some(3u64) && j_bool(result, "isError") == .Some(true)
+}
+
+test "MCP 2026-07-28 modern detection and ensure_mcp_modern_result envelope" {
+    assert is_modern_mcp_version("2026-07-28")
+    assert !is_modern_mcp_version("2025-11-25") && !is_modern_mcp_version("2025-06-18") && !is_modern_mcp_version("")
+    let mod_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_status","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#
+    let esc_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_status","_meta":{"io.modelcontextprotocol\/protocolVersion":"2026-07-28"}}}"#
+    let leg_req = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_status","arguments":{}}}"#
+    let old_meta = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-11-25"}}}"#
+    assert is_modern_mcp_request(mod_req)
+    assert is_modern_mcp_request(esc_req)
+    assert !is_modern_mcp_request(leg_req) && !is_modern_mcp_request(old_meta)
+
+    // Stamps ok, structured, and isError:true tool results with resultType and serverInfo; idempotent.
+    let ok_s = ensure_mcp_modern_result(format_mcp_tool_ok_structured("7", "hi", r#"{"ok":true}"#))
+    assert ok_s == r#"{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"bleed","version":"0.1.0"}},"content":[{"type":"text","text":"hi"}],"isError":false,"structuredContent":{"ok":true}}}"#
+    assert ensure_mcp_modern_result(ok_s) == ok_s
+
+    let ok_t = ensure_mcp_modern_result(format_mcp_tool_ok(r#""req-1""#, r#"{"x":1}"#))
+    assert ok_t.contains(r#""resultType":"complete""#) && ok_t.contains(r#""io.modelcontextprotocol/serverInfo":{"name":"bleed","version":"0.1.0"}"#)
+    assert ensure_mcp_modern_result(ok_t) == ok_t
+
+    let err_t = ensure_mcp_modern_result(format_mcp_tool_err("9", "nope"))
+    let .Ok(ed) = (try std.json.Doc.parse(err_t)) else { assert false; return }
+    let .Some(er) = ed.root().get("result") else { assert false; return }
+    assert j_str(er, "resultType") == .Some("complete") && j_bool(er, "isError") == .Some(true)
+    assert er.get("_meta") is .Some(em) && em.get("io.modelcontextprotocol/serverInfo") is .Some(_)
+
+    // Merges serverInfo into an existing _meta object and replaces non-string resultType.
+    let merged = ensure_mcp_modern_result(r#"{"jsonrpc":"2.0","id":"x,\"result\":{\"resultType\":\"complete\"","result":{"resultType":123,"_meta":{"custom":true},"content":[]}}"#)
+    let .Ok(md) = (try std.json.Doc.parse(merged)) else { assert false; return }
+    let .Some(mr) = md.root().get("result") else { assert false; return }
+    assert j_str(mr, "resultType") == .Some("complete")
+    let .Some(mm) = mr.get("_meta") else { assert false; return }
+    assert j_bool(mm, "custom") == .Some(true) && mm.get("io.modelcontextprotocol/serverInfo") is .Some(_)
+
+    // Leaves JSON-RPC errors, pending markers, and non-MCP RPC envelopes untouched.
+    let jerr = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"nope"}}"#
+    let pend = r#"{"__bd_pending_req":42}"#
+    let rpc = r#"{"v":1,"id":1,"ok":true,"result":{"a":1}}"#
+    assert ensure_mcp_modern_result(jerr) == jerr
+    assert ensure_mcp_modern_result(pend) == pend
+    assert ensure_mcp_modern_result(rpc) == rpc
+    assert ensure_mcp_modern_result("") == ""
 }

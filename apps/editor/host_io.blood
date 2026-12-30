@@ -433,9 +433,10 @@ priv fn hi_extract_reply_id_prefix(body_json: str, fallback: str) -> str {
     if fallback.is_empty() { "null" } else { fallback.clone() }
 }
 
-priv fn hi_too_large_body(is_mcp: bool, inner_id_raw: str) -> str {
+priv fn hi_too_large_body(is_mcp: bool, inner_id_raw: str, is_modern_mcp: bool = false) -> str {
     if is_mcp {
-        agent.format_mcp_tool_err(inner_id_raw, "payload_too_large: $HI_AGENT_TOO_LARGE_MSG")
+        let body = agent.format_mcp_tool_err(inner_id_raw, "payload_too_large: $HI_AGENT_TOO_LARGE_MSG")
+        if is_modern_mcp { agent.ensure_mcp_modern_result(body) } else { body }
     } else {
         agent.format_rpc_err(inner_id_raw, "payload_too_large", HI_AGENT_TOO_LARGE_MSG)
     }
@@ -464,14 +465,21 @@ priv fn hi_send_agent_ws_too_large(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg
 /// with that request's nonce, and is dropped if the key is gone. An encrypted session never gets a
 /// plaintext result. Frames over `HI_MAX_AGENT_WS_REPLY_BYTES` become `payload_too_large`.
 priv fn hi_send_agent_ws_reply(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>, ws_id: u32, ws_req_id_raw: str, body_json: str) needs { BdHost } {
+    let rkey = hi_e2ee_reply_key(ws_id, ws_req_id_raw)
+    let is_modern_mcp = rt.pending_modern_mcp_ws.remove(rkey) is .Some(_)
     let sid = match rt.pending_agent_ws.lookup(ws_id) { .Some(s) => s.clone(), .None => return }
     let is_mcp = body_json.starts_with("{\"jsonrpc\":")
-    if rt.pending_e2ee_replies.remove(hi_e2ee_reply_key(ws_id, ws_req_id_raw)) is .Some((rsid, rkind, nonce)) {
+    let out_body = if is_mcp && is_modern_mcp && body_json.len() < HI_MAX_AGENT_WS_REPLY_BYTES {
+        agent.ensure_mcp_modern_result(body_json)
+    } else {
+        body_json.clone()
+    }
+    if rt.pending_e2ee_replies.remove(rkey) is .Some((rsid, rkind, nonce)) {
         let .Some(key) = rt.agent_e2ee_keys.lookup_str(rsid) else { return }
         // Base64url grows the ciphertext by a third, so skip sealing what cannot fit.
-        if body_json.len() < HI_MAX_AGENT_WS_REPLY_BYTES / 4u64 * 3u64 {
+        if out_body.len() < HI_MAX_AGENT_WS_REPLY_BYTES / 4u64 * 3u64 {
             let iv = hi_rand_bytes(12u64)
-            if crdt.seal_agent_rpc(key, rsid, rkind, true, nonce, iv.view_of(), body_json) is .Ok(env) {
+            if crdt.seal_agent_rpc(key, rsid, rkind, true, nonce, iv.view_of(), out_body) is .Ok(env) {
                 let frame = crdt.format_agent_reply(ws_req_id_raw, env)
                 if frame.len() <= HI_MAX_AGENT_WS_REPLY_BYTES {
                     hi_emit_ws_text(mut cmds, ws_id, frame)
@@ -479,7 +487,7 @@ priv fn hi_send_agent_ws_reply(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>, w
                 }
             }
         }
-        let small = hi_too_large_body(is_mcp, hi_extract_reply_id_prefix(body_json, ws_req_id_raw))
+        let small = hi_too_large_body(is_mcp, hi_extract_reply_id_prefix(out_body, ws_req_id_raw), is_modern_mcp)
         let iv2 = hi_rand_bytes(12u64)
         if crdt.seal_agent_rpc(key, rsid, rkind, true, nonce, iv2.view_of(), small) is .Ok(env2) {
             hi_emit_ws_text(mut cmds, ws_id, crdt.format_agent_reply(ws_req_id_raw, env2))
@@ -487,19 +495,19 @@ priv fn hi_send_agent_ws_reply(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>, w
         return
     }
     if rt.agent_e2ee_locked.contains(sid) {
-        let inner = hi_extract_reply_id_prefix(body_json, ws_req_id_raw)
+        let inner = hi_extract_reply_id_prefix(out_body, ws_req_id_raw)
         let refusal = hi_fmt_agent_refusal(is_mcp, inner, "e2ee_required", "-32003", HI_E2EE_REQUIRED_MSG)
         hi_emit_ws_text(mut cmds, ws_id, crdt.format_agent_reply(ws_req_id_raw, refusal))
         return
     }
-    if body_json.len() + ws_req_id_raw.len() + 64u64 <= HI_MAX_AGENT_WS_REPLY_BYTES {
-        let frame = crdt.format_agent_reply(ws_req_id_raw, body_json)
+    if out_body.len() + ws_req_id_raw.len() + 64u64 <= HI_MAX_AGENT_WS_REPLY_BYTES {
+        let frame = crdt.format_agent_reply(ws_req_id_raw, out_body)
         if frame.len() <= HI_MAX_AGENT_WS_REPLY_BYTES {
             hi_emit_ws_text(mut cmds, ws_id, frame)
             return
         }
     }
-    let too_large = hi_too_large_body(is_mcp, hi_extract_reply_id_prefix(body_json, ws_req_id_raw))
+    let too_large = hi_too_large_body(is_mcp, hi_extract_reply_id_prefix(out_body, ws_req_id_raw), is_modern_mcp)
     hi_emit_ws_text(mut cmds, ws_id, crdt.format_agent_reply(ws_req_id_raw, too_large))
 }
 
@@ -3287,8 +3295,19 @@ priv fn hi_open_agent_ws(mut rt: EditorRuntime, sid: str, mut cmds: web.Cmds<Msg
 
 /// Forgets encrypted requests that can no longer be answered: all of one socket's, or one session's.
 priv fn hi_drop_e2ee_replies(mut rt: EditorRuntime, ws_id: u32, sid: str) {
-    if rt.pending_e2ee_replies.is_empty() { return }
     let prefix = "$ws_id:"
+    if !rt.pending_modern_mcp_ws.is_empty() {
+        let mgone: Vec<str> = []
+        {
+            let ks = rt.pending_modern_mcp_ws.keys_view()
+            let vs = rt.pending_modern_mcp_ws.values_view()
+            for i in 0u64..ks.len() {
+                if (ws_id != 0u32 && ks[i].starts_with(prefix)) || (!sid.is_empty() && vs[i] == sid) { mgone.push(ks[i].clone()) }
+            }
+        }
+        for i in 0u64..mgone.len() { let _ = rt.pending_modern_mcp_ws.remove(mgone[i]) }
+    }
+    if rt.pending_e2ee_replies.is_empty() { return }
     let gone: Vec<str> = []
     {
         let ks = rt.pending_e2ee_replies.keys_view()
@@ -3650,6 +3669,7 @@ priv fn hi_cancel_pending_jobs(mut rt: EditorRuntime, only_sid: str, mut cmds: w
         rt.pending_ml_rpc = move kept
     }
 
+    if all { rt.pending_modern_mcp_local.clear() }
     rt.app.ml_busy = !rt.pending_seg.is_empty() || hi_has_pending_preload(rt)
     if !rt.app.ml_busy { rt.app.ml_phase = ""; rt.app.ml_pct = 0u32 }
 }
@@ -4912,7 +4932,7 @@ priv fn hi_send_deferred_reply(
     if reply_kind == HI_EXP_AGENT_WS {
         hi_send_agent_ws_reply(mut rt, mut cmds, ws_id, ws_req_id_raw, body_json)
     } else if reply_kind == HI_EXP_AGENT_LOCAL {
-        hi_emit_local_rpc_reply(mut cmds, req_id, body_json)
+        hi_emit_local_rpc_reply(mut rt, mut cmds, req_id, body_json)
     }
 }
 
@@ -6296,6 +6316,23 @@ priv fn hi_format_shader_errs_json(errs: [(str, str)]) -> str {
     std.bytes.Bytes.into_str_lossy(move b)
 }
 
+/// Copies `resultType` and `_meta` (MCP `2026-07-28` envelope fields) from an existing MCP reply's
+/// `result` object into a rewritten `result` object, each followed by a trailing comma.
+priv fn hi_push_mcp_result_envelope(root: std.json.DocNode, mut out: std.bytes.Bytes) {
+    let .Some(rv) = root.get("result") else { return }
+    if !rv.is_object() { return }
+    if rv.get("resultType") is .Some(rtv) && rtv.is_str() {
+        out.push_str("\"resultType\":")
+        rtv.encode_into(mut out)
+        out.push_byte(',')
+    }
+    if rv.get("_meta") is .Some(mv) && mv.is_object() {
+        out.push_str("\"_meta\":")
+        mv.encode_into(mut out)
+        out.push_byte(',')
+    }
+}
+
 priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32, h: u32, mime: str, shader_errs_json: str, fallback_fonts_json: str = "") -> str {
     let .Ok(jd) = (try std.json.Doc.parse(reply_json)) else { return reply_json.clone() }
     let root = jd.root()
@@ -6354,7 +6391,9 @@ priv fn hi_splice_render_reply(reply_json: str, rpc_kind: str, b64: str, w: u32,
         let out = std.bytes.Bytes.with_capacity(b64.len() + txt_summary.len() * 2u64 + 256u64)
         out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
         out.push_str(id_raw)
-        out.push_str(",\"result\":{\"content\":[{\"type\":\"image\",\"data\":")
+        out.push_str(",\"result\":{")
+        hi_push_mcp_result_envelope(root, mut out)
+        out.push_str("\"content\":[{\"type\":\"image\",\"data\":")
         doc.push_json_str(mut out, b64)
         out.push_str(",\"mimeType\":")
         doc.push_json_str(mut out, mime)
@@ -7016,12 +7055,18 @@ priv fn hi_emit_download_bin(mut cmds: web.Cmds<Msg>, name: str, mime: str, data
     cmds.ext_bin(0u32, std.bytes.Bytes.into_vec(move b))
 }
 
-priv fn hi_emit_local_rpc_reply(mut cmds: web.Cmds<Msg>, rid: u32, body_json: str) {
-    let b = std.bytes.Bytes.with_capacity(body_json.len() + 48u64)
+priv fn hi_emit_local_rpc_reply(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>, rid: u32, body_json: str) {
+    let is_modern = rt.pending_modern_mcp_local.remove(rid)
+    let out_body = if is_modern && body_json.starts_with("{\"jsonrpc\":") {
+        agent.ensure_mcp_modern_result(body_json)
+    } else {
+        body_json.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(out_body.len() + 48u64)
     b.push_str("{\"op\":\"rpc.reply\",\"reqId\":")
     b.push_u64(rid.to_u64())
     b.push_str(",\"body\":")
-    b.push_str(body_json)
+    b.push_str(out_body)
     b.push_byte('}')
     cmds.ext(rid, std.bytes.Bytes.into_str_lossy(move b))
 }
@@ -7035,7 +7080,9 @@ priv fn hi_splice_result_json(reply_json: str, rpc_kind: str, new_result_json: s
         let out = std.bytes.Bytes.with_capacity(new_result_json.len() + 160u64)
         out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
         out.push_str(id_raw)
-        out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+        out.push_str(",\"result\":{")
+        hi_push_mcp_result_envelope(root, mut out)
+        out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
         doc.push_json_str(mut out, new_result_json)
         out.push_str("}]}}")
         return std.bytes.Bytes.into_str_lossy(move out)
@@ -7114,7 +7161,7 @@ priv fn hi_retry_waiting_exports(mut rt: EditorRuntime, mut cmds: web.Cmds<Msg>)
             if orig_kind == HI_EXP_AGENT_WS {
                 hi_send_agent_ws_reply(mut rt, mut cmds, fb_ws, fb_ws_id, fb_reply)
             } else if orig_kind == HI_EXP_AGENT_LOCAL {
-                hi_emit_local_rpc_reply(mut cmds, fb_rid, fb_reply)
+                hi_emit_local_rpc_reply(mut rt, mut cmds, fb_rid, fb_reply)
             }
         }
     }
@@ -7653,7 +7700,7 @@ priv fn hi_settle_raster_rpc(mut rt: EditorRuntime, rid: u32, nid: geom.NodeId, 
     if pe.kind == HI_EXP_AGENT_WS {
         hi_send_agent_ws_reply(mut rt, mut cmds, pe.ws_id, pe.ws_req_id_raw, spliced)
     } else if pe.kind == HI_EXP_AGENT_LOCAL {
-        hi_emit_local_rpc_reply(mut cmds, pe.req_id, spliced)
+        hi_emit_local_rpc_reply(mut rt, mut cmds, pe.req_id, spliced)
     }
 }
 
@@ -7747,7 +7794,7 @@ priv fn hi_finish_bleed_job(mut rt: EditorRuntime, move pb: PendingBleed, mut cm
             if pb.kind == HI_EXP_AGENT_WS {
                 hi_send_agent_ws_reply(mut rt, mut cmds, pb.ws_id, pb.ws_req_id_raw, spliced)
             } else if pb.kind == HI_EXP_AGENT_LOCAL {
-                hi_emit_local_rpc_reply(mut cmds, pb.job_id, spliced)
+                hi_emit_local_rpc_reply(mut rt, mut cmds, pb.job_id, spliced)
             }
         }
         .Err(e) => {
@@ -7757,7 +7804,7 @@ priv fn hi_finish_bleed_job(mut rt: EditorRuntime, move pb: PendingBleed, mut cm
             } else if pb.kind == HI_EXP_AGENT_WS {
                 hi_send_agent_ws_reply(mut rt, mut cmds, pb.ws_id, pb.ws_req_id_raw, pb.reply_json)
             } else if pb.kind == HI_EXP_AGENT_LOCAL {
-                hi_emit_local_rpc_reply(mut cmds, pb.job_id, pb.reply_json)
+                hi_emit_local_rpc_reply(mut rt, mut cmds, pb.job_id, pb.reply_json)
             }
         }
     }
@@ -9081,6 +9128,9 @@ priv fn hi_handle_agent_ws_msg(mut rt: EditorRuntime, ws_id: u32, sid: str, text
         return false
     }
 
+    if is_mcp && agent.is_modern_mcp_request(body_raw) {
+        rt.pending_modern_mcp_ws.insert(hi_e2ee_reply_key(ws_id, id_raw), sid.clone())
+    }
     let env = std.bytes.Bytes.with_capacity(body_raw.len() + sid.len() + 96u64)
     env.push_str("{\"__bd_sid\":")
     doc.push_json_str(mut env, sid)
@@ -10968,6 +11018,20 @@ test "hi_splice_render_reply preserves MCP render metadata and strips __bd_rende
     assert !out2.contains("__bd_render") && out2.contains("specimens") && out2.contains("1200")
     let out3 = hi_splice_render_reply(raw, "mcp", "CCCC", 100u32, 50u32, "image/png", "", r#"[{"family":"Fraunces","weight":600,"italic":false,"reason":"failed"}]"#)
     assert out3.contains("fallback_fonts") && out3.contains("font_warning") && out3.contains("Fraunces")
+    assert !out.contains("resultType")
+    // MCP 2026-07-28 envelope fields (resultType + _meta) survive render and result splicing.
+    let raw_mod = r#"{"jsonrpc":"2.0","result":{"resultType":"complete","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"bleed","version":"0.1.0"}},"content":[{"type":"text","text":"{\"node_id\":\"n_1:2\",\"__bd_render\":{\"kind\":\"node\"}}"}]},"id":9,"__bd_render":{"kind":"node"}}"#
+    let out_mod = hi_splice_render_reply(raw_mod, "mcp", "DDDD", 32u32, 16u32, "image/png", "")
+    let .Ok(mjd) = (try std.json.Doc.parse(out_mod)) else { assert false; return }
+    let .Some(mres) = mjd.root().get("result") else { assert false; return }
+    assert hi_j_str(mres, "resultType") == "complete" && mres.get("_meta") is .Some(mm) && mm.get("io.modelcontextprotocol/serverInfo") is .Some(_)
+    let sp_mod = hi_splice_result_json(raw_mod, "mcp", r#"{"ok":true}"#)
+    let .Ok(sjd) = (try std.json.Doc.parse(sp_mod)) else { assert false; return }
+    let .Some(sres) = sjd.root().get("result") else { assert false; return }
+    assert hi_j_str(sres, "resultType") == "complete" && sres.get("_meta") is .Some(sm) && sm.get("io.modelcontextprotocol/serverInfo") is .Some(_)
+    assert !hi_splice_result_json(raw, "mcp", r#"{"ok":true}"#).contains("resultType")
+    assert hi_too_large_body(true, "5", true).contains(r#""resultType":"complete""#)
+    assert !hi_too_large_body(true, "5", false).contains("resultType")
     assert up_upsert_var_axis("SOFT=0,opsz=72", "SOFT", "100") == "SOFT=100,opsz=72"
     assert up_upsert_var_axis("\"SOFT\" 100", "opsz", "72") == "\"SOFT\" 100,opsz=72"
     assert up_upsert_var_axis("", "WONK", "1") == "WONK=1"
