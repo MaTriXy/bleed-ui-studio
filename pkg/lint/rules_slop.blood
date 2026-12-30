@@ -2569,6 +2569,88 @@ priv fn rs_compute_frame_slop(
 // R141-R152: Genre-Specific & Photo/Raster evaluator
 // ============================================================================
 
+priv fn rs_r141_is_overlay_name(name: str) -> bool {
+    let nl = rm_ascii_lower(name)
+    let toks: [str; 11] = [
+        "sheet", "modal", "dialog", "drawer", "tab-bar", "tab bar",
+        "tabbar", "bottom-bar", "bottom bar", "fab", "toast",
+    ]
+    rm_has_any_sub(nl, toks)
+}
+
+/// Walks from `idx` up to `frame_idx` to classify whether `idx` is pinned (`.Fixed`/`.Sticky`
+/// or inside a non-scrolling overlay such as a sheet/tab bar) or scrolls inside the nearest
+/// vertically scrolling ancestor (`.Vertical | .Both`, matching R049).
+priv fn rs_r141_scroll_info(d: doc.Doc, idx: u64, frame_idx: u64) -> (bool, Option<u64>) {
+    let cur = idx
+    let hops: u32 = 0u32
+    while hops < 32u32 {
+        let n = d.nodes[cur]
+        if n.deleted || n.kind is .Page { break }
+        if cur != idx && (n.scroll is .Vertical | .Both) {
+            return (false, .Some(cur))
+        }
+        if cur != frame_idx && (n.scroll_pos is .Fixed | .Sticky) {
+            return (true, .None)
+        }
+        if cur != idx && cur != frame_idx && rs_r141_is_overlay_name(n.name) {
+            return (true, .None)
+        }
+        if cur == frame_idx { break }
+        let .Some(pi) = d.idx_of(n.parent) else { break }
+        cur = pi
+        hops += 1u32
+    }
+    (false, .None)
+}
+
+/// Returns `(max_any_bottom, max_text_or_interactive_bottom)` over live non-pinned descendants
+/// of vertically scrolling container `sci` inside `fc`.
+priv fn rs_r141_scroll_extent(d: doc.Doc, fc: RmFrameCtx, sci: u64) -> (f64, f64) {
+    let max_any = -1.0e18
+    let max_ti = -1.0e18
+    for k in 0u64..fc.nodes.len() {
+        let ci = fc.nodes[k]
+        if ci == sci || ci == fc.frame_idx { continue }
+        let cn = d.nodes[ci]
+        if cn.deleted || !cn.visible { continue }
+        // Confirm `ci` descends from `sci` without crossing a Fixed/Sticky or overlay boundary.
+        let cur = ci
+        let inside = false
+        let pinned = false
+        let hops: u32 = 0u32
+        while hops < 32u32 {
+            let an = d.nodes[cur]
+            if an.deleted || an.kind is .Page { break }
+            if cur == sci { inside = true; break }
+            if an.scroll_pos is .Fixed | .Sticky || (cur != ci && rs_r141_is_overlay_name(an.name)) {
+                pinned = true
+                break
+            }
+            if cur == fc.frame_idx { break }
+            let .Some(pi) = d.idx_of(an.parent) else { break }
+            cur = pi
+            hops += 1u32
+        }
+        if !inside || pinned { continue }
+        let cnl = rm_ascii_lower(cn.name)
+        if rm_str_contains(cnl, "status-bar") || rm_str_contains(cnl, "status bar") ||
+            rm_str_contains(cnl, "dynamic-island") || rm_str_contains(cnl, "home-indicator") {
+            continue
+        }
+        if rm_has_ancestor_named(d, ci, "status-bar") || rm_has_ancestor_named(d, ci, "home-indicator") {
+            continue
+        }
+        let bot = cn.world_bounds.bottom()
+        if !std.f64.is_finite(bot) { continue }
+        if bot > max_any { max_any = bot }
+        if (cn.kind is .Text || rm_is_interactive(d, ci)) && bot > max_ti {
+            max_ti = bot
+        }
+    }
+    (max_any, max_ti)
+}
+
 priv fn rs_eval_genre_frame(
     d: doc.Doc,
     cfg: RulesConfig,
@@ -2608,7 +2690,13 @@ priv fn rs_eval_genre_frame(
             let mb = fb.bottom() - b.bottom()
             let ml = b.x - fb.x
             let mr = fb.right() - b.right()
-            let is_fixed = d.nodes[idx].scroll_pos is .Fixed | .Sticky
+            let (is_fixed, vscroll_anc) = rs_r141_scroll_info(d, idx, fc.frame_idx)
+            let scrolls_past_bot = if !is_fixed && vscroll_anc is .Some(sci) {
+                let (max_bot, _) = rs_r141_scroll_extent(d, fc, sci)
+                max_bot > fb.bottom() + 1.0
+            } else {
+                false
+            }
             if mt >= 0.0 && mt < top_sa {
                 rm_emit(
                     mut ctx, cfg, "R141", "mobile-safe-area", .Genre, .Hard,
@@ -2618,7 +2706,7 @@ priv fn rs_eval_genre_frame(
                     "Increase top inset/padding to at least ${geom.fmt_num(top_sa, 0)}px.",
                     "", false, 0.0, RS_FAM_NONE, (top_sa - mt) / 16.0,
                 )
-            } else if (is_fixed || fh <= 960.0) && mb >= 0.0 && mb < bot_sa {
+            } else if !scrolls_past_bot && (is_fixed || fh <= 960.0) && mb >= 0.0 && mb < bot_sa {
                 rm_emit(
                     mut ctx, cfg, "R141", "mobile-safe-area", .Genre, .Hard,
                     d.nodes[idx].id, d.nodes[idx].name, fid, g,
@@ -2637,6 +2725,45 @@ priv fn rs_eval_genre_frame(
                     "Use at least ${geom.fmt_num(side_m, 0)}px left/right margin on mobile screens.",
                     "", false, 0.0, RS_FAM_NONE, (side_m - ms) / 8.0,
                 )
+            }
+        }
+        // Check end-of-content bottom inset on vertically scrolling containers that extend
+        // into the home-indicator zone and have content continuing past the screen bottom.
+        if fh <= 960.0 {
+            for ni in 0u64..fc.nodes.len() {
+                let sci = fc.nodes[ni]
+                let sn = d.nodes[sci]
+                if !(sn.scroll is .Vertical | .Both) { continue }
+                let sc_gap = geom.max_f64(0.0, fb.bottom() - sn.world_bounds.bottom())
+                if sc_gap >= bot_sa - 0.5 { continue }
+                // Skip an outer scroller when an inner vertical scroller owns the overflowing list.
+                let has_inner_vscroll = false
+                for k in 0u64..fc.nodes.len() {
+                    let ki = fc.nodes[k]
+                    if ki == sci { continue }
+                    if (d.nodes[ki].scroll is .Vertical | .Both) && rs_r141_scroll_info(d, ki, fc.frame_idx).1 == .Some(sci) {
+                        let (ik_bot, _) = rs_r141_scroll_extent(d, fc, ki)
+                        if ik_bot > fb.bottom() + 1.0 { has_inner_vscroll = true; break }
+                    }
+                }
+                if has_inner_vscroll { continue }
+                let (max_bot, max_ti) = rs_r141_scroll_extent(d, fc, sci)
+                if max_bot <= fb.bottom() + 1.0 || max_ti <= fb.y { continue }
+                let pad_b = if sn.layout.mode is .Vertical | .Wrap | .Grid {
+                    geom.max_f64(0.0, sn.layout.pad.bottom)
+                } else { 0.0 }
+                let trail = geom.max_f64(0.0, max_bot - max_ti)
+                let eff_end = sc_gap + pad_b + trail
+                if eff_end < bot_sa - 0.5 {
+                    rm_emit(
+                        mut ctx, cfg, "R141", "mobile-safe-area", .Genre, .Justifiable,
+                        sn.id, sn.name, fid, g,
+                        "Scrolling content ends ${geom.fmt_num(eff_end, 0)}px from the bottom safe area (< ${geom.fmt_num(bot_sa, 0)}px when scrolled to the end).",
+                        "${geom.fmt_num(eff_end, 0)}px", ">= ${geom.fmt_num(bot_sa, 0)}px",
+                        "Add at least ${geom.fmt_num(bot_sa, 0)}px bottom padding or a trailing spacer so the last item clears the home indicator.",
+                        "", false, 0.0, RS_FAM_NONE, (bot_sa - eff_end) / 16.0,
+                    )
+                }
             }
         }
     }
