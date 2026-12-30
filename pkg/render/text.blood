@@ -28,6 +28,13 @@ priv const TX_INTERACTIVE_MAX_BYTES: u64 = 8_388_608u64
 priv const TX_COLD_MAX_RASTERS: u32 = 512u32
 priv const TX_COLD_MAX_BYTES: u64 = 33_554_432u64
 priv const TX_MAX_LOGICAL_SIDE: f64 = 1_000_000.0
+/// Snap grid step (in physical raster pixels) for viewport-clipped oversized text sub-rects,
+/// so small pans reuse the cached texture instead of re-rasterizing every frame.
+priv const TX_SUBRECT_SNAP_PX: f64 = 256.0
+/// Upper bound on `max_font_size * scale` in physical pixels so extreme zoom on huge display
+/// type stays within native 2D backend glyph-size limits (e.g. 16-bit ppem) while keeping
+/// typical display sizes (<= 60px) crisp through 512x (25600% at DPR 2).
+priv const TX_MAX_GLYPH_PX: f64 = 32_000.0
 priv const TX_SANS_FALLBACK: str = "\"Inter Variable\", Inter, \"Inter Fallback\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"
 priv const TX_MONO_FALLBACK: str = "\"JetBrains Mono\", ui-monospace, \"SF Mono\", Menlo, Consolas, monospace"
 priv const TX_ELLIPSIS: str = "…"
@@ -51,15 +58,31 @@ pub struct TextMeasure {
 }
 
 /// Cached GPU texture descriptor returned by `TextCache.get_or_raster`.
-/// Quad in node-local CSS coordinates spans `[-pad_css, logical_w - pad_css] x [-pad_css, logical_h - pad_css]`.
+/// Quad in node-local CSS coordinates spans `[origin_x, origin_x + logical_w] x [origin_y, origin_y + logical_h]`.
+/// For full-node entries (`!is_subrect`), `origin_x == origin_y == -pad_css` and `full_w`/`full_h` match `logical_w`/`logical_h`.
+/// For viewport-clipped sub-rects (`is_subrect`), `full_w`/`full_h` retain the full padded node box anchored at `(-pad_css, -pad_css)`.
 @derive(Copy, Eq, Show)
 pub struct TextTexEntry {
     pub tex_id: u32
     pub px_w: u32
     pub px_h: u32
     pub pad_css: f32
+    pub origin_x: f32
+    pub origin_y: f32
     pub logical_w: f32
     pub logical_h: f32
+    pub full_w: f32
+    pub full_h: f32
+    pub is_subrect: bool
+}
+
+@inline
+priv fn tx_empty_entry() -> TextTexEntry {
+    TextTexEntry {
+        tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0,
+        origin_x: 0.0, origin_y: 0.0, logical_w: 0.0, logical_h: 0.0,
+        full_w: 0.0, full_h: 0.0, is_subrect: false,
+    }
 }
 
 /// Parsed `@font-face` rule with the best-ranked resolved font binary URL.
@@ -313,13 +336,13 @@ pub fn is_valid_font_magic(bytes: [u8]) -> bool {
         || tag == 0x7474_6366u32
 }
 
-/// Quantizes `zoom * dpr` to crisp exact buckets
-/// `[0.25, 0.375, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]`.
+/// Quantizes `zoom * dpr` to crisp exact buckets from `0.25` up to `512.0`
+/// (`[0.25, 0.375, 0.5, 0.75, 1.0, 1.25, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512]`).
 /// Returns the smallest bucket `>= raw_scale - 1e-9`; non-finite or `<= 0` returns `1.0`.
 pub fn quantize_text_scale(raw_scale: f64) -> f64 {
     if !std.f64.is_finite(raw_scale) || raw_scale <= 0.0 { return 1.0 }
     if raw_scale <= 0.25 { return 0.25 }
-    if raw_scale >= 8.0 { return 8.0 }
+    if raw_scale >= 512.0 { return 512.0 }
     let t = raw_scale - 1.0e-9
     if t <= 0.25 { return 0.25 }
     if t <= 0.375 { return 0.375 }
@@ -332,7 +355,19 @@ pub fn quantize_text_scale(raw_scale: f64) -> f64 {
     if t <= 3.0 { return 3.0 }
     if t <= 4.0 { return 4.0 }
     if t <= 6.0 { return 6.0 }
-    8.0
+    if t <= 8.0 { return 8.0 }
+    if t <= 12.0 { return 12.0 }
+    if t <= 16.0 { return 16.0 }
+    if t <= 24.0 { return 24.0 }
+    if t <= 32.0 { return 32.0 }
+    if t <= 48.0 { return 48.0 }
+    if t <= 64.0 { return 64.0 }
+    if t <= 96.0 { return 96.0 }
+    if t <= 128.0 { return 128.0 }
+    if t <= 192.0 { return 192.0 }
+    if t <= 256.0 { return 256.0 }
+    if t <= 384.0 { return 384.0 }
+    512.0
 }
 
 /// Parses the `<size>px` token from a CSS font shorthand string (defaults to `14.0`).
@@ -2673,6 +2708,15 @@ priv fn tx_line_visual_items(ln: TxLine, pl: TxLinePlacement, include_hanging: b
 // `BWC2` raster emission
 // ============================================================================
 
+@derive(Copy)
+priv struct TxCullRect {
+    active: bool
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
 priv fn tx_emit_bwc2(
     mut c2d: web.Canvas2d,
     desc: TxDesc,
@@ -2681,9 +2725,11 @@ priv fn tx_emit_bwc2(
     eff_h: f64,
     offset_y: f64,
     base_pad: f64,
-    pad_css: f64,
-    logical_w: f64,
-    logical_h: f64,
+    origin_x: f32,
+    origin_y: f32,
+    quad_w: f64,
+    quad_h: f64,
+    is_subrect: bool,
     px_w: u32,
     px_h: u32,
     scale: f64,
@@ -2697,23 +2743,44 @@ priv fn tx_emit_bwc2(
     c2d.clear_rect(0.0, 0.0, pw_f, ph_f)
     c2d.alpha(1.0)
     let sf = scale.to_f32()
-    let _ = logical_w
-    let _ = logical_h
+    // Keep all glyph, gradient, stroke, decoration, and clip coordinates in node-local space
+    // by translating the CTM by the exact f32 quad origin (`-origin_x == pad_css` for full nodes).
     c2d.set_transform(sf, 0.0, 0.0, sf, 0.0, 0.0)
-    c2d.translate(pad_css.to_f32(), pad_css.to_f32())
+    c2d.translate(-origin_x, -origin_y)
     c2d.text_align(0u8)
     c2d.text_baseline(0u8)
     c2d.letter_spacing(0.0)
 
+    let ox = origin_x.to_f64()
+    let oy = origin_y.to_f64()
     if desc.ar == 3u32 {
+        let cx0 = -base_pad * 0.25
+        let cy0 = -base_pad * 0.25
+        let cx1 = eff_w + base_pad * 0.25
+        let cy1 = eff_h + base_pad * 0.25
+        if is_subrect {
+            let margin = 2.0 / geom.max_f64(1.0e-6, scale)
+            cx0 = geom.max_f64(cx0, ox - margin)
+            cy0 = geom.max_f64(cy0, oy - margin)
+            cx1 = geom.min_f64(cx1, ox + quad_w + margin)
+            cy1 = geom.min_f64(cy1, oy + quad_h + margin)
+        }
         c2d.begin_path()
         c2d.rect(
-            (-base_pad * 0.25).to_f32(),
-            (-base_pad * 0.25).to_f32(),
-            (eff_w + base_pad * 0.5).to_f32(),
-            (eff_h + base_pad * 0.5).to_f32(),
+            cx0.to_f32(),
+            cy0.to_f32(),
+            geom.max_f64(0.0, cx1 - cx0).to_f32(),
+            geom.max_f64(0.0, cy1 - cy0).to_f32(),
         )
         c2d.clip()
+    }
+
+    let cull = if is_subrect {
+        let pad_x = base_pad + geom.max_f64(4.0, layout.max_font_size)
+        let pad_y = base_pad + geom.max_f64(4.0, layout.max_font_size * 0.5)
+        TxCullRect { active: true, x0: ox - pad_x, y0: oy - pad_y, x1: ox + quad_w + pad_x, y1: oy + quad_h + pad_y }
+    } else {
+        TxCullRect { active: false, x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
     }
 
     let last_font_idx: u32 = NO_INDEX
@@ -2723,10 +2790,10 @@ priv fn tx_emit_bwc2(
 
     if !desc.nf {
         if desc.fl.is_empty() {
-            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 0u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 0u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
         } else {
             for fi in 0u64..desc.fl.len() {
-                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 0u32, fi.to_u32(), mut last_font_idx, mut last_ls, mut last_ot)
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 0u32, fi.to_u32(), mut last_font_idx, mut last_ls, mut last_ot)
             }
         }
     }
@@ -2745,7 +2812,7 @@ priv fn tx_emit_bwc2(
                 c2d.composite("source-over")
                 c2d.line_width(st.w.to_f32())
             }
-            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
         }
         // Outside strokes (drawn behind fills via destination-over so adjacent glyphs stay crisp).
         for si in 0u64..desc.stk.len() {
@@ -2756,13 +2823,13 @@ priv fn tx_emit_bwc2(
             c2d.line_width((st.w * 2.0).to_f32())
             if !desc.nf {
                 c2d.composite("destination-over")
-                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
             } else {
                 c2d.composite("source-over")
-                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
                 c2d.composite("destination-out")
                 c2d.fill_style("#000000")
-                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 2u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+                tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 2u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
             }
         }
         // Center strokes.
@@ -2773,7 +2840,7 @@ priv fn tx_emit_bwc2(
             c2d.stroke_rgba(st.r, st.g, st.b, st.a)
             c2d.line_join(st.j)
             c2d.line_width(st.w.to_f32())
-            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
+            tx_emit_glyph_pass(mut c2d, desc, layout, eff_w, eff_h, offset_y, inv_scale, cull, 1u32, NO_INDEX, mut last_font_idx, mut last_ls, mut last_ot)
         }
         c2d.composite("source-over")
     }
@@ -2886,6 +2953,7 @@ priv fn tx_emit_glyph_pass(
     eff_h: f64,
     offset_y: f64,
     inv_scale: f64,
+    cull: TxCullRect,
     mode: u32,
     fill_idx: u32,
     mut last_font_idx: u32,
@@ -2899,16 +2967,24 @@ priv fn tx_emit_glyph_pass(
         let ln = layout.lines[li]
         let pl = tx_place_line(desc.ah, ln, eff_w, offset_y)
         let baseline_y = pl.baseline_y
+        if cull.active {
+            let ly0 = offset_y + ln.y
+            let line_top = geom.min_f64(ly0, baseline_y - ln.ascent)
+            let line_bot = geom.max_f64(ly0 + ln.height, baseline_y + ln.descent)
+            if line_bot < cull.y0 || line_top > cull.y1 { continue }
+        }
 
         if ln.prefix is .Some(pf) {
-            let pinfo = layout.styles[pf.style_idx.to_u64()]
-            if mode == 0u32 {
-                tx_sync_fill_style(mut c2d, desc, fill_idx, pinfo.col, eff_w, eff_h, mut last_col, mut last_was_paint)
+            if !cull.active || (pl.prefix_x + geom.max_f64(0.0, pf.width) >= cull.x0 && pl.prefix_x <= cull.x1) {
+                let pinfo = layout.styles[pf.style_idx.to_u64()]
+                if mode == 0u32 {
+                    tx_sync_fill_style(mut c2d, desc, fill_idx, pinfo.col, eff_w, eff_h, mut last_col, mut last_was_paint)
+                }
+                tx_sync_font_state(mut c2d, pf.style_idx, pinfo, mut last_font_idx, mut last_ls, mut last_ot)
+                let px = pl.prefix_x.to_f32()
+                let py = baseline_y.to_f32()
+                if mode == 1u32 { c2d.stroke_text(pf.text, px, py) } else { c2d.fill_text(pf.text, px, py) }
             }
-            tx_sync_font_state(mut c2d, pf.style_idx, pinfo, mut last_font_idx, mut last_ls, mut last_ot)
-            let px = pl.prefix_x.to_f32()
-            let py = baseline_y.to_f32()
-            if mode == 1u32 { c2d.stroke_text(pf.text, px, py) } else { c2d.fill_text(pf.text, px, py) }
         }
 
         if !ln.has_bidi {
@@ -2918,8 +2994,9 @@ priv fn tx_emit_glyph_pass(
                 if it.hanging { continue }
                 let info = layout.styles[it.style_idx.to_u64()]
                 let adv = tx_piece_advance(it, pl.justify_extra)
+                let in_x = !cull.active || (x + geom.max_f64(0.0, adv) >= cull.x0 && x <= cull.x1)
 
-                if !it.is_space && !it.text.is_empty() {
+                if in_x && !it.is_space && !it.text.is_empty() {
                     if mode == 0u32 {
                         tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
                     }
@@ -2931,7 +3008,7 @@ priv fn tx_emit_glyph_pass(
                     }
                 }
 
-                if mode == 0u32 && info.decor != 0u32 && adv > 0.0 {
+                if in_x && mode == 0u32 && info.decor != 0u32 && adv > 0.0 {
                     tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
                     let thick = geom.max_f64(inv_scale, info.size * 0.065)
                     if (info.decor & 1u32) != 0u32 {
@@ -2954,8 +3031,9 @@ priv fn tx_emit_glyph_pass(
                 let info = layout.styles[it.style_idx.to_u64()]
                 let x = vp.x
                 let adv = vp.adv
+                let in_x = !cull.active || (x + geom.max_f64(0.0, adv) >= cull.x0 && x <= cull.x1)
 
-                if !it.is_space && !it.bidi_ctrl && !it.text.is_empty() {
+                if in_x && !it.is_space && !it.bidi_ctrl && !it.text.is_empty() {
                     if mode == 0u32 {
                         tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
                     }
@@ -2974,7 +3052,7 @@ priv fn tx_emit_glyph_pass(
                     }
                 }
 
-                if mode == 0u32 && info.decor != 0u32 && adv > 0.0 {
+                if in_x && mode == 0u32 && info.decor != 0u32 && adv > 0.0 {
                     tx_sync_fill_style(mut c2d, desc, fill_idx, info.col, eff_w, eff_h, mut last_col, mut last_was_paint)
                     let thick = geom.max_f64(inv_scale, info.size * 0.065)
                     if (info.decor & 1u32) != 0u32 {
@@ -3012,6 +3090,7 @@ priv struct TxBoundsRec {
     pad_css: f64
     logical_w: f64
     logical_h: f64
+    max_font_size: f64
     desc_hash: u64
     desc_json: str
     font_gen: u64
@@ -3028,6 +3107,8 @@ priv struct TxContentKey {
     col_abgr: u32
 }
 
+/// Cache key for one rasterized text texture. Full-node entries use `ox_q = oy_q = sw_q = sh_q = 0`;
+/// viewport-clipped sub-rects store canonical `f32` bits of `(origin_x, origin_y)` and `px_w, px_h >= 1`.
 @derive(Copy, Eq, Hash, Show)
 priv struct TxEntryKey {
     desc_hash: u64
@@ -3035,6 +3116,10 @@ priv struct TxEntryKey {
     bh_q: u32
     scale_q: u32
     col_abgr: u32
+    ox_q: u32
+    oy_q: u32
+    sw_q: u32
+    sh_q: u32
 }
 
 @derive(Copy, Eq)
@@ -3215,6 +3300,84 @@ priv fn tx_drop_last_key(mut tc: TextCache, content_key: TxContentKey, removed_k
     if tc.content_last_key.lookup(content_key) == .Some(removed_key) {
         let _ = tc.content_last_key.remove(content_key)
     }
+}
+
+priv fn tx_record_last_key(mut tc: TextCache, content_key: TxContentKey, ck: TxEntryKey, is_subrect: bool) {
+    if tc.content_last_key.lookup(content_key) is .Some(prev_k) {
+        if prev_k == ck { return }
+        // Keep a resident full-node fallback when storing a sub-rect so panning or zooming out
+        // during a deferred frame still has an unclipped fallback texture.
+        if is_subrect && prev_k.sw_q == 0u32 && prev_k.sh_q == 0u32 && (tc.entries.index_of_opt(prev_k) is .Some(_)) {
+            return
+        }
+    }
+    tc.content_last_key.insert(content_key, ck)
+}
+
+@inline
+priv fn tx_entry_covers(e: TextTexEntry, lx0: f64, ly0: f64, lx1: f64, ly1: f64, eps: f64) -> bool {
+    if !e.is_subrect { return true }
+    let ex0 = e.origin_x.to_f64()
+    let ey0 = e.origin_y.to_f64()
+    let ex1 = ex0 + e.logical_w.to_f64()
+    let ey1 = ey0 + e.logical_h.to_f64()
+    ex0 <= lx0 + eps && ey0 <= ly0 + eps && ex1 >= lx1 - eps && ey1 >= ly1 - eps
+}
+
+@inline
+priv fn tx_f32_floor(v: f64) -> f32 {
+    let f = v.to_f32()
+    if std.f32.is_finite(f) && f.to_f64() > v {
+        (v - std.f64.abs(v) * 2.0e-7 - 1.0e-9).to_f32()
+    } else {
+        f
+    }
+}
+
+/// Snaps a visible local-space interval `[lo, hi]` outward inside `[full_lo, full_hi]` so small
+/// pans reuse the cached sub-rect. Tightens the snap step before giving up `target_scale` when
+/// only the snap margin would push the span past `max_dim_f`.
+priv fn tx_snap_sub_axis(
+    lo: f64,
+    hi: f64,
+    full_lo: f64,
+    full_hi: f64,
+    target_scale: f64,
+    max_dim_f: f64,
+) -> (f64, f64) {
+    let full_span = full_hi - full_lo
+    let keep_full_px = geom.min_f64(TX_SUBRECT_SNAP_PX, max_dim_f)
+    if full_span * target_scale <= keep_full_px {
+        return (full_lo, full_hi)
+    }
+    let guard = 2.0 / target_scale
+    let glo = geom.max_f64(full_lo, lo - guard)
+    let ghi = geom.min_f64(full_hi, hi + guard)
+    let snaps: [f64; 4] = [TX_SUBRECT_SNAP_PX, 128.0, 64.0, 16.0]
+    for si in 0u64..4u64 {
+        let step = snaps[si] / target_scale
+        if !std.f64.is_finite(step) || step <= 0.0 { continue }
+        let s0 = geom.max_f64(full_lo, full_lo + std.f64.floor((glo - full_lo) / step) * step)
+        let s1 = geom.min_f64(full_hi, full_lo + std.f64.ceil((ghi - full_lo) / step) * step)
+        let s0_e = tx_f32_floor(s0).to_f64()
+        if std.f64.is_finite(s0_e) && s1 > s0_e && std.f64.ceil((s1 - s0_e) * target_scale) <= max_dim_f {
+            return (s0, s1)
+        }
+    }
+    let glo_e = tx_f32_floor(glo).to_f64()
+    if std.f64.is_finite(glo_e) && ghi > glo_e && std.f64.ceil((ghi - glo_e) * target_scale) <= max_dim_f {
+        return (glo, ghi)
+    }
+    // Visible span itself exceeds max_dim_f at target_scale; snap gently at the fitted scale
+    // so 1px pans avoid re-rasterizing every frame.
+    let span = geom.max_f64(1.0e-9, ghi - glo)
+    let fstep = 64.0 * span / max_dim_f
+    if std.f64.is_finite(fstep) && fstep > 0.0 {
+        let fs0 = geom.max_f64(full_lo, full_lo + std.f64.floor((glo - full_lo) / fstep) * fstep)
+        let fs1 = geom.min_f64(full_hi, full_lo + std.f64.ceil((ghi - full_lo) / fstep) * fstep)
+        if fs1 > fs0 { return (fs0, fs1) }
+    }
+    (glo, ghi)
 }
 
 priv fn tx_evict_half_bounds(mut tc: TextCache) {
@@ -3591,6 +3754,7 @@ priv fn tx_get_or_raster_impl(
     let pad_css = 0.0
     let logical_w = 1.0
     let logical_h = 1.0
+    let max_font_size = 0.0
     if tc.bounds_cache.index_of_opt(bounds_key) is .Some(bidx) {
         {
             let brec = tc.bounds_cache.values_view()[bidx]
@@ -3601,6 +3765,7 @@ priv fn tx_get_or_raster_impl(
                 pad_css = brec.pad_css
                 logical_w = brec.logical_w
                 logical_h = brec.logical_h
+                max_font_size = brec.max_font_size
             }
         }
         if has_bounds {
@@ -3642,6 +3807,7 @@ priv fn tx_get_or_raster_impl(
                 pad_css: 0.0,
                 logical_w: 1.0,
                 logical_h: 1.0,
+                max_font_size: 0.0,
                 desc_hash,
                 desc_json: desc_str.clone(),
                 font_gen: tc.font_gen,
@@ -3659,6 +3825,7 @@ priv fn tx_get_or_raster_impl(
         pad_css = gb.pad_css
         logical_w = gb.logical_w
         logical_h = gb.logical_h
+        max_font_size = layout.max_font_size
 
         let b_fgs: Vec<u64> = Vec.with_capacity(layout.families.len())
         for fi in 0u64..layout.families.len() {
@@ -3671,6 +3838,7 @@ priv fn tx_get_or_raster_impl(
             pad_css,
             logical_w,
             logical_h,
+            max_font_size,
             desc_hash,
             desc_json: desc_str.clone(),
             font_gen: tc.font_gen,
@@ -3684,45 +3852,145 @@ priv fn tx_get_or_raster_impl(
         geom_box = gb
     }
 
-    // 2. Clamp scale to max_tex_dim BEFORE culling and cache-keying so 4096-capped text
-    // never re-rasterizes identically across higher zoom buckets.
+    // 2. Choose whole-node rasterization when it fits in max_tex_dim (or when unculled), or a
+    // snapped viewport-clipped sub-rect when zoomed far in / on wide or tall text boxes.
     let max_dim = if tc.max_tex_dim > 0u32 { tc.max_tex_dim } else { TEXT_MAX_TEX_DIM }
     let max_dim_f = max_dim.to_f64()
-    let max_scale = geom.min_f64(max_dim_f / logical_w, max_dim_f / logical_h)
-    let scale = geom.max_f64(1.0e-6, geom.min_f64(bucket_scale, max_scale))
-    let px_w = geom.clamp_f64(std.f64.ceil(logical_w * scale), 1.0, max_dim_f).to_u32()
-    let px_h = geom.clamp_f64(std.f64.ceil(logical_h * scale), 1.0, max_dim_f).to_u32()
-    // Keep raster transform strictly isotropic (1:1 X/Y) and size the GPU quad to match
-    // the exact ceil'd texture dimensions so glyphs can never stretch vertically or horizontally.
-    let quad_w = px_w.to_f64() / scale
-    let quad_h = px_h.to_f64() / scale
+    let target_scale = if std.f64.is_finite(max_font_size) && max_font_size > 0.0 && bucket_scale * max_font_size > TX_MAX_GLYPH_PX {
+        geom.max_f64(1.0e-6, TX_MAX_GLYPH_PX / max_font_size)
+    } else {
+        bucket_scale
+    }
+    let full_x0 = -pad_css
+    let full_y0 = -pad_css
+    let full_x1 = logical_w - pad_css
+    let full_y1 = logical_h - pad_css
+    let full_fits = std.f64.ceil(logical_w * target_scale) <= max_dim_f
+        && std.f64.ceil(logical_h * target_scale) <= max_dim_f
 
-    // 3. Pre-raster viewport culling: skip off-screen text before cache touch, eviction, or upload.
-    if cull {
-        let qx0 = -pad_css
-        let qy0 = -pad_css
-        let qx1 = quad_w - pad_css
-        let qy1 = quad_h - pad_css
-        if !tx_box_intersects_world(a, b, c, d, tx, ty, qx0, qy0, qx1, qy1, vis_wx0, vis_wy0, vis_wx1, vis_wy1) {
+    let is_subrect = false
+    let origin_x_f = (-pad_css).to_f32()
+    let origin_y_f = (-pad_css).to_f32()
+    let scale = 1.0
+    let px_w = 1u32
+    let px_h = 1u32
+    let quad_w = logical_w
+    let quad_h = logical_h
+    let req_lx0 = full_x0
+    let req_ly0 = full_y0
+    let req_lx1 = full_x1
+    let req_ly1 = full_y1
+
+    if cull && !full_fits {
+        if !tx_box_intersects_world(a, b, c, d, tx, ty, full_x0, full_y0, full_x1, full_y1, vis_wx0, vis_wy0, vis_wx1, vis_wy1) {
             return .None
+        }
+        let det = a * d - b * c
+        let vis_ok = std.f64.is_finite(det) && std.f64.abs(det) >= 1.0e-12
+            && std.f64.is_finite(tx) && std.f64.is_finite(ty)
+            && std.f64.is_finite(vis_wx0) && std.f64.is_finite(vis_wy0)
+            && std.f64.is_finite(vis_wx1) && std.f64.is_finite(vis_wy1)
+        if vis_ok {
+            let inv_d = 1.0 / det
+            let ia = d * inv_d
+            let ib = -b * inv_d
+            let ic = -c * inv_d
+            let id = a * inv_d
+            let dx0 = vis_wx0 - tx
+            let dy0 = vis_wy0 - ty
+            let dx1 = vis_wx1 - tx
+            let dy1 = vis_wy1 - ty
+            let c0x = ia * dx0 + ic * dy0; let c0y = ib * dx0 + id * dy0
+            let c1x = ia * dx1 + ic * dy0; let c1y = ib * dx1 + id * dy0
+            let c2x = ia * dx0 + ic * dy1; let c2y = ib * dx0 + id * dy1
+            let c3x = ia * dx1 + ic * dy1; let c3y = ib * dx1 + id * dy1
+            let vlx0 = geom.min_f64(geom.min_f64(c0x, c1x), geom.min_f64(c2x, c3x))
+            let vlx1 = geom.max_f64(geom.max_f64(c0x, c1x), geom.max_f64(c2x, c3x))
+            let vly0 = geom.min_f64(geom.min_f64(c0y, c1y), geom.min_f64(c2y, c3y))
+            let vly1 = geom.max_f64(geom.max_f64(c0y, c1y), geom.max_f64(c2y, c3y))
+            if std.f64.is_finite(vlx0) && std.f64.is_finite(vlx1) && std.f64.is_finite(vly0) && std.f64.is_finite(vly1) {
+                let ix0 = geom.max_f64(full_x0, vlx0)
+                let iy0 = geom.max_f64(full_y0, vly0)
+                let ix1 = geom.min_f64(full_x1, vlx1)
+                let iy1 = geom.min_f64(full_y1, vly1)
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    return .None
+                }
+                req_lx0 = ix0; req_ly0 = iy0; req_lx1 = ix1; req_ly1 = iy1
+                let (rx0, rx1) = tx_snap_sub_axis(ix0, ix1, full_x0, full_x1, target_scale, max_dim_f)
+                let (ry0, ry1) = tx_snap_sub_axis(iy0, iy1, full_y0, full_y1, target_scale, max_dim_f)
+                if rx0 > full_x0 || ry0 > full_y0 || rx1 < full_x1 || ry1 < full_y1 {
+                    let oxf = tx_f32_floor(rx0)
+                    let oyf = tx_f32_floor(ry0)
+                    let sub_w = rx1 - oxf.to_f64()
+                    let sub_h = ry1 - oyf.to_f64()
+                    if std.f32.is_finite(oxf) && std.f32.is_finite(oyf)
+                        && std.f64.is_finite(sub_w) && std.f64.is_finite(sub_h)
+                        && sub_w > 0.0 && sub_h > 0.0 {
+                        let sub_max_scale = geom.min_f64(max_dim_f / sub_w, max_dim_f / sub_h)
+                        let sc = geom.max_f64(1.0e-6, geom.min_f64(target_scale, sub_max_scale))
+                        let pw = geom.clamp_f64(std.f64.ceil(sub_w * sc), 1.0, max_dim_f).to_u32()
+                        let ph = geom.clamp_f64(std.f64.ceil(sub_h * sc), 1.0, max_dim_f).to_u32()
+                        is_subrect = true
+                        origin_x_f = oxf
+                        origin_y_f = oyf
+                        scale = sc
+                        px_w = pw
+                        px_h = ph
+                        quad_w = pw.to_f64() / sc
+                        quad_h = ph.to_f64() / sc
+                    }
+                }
+            }
+        }
+    }
+
+    if !is_subrect {
+        // Clamp scale to max_tex_dim BEFORE culling and cache-keying so 4096-capped full-node text
+        // never re-rasterizes identically across higher zoom buckets.
+        let max_scale = geom.min_f64(max_dim_f / logical_w, max_dim_f / logical_h)
+        scale = geom.max_f64(1.0e-6, geom.min_f64(target_scale, max_scale))
+        px_w = geom.clamp_f64(std.f64.ceil(logical_w * scale), 1.0, max_dim_f).to_u32()
+        px_h = geom.clamp_f64(std.f64.ceil(logical_h * scale), 1.0, max_dim_f).to_u32()
+        // Keep raster transform strictly isotropic (1:1 X/Y) and size the GPU quad to match
+        // the exact ceil'd texture dimensions so glyphs can never stretch vertically or horizontally.
+        quad_w = px_w.to_f64() / scale
+        quad_h = px_h.to_f64() / scale
+        origin_x_f = (-pad_css).to_f32()
+        origin_y_f = (-pad_css).to_f32()
+
+        // 3. Pre-raster viewport culling: skip off-screen text before cache touch, eviction, or upload.
+        if cull {
+            let qx0 = -pad_css
+            let qy0 = -pad_css
+            let qx1 = quad_w - pad_css
+            let qy1 = quad_h - pad_css
+            if !tx_box_intersects_world(a, b, c, d, tx, ty, qx0, qy0, qx1, qy1, vis_wx0, vis_wy0, vis_wx1, vis_wy1) {
+                return .None
+            }
         }
     }
 
     // 4. Content-keyed exact-scale GPU texture cache lookup (zero string alloc on ABGR hits).
     let eff_css = if col_is_abgr { "" } else if default_color_css.is_empty() { "#FFFFFF" } else { default_color_css }
     let col_abgr = if col_is_abgr { col_abgr_in } else { std.hash.fnv1a32(eff_css) }
-    let scale_q = std.f64.round(scale * 1_000_000.0).to_u32()
+    let scale_f = scale.to_f32()
+    let scale_q = if scale_f == 0.0f32 || !std.f32.is_finite(scale_f) { 0u32 } else { std.f32.to_bits(scale_f) }
+    let ox_q = if !is_subrect || origin_x_f == 0.0f32 { 0u32 } else { std.f32.to_bits(origin_x_f) }
+    let oy_q = if !is_subrect || origin_y_f == 0.0f32 { 0u32 } else { std.f32.to_bits(origin_y_f) }
+    let sw_q = if is_subrect { px_w } else { 0u32 }
+    let sh_q = if is_subrect { px_h } else { 0u32 }
     let content_key = TxContentKey { desc_hash, bw_q, bh_q, col_abgr }
 
-    let chosen_key = TxEntryKey { desc_hash, bw_q, bh_q, scale_q, col_abgr }
+    let chosen_key = TxEntryKey { desc_hash, bw_q, bh_q, scale_q, col_abgr, ox_q, oy_q, sw_q, sh_q }
     let found_slot = false
     for attempt in 0u64..TX_COLLISION_PROBES {
         let kh = if attempt == 0u64 { desc_hash } else { desc_hash ^ attempt.wrapping_mul(TX_COLLISION_SALT) }
-        let ck = TxEntryKey { desc_hash: kh, bw_q, bh_q, scale_q, col_abgr }
+        let ck = TxEntryKey { desc_hash: kh, bw_q, bh_q, scale_q, col_abgr, ox_q, oy_q, sw_q, sh_q }
         if tc.entries.index_of_opt(ck) is .Some(idx) {
             let same_content = false
             let hit_ok = false
-            let hit_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
+            let hit_entry = tx_empty_entry()
             {
                 let rec = tc.entries.values_view()[idx]
                 let col_ok = if col_is_abgr { rec.col_is_abgr } else { !rec.col_is_abgr && rec.col_css == eff_css }
@@ -3744,9 +4012,7 @@ priv fn tx_get_or_raster_impl(
                     r.last_frame = cur_frame
                     r.font_gen = cur_fg
                 })
-                if tc.content_last_key.lookup(content_key) != .Some(ck) {
-                    tc.content_last_key.insert(content_key, ck)
-                }
+                tx_record_last_key(mut tc, content_key, ck, is_subrect)
                 return .Some(hit_entry)
             }
             if same_content {
@@ -3784,12 +4050,14 @@ priv fn tx_get_or_raster_impl(
             }
             if fb_idx_opt is .Some(fidx) {
                 let fb_ok = false
-                let fb_entry = TextTexEntry { tex_id: 0u32, px_w: 0u32, px_h: 0u32, pad_css: 0.0, logical_w: 0.0, logical_h: 0.0 }
+                let fb_entry = tx_empty_entry()
+                let cover_eps = 0.25 / geom.max_f64(1.0, scale)
                 {
                     let frec = tc.entries.values_view()[fidx]
                     let col_ok = if col_is_abgr { frec.col_is_abgr } else { !frec.col_is_abgr && frec.col_css == eff_css }
                     if frec.content_key == content_key && col_ok
                         && frec.desc_hash == desc_hash && tx_str_eq_bytes(frec.desc_json, desc_bytes)
+                        && tx_entry_covers(frec.entry, req_lx0, req_ly0, req_lx1, req_ly1, cover_eps)
                         && tx_fonts_fresh(tc, frec.font_gen, frec.families.view_of(), frec.fam_gens.view_of()) {
                         fb_ok = true
                         fb_entry = frec.entry
@@ -3848,7 +4116,7 @@ priv fn tx_get_or_raster_impl(
 
     if !found_slot {
         let last_kh = desc_hash ^ (TX_COLLISION_PROBES - 1u64).wrapping_mul(TX_COLLISION_SALT)
-        chosen_key = TxEntryKey { desc_hash: last_kh, bw_q, bh_q, scale_q, col_abgr }
+        chosen_key = TxEntryKey { desc_hash: last_kh, bw_q, bh_q, scale_q, col_abgr, ox_q, oy_q, sw_q, sh_q }
         if tc.entries.remove(chosen_key) is .Some(old) {
             tx_drop_last_key(mut tc, old.content_key, chosen_key)
             rhi.tex_free(old.entry.tex_id)
@@ -3860,7 +4128,7 @@ priv fn tx_get_or_raster_impl(
 
     let bwc2 = tx_emit_bwc2(
         mut tc.c2d, parsed_desc, parsed_layout, geom_box.eff_w, geom_box.eff_h, geom_box.offset_y,
-        geom_box.base_pad, pad_css, quad_w, quad_h, px_w, px_h, scale,
+        geom_box.base_pad, origin_x_f, origin_y_f, quad_w, quad_h, is_subrect, px_w, px_h, scale,
     )
 
     if next_tex_id == 0u32 { next_tex_id = 1u32 }
@@ -3875,8 +4143,13 @@ priv fn tx_get_or_raster_impl(
         px_w,
         px_h,
         pad_css: pad_css.to_f32(),
+        origin_x: origin_x_f,
+        origin_y: origin_y_f,
         logical_w: quad_w.to_f32(),
         logical_h: quad_h.to_f32(),
+        full_w: (if is_subrect { logical_w } else { quad_w }).to_f32(),
+        full_h: (if is_subrect { logical_h } else { quad_h }).to_f32(),
+        is_subrect,
     }
 
     let fam_gens: Vec<u64> = Vec.with_capacity(parsed_layout.families.len())
@@ -3901,7 +4174,7 @@ priv fn tx_get_or_raster_impl(
         last_frame: tc.frame,
     }
     tc.entries.insert(chosen_key, move rec)
-    tc.content_last_key.insert(content_key, chosen_key)
+    tx_record_last_key(mut tc, content_key, chosen_key, is_subrect)
     tc.used_bytes = if std.u64.MAX - tc.used_bytes >= bytes { tc.used_bytes + bytes } else { std.u64.MAX }
     tc.frame_rasters += 1u32
     tc.frame_raster_bytes = if std.u64.MAX - tc.frame_raster_bytes >= bytes {
@@ -4273,7 +4546,22 @@ test "text: apply_text_case, quantize_text_scale, and build_font_css" {
     assert quantize_text_scale(6.0) == 6.0
     assert quantize_text_scale(6.01) == 8.0
     assert quantize_text_scale(8.0) == 8.0
-    assert quantize_text_scale(32.0) == 8.0
+    assert quantize_text_scale(8.0 + 5.0e-10) == 8.0
+    assert quantize_text_scale(8.01) == 12.0
+    assert quantize_text_scale(12.0) == 12.0
+    assert quantize_text_scale(16.0) == 16.0
+    assert quantize_text_scale(24.0) == 24.0
+    assert quantize_text_scale(32.0) == 32.0
+    assert quantize_text_scale(48.0) == 48.0
+    assert quantize_text_scale(64.0) == 64.0
+    assert quantize_text_scale(96.0) == 96.0
+    assert quantize_text_scale(128.0) == 128.0
+    assert quantize_text_scale(192.0) == 192.0
+    assert quantize_text_scale(256.0) == 256.0
+    assert quantize_text_scale(384.0) == 384.0
+    assert quantize_text_scale(384.01) == 512.0
+    assert quantize_text_scale(512.0) == 512.0
+    assert quantize_text_scale(2048.0) == 512.0
 
     let fc = build_font_css("Inter", 700u16, true, 50.0)
     assert std.text.starts_with(fc, "italic 700 50px \"Inter Variable\", Inter, ")
@@ -4837,4 +5125,225 @@ test "text var_axes parses from base and spans into __bd_va_ font alias and sepa
     assert d.sp.len() == 1u64 && d.sp[0u64].has_va && d.sp[0u64].va == "SOFT=0,opsz=72"
     let merged = tx_merge_span(d.base, d.sp[0u64])
     assert merged.va == "SOFT=0,opsz=72"
+}
+
+test "text: viewport-clipped sub-rect rasterization at high zoom and wide boxes" {
+    provide { TxMockMeasure } {
+        let tc = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        let rhi = RhiBuf.new()
+        let nid = 1u32
+        let j_hero = "{\"t\":\"Kyoto Rain — Take 04\",\"f\":\"Inter\",\"s\":28,\"ar\":2}"
+
+        // 1. High zoom (16x and 64x) on a 440x38 box keeps full bucket scale inside 4096.
+        tc.begin_frame()
+        let .Some(h16) = tc.get_or_raster_visible(
+            1u64, j_hero, 440.0, 38.0, 8.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 20.0, 5.0, 80.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert h16.is_subrect
+        assert h16.px_w <= TEXT_MAX_TEX_DIM && h16.px_h <= TEXT_MAX_TEX_DIM
+        assert std.f64.abs(h16.px_w.to_f64() / h16.logical_w.to_f64() - 16.0) < 1.0e-3
+        assert tx_entry_covers(h16, 20.0, 5.0, 80.0, 30.0, 1.0e-4)
+        assert h16.full_w > h16.logical_w && h16.full_w >= 440.0f32
+
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(h64) = tc.get_or_raster_visible(
+            1u64, j_hero, 440.0, 38.0, 32.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 20.0, 5.0, 40.0, 20.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert h64.is_subrect && h64.tex_id != h16.tex_id
+        assert h64.px_w <= TEXT_MAX_TEX_DIM && h64.px_h <= TEXT_MAX_TEX_DIM
+        assert std.f64.abs(h64.px_w.to_f64() / h64.logical_w.to_f64() - 64.0) < 1.0e-2
+        assert tx_entry_covers(h64, 20.0, 5.0, 40.0, 20.0, 1.0e-4)
+
+        // 2. Wide 2000px box at 8x: full bucket scale (not 4096/2010), small pan hits cache, large pan re-rasters.
+        let j_wide = "{\"t\":\"Wide sharpness test text\",\"f\":\"Inter\",\"s\":14,\"ar\":2}"
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(w0) = tc.get_or_raster_visible(
+            2u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 300.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert w0.is_subrect && w0.px_w <= TEXT_MAX_TEX_DIM && w0.px_h <= TEXT_MAX_TEX_DIM
+        assert std.f64.abs(w0.px_w.to_f64() / w0.logical_w.to_f64() - 8.0) < 1.0e-3
+        assert tx_entry_covers(w0, 100.0, 0.0, 300.0, 30.0, 1.0e-4)
+
+        // Small pan (1 local px; snap step is 256/8 = 32 local px) hits the cached sub-rect.
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(w_hit) = tc.get_or_raster_visible(
+            2u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 101.0, 0.0, 301.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert w_hit.tex_id == w0.tex_id && tc.frame_rasters() == 0u32 && rhi.op_count == 0u32
+
+        // Large pan produces a new covering sub-rect at the same 8x scale.
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(w_far) = tc.get_or_raster_visible(
+            2u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1200.0, 0.0, 1400.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert w_far.is_subrect && w_far.tex_id != w0.tex_id
+        assert std.f64.abs(w_far.px_w.to_f64() / w_far.logical_w.to_f64() - 8.0) < 1.0e-3
+        assert tx_entry_covers(w_far, 1200.0, 0.0, 1400.0, 30.0, 1.0e-4)
+
+        // 3. Snap margin tightens before clamping scale when 320 * 12 = 3840 <= 4096.
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(w_tight) = tc.get_or_raster_visible(
+            2u64, j_wide, 2000.0, 30.0, 4.01, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 110.0, 0.0, 430.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert w_tight.is_subrect && w_tight.px_w <= TEXT_MAX_TEX_DIM
+        assert std.f64.abs(w_tight.px_w.to_f64() / w_tight.logical_w.to_f64() - 12.0) < 1.0e-3
+        assert tx_entry_covers(w_tight, 110.0, 0.0, 430.0, 30.0, 1.0e-4)
+
+        // 4. Rotated node (45 deg): covers inverse-transformed visible rect, and rejects disjoint AABB corner.
+        let cs = 0.7071067811865476
+        let sn = 0.7071067811865475
+        // Local (500, 15) maps to world (500*cs - 15*sn, 500*sn + 15*cs) ~= (342.95, 364.16).
+        let vwx0 = 320.0; let vwy0 = 340.0; let vwx1 = 370.0; let vwy1 = 390.0
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(rot_e) = tc.get_or_raster_visible(
+            3u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            cs, sn, -sn, cs, 0.0, 0.0, vwx0, vwy0, vwx1, vwy1,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert rot_e.is_subrect && rot_e.px_w <= TEXT_MAX_TEX_DIM
+        assert std.f64.abs(rot_e.px_w.to_f64() / rot_e.logical_w.to_f64() - 8.0) < 1.0e-3
+        assert tx_entry_covers(rot_e, 490.0, 5.0, 510.0, 25.0, 1.0e-3)
+        // Inside the rotated box's world AABB, far from the diagonal strip itself -> culled.
+        let rot_miss = tc.get_or_raster_visible(
+            3u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            cs, sn, -sn, cs, 0.0, 0.0, 100.0, 900.0, 150.0, 950.0,
+            true, mut nid, mut rhi,
+        )
+        assert rot_miss is .None
+
+        // 5. Degenerate (near-zero determinant) affine falls back cleanly to clamped whole-node raster.
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(deg) = tc.get_or_raster_visible(
+            4u64, j_wide, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 1.0, 0.0, 0.0, 0.0, -10.0, -10.0, 200.0, 200.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert !deg.is_subrect && deg.px_w == TEXT_MAX_TEX_DIM
+
+        // 6. Fallback containment: covering sub-rect is reused, non-covering sub-rect is NOT,
+        // and a resident full-node fallback is preserved when a sub-rect is later cached.
+        let tc_fb = TextCache.new(DEFAULT_TEXT_CACHE_BYTES)
+        tc_fb.set_allow_defer(true)
+        let j_sub = "{\"t\":\"Fallback subrect text\",\"f\":\"Inter\",\"s\":14,\"ar\":2}"
+        let j_fill = "{\"t\":\"Filler\",\"f\":\"Inter\",\"s\":14,\"ar\":2}"
+        tc_fb.begin_frame()
+        let .Some(s_init) = tc_fb.get_or_raster_visible(
+            10u64, j_sub, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 200.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert s_init.is_subrect
+
+        tc_fb.begin_frame()
+        // Exhaust TX_INTERACTIVE_MAX_BYTES (8 MiB) while staying under TX_COLD_MAX_BYTES (32 MiB).
+        let .Some(_) = tc_fb.get_or_raster_visible(
+            11u64, j_fill, 1500.0, 1500.0, 1.0, 1.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1500.0, 1500.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert tc_fb.frame_raster_bytes() > TX_INTERACTIVE_MAX_BYTES
+        // Inside s_init at higher zoom -> serves covering sub-rect fallback and defers.
+        let .Some(s_in) = tc_fb.get_or_raster_visible(
+            10u64, j_sub, 2000.0, 30.0, 8.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 120.0, 5.0, 180.0, 25.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert s_in.tex_id == s_init.tex_id && tc_fb.has_deferred() && tc_fb.frame_fallbacks() == 1u32
+        // Outside s_init -> must NOT serve s_init; rasterizes a fresh covering sub-rect via cold budget.
+        let .Some(s_out) = tc_fb.get_or_raster_visible(
+            10u64, j_sub, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1200.0, 0.0, 1300.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert s_out.tex_id != s_init.tex_id && tx_entry_covers(s_out, 1200.0, 0.0, 1300.0, 30.0, 1.0e-4)
+
+        // Full-node entry stays registered as fallback after caching a sub-rect.
+        let j_keep = "{\"t\":\"Keep full fallback\",\"f\":\"Inter\",\"s\":14,\"ar\":2}"
+        let j_fill2 = "{\"t\":\"Filler2\",\"f\":\"Inter\",\"s\":14,\"ar\":2}"
+        tc_fb.begin_frame()
+        let .Some(k_full) = tc_fb.get_or_raster_visible(
+            12u64, j_keep, 2000.0, 30.0, 1.0, 1.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2000.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert !k_full.is_subrect
+        let .Some(k_sub) = tc_fb.get_or_raster_visible(
+            12u64, j_keep, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 100.0, 0.0, 200.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert k_sub.is_subrect
+        tc_fb.begin_frame()
+        let .Some(_) = tc_fb.get_or_raster_visible(
+            13u64, j_fill2, 1500.0, 1500.0, 1.0, 1.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1500.0, 1500.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        let .Some(k_pan) = tc_fb.get_or_raster_visible(
+            12u64, j_keep, 2000.0, 30.0, 4.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1200.0, 0.0, 1300.0, 30.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert k_pan.tex_id == k_full.tex_id && !k_pan.is_subrect && tc_fb.has_deferred()
+
+        // 7. Line culling skips distant off-window lines on tall sub-rect rasters.
+        let j_tall = "{\"t\":\"L0\\nL1\\nL2\\nL3\\nL4\\nL5\\nL6\\nL7\\nL8\\nL9\\nL10\\nL11\\nL12\\nL13\\nL14\\nL15\\nL16\\nL17\\nL18\\nL19\",\"f\":\"Inter\",\"s\":20,\"lh\":30,\"lha\":false,\"ar\":2}"
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(tall_e) = tc.get_or_raster_visible(
+            20u64, j_tall, 200.0, 600.0, 8.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 300.0, 80.0, 330.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert tall_e.is_subrect
+        let bwc2 = tx_extract_last_bwc2(rhi)
+        let sum = tx_inspect_bwc2(bwc2.view_of())
+        assert !sum.texts.is_empty() && sum.texts.len() < 10u64
+        let saw_l0 = false
+        let saw_l10 = false
+        let saw_l19 = false
+        for ti in 0u64..sum.texts.len() {
+            if sum.texts[ti].text == "L0" { saw_l0 = true }
+            if sum.texts[ti].text == "L10" { saw_l10 = true }
+            if sum.texts[ti].text == "L19" { saw_l19 = true }
+        }
+        assert saw_l10 && !saw_l0 && !saw_l19
+
+        // 8. TX_MAX_GLYPH_PX guard keeps 60px at 512x (30720 <= 32000) and caps 200px at 160x.
+        let j_60 = "{\"t\":\"00\",\"f\":\"Inter\",\"s\":60,\"ar\":2}"
+        let j_200 = "{\"t\":\"A\",\"f\":\"Inter\",\"s\":200,\"ar\":2}"
+        tc.begin_frame()
+        rhi.reset()
+        let .Some(e60) = tc.get_or_raster_visible(
+            21u64, j_60, 200.0, 80.0, 256.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 10.0, 10.0, 12.0, 12.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert std.f64.abs(e60.px_w.to_f64() / e60.logical_w.to_f64() - 512.0) < 0.05
+        let .Some(e200) = tc.get_or_raster_visible(
+            22u64, j_200, 300.0, 240.0, 256.0, 2.0, "#FFF",
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 10.0, 10.0, 12.0, 12.0,
+            true, mut nid, mut rhi,
+        ) else { assert false; return }
+        assert std.f64.abs(e200.px_w.to_f64() / e200.logical_w.to_f64() - (TX_MAX_GLYPH_PX / 200.0)) < 0.05
+    }
 }
