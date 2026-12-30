@@ -1,9 +1,25 @@
-/// Server-only daily aggregates. The append log contains counts; visitor keys and
-/// the random salt used to derive them live for at most one UTC day in this process.
+/// Server-only daily aggregates and rough recurring-IP counts (zero client-side tracking).
+/// `stats.jsonl` holds aggregate counts only (with a daily in-memory salt for `u_*`).
+/// When `ip_key` is loaded from `<stats_file>.key` (0600), `<stats_file>.seen` (0600) appends
+/// 16-byte keyed 64-bit IP-hash records (no raw IPs, no UAs) for a rolling 31-day window, and
+/// `<stats_file>.ret.jsonl` (0600) keeps closed-day aggregate retention summaries after pruning.
 namespace server
 
 priv const DEFAULT_DESKTOP_TAG: str = "v0.1.0-alpha.10"
 priv const MAX_STATS_FILE_BYTES: u64 = 67_108_864u64
+priv const MAX_SEEN_FILE_BYTES: u64 = 33_554_432u64
+priv const ST_SEEN_COMPACT_BYTES: u64 = 16_777_216u64
+priv const MAX_RET_FILE_BYTES: u64 = 16_777_216u64
+priv const ST_SEEN_REC_BYTES: u64 = 16u64
+priv const ST_SEEN_CHUNK_BYTES: u64 = 4_096u64
+priv const ST_SEEN_KEEP_DAYS: u64 = 31u64
+priv const ST_SEEN_TAG: u8 = 0x53u8
+priv const ST_B_SITE: u8 = 1u8
+priv const ST_B_APP: u8 = 2u8
+priv const ST_B_DL: u8 = 4u8
+priv const ST_B_AGENT: u8 = 8u8
+priv const ST_B_ROOM: u8 = 16u8
+priv const ST_B_ALL: u8 = 31u8
 priv const ST_DAY_MS: u64 = 86_400_000u64
 priv const ST_FLUSH_MS: u64 = 30_000u64
 priv const ST_UNIQUE_CAP: u64 = 200_000u64
@@ -182,6 +198,14 @@ priv struct StatsStore {
     pub seen_app: Set<u64> = Set.new()
     pub seen_dl: Set<u64> = Set.new()
     pub ref_hosts: Set<str> = Set.new()
+    /// Persistent 32-byte server-only secret for keyed 31-day IP hashes (empty disables `.seen`).
+    pub ip_key: Vec<u8> = []
+    /// Today's observed bucket bitmask per keyed IP hash (capped at ST_UNIQUE_CAP).
+    pub seen_ip: Map<u64, u8> = Map.new()
+    /// Encoded 16-byte `.seen` records waiting to be drained and appended outside the mutex.
+    pub pending_seen: Vec<u8> = []
+    /// Previous UTC day when a day roll occurred and needs a closed-day `.ret.jsonl` rollup (0 = none).
+    pub rolled_from: u64 = 0u64
 }
 
 priv struct StEvent {
@@ -286,11 +310,89 @@ priv fn st_drain(mut st: StatsStore, now_ms: u64, mut lines: Vec<str>) {
     st.last_flush_ms = now_ms
 }
 
+priv fn st_ip_hash(key: [u8], ip: str) -> u64 {
+    let t = ip.trim()
+    let input = std.bytes.Bytes.with_capacity(key.len() + 14u64 + t.len())
+    input.push_bytes(key)
+    input.push_str("bleed-seen-v1")
+    input.push_byte(0u8)
+    input.push_str(t)
+    let digest = std.crypto.sha256(input.view_of())
+    std.bytes.load_u64_le(digest, 0u64)
+}
+
+priv fn st_seen_chk(day: u32, mask: u8, hash: u64) -> u16 {
+    let d = day.to_u64()
+    let x = d ^ (d >> 16u64) ^ (mask.to_u64() << 8u64) ^ ST_SEEN_TAG.to_u64()
+        ^ hash ^ (hash >> 16u64) ^ (hash >> 32u64) ^ (hash >> 48u64) ^ 0xA55Au64
+    (x & 0xffffu64).to_u16()
+}
+
+priv fn st_push_seen_rec(mut out: Vec<u8>, day: u32, mask: u8, hash: u64) {
+    let b = std.bytes.Bytes.with_capacity(ST_SEEN_REC_BYTES)
+    b.push_u32_le(day)
+    b.push_byte(mask)
+    b.push_byte(ST_SEEN_TAG)
+    b.push_u16_le(st_seen_chk(day, mask, hash))
+    b.push_u64_le(hash)
+    let v = b.view_of()
+    for i in 0u64..v.len() { out.push(v[i]) }
+}
+
+priv fn st_mark_ip(mut st: StatsStore, ip: str, bits: u8) {
+    if st.ip_key.len() != 32u64 || bits == 0u8 || st.day > 0xffff_ffffu64 { return }
+    let t = ip.trim()
+    if t.is_empty() { return }
+    let h = st_ip_hash(st.ip_key.view_of(), t)
+    let prev = st.seen_ip.lookup(h) ?? 0u8
+    if prev == 0u8 && st.seen_ip.len() >= ST_UNIQUE_CAP { return }
+    let next = prev | (bits & ST_B_ALL)
+    if next == prev { return }
+    st.seen_ip.insert(h, next)
+    st_push_seen_rec(mut st.pending_seen, st.day.to_u32(), next & (prev ^ 0xffu8), h)
+}
+
+/// Drains buffered `.seen` bytes (when `force` or flush interval elapsed) and any pending day-roll marker.
+priv fn st_take_seen(mut st: StatsStore, now_ms: u64, force: bool) -> (Vec<u8>, u64) {
+    let rolled = st.rolled_from
+    st.rolled_from = 0u64
+    let out: Vec<u8> = if !st.pending_seen.is_empty() && (force || rolled != 0u64 || st_flush_due(st, now_ms) || st.pending_seen.len() >= ST_SEEN_CHUNK_BYTES) {
+        if st.delta.pv.is_empty() && st.delta.dl.is_empty() && st.delta.bot_pv == 0u64 && st.delta.bot_dl == 0u64 {
+            st.last_flush_ms = now_ms
+        }
+        std.mem.replace(mut st.pending_seen, [])
+    } else {
+        []
+    }
+    (move out, rolled)
+}
+
+/// Records an accepted WebSocket upgrade (agent/browser or live room) in the keyed IP tracker.
+priv fn st_apply_ws(mut st: StatsStore, now_ms: u64, ip: str, bits: u8) -> (Vec<str>, Vec<u8>, u64) {
+    let lines: Vec<str> = []
+    st_roll_day(mut st, now_ms, mut lines)
+    st_mark_ip(mut st, ip, bits)
+    let due = st_flush_due(st, now_ms)
+    if due { st_drain(mut st, now_ms, mut lines) }
+    let (seen, rolled) = st_take_seen(mut st, now_ms, due || !lines.is_empty())
+    (move lines, move seen, rolled)
+}
+
 priv fn st_roll_day(mut st: StatsStore, now_ms: u64, mut lines: Vec<str>) {
     let today = now_ms / ST_DAY_MS
     if st.day == today { return }
+    let prev_day = st.day
     st_drain(mut st, now_ms, mut lines)
-    st = StatsStore { day: today, last_flush_ms: now_ms }
+    let keep_key = std.mem.replace(mut st.ip_key, [])
+    let keep_seen = std.mem.replace(mut st.pending_seen, [])
+    let rolled = if keep_key.len() == 32u64 && prev_day != std.u64.MAX && prev_day < today { prev_day } else { st.rolled_from }
+    st = StatsStore {
+        day: today,
+        last_flush_ms: now_ms,
+        ip_key: move keep_key,
+        pending_seen: move keep_seen,
+        rolled_from: rolled,
+    }
 }
 
 priv fn st_flush_due(st: StatsStore, now_ms: u64) -> bool {
@@ -332,6 +434,10 @@ priv fn st_apply(mut st: StatsStore, now_ms: u64, event: StEvent, ip: str, ua: s
             if event.page == "/app" && st_first(mut st.seen_app, key) { st.delta.u_app += 1u64 }
             if download && st_first(mut st.seen_dl, key) { st.delta.u_dl += 1u64 }
         }
+        let bits = ST_B_SITE
+            | (if event.page == "/app" { ST_B_APP } else { 0u8 })
+            | (if download { ST_B_DL } else { 0u8 })
+        st_mark_ip(mut st, ip, bits)
     }
     if download || st_flush_due(st, now_ms) { st_drain(mut st, now_ms, mut lines) }
     (move lines, move bucket)
@@ -343,10 +449,338 @@ priv struct StDay {
     pub counts: StCounts = StCounts {}
 }
 
+@derive(Copy, Eq, Show)
+priv struct StFreq {
+    pub d1: u64 = 0u64
+    pub d2: u64 = 0u64
+    pub d3_4: u64 = 0u64
+    pub d5_plus: u64 = 0u64
+}
+
+priv struct StRetDay {
+    pub day: str
+    pub site_dau: u64 = 0u64
+    pub site_ret: u64 = 0u64
+    pub site_d1: u64 = 0u64
+    pub app_dau: u64 = 0u64
+    pub app_ret: u64 = 0u64
+    pub app_d1: u64 = 0u64
+    pub app_r7: u64 = 0u64
+    pub agent_dau: u64 = 0u64
+    pub agent_ret: u64 = 0u64
+    pub agent_d1: u64 = 0u64
+    pub agent_r7: u64 = 0u64
+    pub room_dau: u64 = 0u64
+    pub dl_dau: u64 = 0u64
+}
+
+priv struct StRetention {
+    pub has_data: bool = false
+    pub as_of: str = ""
+    pub days: Vec<StRetDay> = []
+    pub site_dau: u64 = 0u64
+    pub site_wau: u64 = 0u64
+    pub site_mau: u64 = 0u64
+    pub app_dau: u64 = 0u64
+    pub app_wau: u64 = 0u64
+    pub app_mau: u64 = 0u64
+    pub agent_dau: u64 = 0u64
+    pub agent_wau: u64 = 0u64
+    pub agent_mau: u64 = 0u64
+    pub app_freq: StFreq = StFreq {}
+    pub agent_freq: StFreq = StFreq {}
+    pub skipped_recs: u64 = 0u64
+}
+
 priv struct StReport {
     pub days: Vec<StDay> = []
     pub totals: StCounts = StCounts {}
     pub skipped_lines: u64 = 0u64
+    pub retention: StRetention = StRetention {}
+}
+
+priv fn st_parse_seen_rec(data: [u8], off: u64) -> Option<(u32, u8, u64)> {
+    if off + ST_SEEN_REC_BYTES > data.len() { return .None }
+    let day = std.bytes.load_u32_le(data, off)
+    let mask = data[off + 4u64]
+    let tag = data[off + 5u64]
+    let chk = std.bytes.load_u16_le(data, off + 6u64)
+    let hash = std.bytes.load_u64_le(data, off + 8u64)
+    if tag != ST_SEEN_TAG || mask == 0u8 || (mask & (ST_B_ALL ^ 0xffu8)) != 0u8 { return .None }
+    if chk != st_seen_chk(day, mask, hash) { return .None }
+    .Some((day, mask, hash))
+}
+
+/// Loads only `today`'s deduplicated `(hash -> mask)` map and returns `(map, oldest_day)`.
+priv fn st_scan_seen_today(data: [u8], today: u64) -> (Map<u64, u8>, u64) {
+    let out: Map<u64, u8> = Map.new()
+    let oldest = std.u64.MAX
+    let off = 0u64
+    while off + ST_SEEN_REC_BYTES <= data.len() {
+        if st_parse_seen_rec(data, off) is .Some((d, mask, h)) {
+            let du = d.to_u64()
+            if du < oldest { oldest = du }
+            if du == today {
+                let prev = out.lookup(h) ?? 0u8
+                if prev != 0u8 || out.len() < ST_UNIQUE_CAP {
+                    out.insert(h, prev | mask)
+                }
+            }
+        }
+        off += ST_SEEN_REC_BYTES
+    }
+    (move out, oldest)
+}
+
+priv fn st_freq_from_map(m: Map<u64, u32>) -> StFreq {
+    let f = StFreq {}
+    for c in m.values_view() {
+        if c == 1u32 { f.d1 += 1u64 }
+        else if c == 2u32 { f.d2 += 1u64 }
+        else if c <= 4u32 { f.d3_4 += 1u64 }
+        else { f.d5_plus += 1u64 }
+    }
+    f
+}
+
+priv fn st_ret_day_line(r: StRetDay) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_u64("v", 1u64)
+    w.field_str("day", r.day)
+    w.field_u64("site_dau", r.site_dau)
+    w.field_u64("site_ret", r.site_ret)
+    w.field_u64("site_d1", r.site_d1)
+    w.field_u64("app_dau", r.app_dau)
+    w.field_u64("app_ret", r.app_ret)
+    w.field_u64("app_d1", r.app_d1)
+    w.field_u64("app_r7", r.app_r7)
+    w.field_u64("agent_dau", r.agent_dau)
+    w.field_u64("agent_ret", r.agent_ret)
+    w.field_u64("agent_d1", r.agent_d1)
+    w.field_u64("agent_r7", r.agent_r7)
+    w.field_u64("room_dau", r.room_dau)
+    w.field_u64("dl_dau", r.dl_dau)
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn st_read_ret_line(line: [u8]) -> Option<StRetDay> {
+    if line.is_empty() || line.len() >= ST_LINE_LIMIT { return .None }
+    let .Ok(jd) = (try std.json.Doc.parse_bytes_with(line, std.json.ParseOptions { max_depth: 2u64 })) else { return .None }
+    let root = jd.root()
+    if jdoc_u64(root, "v") != .Some(1u64) { return .None }
+    let .Some(day) = jdoc_str(root, "day") else { return .None }
+    if !st_valid_day(day) { return .None }
+    .Some(StRetDay {
+        day,
+        site_dau: jdoc_u64(root, "site_dau") ?? 0u64,
+        site_ret: jdoc_u64(root, "site_ret") ?? 0u64,
+        site_d1: jdoc_u64(root, "site_d1") ?? 0u64,
+        app_dau: jdoc_u64(root, "app_dau") ?? 0u64,
+        app_ret: jdoc_u64(root, "app_ret") ?? 0u64,
+        app_d1: jdoc_u64(root, "app_d1") ?? 0u64,
+        app_r7: jdoc_u64(root, "app_r7") ?? 0u64,
+        agent_dau: jdoc_u64(root, "agent_dau") ?? 0u64,
+        agent_ret: jdoc_u64(root, "agent_ret") ?? 0u64,
+        agent_d1: jdoc_u64(root, "agent_d1") ?? 0u64,
+        agent_r7: jdoc_u64(root, "agent_r7") ?? 0u64,
+        room_dau: jdoc_u64(root, "room_dau") ?? 0u64,
+        dl_dau: jdoc_u64(root, "dl_dau") ?? 0u64,
+    })
+}
+
+priv fn st_read_ret_archive(data: [u8]) -> Vec<StRetDay> {
+    let rows: Vec<StRetDay> = []
+    let idx: Map<str, u64> = Map.new()
+    let cur = 0u64
+    while cur < data.len() {
+        let start = cur
+        while cur < data.len() && data[cur] != '\n' { cur += 1u64 }
+        let line = data[start..cur]
+        if cur < data.len() { cur += 1u64 }
+        if st_read_ret_line(line) is .Some(r) {
+            if idx.lookup_str(r.day) is .Some(i) {
+                rows[i] = move r
+            } else {
+                idx.insert(r.day.clone(), rows.len())
+                rows.push(move r)
+            }
+        }
+    }
+    rows
+}
+
+/// Computes per-day recurring-IP counts and rolling 7d/30d WAU/MAU from `.seen`, merging archived
+/// closed-day summaries from `.ret.jsonl` (so days keep their full 30-day returning counts after
+/// older `.seen` hashes are pruned).
+priv fn st_compute_retention(seen_data: [u8], ret_data: [u8], max_days: u64) -> StRetention {
+    let out = StRetention {}
+    let day_ids: Vec<u32> = []
+    let day_maps: Vec<Map<u64, u8>> = []
+    let day_idx: Map<u32, u64> = Map.new()
+    let off = 0u64
+    while off + ST_SEEN_REC_BYTES <= seen_data.len() {
+        if st_parse_seen_rec(seen_data, off) is .Some((d, mask, h)) {
+            let slot = match day_idx.lookup(d) {
+                .Some(i) => i,
+                .None => {
+                    let ni = day_ids.len()
+                    day_idx.insert(d, ni)
+                    day_ids.push(d)
+                    day_maps.push(Map.new())
+                    ni
+                }
+            }
+            let prev = day_maps[slot].lookup(h) ?? 0u8
+            day_maps[slot].insert(h, prev | mask)
+        } else {
+            out.skipped_recs += 1u64
+        }
+        off += ST_SEEN_REC_BYTES
+    }
+    if off < seen_data.len() { out.skipped_recs += 1u64 }
+
+    let order: Vec<u64> = Vec.with_capacity(day_ids.len())
+    for i in 0u64..day_ids.len() { order.push(i) }
+    order.sort_by({ a, b =>
+        if day_ids[a] < day_ids[b] { .Less } else if day_ids[a] > day_ids[b] { .Greater } else { .Equal }
+    })
+
+    let live_rows: Vec<StRetDay> = []
+    let last_site: Map<u64, u32> = Map.new()
+    let last_app: Map<u64, u32> = Map.new()
+    let last_agent: Map<u64, u32> = Map.new()
+    let latest_d: u32 = if !order.is_empty() { day_ids[order[order.len() - 1u64]] } else { 0u32 }
+    let w_site: Set<u64> = Set.new(); let m_site: Set<u64> = Set.new()
+    let w_app: Set<u64> = Set.new(); let m_app: Map<u64, u32> = Map.new()
+    let w_agent: Set<u64> = Set.new(); let m_agent: Map<u64, u32> = Map.new()
+
+    for oi in 0u64..order.len() {
+        let slot = order[oi]
+        let d = day_ids[slot]
+        let in_w = latest_d - d < 7u32
+        let in_m = latest_d - d < 30u32
+        let row = StRetDay { day: st_utc_day(d.to_u64()) }
+        let ks = day_maps[slot].keys_view()
+        let vs = day_maps[slot].values_view()
+        for k in 0u64..ks.len() {
+            let h = ks[k]
+            let mask = vs[k]
+            if (mask & ST_B_SITE) != 0u8 {
+                row.site_dau += 1u64
+                if last_site.lookup(h) is .Some(pd) && d > pd && d - pd <= 30u32 {
+                    row.site_ret += 1u64
+                    if d - pd == 1u32 { row.site_d1 += 1u64 }
+                }
+                last_site.insert(h, d)
+                if in_w { let _ = w_site.insert(h) }
+                if in_m { let _ = m_site.insert(h) }
+            }
+            if (mask & ST_B_APP) != 0u8 {
+                row.app_dau += 1u64
+                if last_app.lookup(h) is .Some(pd) && d > pd && d - pd <= 30u32 {
+                    row.app_ret += 1u64
+                    if d - pd == 1u32 { row.app_d1 += 1u64 }
+                    if d - pd <= 7u32 { row.app_r7 += 1u64 }
+                }
+                last_app.insert(h, d)
+                if in_w { let _ = w_app.insert(h) }
+                if in_m { m_app.insert(h, (m_app.lookup(h) ?? 0u32) + 1u32) }
+            }
+            if (mask & ST_B_AGENT) != 0u8 {
+                row.agent_dau += 1u64
+                if last_agent.lookup(h) is .Some(pd) && d > pd && d - pd <= 30u32 {
+                    row.agent_ret += 1u64
+                    if d - pd == 1u32 { row.agent_d1 += 1u64 }
+                    if d - pd <= 7u32 { row.agent_r7 += 1u64 }
+                }
+                last_agent.insert(h, d)
+                if in_w { let _ = w_agent.insert(h) }
+                if in_m { m_agent.insert(h, (m_agent.lookup(h) ?? 0u32) + 1u32) }
+            }
+            if (mask & ST_B_ROOM) != 0u8 { row.room_dau += 1u64 }
+            if (mask & ST_B_DL) != 0u8 { row.dl_dau += 1u64 }
+        }
+        if oi + 1u64 == order.len() {
+            out.as_of = row.day.clone()
+            out.site_dau = row.site_dau
+            out.app_dau = row.app_dau
+            out.agent_dau = row.agent_dau
+        }
+        live_rows.push(move row)
+    }
+    out.site_wau = w_site.len(); out.site_mau = m_site.len()
+    out.app_wau = w_app.len(); out.app_mau = m_app.len()
+    out.agent_wau = w_agent.len(); out.agent_mau = m_agent.len()
+    out.app_freq = st_freq_from_map(m_app)
+    out.agent_freq = st_freq_from_map(m_agent)
+
+    // Merge archived closed-day rows; archived rows win for closed days because they were computed
+    // before older 30-day context was pruned from `.seen`.
+    let merged = st_read_ret_archive(ret_data)
+    let m_idx: Map<str, u64> = Map.new()
+    for i in 0u64..merged.len() { m_idx.insert(merged[i].day.clone(), i) }
+    let latest_str = out.as_of.clone()
+    for i in 0u64..live_rows.len() {
+        let lr = live_rows[i].clone()
+        if m_idx.lookup_str(lr.day) is .Some(mi) {
+            if lr.day == latest_str { merged[mi] = move lr }
+        } else {
+            m_idx.insert(lr.day.clone(), merged.len())
+            merged.push(move lr)
+        }
+    }
+    merged.sort_by({ a, b => std.text.cmp(b.day, a.day) })
+    if out.as_of.is_empty() && !merged.is_empty() { out.as_of = merged[0u64].day.clone() }
+    out.has_data = !merged.is_empty()
+    if max_days > 0u64 && merged.len() > max_days { merged.truncate(max_days) }
+    out.days = move merged
+    out
+}
+
+/// Deduplicates `.seen` records and drops any day older than `today - ST_SEEN_KEEP_DAYS`.
+priv fn st_compact_seen_bytes(data: [u8], today: u64) -> (Vec<u8>, bool) {
+    let min_day = if today > ST_SEEN_KEEP_DAYS { today - ST_SEEN_KEEP_DAYS } else { 0u64 }
+    let day_ids: Vec<u32> = []
+    let day_maps: Vec<Map<u64, u8>> = []
+    let day_idx: Map<u32, u64> = Map.new()
+    let dropped_or_dup = false
+    let off = 0u64
+    while off + ST_SEEN_REC_BYTES <= data.len() {
+        if st_parse_seen_rec(data, off) is .Some((d, mask, h)) {
+            if d.to_u64() < min_day {
+                dropped_or_dup = true
+            } else {
+                let slot = match day_idx.lookup(d) {
+                    .Some(i) => i,
+                    .None => {
+                        let ni = day_ids.len()
+                        day_idx.insert(d, ni)
+                        day_ids.push(d)
+                        day_maps.push(Map.new())
+                        ni
+                    }
+                }
+                let prev = day_maps[slot].lookup(h) ?? 0u8
+                if prev != 0u8 { dropped_or_dup = true }
+                day_maps[slot].insert(h, prev | mask)
+            }
+        } else {
+            dropped_or_dup = true
+        }
+        off += ST_SEEN_REC_BYTES
+    }
+    if off < data.len() { dropped_or_dup = true }
+    let out: Vec<u8> = []
+    for s in 0u64..day_ids.len() {
+        let d = day_ids[s]
+        let ks = day_maps[s].keys_view()
+        let vs = day_maps[s].values_view()
+        for k in 0u64..ks.len() { st_push_seen_rec(mut out, d, vs[k], ks[k]) }
+    }
+    (move out, dropped_or_dup)
 }
 
 priv fn st_valid_day(day: str) -> bool {
@@ -526,8 +960,69 @@ priv fn st_report_json(report: StReport) -> str {
         w.end_object()
     }
     w.end_array()
+    if report.retention.has_data {
+        let rt = report.retention
+        w.key("retention")
+        w.begin_object()
+        w.field_u64("window_days", ST_SEEN_KEEP_DAYS)
+        w.field_str("as_of", rt.as_of)
+        w.field_u64("skipped_records", rt.skipped_recs)
+        w.key("rolling")
+        w.begin_object()
+        st_write_rolling(mut w, "site", rt.site_dau, rt.site_wau, rt.site_mau)
+        st_write_rolling(mut w, "app", rt.app_dau, rt.app_wau, rt.app_mau)
+        st_write_rolling(mut w, "agent", rt.agent_dau, rt.agent_wau, rt.agent_mau)
+        st_write_freq(mut w, "app_active_days_30d", rt.app_freq)
+        st_write_freq(mut w, "agent_active_days_30d", rt.agent_freq)
+        w.end_object()
+        w.key("days")
+        w.begin_array()
+        for i in 0u64..rt.days.len() {
+            let r = rt.days[i]
+            w.begin_object()
+            w.field_str("day", r.day)
+            w.field_u64("site_dau", r.site_dau)
+            w.field_u64("site_new", r.site_dau - std.num.min(r.site_dau, r.site_ret))
+            w.field_u64("site_ret", r.site_ret)
+            w.field_u64("site_d1", r.site_d1)
+            w.field_u64("app_dau", r.app_dau)
+            w.field_u64("app_new", r.app_dau - std.num.min(r.app_dau, r.app_ret))
+            w.field_u64("app_ret", r.app_ret)
+            w.field_u64("app_d1", r.app_d1)
+            w.field_u64("app_r7", r.app_r7)
+            w.field_u64("agent_dau", r.agent_dau)
+            w.field_u64("agent_new", r.agent_dau - std.num.min(r.agent_dau, r.agent_ret))
+            w.field_u64("agent_ret", r.agent_ret)
+            w.field_u64("agent_d1", r.agent_d1)
+            w.field_u64("agent_r7", r.agent_r7)
+            w.field_u64("room_dau", r.room_dau)
+            w.field_u64("dl_dau", r.dl_dau)
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
     w.end_object()
     w.finish()
+}
+
+priv fn st_write_rolling(mut w: std.json.Writer, name: str, dau: u64, wau: u64, mau: u64) {
+    w.key(name)
+    w.begin_object()
+    w.field_u64("dau", dau)
+    w.field_u64("wau_7d", wau)
+    w.field_u64("mau_30d", mau)
+    w.end_object()
+}
+
+priv fn st_write_freq(mut w: std.json.Writer, name: str, f: StFreq) {
+    w.key(name)
+    w.begin_object()
+    w.field_u64("d1", f.d1)
+    w.field_u64("d2", f.d2)
+    w.field_u64("d3_4", f.d3_4)
+    w.field_u64("d5_plus", f.d5_plus)
+    w.end_object()
 }
 
 priv fn st_pad(value: str, width: u64) -> str {
@@ -579,9 +1074,35 @@ priv fn st_report_text(report: StReport) -> str {
     out.push("\nTop referrers: ${st_breakdown(report.totals.refs, 10u64)}\n")
     out.push("OS: ${st_breakdown(report.totals.os, 6u64)}\n")
     out.push("Samples: ${st_breakdown(report.totals.sample, 9u64)}\n")
+    if report.retention.has_data {
+        let rt = report.retention
+        out.push("\nRecurring IPs (keyed 31d hash, restart-safe, no raw IPs, web bots excluded):\n")
+        out.push("Day        |   Site (ret/d1) |  App (new/ret/d1) | Agent (new/ret/d1) | Room |   DL\n")
+        for i in 0u64..rt.days.len() {
+            let r = rt.days[i]
+            let app_new = r.app_dau - std.num.min(r.app_dau, r.app_ret)
+            let ag_new = r.agent_dau - std.num.min(r.agent_dau, r.agent_ret)
+            let sc = st_pad("${r.site_dau} (${r.site_ret}/${r.site_d1})", 15u64)
+            let ac = st_pad("${r.app_dau} ($app_new/${r.app_ret}/${r.app_d1})", 17u64)
+            let gc = st_pad("${r.agent_dau} ($ag_new/${r.agent_ret}/${r.agent_d1})", 18u64)
+            let rc = st_pad("${r.room_dau}", 4u64)
+            let dc = st_pad("${r.dl_dau}", 4u64)
+            out.push("${r.day} | $sc | $ac | $gc | $rc | $dc\n")
+        }
+        out.push("Rolling (through ${rt.as_of}): Site WAU ${rt.site_wau} / MAU ${rt.site_mau} | App WAU ${rt.app_wau} / MAU ${rt.app_mau} | Agent WAU ${rt.agent_wau} / MAU ${rt.agent_mau}\n")
+        out.push("Active days (30d) — App: 1d=${rt.app_freq.d1}, 2d=${rt.app_freq.d2}, 3-4d=${rt.app_freq.d3_4}, 5+d=${rt.app_freq.d5_plus} | Agent: 1d=${rt.agent_freq.d1}, 2d=${rt.agent_freq.d2}, 3-4d=${rt.agent_freq.d3_4}, 5+d=${rt.agent_freq.d5_plus}\n")
+        if rt.skipped_recs > 0u64 { out.push("Skipped seen records: ${rt.skipped_recs}\n") }
+    }
     if report.skipped_lines > 0u64 { out.push("Skipped lines: ${report.skipped_lines}\n") }
     out.push("~Uniques uses an in-memory salt rotated daily (UTC) and never saved; restarts can slightly overcount same-day repeat visitors.")
     out
+}
+
+priv fn st_read_opt_bytes(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes) {
+        .Ok(bytes) => std.bytes.Bytes.into_vec(move bytes),
+        .Err(_) => [],
+    }
 }
 
 priv fn st_run_stats(path: str, days: u64, json: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -594,6 +1115,11 @@ priv fn st_run_stats(path: str, days: u64, json: bool) -> u8 needs { std.sys.Fs,
             }
             StReport {}
         }
+    }
+    let seen_b = st_read_opt_bytes("$path.seen", MAX_SEEN_FILE_BYTES)
+    let ret_b = st_read_opt_bytes("$path.ret.jsonl", MAX_RET_FILE_BYTES)
+    if !seen_b.is_empty() || !ret_b.is_empty() {
+        report.retention = st_compute_retention(seen_b.view_of(), ret_b.view_of(), days)
     }
     let _ = write_stdout_line(if json { st_report_json(report) } else { st_report_text(report) })
     0u8
@@ -789,4 +1315,67 @@ test "split delta lines round-trip and merge out-of-order days, ignoring corrupt
     assert text.contains("2026-12-29") && text.contains("2 (0/0/2)") && text.contains("showcase 4")
     let blank = st_aggregate_jsonl("", 14u64)
     assert blank.days.is_empty() && blank.skipped_lines == 0u64 && st_report_json(blank).contains("\"downloads\":0")
+}
+
+test "keyed recurring-IP seen records deduplicate across restarts, track D1/WAU/MAU, and compact at 31d" {
+    let key = std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    let d0 = 20_816u64 // 2026-12-29
+    let t0 = d0 * ST_DAY_MS + 1_000u64
+    let st = StatsStore { ip_key: key.clone() }
+    let app = StEvent { page: "/app" }
+    let home = StEvent { page: "/" }
+    let bot = StEvent { page: "/app", bot: true }
+    let _ = st_apply(mut st, t0, app, "198.51.100.1", "UA/1", key.view_of())
+    let _ = st_apply(mut st, t0 + 1u64, app, "198.51.100.2", "UA/2", "")
+    let _ = st_apply(mut st, t0 + 2u64, bot, "198.51.100.99", "curl/8", "")
+    let (_, ws0, _) = st_apply_ws(mut st, t0 + 3u64, "198.51.100.1", ST_B_AGENT)
+    let (s0, r0) = st_take_seen(mut st, t0 + 4u64, true)
+    assert r0 == 0u64
+    let disk: Vec<u8> = []
+    for b in ws0.view_of() { disk.push(b) }
+    for b in s0.view_of() { disk.push(b) }
+    // Restart on same day: re-seeing .1 on /app emits nothing new; .1 on /ws/room adds only ROOM bit.
+    let (loaded, oldest) = st_scan_seen_today(disk.view_of(), d0)
+    assert oldest == d0 && loaded.len() == 2u64
+    let st2 = StatsStore { day: d0, last_flush_ms: t0, ip_key: key.clone(), seen_ip: move loaded }
+    let _ = st_apply(mut st2, t0 + 10u64, app, "198.51.100.1", "UA/1-updated", key.view_of())
+    let (dup_b, _) = st_take_seen(mut st2, t0 + 11u64, true)
+    assert dup_b.is_empty()
+    let _ = st_apply_ws(mut st2, t0 + 12u64, "198.51.100.1", ST_B_ROOM)
+    // Next UTC day: .1 returns on /app + agent, .3 is new on /app, .4 is home-only.
+    let t1 = (d0 + 1u64) * ST_DAY_MS + 1_000u64
+    let _ = st_apply(mut st2, t1, app, "198.51.100.1", "UA/1", key.view_of())
+    let _ = st_apply(mut st2, t1 + 1u64, app, "198.51.100.3", "UA/3", "")
+    let _ = st_apply(mut st2, t1 + 2u64, home, "198.51.100.4", "UA/4", "")
+    let (_, ws1, r_ws1) = st_apply_ws(mut st2, t1 + 3u64, "198.51.100.1", ST_B_AGENT)
+    let (s1, r1) = st_take_seen(mut st2, t1 + 4u64, true)
+    assert r_ws1 == d0 || r1 == d0
+    for b in ws1.view_of() { disk.push(b) }
+    for b in s1.view_of() { disk.push(b) }
+    // Append a corrupt trailing byte; it must be skipped cleanly and no raw IP may appear.
+    disk.push(0xffu8)
+    let empty: Vec<u8> = []
+    let ret = st_compute_retention(disk.view_of(), empty.view_of(), 14u64)
+    assert ret.has_data && ret.skipped_recs == 1u64 && ret.days.len() == 2u64
+    let cur = ret.days[0u64]
+    assert cur.day == "2026-12-30" && cur.site_dau == 3u64 && cur.site_ret == 1u64 && cur.site_d1 == 1u64
+    assert cur.app_dau == 2u64 && cur.app_ret == 1u64 && cur.app_d1 == 1u64 && cur.app_r7 == 1u64
+    assert cur.agent_dau == 1u64 && cur.agent_ret == 1u64 && cur.agent_d1 == 1u64
+    assert ret.days[1u64].room_dau == 1u64
+    assert ret.app_wau == 3u64 && ret.app_mau == 3u64 && ret.app_freq.d1 == 2u64 && ret.app_freq.d2 == 1u64
+    assert ret.agent_wau == 1u64 && ret.agent_freq.d2 == 1u64
+    // Archive closed day d0+1, then compact at d0+32 (drops d0, keeps d0+1) and verify archived ret survives.
+    let arch = st_ret_day_line(cur)
+    let (comp, changed) = st_compact_seen_bytes(disk.view_of(), d0 + 32u64)
+    assert changed
+    let (_, oldest2) = st_scan_seen_today(comp.view_of(), d0 + 32u64)
+    assert oldest2 == d0 + 1u64
+    // Add a later day so d0+1 is a closed day in the merged report.
+    st_push_seen_rec(mut comp, (d0 + 32u64).to_u32(), ST_B_SITE | ST_B_APP, st_ip_hash(key.view_of(), "198.51.100.5"))
+    let ret2 = st_compute_retention(comp.view_of(), arch, 14u64)
+    assert ret2.days.len() == 2u64 && ret2.days[1u64].day == "2026-12-30" && ret2.days[1u64].app_ret == 1u64
+    let rep = StReport { retention: move ret }
+    let j = st_report_json(rep)
+    assert j.contains("\"retention\"") && j.contains("\"wau_7d\":3") && !j.contains("198.51.100")
+    assert st_report_text(rep).contains("Recurring IPs")
 }

@@ -1915,6 +1915,12 @@ priv fn fb_parse_and_format(raw: str, id_hex: str, now_ms: u64) -> Result<str, (
 priv fn fb_append_line(path: str, line: str, max_bytes: u64) -> Result<(), (u16, str)>
     needs { std.sys.Fs, std.os.Libc, WinApi }
 {
+    fb_append_bytes(path, line, max_bytes)
+}
+
+priv fn fb_append_bytes(path: str, line: [u8], max_bytes: u64) -> Result<(), (u16, str)>
+    needs { std.sys.Fs, std.os.Libc, WinApi }
+{
     let opened = cli_open_file_parent(path, false)
     let (parent, leaf) = match move opened {
         .Ok((p, l)) => (move p, move l),
@@ -1966,13 +1972,177 @@ priv fn st_append(path: str, lines: [str], rid: str)
     }
 }
 
+priv fn st_write_private_atomic(path: str, bytes: [u8]) -> Result<(), str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, WinApi }
+{
+    let (parent, leaf) = cli_open_file_parent(path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    let _ = cli_check_at(parent, leaf, false)?
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    for _ in 0u64..8u64 {
+        let .Ok(rand) = (try std.sys.Random.bytes(16u64)) else { return .Err("no entropy for temp file") }
+        let tmp = ".bleed-st-${std.enc.hex_str(rand.view_of())}.tmp"
+        if tmp == leaf { continue }
+        match try parent.open_at_bytes(tmp, flags, 384u32) {
+            .Ok(fd) => {
+                if std.os.windows() && !win_make_private(fd) {
+                    std.os.close_quiet(move fd)
+                    let _ = try parent.unlink_at(tmp, 0i32)
+                    return .Err("cannot restrict access to stats temp file")
+                }
+                return cli_publish_temp(parent, leaf, tmp, move fd, bytes)
+            }
+            .Err(e) => if e.code != std.os.EEXIST { return .Err(e.message()) },
+        }
+    }
+    .Err("cannot allocate stats temp file")
+}
+
+/// Loads or creates the 32-byte 0600 server-only key for keyed 31-day IP hashes.
+/// Uses `O_CREAT | O_EXCL | O_NOFOLLOW` so overlapping rolling deploys agree on one key.
+priv fn st_load_or_create_key(stats_path: str) -> Result<Vec<u8>, str>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Random, WinApi }
+{
+    let key_path = "$stats_path.key"
+    let (parent, leaf) = cli_open_file_parent(key_path, false)?
+    defer std.os.DirFd.close_quiet(move parent)
+    if cli_read_optional_file_nofollow(parent, leaf, 64u64)? is .Some(existing) {
+        if existing.len() == 32u64 { return .Ok(move existing) }
+        return .Err("invalid stats key length (${existing.len()})")
+    }
+    let .Ok(fresh) = (try std.sys.Random.bytes(32u64)) else { return .Err("no entropy for stats key") }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    match try parent.open_at_bytes(leaf, flags, 384u32) {
+        .Ok(fd) => {
+            if std.os.windows() && !win_make_private(fd) {
+                std.os.close_quiet(move fd)
+                let _ = try parent.unlink_at(leaf, 0i32)
+                return .Err("cannot restrict access to stats key")
+            }
+            let written = try {
+                std.os.write_all(fd, fresh.view_of())?
+                std.os.sync_ordered(fd)?
+            }
+            let closed = try std.os.close(move fd)
+            if written is .Err(e) { return .Err(e.message()) }
+            if closed is .Err(e) { return .Err(e.message()) }
+            .Ok(move fresh)
+        }
+        .Err(e) => {
+            if e.code == std.os.EEXIST {
+                if cli_read_optional_file_nofollow(parent, leaf, 64u64)? is .Some(other) && other.len() == 32u64 {
+                    return .Ok(move other)
+                }
+            }
+            .Err(e.message())
+        }
+    }
+}
+
+/// Archives closed-day aggregate retention counts and compacts `.seen` past the 31-day window.
+priv fn st_maintain_seen(stats_path: str, closed_day: u64, today: u64, startup: bool, log_fmt: LogFormat, rid: str)
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
+{
+    let seen_path = "$stats_path.seen"
+    let ret_path = "$stats_path.ret.jsonl"
+    let seen_b = st_read_opt_bytes(seen_path, MAX_SEEN_FILE_BYTES)
+    if seen_b.is_empty() { return }
+    let ret_b = st_read_opt_bytes(ret_path, MAX_RET_FILE_BYTES)
+    let (_, oldest) = st_scan_seen_today(seen_b.view_of(), std.u64.MAX - 1u64)
+    let grace = if startup { 1u64 } else { 0u64 }
+    let need_compact = seen_b.len() > ST_SEEN_COMPACT_BYTES
+        || (oldest != std.u64.MAX && oldest + ST_SEEN_KEEP_DAYS + grace < today)
+    if closed_day != 0u64 || need_compact {
+        let existing = st_read_ret_archive(ret_b.view_of())
+        let have: Set<str> = Set.new()
+        for i in 0u64..existing.len() { let _ = have.insert(existing[i].day.clone()) }
+        let empty: Vec<u8> = []
+        let live = st_compute_retention(seen_b.view_of(), empty.view_of(), 0u64)
+        let today_s = st_utc_day(today)
+        let closed_s = if closed_day != 0u64 { st_utc_day(closed_day) } else { "" }
+        for i in 0u64..live.days.len() {
+            let r = live.days[i]
+            if r.day == today_s { continue }
+            if r.day == closed_s || !have.contains(r.day) {
+                let line = st_ret_day_line(r)
+                if fb_append_line(ret_path, line, MAX_RET_FILE_BYTES) is .Err((_, why)) {
+                    emit_log(log_fmt, "warn", "stats retention archive failed: $why", rid)
+                }
+            }
+        }
+    }
+    if need_compact {
+        let (comp, changed) = st_compact_seen_bytes(seen_b.view_of(), today)
+        if changed {
+            if st_write_private_atomic(seen_path, comp.view_of()) is .Err(why) {
+                emit_log(log_fmt, "warn", "stats seen compact failed: $why", rid)
+            }
+        }
+    }
+}
+
+priv fn st_init_store(stats_path: str, now_ms: u64, log_fmt: LogFormat) -> StatsStore
+    needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
+{
+    if stats_path.is_empty() { return StatsStore {} }
+    let key = match st_load_or_create_key(stats_path) {
+        .Ok(k) => move k,
+        .Err(why) => {
+            emit_log(log_fmt, "warn", "stats recurring-IP key unavailable: $why", "")
+            return StatsStore {}
+        }
+    }
+    let today = now_ms / ST_DAY_MS
+    st_maintain_seen(stats_path, 0u64, today, true, log_fmt, "")
+    let seen_b = st_read_opt_bytes("$stats_path.seen", MAX_SEEN_FILE_BYTES)
+    let (today_map, _) = st_scan_seen_today(seen_b.view_of(), today)
+    StatsStore { day: today, last_flush_ms: now_ms, ip_key: move key, seen_ip: move today_map }
+}
+
+priv fn st_flush_out(path: str, lines: [str], seen: [u8], rolled_from: u64, now_ms: u64, rid: str)
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
+{
+    if !lines.is_empty() { st_append(path, lines, rid) }
+    if !seen.is_empty() {
+        let seen_path = "$path.seen"
+        let off = 0u64
+        while off < seen.len() {
+            let end = std.num.min(seen.len(), off + ST_SEEN_CHUNK_BYTES)
+            if fb_append_bytes(seen_path, seen[off..end], MAX_SEEN_FILE_BYTES) is .Err((_, why)) {
+                let reason = if why == "feedback_full" { "file size limit reached" } else { why }
+                emit_log(RelayHub.log_format(), "warn", "stats seen write failed: $reason", rid)
+                break
+            }
+            off = end
+        }
+    }
+    if rolled_from != 0u64 {
+        st_maintain_seen(path, rolled_from, now_ms / ST_DAY_MS, false, RelayHub.log_format(), rid)
+    }
+}
+
 priv fn st_flush(stats: std.sync.Shared<std.sync.Mutex<StatsStore>>, path: str, force: bool)
-    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Stdio, WinApi }
+    needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi }
 {
     if path.is_empty() { return }
     let now = wall_now_ms()
-    let lines = std.sync.Shared.with_mutex(stats) { mut st => st_tick(mut st, now, force) }
-    st_append(path, lines.view_of(), "")
+    let (lines, seen, rolled) = std.sync.Shared.with_mutex(stats) { mut st =>
+        let ls = st_tick(mut st, now, force)
+        let (sb, rf) = st_take_seen(mut st, now, force || !ls.is_empty())
+        (move ls, move sb, rf)
+    }
+    st_flush_out(path, lines.view_of(), seen.view_of(), rolled, now, "")
+}
+
+priv fn st_record_ws(
+    stats: std.sync.Shared<std.sync.Mutex<StatsStore>>, path: str, client_ip: str, bits: u8, rid: str,
+) needs { RelayHub, std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, WinApi } {
+    if path.is_empty() { return }
+    let now = wall_now_ms()
+    let (lines, seen, rolled) = std.sync.Shared.with_mutex(stats) { mut st =>
+        st_apply_ws(mut st, now, client_ip, bits)
+    }
+    st_flush_out(path, lines.view_of(), seen.view_of(), rolled, now, rid)
 }
 
 priv fn st_record(
@@ -1993,11 +2163,13 @@ priv fn st_record(
         let need_salt = std.sync.Shared.with_mutex(stats) { st => st.day != now / ST_DAY_MS || st.salt.is_empty() }
         // Retry on the next event if the OS could not supply entropy.
         let fresh: Vec<u8> = if need_salt { (try std.sys.Random.bytes(32u64)).ok() ?? [] } else { [] }
-        let (lines, bucket) = std.sync.Shared.with_mutex(stats) { mut st =>
-            st_apply(mut st, now, event, client_ip, ua, fresh.view_of())
+        let (lines, bucket, seen, rolled) = std.sync.Shared.with_mutex(stats) { mut st =>
+            let (ls, bk) = st_apply(mut st, now, event, client_ip, ua, fresh.view_of())
+            let (sb, rf) = st_take_seen(mut st, now, !ls.is_empty())
+            (move ls, move bk, move sb, rf)
         }
         source = move bucket
-        st_append(path, lines.view_of(), rid)
+        st_flush_out(path, lines.view_of(), seen.view_of(), rolled, now, rid)
     }
     if !target.is_empty() {
         let bot_flag = if bot { "1" } else { "0" }
@@ -2361,11 +2533,23 @@ priv layer BdExchange(
         } else if meta.route_id == ROUTE_DOWNLOAD || meta.route_id == ROUTE_DOWNLOAD_HEAD {
             .Reply(handle_download(stats, stats_file, desktop_tag, req, meta.request_id))
         } else if meta.route_id == ROUTE_WS_ROOM {
-            handle_ws_upgrade(req, .Room)
+            let out = handle_ws_upgrade(req, .Room)
+            if !stats_file.is_empty() && (out is .Upgrade { .. }) {
+                st_record_ws(stats, stats_file, request_client_ip(req), ST_B_ROOM, "${meta.request_id}")
+            }
+            move out
         } else if meta.route_id == ROUTE_WS_AGENT {
-            handle_ws_upgrade(req, .Agent)
+            let out = handle_ws_upgrade(req, .Agent)
+            if !stats_file.is_empty() && (out is .Upgrade { .. }) {
+                st_record_ws(stats, stats_file, request_client_ip(req), ST_B_AGENT, "${meta.request_id}")
+            }
+            move out
         } else if meta.route_id == ROUTE_WS_BROWSER {
-            handle_ws_upgrade(req, .Browser)
+            let out = handle_ws_upgrade(req, .Browser)
+            if !stats_file.is_empty() && (out is .Upgrade { .. }) {
+                st_record_ws(stats, stats_file, request_client_ip(req), ST_B_AGENT, "${meta.request_id}")
+            }
+            move out
         } else if meta.route_id == ROUTE_MCP_GET {
             .Reply(apply_agent_cors(req, http.Response.wrong_method("POST, DELETE, OPTIONS")))
         } else if meta.route_id == ROUTE_MCP_DELETE {
@@ -2646,7 +2830,7 @@ pub fn run_server(cfg: ServeConfig) -> u8
                 }
             }
             let static_streams = std.sync.Shared.new_mutex<StaticStreamTable>(static_stream_table_new())
-            let stats = std.sync.Shared.new_mutex<StatsStore>(StatsStore {})
+            let stats = std.sync.Shared.new_mutex<StatsStore>(st_init_store(cfg.stats_file, wall_now_ms(), log_fmt))
             let run_code: u8 = provide {
                 BdAsyncAgentLane(lane),
                 http.Ticker.None,
