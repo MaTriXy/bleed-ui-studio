@@ -66,6 +66,103 @@ async function encodeBlob(rgba, w, h, mime, quality, cs) {
   return new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error(`export failed (${mime})`))), mime, quality));
 }
 
+function isLinuxDesktop() {
+  if (typeof navigator === "undefined") return false;
+  const plat = navigator.userAgentData?.platform || "";
+  const ua = navigator.userAgent || "";
+  return (plat === "Linux" || /Linux/i.test(ua)) && !/Android/i.test(ua);
+}
+
+// Some Linux Chrome + Mesa configurations (e.g. Vulkan WebGPU presented through a GL compositor
+// without --enable-features=Vulkan) silently scramble swapchain tiles across the SharedImage
+// boundary with no WebGPU error. Write a position-unique pattern and verify it via 2D drawImage.
+async function checkCanvasInterop(device) {
+  if (!isLinuxDesktop() || typeof GPUTextureUsage === "undefined") return true;
+  const format = navigator.gpu.getPreferredCanvasFormat().replace(/-srgb$/, "");
+  if (format !== "rgba8unorm" && format !== "bgra8unorm") return true;
+  const w = 512, h = 256, bgra = format === "bgra8unorm";
+  const srcCanvas = makeDomCanvas2d(w, h), dstCanvas = makeDomCanvas2d(w, h);
+  let gpuCtx = null, scoped = false;
+  try {
+    gpuCtx = safe(() => srcCanvas.getContext("webgpu"));
+    const c2d = safe(() => dstCanvas.getContext("2d", { colorSpace: "srgb" })) || safe(() => dstCanvas.getContext("2d"));
+    if (!gpuCtx || !c2d) return true;
+    const usage = GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST;
+    const ok = safe(() => { gpuCtx.configure({ device, format, usage, alphaMode: "premultiplied", colorSpace: "srgb" }); return 1; })
+      || safe(() => { gpuCtx.configure({ device, format, usage, alphaMode: "opaque" }); return 1; });
+    if (!ok) return true;
+
+    const pattern = new Uint8Array(w * h * 4);
+    for (let y = 0, i = 0; y < h; y++) {
+      for (let x = 0; x < w; x++, i += 4) {
+        const r = x >> 1, g = y;
+        const b = ((x >> 4) * 53 + (y >> 4) * 97 + (x & 15) * 11 + (y & 15) * 7) & 255;
+        pattern[i] = bgra ? b : r;
+        pattern[i + 1] = g;
+        pattern[i + 2] = bgra ? r : b;
+        pattern[i + 3] = 255;
+      }
+    }
+
+    const writeAndSample = () => {
+      const tex = gpuCtx.getCurrentTexture();
+      device.queue.writeTexture({ texture: tex }, pattern, { bytesPerRow: w * 4, rowsPerImage: h }, [w, h, 1]);
+      const enc = device.createCommandEncoder();
+      enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: "load", storeOp: "store" }] }).end();
+      device.queue.submit([enc.finish()]);
+      c2d.clearRect(0, 0, w, h);
+      c2d.drawImage(srcCanvas, 0, 0);
+      return c2d.getImageData(0, 0, w, h).data;
+    };
+
+    const score = (px) => {
+      let opaque = 0, bad = 0, nonWhite = 0;
+      // Strides coprime to power-of-two tile sizes so swaps at any tile scale are caught.
+      for (let y = 2; y < h; y += 5) {
+        for (let x = 3; x < w; x += 7) {
+          const i = (y * w + x) * 4;
+          if (px[i + 3] < 128) continue;
+          opaque++;
+          const pr = px[i], pg = px[i + 1], pb = px[i + 2];
+          if (pr < 250 || pg < 250 || pb < 250) nonWhite++;
+          const er = x >> 1, eg = y;
+          const eb = ((x >> 4) * 53 + (y >> 4) * 97 + (x & 15) * 11 + (y & 15) * 7) & 255;
+          if (Math.abs(pr - er) > 16 || Math.abs(pg - eg) > 16 || Math.abs(pb - eb) > 16) bad++;
+        }
+      }
+      return { opaque, bad, nonWhite };
+    };
+
+    if (device.pushErrorScope) { device.pushErrorScope("validation"); scoped = true; }
+    let res = score(writeAndSample());
+    if (scoped) {
+      scoped = false;
+      const err = await device.popErrorScope().catch(() => null);
+      if (err) return true;
+    }
+    if (res.opaque === 0) {
+      await Promise.race([
+        device.queue.onSubmittedWorkDone().catch(() => {}),
+        new Promise((r) => setTimeout(r, 500)),
+      ]);
+      c2d.clearRect(0, 0, w, h);
+      c2d.drawImage(srcCanvas, 0, 0);
+      res = score(c2d.getImageData(0, 0, w, h).data);
+      if (res.opaque === 0) return true;
+    }
+    // Ignore all-white privacy-placeholder readbacks (e.g. resistFingerprinting).
+    if (res.nonWhite === 0) return true;
+    return res.bad <= res.opaque * 0.02;
+  } catch {
+    return true;
+  } finally {
+    if (scoped) device.popErrorScope().catch(() => {});
+    if (gpuCtx) safe(() => gpuCtx.unconfigure());
+    srcCanvas.width = srcCanvas.height = 0;
+    dstCanvas.width = dstCanvas.height = 0;
+  }
+}
+
 export async function probeWebGpu() {
   if (typeof navigator === "undefined" || !navigator.gpu) return null;
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" }).catch(() => null);
@@ -75,7 +172,13 @@ export async function probeWebGpu() {
   for (const [k, cap] of caps) if (typeof al[k] === "number" && al[k] > 0) requiredLimits[k] = Math.min(al[k], cap);
   const device = await adapter.requestDevice({ label: "bd-rhi-webgpu", requiredLimits })
     .catch(() => adapter.requestDevice({ label: "bd-rhi-webgpu" }).catch(() => null));
-  return device ? { adapter, device } : null;
+  if (!device) return null;
+  if (!(await checkCanvasInterop(device))) {
+    console.warn("bd-rhi-webgpu: WebGPU canvas readback mismatch on Linux; falling back to WebGL2");
+    safe(() => device.destroy());
+    return null;
+  }
+  return { adapter, device };
 }
 
 export async function createWebGpuRhi(
@@ -83,7 +186,7 @@ export async function createWebGpuRhi(
   { bitmaps, onShaderError, onPipelineReady, onReadPixel, onExport, onLost, onError, preloaded } = {},
 ) {
   if (!canvas || typeof navigator === "undefined" || !navigator.gpu) return null;
-  const got = (preloaded ? await preloaded.catch?.(() => null) ?? preloaded : null) || await probeWebGpu();
+  const got = preloaded ? await Promise.resolve(preloaded).catch(() => null) : await probeWebGpu();
   const ctx = got?.device && safe(() => canvas.getContext("webgpu"));
   if (!ctx) { if (got?.device) safe(() => got.device.destroy()); return null; }
   const device = got.device;

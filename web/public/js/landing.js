@@ -64,12 +64,78 @@ function packUniforms(data, { at }, values) {
 const WGPU_FORMAT = { r8: 'r8unorm', rgba8: 'rgba8unorm', rgba16f: 'rgba16float', rgba32f: 'rgba32float' };
 let sharedDevice;
 
+// Guard against Linux Chrome + Mesa swapchain tile scrambling across WebGPU -> GL compositing.
+async function canvasInteropOk(device) {
+  const plat = navigator.userAgentData?.platform || '', ua = navigator.userAgent || '';
+  if (!((plat === 'Linux' || /Linux/i.test(ua)) && !/Android/i.test(ua))) return true;
+  const format = navigator.gpu.getPreferredCanvasFormat().replace(/-srgb$/, '');
+  if (format !== 'rgba8unorm' && format !== 'bgra8unorm') return true;
+  const w = 512, h = 256, bgra = format === 'bgra8unorm';
+  const src = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  const dst = Object.assign(document.createElement('canvas'), { width: w, height: h });
+  let ctx = null, scoped = false;
+  try {
+    ctx = src.getContext('webgpu');
+    const c2d = dst.getContext('2d', { colorSpace: 'srgb' }) || dst.getContext('2d');
+    if (!ctx || !c2d) return true;
+    ctx.configure({ device, format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST, alphaMode: 'premultiplied', colorSpace: 'srgb' });
+    const pat = new Uint8Array(w * h * 4);
+    for (let y = 0, i = 0; y < h; y++) {
+      for (let x = 0; x < w; x++, i += 4) {
+        const r = x >> 1, g = y, b = ((x >> 4) * 53 + (y >> 4) * 97 + (x & 15) * 11 + (y & 15) * 7) & 255;
+        pat[i] = bgra ? b : r; pat[i + 1] = g; pat[i + 2] = bgra ? r : b; pat[i + 3] = 255;
+      }
+    }
+    const score = (px) => {
+      let opaque = 0, bad = 0, nonWhite = 0;
+      for (let y = 2; y < h; y += 5) {
+        for (let x = 3; x < w; x += 7) {
+          const i = (y * w + x) * 4;
+          if (px[i + 3] < 128) continue;
+          opaque++;
+          const pr = px[i], pg = px[i + 1], pb = px[i + 2];
+          if (pr < 250 || pg < 250 || pb < 250) nonWhite++;
+          const eb = ((x >> 4) * 53 + (y >> 4) * 97 + (x & 15) * 11 + (y & 15) * 7) & 255;
+          if (Math.abs(pr - (x >> 1)) > 16 || Math.abs(pg - y) > 16 || Math.abs(pb - eb) > 16) bad++;
+        }
+      }
+      return { opaque, bad, nonWhite };
+    };
+    if (device.pushErrorScope) { device.pushErrorScope('validation'); scoped = true; }
+    const tex = ctx.getCurrentTexture();
+    device.queue.writeTexture({ texture: tex }, pat, { bytesPerRow: w * 4, rowsPerImage: h }, [w, h, 1]);
+    const enc = device.createCommandEncoder();
+    enc.beginRenderPass({ colorAttachments: [{ view: tex.createView(), loadOp: 'load', storeOp: 'store' }] }).end();
+    device.queue.submit([enc.finish()]);
+    c2d.drawImage(src, 0, 0);
+    let res = score(c2d.getImageData(0, 0, w, h).data);
+    if (scoped) { scoped = false; if (await device.popErrorScope().catch(() => null)) return true; }
+    if (res.opaque === 0) {
+      await Promise.race([device.queue.onSubmittedWorkDone().catch(() => {}), new Promise((r) => setTimeout(r, 500))]);
+      c2d.drawImage(src, 0, 0);
+      res = score(c2d.getImageData(0, 0, w, h).data);
+    }
+    return res.opaque === 0 || res.nonWhite === 0 || res.bad <= res.opaque * 0.02;
+  } catch {
+    return true;
+  } finally {
+    if (scoped) device.popErrorScope().catch(() => {});
+    try { ctx?.unconfigure(); } catch {}
+    src.width = src.height = dst.width = dst.height = 0;
+  }
+}
+
 function getDevice() {
   return (sharedDevice ??= (async () => {
     const adapter = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null);
     const device = await adapter?.requestDevice().catch(() => null);
-    device?.lost.then(() => views.forEach(retire));
-    return device ?? null;
+    if (!device) return null;
+    if (!(await canvasInteropOk(device))) {
+      try { device.destroy(); } catch {}
+      return null;
+    }
+    device.lost.then(() => views.forEach(retire));
+    return device;
   })());
 }
 
