@@ -68,9 +68,12 @@ priv struct CrRenderResult {
 priv struct CrDocSlot {
     pub dist_dir: str = ""
     pub public_dir: str = ""
+    pub models_dir: str = ""
     pub port: u16 = 0u16
     pub token: str = ""
     pub bleed_bytes: Vec<u8> = []
+    pub seg_token: str = ""
+    pub seg_rgba: Vec<u8> = []
 }
 
 priv enum CrSrvCmd {
@@ -173,6 +176,7 @@ priv fn cr_check_exe_dist(exe_path: str) -> Option<str> needs { std.sys.Fs, std.
         std.path.join_in(std.path.host_flavor(), exe_dir, "../Resources/dist"),
         std.path.join_in(std.path.host_flavor(), exe_dir, "../share/bleed/dist"),
         std.path.join_in(std.path.host_flavor(), exe_dir, "dist"),
+        std.path.join_in(std.path.host_flavor(), exe_dir, "../dist"),
     ]
     for i in 0u64..cands.len() {
         if cr_check_dist_candidate(cands[i]) is .Some(found) {
@@ -287,6 +291,9 @@ priv fn cr_chrome_launch_args(prof_path: str, port: u16, is_linux: bool) -> Vec<
         args.push("--use-gl=angle")
         args.push("--use-angle=swiftshader")
         args.push("--enable-unsafe-swiftshader")
+        // Enable WebGPU compute over SwiftShader for /js/bd-ml.js while keeping
+        // canvas rendering on backend=webgl2 for reliable headless Linux readback.
+        args.push("--enable-unsafe-webgpu")
         args.push("http://127.0.0.1:${port}/app?qa=1&new=1&backend=webgl2")
     } else {
         args.push("http://127.0.0.1:${port}/app?qa=1&new=1")
@@ -340,13 +347,17 @@ priv fn cr_is_allowed_sidecar_host(raw_host: str, port: u16) -> bool {
     h.starts_with("127.0.0.1:")
 }
 
-priv fn cr_sidecar_token_matches(name: str, expected_token: str) -> bool {
-    if expected_token.is_empty() || !name.ends_with(".bleed") { return false }
-    let got = name[0u64..(name.len() - 6u64)].clone()
+priv fn cr_sidecar_ext_token_matches(name: str, expected_token: str, ext: str) -> bool {
+    if expected_token.is_empty() || ext.is_empty() || !name.ends_with(ext) { return false }
+    let got = name[0u64..(name.len() - ext.len())].clone()
     if got.len() != expected_token.len() { return false }
     let a = std.bytes.of_str(got)
     let b = std.bytes.of_str(expected_token)
     std.crypto.ct_eq(a.view_of(), b.view_of())
+}
+
+priv fn cr_sidecar_token_matches(name: str, expected_token: str) -> bool {
+    cr_sidecar_ext_token_matches(name, expected_token, ".bleed")
 }
 
 priv fn cr_read_rel_nofollow(dist_dir: str, safe_rel: str, max_bytes: u64) -> Result<Vec<u8>, str>
@@ -365,17 +376,19 @@ priv fn cr_read_rel_nofollow(dist_dir: str, safe_rel: str, max_bytes: u64) -> Re
 }
 
 priv fn cr_serve_doc(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>, name: str) -> http.Response {
-    let payload: Option<Vec<u8>> = std.sync.Shared.with_mutex(slot) { st =>
+    let payload: Option<(Vec<u8>, str)> = std.sync.Shared.with_mutex(slot) { st =>
         if cr_sidecar_token_matches(name, st.token) && !st.bleed_bytes.is_empty() {
-            .Some(st.bleed_bytes.clone())
+            .Some((st.bleed_bytes.clone(), "application/vnd.bleed.document+zip"))
+        } else if cr_sidecar_ext_token_matches(name, st.seg_token, ".rgba") && !st.seg_rgba.is_empty() {
+            .Some((st.seg_rgba.clone(), "application/octet-stream"))
         } else {
             .None
         }
     }
     match move payload {
-        .Some(bs) => {
+        .Some((bs, ct)) => {
             let r = http.Response.bytes(200u16, move bs)
-            let r = http.Response.with_content_type(move r, "application/vnd.bleed.document+zip")
+            let r = http.Response.with_content_type(move r, ct)
             let r = http.Response.with_header(move r, "Cache-Control", "no-store")
             http.Response.with_header(move r, "X-Content-Type-Options", "nosniff")
         }
@@ -411,7 +424,7 @@ priv fn cr_is_shared_public_rel(safe_rel: str) -> bool {
         || safe_rel.starts_with("samples/")
 }
 
-priv fn cr_serve_static(dist_dir: str, public_dir: str, raw_param: str) -> http.Response
+priv fn cr_serve_static(dist_dir: str, public_dir: str, models_dir: str, raw_param: str) -> http.Response
     needs { std.sys.Fs, std.os.Libc }
 {
     if dist_dir.is_empty() { return http.Response.status(404u16) }
@@ -434,10 +447,20 @@ priv fn cr_serve_static(dist_dir: str, public_dir: str, raw_param: str) -> http.
     let loaded: Result<Vec<u8>, str> = match cr_read_rel_nofollow(dist_dir, safe, MAX_STATIC_FILE_BYTES) {
         .Ok(bs) => .Ok(move bs),
         .Err(e) => {
-            if !public_dir.is_empty() && cr_is_shared_public_rel(safe) {
+            let from_pub: Result<Vec<u8>, str> = if !public_dir.is_empty() && cr_is_shared_public_rel(safe) {
                 cr_read_rel_nofollow(public_dir, safe, MAX_STATIC_FILE_BYTES)
             } else {
                 .Err(e)
+            }
+            match move from_pub {
+                .Ok(bs) => .Ok(move bs),
+                .Err(e2) => {
+                    if !models_dir.is_empty() && cr_ml_model_rel_leaf(safe) is .Some(leaf) {
+                        cr_read_rel_nofollow(models_dir, leaf, MAX_STATIC_FILE_BYTES)
+                    } else {
+                        .Err(e2)
+                    }
+                }
             }
         }
     }
@@ -486,12 +509,12 @@ priv layer CrSidecarExchange(slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>): 
             let name = req.param(0u64) ?? ""
             .Reply(cr_serve_doc(slot, name))
         } else if meta.route_id == CR_ROUTE_ROOT {
-            let (dist_dir, pub_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone()) }
-            .Reply(cr_serve_static(dist_dir, pub_dir, "app"))
+            let (dist_dir, pub_dir, mod_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone(), st.models_dir.clone()) }
+            .Reply(cr_serve_static(dist_dir, pub_dir, mod_dir, "app"))
         } else if meta.route_id == CR_ROUTE_STATIC {
-            let (dist_dir, pub_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone()) }
+            let (dist_dir, pub_dir, mod_dir) = std.sync.Shared.with_mutex(slot) { st => (st.dist_dir.clone(), st.public_dir.clone(), st.models_dir.clone()) }
             let raw = req.param(0u64) ?? ""
-            .Reply(cr_serve_static(dist_dir, pub_dir, raw))
+            .Reply(cr_serve_static(dist_dir, pub_dir, mod_dir, raw))
         } else {
             .Reply(http.Response.status(404u16))
         }
@@ -934,9 +957,13 @@ priv fn cr_start_inner(
     }
     sc.doc_token = std.enc.hex_str(tok_rand.view_of())
     let tok_init = sc.doc_token.clone()
+    let mod_init = cr_models_cache_dir()
     std.sync.Shared.with_mutex(slot) { mut st =>
+        st.models_dir = mod_init
         st.token = tok_init
         st.bleed_bytes = []
+        st.seg_token = ""
+        st.seg_rgba = []
     }
 
     let (prof_parent, prof_leaf, prof_path) = cr_create_profile_dir(sc.tmp_dir)?
@@ -1255,6 +1282,57 @@ priv fn cr_update_face_state(mut sc: CrSidecar, root: std.json.DocNode) {
     }
 }
 
+/// Propagates families confirmed loaded by the headless browser sidecar (`"family|weight|italic"`)
+/// into `catalog` so `rules.check` / `agent.turn_end` (R028) and `fonts.inspect` match `host_io.blood`.
+priv fn cr_sync_catalog_loaded(loaded_faces: [str], mut catalog: fonts.FontCatalog) {
+    for i in 0u64..loaded_faces.len() {
+        let fk = loaded_faces[i]
+        let pipe = find_byte(fk, '|', 0u64)
+        if pipe > 0u64 && pipe < fk.len() {
+            catalog.mark_loaded(fk[0u64..pipe])
+        }
+    }
+}
+
+/// Returns catalog-known, non-builtin font faces referenced by `d` that the sidecar has
+/// neither loaded nor marked failed yet.
+priv fn cr_slice_has_str(xs: [str], want: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == want { return true }
+    }
+    false
+}
+
+priv fn cr_unprobed_doc_faces(
+    has_face_state: bool,
+    loaded_faces: [str],
+    failed_faces: [str],
+    d: doc.Doc,
+    catalog: fonts.FontCatalog,
+) -> Vec<(str, u16, bool)> {
+    let faces = cr_collect_doc_faces(d, [])
+    let out: Vec<(str, u16, bool)> = []
+    for i in 0u64..faces.len() {
+        let (fam, wt, it) = faces[i]
+        let .Some(ci) = catalog.find_by_name(fam) else { continue }
+        if catalog.entries[ci].source is .Local | .Bundled { continue }
+        if !has_face_state {
+            out.push((fam.clone(), wt, it))
+            continue
+        }
+        let lo = std.text.ascii_lower_str(fam)
+        let it_s = if it { "1" } else { "0" }
+        let fk = "$lo|$wt|$it_s"
+        let wk = "$lo|*|$it_s"
+        if cr_slice_has_str(loaded_faces, fk) || cr_slice_has_str(loaded_faces, wk)
+            || cr_slice_has_str(failed_faces, fk) || cr_slice_has_str(failed_faces, wk) {
+            continue
+        }
+        out.push((fam.clone(), wt, it))
+    }
+    out
+}
+
 priv fn cr_parse_text_metrics(root: std.json.DocNode) -> Vec<CrTextMetric> {
     let out: Vec<CrTextMetric> = []
     let .Some(arr) = root.get("metrics") else { return out }
@@ -1374,7 +1452,7 @@ priv fn cr_sync_doc(
     let key = "$doc_gen:${d.rev}:$sig"
     let opts = std.json.ParseOptions { max_depth: 16u64 }
     if sc.synced_key == key {
-        if extra_fonts.is_empty() {
+        if extra_fonts.is_empty() && sc.has_face_state {
             return .Ok(([], sig))
         }
         let faces = cr_collect_doc_faces(d, extra_fonts)
@@ -1697,6 +1775,61 @@ priv fn cr_render_once(
     res
 }
 
+/// One-shot sidecar font-face probe for `bleed --file/--dir exec fonts.missing`.
+priv fn cr_probe_fonts_once(
+    mode: CrRendererMode,
+    explicit_chrome: str,
+    dist_dir: str,
+    tmp_dir: str,
+    d: doc.Doc,
+    faces: [(str, u16, bool)],
+) -> Result<(Vec<str>, Vec<str>), str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env, std.tasks.Tasks, std.Unsafe }
+{
+    if mode is .Cpu { return .Err("renderer is set to cpu") }
+    let cmd_ch = std.sync.Channel.new<CrSrvCmd>(4u64)
+    let ready_ch = std.sync.Channel.new<CrSrvReady>(4u64)
+    let slot = std.sync.Shared.new_mutex<CrDocSlot>(CrDocSlot {})
+    let res = scope {
+        let t_srv = fork {
+            cr_server_worker(cmd_ch, ready_ch, slot)
+        }
+        let sc = cr_sidecar_new(mode, explicit_chrome, dist_dir, tmp_dir)
+        let out: Result<(Vec<str>, Vec<str>), str> = match cr_ensure_started(mut sc, cmd_ch, ready_ch, slot) {
+            .Err(e) => .Err(e),
+            .Ok(()) => {
+                let all_faces = cr_collect_doc_faces(d, faces)
+                let mjs = cr_build_measure_js(all_faces.view_of())
+                match cr_cdp_eval(mut sc, mjs, CR_SYNC_TIMEOUT_MS) {
+                    .Err((_, msg)) => .Err(msg),
+                    .Ok(mv) => {
+                        let opts = std.json.ParseOptions { max_depth: 16u64 }
+                        match try std.json.Doc.parse_with(mv, opts) {
+                            .Err(_) => .Err("invalid font probe JSON"),
+                            .Ok(jd) => {
+                                cr_update_face_state(mut sc, jd.root())
+                                if sc.has_face_state {
+                                    .Ok((sc.loaded_faces.clone(), sc.failed_faces.clone()))
+                                } else {
+                                    .Err("sidecar did not report font face state")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cr_sidecar_shutdown(move sc)
+        cmd_ch.close()
+        std.tasks.Task.join_ok<()>(move t_srv)
+        out
+    }
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.close_drain(move ready_ch) { move item => cr_drop_srv_ready(move item) }
+    std.sync.Shared.release_mutex(move slot)
+    res
+}
+
 // ---------------------------------------------------------------------------
 // Inline tests (no `.Process` capability required)
 // ---------------------------------------------------------------------------
@@ -1745,6 +1878,9 @@ test "cli_render parses renderer modes, CDP pipe framing, target list, Host guar
     assert !cr_sidecar_token_matches("$tok.png", tok)
     assert !cr_sidecar_token_matches("00000000000000000000000000000000.bleed", tok)
     assert !cr_sidecar_token_matches(".bleed", "")
+    assert cr_sidecar_ext_token_matches("$tok.rgba", tok, ".rgba")
+    assert !cr_sidecar_ext_token_matches("$tok.bleed", tok, ".rgba")
+    assert !cr_sidecar_ext_token_matches(".rgba", "", ".rgba")
 
     assert cr_is_safe_profile_leaf("bleed-cdp-deadbeef01020304")
     assert !cr_is_safe_profile_leaf("bleed-cdp-")
@@ -1815,10 +1951,10 @@ test "cli_render cr_find_dist locates explicit and app-bundle Resources/dist" {
         std.os.DirFd.close_quiet(move pdfd)
         let sib = cr_sibling_public_dir(dist)
         assert sib == std.path.normalize_in(std.path.host_flavor(), pub_dir)
-        assert cr_serve_static(dist, sib, "app").status == 200u16
-        assert cr_serve_static(dist, sib, "data/fonts-catalog.json").status == 200u16
-        assert cr_serve_static(dist, sib, "secret.txt").status == 404u16
-        assert cr_serve_static(dist, sib, "../public/secret.txt").status == 403u16
+        assert cr_serve_static(dist, sib, "", "app").status == 200u16
+        assert cr_serve_static(dist, sib, "", "data/fonts-catalog.json").status == 200u16
+        assert cr_serve_static(dist, sib, "", "secret.txt").status == 404u16
+        assert cr_serve_static(dist, sib, "", "../public/secret.txt").status == 403u16
         assert cr_find_fonts_dir(dist, "$helpers/bleed") == std.path.normalize_in(std.path.host_flavor(), pub_dir)
     }
 
@@ -1834,6 +1970,7 @@ test "cli_render cr_find_dist locates explicit and app-bundle Resources/dist" {
     assert la.contains("--use-gl=angle")
     assert la.contains("--use-angle=swiftshader")
     assert la.contains("--enable-unsafe-swiftshader")
+    assert la.contains("--enable-unsafe-webgpu")
     assert la.contains("http://127.0.0.1:12345/app?qa=1&new=1&backend=webgl2")
     let ma = cr_chrome_launch_args("/tmp/p", 12345u16, false)
     assert ma.contains("--disable-extensions")
@@ -1911,4 +2048,27 @@ test "cli_render collects font faces with weights and applies measured text metr
     let .Ok(d2) = doc.decode_doc(enc) else { assert false; return }
     assert d2.nodes[d2.idx_of(t1) ?? 0u64].text is .Some(rt1) && rt1.measured_for_w == 0.0
     assert d2.nodes[d2.idx_of(t2) ?? 0u64].text is .Some(rt2) && rt2.measured_for_w == -1.0
+}
+
+test "cli_render syncs sidecar loaded_faces into FontCatalog and skips probed variable faces" {
+    let cat = fonts.FontCatalog.new()
+    let raw = r#"[{"id":"gantari","name":"Gantari","source":"google","category":"sans","weights":[400,700],"italic":true,"variable":true}]"#
+    let rb: [u8] = raw
+    assert cat.load_json(rb) == 1u32
+    let .Some(gi) = cat.find_by_name("Gantari") else { assert false; return }
+    assert !cat.entries[gi].loaded
+
+    let d = doc.Doc.new("fc", "FC", 1u64)
+    let page = d.pages[0u64]
+    let tn = doc.Node.new(geom.NodeId.none(), .Text, "H")
+    let ts = doc.TextStyle { font_family: "Gantari", font_weight: 700u16 }
+    tn.text = .Some(doc.TextData { content: "Hi", style: ts })
+    let _ = d.add_node(page, move tn)
+
+    let empty: Vec<str> = []
+    assert cr_unprobed_doc_faces(false, empty.view_of(), empty.view_of(), d, cat).len() == 1u64
+    let loaded: Vec<str> = ["gantari|*|0"]
+    assert cr_unprobed_doc_faces(true, loaded.view_of(), empty.view_of(), d, cat).is_empty()
+    cr_sync_catalog_loaded(loaded.view_of(), mut cat)
+    assert cat.entries[gi].loaded
 }

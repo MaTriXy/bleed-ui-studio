@@ -1,0 +1,1097 @@
+/// Headless neural background removal and segmentation (`ml.status`, `ml.preload`,
+/// `pixel.remove_bg`, `select.subject`, `select.object`) plus headless image-fill
+/// `pixel.rasterize` hydration for `bleed mcp` and `bleed --file/--dir exec`.
+///
+/// Reuses the existing sandboxed headless Chromium sidecar (`cli_render.blood`) and
+/// `/js/bd-ml.js` (U2-Netp 320 `fast`, BiRefNet-lite 512/1024 `hd`/`ultra`) over WebGPU
+/// (Metal on macOS, SwiftShader via `--enable-unsafe-webgpu` on Linux), transferring
+/// only the downsampled RGBA proxy via a rotating constant-time-checked loopback token
+/// and applying the returned matte in pure Blood with `photo.apply_neural_matte`.
+namespace server
+
+priv const CR_ML_FAST_FILE: str = "u2netp-q8.bin"
+priv const CR_ML_FAST_REL: str = "data/u2netp-q8.bin"
+priv const CR_ML_HD_FILE: str = "birefnet-lite-q8.bin"
+priv const CR_ML_HD_REL: str = "data/models/birefnet-lite-q8.bin"
+priv const CR_ML_HD_URL: str = "https://bleed.build/data/models/birefnet-lite-q8.bin?v=12f0572c"
+priv const CR_ML_HD_BYTES: u64 = 45_364_048u64
+priv const CR_ML_HD_SHA256: str = "12f0572c9adc41ac8e2d908cbe358ffa8e03157a3d638572227ea6808ed8db8b"
+
+priv const CR_ML_STATUS_TIMEOUT_MS: u64 = 30_000u64
+priv const CR_ML_TIMEOUT_MS: u64 = 180_000u64
+priv const CR_ML_MAX_MASK_DIM: u32 = 4096u32
+priv const CR_ML_MAX_PIXEL_DIM: u32 = 8192u32
+
+priv const CR_ML_GET_JS: str = r#"async function __bdGetMl(){if(!window.__bdSidecarMl){const mod=await import(new URL("/js/bd-ml.js",location.href).href);window.__bdSidecarMl=mod.createBdMl({});}if(window.__bdSidecarMlFb===undefined){let fb=false;try{const ad=(navigator.gpu&&navigator.gpu.requestAdapter)?((await navigator.gpu.requestAdapter({powerPreference:"high-performance"}))||(await navigator.gpu.requestAdapter())):null;fb=Boolean(ad&&ad.info&&ad.info.isFallbackAdapter);}catch(_){}window.__bdSidecarMlFb=fb;}return {ml:window.__bdSidecarMl,fb:Boolean(window.__bdSidecarMlFb)};}"#
+
+priv struct CrMlStatus {
+    pub supported: bool = false
+    pub fallback: bool = false
+    pub cached_fast: bool = false
+    pub cached_hd: bool = false
+    pub loaded_fast: bool = false
+    pub loaded_hd: bool = false
+    pub reason: str = ""
+}
+
+priv struct CrMlSegOut {
+    pub model_code: u8 = 0u8
+    pub mw: u32 = 0u32
+    pub mh: u32 = 0u32
+    pub ms: u32 = 0u32
+    pub fallback: bool = false
+    pub matte: Vec<u8> = []
+}
+
+/// Shared persistent model cache directory matching `apps/desktop/bleed/host_storage.blood`
+/// (`host_data_dir() + "/models"`), so headless CLI/MCP and the desktop app share weights.
+priv fn cr_models_cache_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        return if local.is_empty() { "" } else { "$local\\Bleed\\models" }
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if std.os.linux() {
+        let xdg = std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? ""
+        if xdg.starts_with("/") { return "$xdg/bleed/models" }
+        return if !home.starts_with("/") { "" } else { "$home/.local/share/bleed/models" }
+    }
+    if !home.starts_with("/") { "" } else { "$home/Library/Application Support/Bleed/models" }
+}
+
+/// Strict allowlist mapping sidecar static model URLs to leaf filenames in `models_dir`.
+priv fn cr_ml_model_rel_leaf(safe_rel: str) -> Option<str> {
+    if safe_rel == CR_ML_HD_REL { return .Some(CR_ML_HD_FILE) }
+    if safe_rel == CR_ML_FAST_REL { return .Some(CR_ML_FAST_FILE) }
+    .None
+}
+
+priv fn cr_rel_file_exists_nofollow(base_dir: str, safe_rel: str) -> bool
+    needs { std.sys.Fs, std.os.Libc }
+{
+    if base_dir.is_empty() || safe_rel.is_empty() { return false }
+    let .Ok(root) = cli_open_dir_nofollow(base_dir, false) else { return false }
+    defer std.os.DirFd.close_quiet(move root)
+    let .Some(last) = rfind_byte(safe_rel, '/') else {
+        return cli_check_at(root, safe_rel, false) == .Ok(true)
+    }
+    let first = find_byte(safe_rel, '/', 0u64)
+    let .Ok(child) = cli_open_child(root, safe_rel[0u64..first], false) else { return false }
+    let .Ok(parent) = cli_descend(move child, safe_rel[first..last], false) else { return false }
+    defer std.os.DirFd.close_quiet(move parent)
+    cli_check_at(parent, safe_rel[last + 1u64..safe_rel.len()], false) == .Ok(true)
+}
+
+priv fn cr_model_on_disk(dist_dir: str, models_dir: str, is_hd: bool) -> bool
+    needs { std.sys.Fs, std.os.Libc }
+{
+    let rel = if is_hd { CR_ML_HD_REL } else { CR_ML_FAST_REL }
+    let leaf = if is_hd { CR_ML_HD_FILE } else { CR_ML_FAST_FILE }
+    if cr_rel_file_exists_nofollow(dist_dir, rel) { return true }
+    let pub_dir = cr_sibling_public_dir(dist_dir)
+    if !pub_dir.is_empty() && cr_rel_file_exists_nofollow(pub_dir, rel) { return true }
+    if !models_dir.is_empty() && cr_rel_file_exists_nofollow(models_dir, leaf) { return true }
+    false
+}
+
+/// Downloads and verifies `birefnet-lite-q8.bin` from the pinned HTTPS endpoint into
+/// `models_dir` when explicitly requested and not already present on disk.
+priv fn cr_ensure_hd_model_cached(dist_dir: str, models_dir: str) -> Result<(), str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, WinApi }
+{
+    if cr_model_on_disk(dist_dir, models_dir, true) { return .Ok(()) }
+    if models_dir.is_empty() {
+        return .Err("cannot determine model cache directory (HOME/XDG_DATA_HOME unset)")
+    }
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 15_000u64,
+        total_ms: 180_000u64,
+        idle_ms: 15_000u64,
+    }
+    let req = http.ClientRequest.get(CR_ML_HD_URL)
+    let req = http.ClientRequest.with_timeout(move req, timeout)
+    let req = http.ClientRequest.with_max_response_bytes(move req, CR_ML_HD_BYTES)
+    let fcfg = http.ClientFetchConfig { allow_http: false, allow_private_ips: false }
+    let res = provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+        try http.Client.execute(req)
+    }
+    let resp = match move res {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("failed to download HD model: ${e.describe()}"),
+    }
+    let http.ClientResponse { status, body, .. } = move resp
+    if status != 200u16 {
+        return .Err("failed to download HD model: HTTP $status")
+    }
+    if body.len() != CR_ML_HD_BYTES {
+        return .Err("HD model size mismatch (got ${body.len()}, expected $CR_ML_HD_BYTES)")
+    }
+    if crdt.sha256_hex(body.view_of()) != CR_ML_HD_SHA256 {
+        return .Err("HD model SHA-256 verification failed")
+    }
+    let mfd = cli_open_dir_nofollow(models_dir, true)?
+    defer std.os.DirFd.close_quiet(move mfd)
+    cli_write_atomic_at(mfd, CR_ML_HD_FILE, body.view_of())
+}
+
+priv fn cr_ml_model_name(code: u8) -> str {
+    match code { 1u8 => "fast", 2u8 => "hd", 3u8 => "ultra", _ => "auto" }
+}
+
+priv fn cr_ml_model_arch(code: u8) -> str {
+    match code { 1u8 => "u2netp", 2u8 | 3u8 => "birefnet-lite", _ => "classic" }
+}
+
+priv fn cr_ml_model_code_of(name: str) -> u8 {
+    match std.text.ascii_lower_str(name.trim()) {
+        "fast" => 1u8,
+        "hd" => 2u8,
+        "ultra" => 3u8,
+        _ => 0u8,
+    }
+}
+
+priv fn cr_ml_max_dim(code: u8) -> u32 {
+    match code { 1u8 => 480u32, 3u8 => 1024u32, _ => 640u32 }
+}
+
+priv fn cr_ml_jbool(n: std.json.DocNode, key: str, def: bool) -> bool {
+    if n.get(key) is .Some(v) { v.as_bool() ?? def } else { def }
+}
+
+priv fn cr_ml_jf64(n: std.json.DocNode, key: str) -> Option<f64> {
+    if n.get(key) is .Some(v) && v.as_f64() is .Some(x) && std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn cr_ml_push_bool(mut b: std.bytes.Bytes, v: bool) {
+    b.push_str(if v { "true" } else { "false" })
+}
+
+priv fn cr_ml_backend_tag(st: CrMlStatus) -> str {
+    if !st.supported { "cpu" }
+    else if st.fallback { "webgpu-swiftshader" }
+    else { "webgpu" }
+}
+
+priv fn cr_ml_status_json(st: CrMlStatus) -> str {
+    let b = std.bytes.Bytes.with_capacity(224u64 + st.reason.len())
+    b.push_str("{\"supported\":"); cr_ml_push_bool(mut b, st.supported)
+    b.push_str(",\"cached_fast\":"); cr_ml_push_bool(mut b, st.cached_fast)
+    b.push_str(",\"cached_hd\":"); cr_ml_push_bool(mut b, st.cached_hd)
+    b.push_str(",\"loaded_fast\":"); cr_ml_push_bool(mut b, st.loaded_fast)
+    b.push_str(",\"loaded_hd\":"); cr_ml_push_bool(mut b, st.loaded_hd)
+    b.push_str(",\"backend\":"); doc.push_json_str(mut b, cr_ml_backend_tag(st))
+    if !st.supported && !st.reason.is_empty() {
+        b.push_str(",\"reason\":"); doc.push_json_str(mut b, st.reason)
+    }
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn cr_ml_preload_json(ok: bool, model: str, st: CrMlStatus, reason: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64 + reason.len())
+    b.push_str("{\"ok\":"); cr_ml_push_bool(mut b, ok)
+    b.push_str(",\"model\":"); doc.push_json_str(mut b, model)
+    b.push_str(",\"supported\":"); cr_ml_push_bool(mut b, st.supported)
+    b.push_str(",\"cached_fast\":"); cr_ml_push_bool(mut b, st.cached_fast)
+    b.push_str(",\"cached_hd\":"); cr_ml_push_bool(mut b, st.cached_hd)
+    b.push_str(",\"loaded_fast\":"); cr_ml_push_bool(mut b, st.loaded_fast)
+    b.push_str(",\"loaded_hd\":"); cr_ml_push_bool(mut b, st.loaded_hd)
+    b.push_str(",\"backend\":"); doc.push_json_str(mut b, cr_ml_backend_tag(st))
+    if !ok && !reason.is_empty() {
+        b.push_str(",\"reason\":"); doc.push_json_str(mut b, reason)
+    }
+    b.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn cr_ml_status(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    models_dir: str,
+) -> CrMlStatus
+    needs { std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.os.Libc, std.sys.Env }
+{
+    let disk_fast = cr_model_on_disk(sc.dist_dir, models_dir, false)
+    let disk_hd = cr_model_on_disk(sc.dist_dir, models_dir, true)
+    if sc.mode is .Cpu {
+        return CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: "renderer is set to cpu" }
+    }
+    if cr_ensure_started(mut sc, cmd_ch, ready_ch, slot) is .Err(err) {
+        return CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: err }
+    }
+    let js = "(async function(){${CR_ML_GET_JS}try{const g=await __bdGetMl();const s=await g.ml.status();return {ok:true,supported:!!s.supported,fallback:g.fb,cached_fast:!!(s.cached&&s.cached.fast),cached_hd:!!(s.cached&&s.cached.hd),loaded_fast:!!(s.loaded&&s.loaded.fast),loaded_hd:!!(s.loaded&&s.loaded.hd)};}catch(e){return {ok:false,err:String(e)};}})()"
+    let raw = match cr_cdp_eval(mut sc, js, CR_ML_STATUS_TIMEOUT_MS) {
+        .Ok(v) => move v,
+        .Err((fatal, msg)) => {
+            if fatal { cr_sidecar_stop_chrome(mut sc) }
+            return CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: msg }
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, opts)) else {
+        return CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: "invalid ml.status response" }
+    }
+    let r = jd.root()
+    if !cr_ml_jbool(r, "ok", false) {
+        return CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: jdoc_str(r, "err") ?? "unavailable" }
+    }
+    let sup = cr_ml_jbool(r, "supported", false)
+    CrMlStatus {
+        supported: sup,
+        fallback: cr_ml_jbool(r, "fallback", false),
+        cached_fast: disk_fast || cr_ml_jbool(r, "cached_fast", false),
+        cached_hd: disk_hd || cr_ml_jbool(r, "cached_hd", false),
+        loaded_fast: cr_ml_jbool(r, "loaded_fast", false),
+        loaded_hd: cr_ml_jbool(r, "loaded_hd", false),
+        reason: if sup { "" } else { "no WebGPU adapter available in headless browser" },
+    }
+}
+
+priv fn cr_ml_preload(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    models_dir: str,
+    model: str,
+) -> (bool, CrMlStatus, str)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, WinApi }
+{
+    let disk_fast = cr_model_on_disk(sc.dist_dir, models_dir, false)
+    let disk_hd = cr_model_on_disk(sc.dist_dir, models_dir, true)
+    if sc.mode is .Cpu {
+        let st = CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: "renderer is set to cpu" }
+        return (false, st, "renderer is set to cpu")
+    }
+    if cr_ensure_started(mut sc, cmd_ch, ready_ch, slot) is .Err(err) {
+        let st = CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: err.clone() }
+        return (false, st, err)
+    }
+    if (model == "hd" || model == "ultra") && !disk_hd {
+        if cr_ensure_hd_model_cached(sc.dist_dir, models_dir) is .Err(err) {
+            let st = cr_ml_status(mut sc, cmd_ch, ready_ch, slot, models_dir)
+            return (false, st, err)
+        }
+        disk_hd = true
+    }
+    let mj = doc.json_escape(model)
+    let js = "(async function(){${CR_ML_GET_JS}try{const g=await __bdGetMl();const ok=!!(await g.ml.preload($mj));const s=await g.ml.status();return {ok:ok,supported:!!s.supported,fallback:g.fb,cached_fast:!!(s.cached&&s.cached.fast),cached_hd:!!(s.cached&&s.cached.hd),loaded_fast:!!(s.loaded&&s.loaded.fast),loaded_hd:!!(s.loaded&&s.loaded.hd)};}catch(e){return {ok:false,err:String(e)};}})()"
+    let raw = match cr_cdp_eval(mut sc, js, CR_ML_TIMEOUT_MS) {
+        .Ok(v) => move v,
+        .Err((fatal, msg)) => {
+            if fatal { cr_sidecar_stop_chrome(mut sc) }
+            let st = CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: msg.clone() }
+            return (false, st, msg)
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, opts)) else {
+        let st = CrMlStatus { cached_fast: disk_fast, cached_hd: disk_hd, reason: "invalid ml.preload response" }
+        return (false, st, "invalid ml.preload response")
+    }
+    let r = jd.root()
+    let ok = cr_ml_jbool(r, "ok", false)
+    let sup = cr_ml_jbool(r, "supported", ok)
+    let err = jdoc_str(r, "err") ?? (if ok { "" } else { "failed to preload model '$model'" })
+    let st = CrMlStatus {
+        supported: sup,
+        fallback: cr_ml_jbool(r, "fallback", false),
+        cached_fast: disk_fast || cr_ml_jbool(r, "cached_fast", false) || (ok && model == "fast"),
+        cached_hd: disk_hd || cr_ml_jbool(r, "cached_hd", false) || (ok && (model == "hd" || model == "ultra")),
+        loaded_fast: cr_ml_jbool(r, "loaded_fast", false) || (ok && model == "fast"),
+        loaded_hd: cr_ml_jbool(r, "loaded_hd", false) || (ok && (model == "hd" || model == "ultra")),
+        reason: if sup { "" } else { err.clone() },
+    }
+    (ok, st, err)
+}
+
+priv fn cr_ml_segment(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    models_dir: str,
+    model_code: u8,
+    pw: u32,
+    ph: u32,
+    move rgba: Vec<u8>,
+) -> Result<CrMlSegOut, str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, WinApi }
+{
+    if pw == 0u32 || ph == 0u32 || rgba.len() != pw.to_u64() * ph.to_u64() * 4u64 {
+        return .Err("invalid segmentation proxy dimensions")
+    }
+    cr_ensure_started(mut sc, cmd_ch, ready_ch, slot)?
+    let disk_hd = cr_model_on_disk(sc.dist_dir, models_dir, true)
+    if (model_code == 2u8 || model_code == 3u8) && !disk_hd {
+        match cr_ensure_hd_model_cached(sc.dist_dir, models_dir) {
+            .Ok(()) => { disk_hd = true }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("ml warning: $err; falling back to fast model")
+            }
+        }
+    }
+    let .Ok(tok_rand) = (try std.sys.Random.bytes(32u64)) else {
+        return .Err("failed to generate sidecar segmentation token")
+    }
+    let tok = std.enc.hex_str(tok_rand.view_of())
+    let tok_slot = tok.clone()
+    std.sync.Shared.with_mutex(slot) { mut st =>
+        st.seg_token = tok_slot
+        st.seg_rgba = move rgba
+    }
+    let req_m = doc.json_escape(cr_ml_model_name(model_code))
+    let tok_j = doc.json_escape(tok)
+    let dh_s = if disk_hd { "true" } else { "false" }
+    let js = "(async function(){${CR_ML_GET_JS}try{const g=await __bdGetMl();const resp=await fetch(\"/__sidecar/\"+${tok_j}+\".rgba\",{cache:\"no-store\"});if(!resp.ok)return {ok:false,err:\"proxy fetch HTTP \"+resp.status};const rgba=new Uint8Array(await resp.arrayBuffer());const reqM=${req_m};const want=(reqM===\"auto\")?((${dh_s}&&!g.fb)?\"hd\":\"fast\"):reqM;const run=(m)=>g.ml.segment({model:m,rgba:rgba,w:${pw},h:${ph},box:null}).catch((e)=>({ok:false,err:String(e)}));let r=await run(want);if((!r||!r.ok||!r.mask)&&want!==\"fast\"){r=await run(\"fast\");}if(!r||!r.ok||!r.mask)return {ok:false,err:(r&&r.err)?String(r.err):\"segmentation failed\"};const u8=(r.mask instanceof Uint8Array)?r.mask:new Uint8Array(r.mask);let bin=\"\";for(let i=0;i<u8.length;i+=32768){bin+=String.fromCharCode.apply(null,u8.subarray(i,i+32768));}return {ok:true,model:String(r.model||want),maskW:r.maskW|0,maskH:r.maskH|0,ms:Math.max(0,Math.round(r.ms||0)),fallback:g.fb,mask_b64:btoa(bin)};}catch(e){return {ok:false,err:String(e)};}})()"
+    let eval_res = cr_cdp_eval(mut sc, js, CR_ML_TIMEOUT_MS)
+    std.sync.Shared.with_mutex(slot) { mut st =>
+        st.seg_token = ""
+        st.seg_rgba = []
+    }
+    let raw = match move eval_res {
+        .Ok(v) => move v,
+        .Err((fatal, msg)) => {
+            if fatal { cr_sidecar_stop_chrome(mut sc) }
+            return .Err(msg)
+        }
+    }
+    let opts = std.json.ParseOptions { max_depth: 16u64 }
+    let .Ok(jd) = (try std.json.Doc.parse_with(raw, opts)) else {
+        return .Err("invalid segmentation response JSON")
+    }
+    let r = jd.root()
+    if !cr_ml_jbool(r, "ok", false) {
+        return .Err(jdoc_str(r, "err") ?? "segmentation failed")
+    }
+    let mw64 = jdoc_u64(r, "maskW") ?? 0u64
+    let mh64 = jdoc_u64(r, "maskH") ?? 0u64
+    if mw64 == 0u64 || mh64 == 0u64 || mw64 > CR_ML_MAX_MASK_DIM.to_u64() || mh64 > CR_ML_MAX_MASK_DIM.to_u64() {
+        return .Err("segmentation returned invalid mask dimensions")
+    }
+    let b64 = jdoc_str(r, "mask_b64") ?? ""
+    let b64_bytes: [u8] = b64
+    let .Ok(matte) = (try std.enc.base64_decode_vec(b64_bytes, .Standard)) else {
+        return .Err("segmentation returned invalid base64 mask")
+    }
+    if matte.len() != mw64 * mh64 {
+        return .Err("segmentation mask byte length mismatch")
+    }
+    let used = cr_ml_model_code_of(jdoc_str(r, "model") ?? "")
+    if used == 0u8 {
+        return .Err("segmentation returned unknown model tag")
+    }
+    let ms64 = jdoc_u64(r, "ms") ?? 0u64
+    let ms = if ms64 > 0xffff_ffffu64 { 0xffff_ffffu32 } else { ms64.to_u32() }
+    .Ok(CrMlSegOut {
+        model_code: used,
+        mw: mw64.to_u32(),
+        mh: mh64.to_u32(),
+        ms,
+        fallback: cr_ml_jbool(r, "fallback", false),
+        matte: move matte,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Proxy extraction, mask helpers & headless image-fill rasterize hydration
+// ---------------------------------------------------------------------------
+
+priv fn cr_ml_extract_proxy(s: photo.TileSurface, crop: photo.IRect, max_dim: u32) -> (Vec<u8>, u32, u32) {
+    if crop.is_empty() || max_dim == 0u32 { return ([], 0u32, 0u32) }
+    let cw = crop.w.to_u32()
+    let ch = crop.h.to_u32()
+    if cw <= max_dim && ch <= max_dim {
+        return (s.to_rgba(crop), cw, ch)
+    }
+    let (pw, ph) = if cw >= ch {
+        let nh = std.f64.round(ch.to_f64() * max_dim.to_f64() / cw.to_f64()).to_u32()
+        (max_dim, if nh < 1u32 { 1u32 } else { nh })
+    } else {
+        let nw = std.f64.round(cw.to_f64() * max_dim.to_f64() / ch.to_f64()).to_u32()
+        (if nw < 1u32 { 1u32 } else { nw }, max_dim)
+    }
+    let out: Vec<u8> = Vec.with_capacity(pw.to_u64() * ph.to_u64() * 4u64)
+    let x0 = crop.x.to_f64()
+    let y0 = crop.y.to_f64()
+    let x_max = x0 + (cw - 1u32).to_f64()
+    let y_max = y0 + (ch - 1u32).to_f64()
+    let step_x = cw.to_f64() / pw.to_f64()
+    let step_y = ch.to_f64() / ph.to_f64()
+    let py: u32 = 0u32
+    while py < ph {
+        let sy = geom.clamp_f64(y0 + (py.to_f64() + 0.5) * step_y - 0.5, y0, y_max)
+        let px: u32 = 0u32
+        while px < pw {
+            let sx = geom.clamp_f64(x0 + (px.to_f64() + 0.5) * step_x - 0.5, x0, x_max)
+            let (r, g, b, a) = s.sample_bilinear(sx, sy)
+            out.push(geom.ch_to_u8(r))
+            out.push(geom.ch_to_u8(g))
+            out.push(geom.ch_to_u8(b))
+            out.push(geom.ch_to_u8(a))
+            px += 1u32
+        }
+        py += 1u32
+    }
+    (move out, pw, ph)
+}
+
+priv fn cr_ml_seg_crop_for_box(sw: u32, sh: u32, box_opt: Option<geom.Rect>) -> (photo.IRect, Option<photo.IRect>) {
+    let full = photo.IRect.new(0i32, 0i32, sw.to_i32(), sh.to_i32())
+    let .Some(br) = box_opt else { return (full, .None) }
+    let swi = sw.to_i64()
+    let shi = sh.to_i64()
+    let bx0 = std.f64.floor(br.x).to_i64()
+    let by0 = std.f64.floor(br.y).to_i64()
+    let bx1 = std.f64.ceil(br.x + br.w).to_i64()
+    let by1 = std.f64.ceil(br.y + br.h).to_i64()
+    let cx0 = if bx0 < 0i64 { 0i64 } else if bx0 > swi { swi } else { bx0 }
+    let cy0 = if by0 < 0i64 { 0i64 } else if by0 > shi { shi } else { by0 }
+    let cx1 = if bx1 < 0i64 { 0i64 } else if bx1 > swi { swi } else { bx1 }
+    let cy1 = if by1 < 0i64 { 0i64 } else if by1 > shi { shi } else { by1 }
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return (photo.IRect.empty(), .Some(photo.IRect.empty()))
+    }
+    let bw = cx1 - cx0
+    let bh = cy1 - cy0
+    let clip = photo.IRect.new(cx0.to_i32(), cy0.to_i32(), bw.to_i32(), bh.to_i32())
+    let pad_x = std.f64.round(bw.to_f64() * 0.15).to_i64()
+    let pad_y = std.f64.round(bh.to_f64() * 0.15).to_i64()
+    let px0 = if cx0 - pad_x < 0i64 { 0i64 } else { cx0 - pad_x }
+    let py0 = if cy0 - pad_y < 0i64 { 0i64 } else { cy0 - pad_y }
+    let px1 = if cx1 + pad_x > swi { swi } else { cx1 + pad_x }
+    let py1 = if cy1 + pad_y > shi { shi } else { cy1 + pad_y }
+    (photo.IRect.new(px0.to_i32(), py0.to_i32(), (px1 - px0).to_i32(), (py1 - py0).to_i32()), .Some(clip))
+}
+
+priv fn cr_ml_parse_pts(v: std.json.DocNode) -> Vec<geom.Pt> {
+    let out: Vec<geom.Pt> = []
+    if !v.is_array() { return out }
+    for i in 0u64..v.len() {
+        let .Some(el) = v.at(i) else { continue }
+        if el.is_array() && el.len() >= 2u64 {
+            if el.at(0u64) is .Some(xv) && el.at(1u64) is .Some(yv) {
+                if xv.as_f64() is .Some(x) && yv.as_f64() is .Some(y) && std.f64.is_finite(x) && std.f64.is_finite(y) {
+                    out.push(geom.Pt.new(x, y))
+                }
+            }
+        } else if el.is_object() {
+            if el.get("x") is .Some(xv) && el.get("y") is .Some(yv) {
+                if xv.as_f64() is .Some(x) && yv.as_f64() is .Some(y) && std.f64.is_finite(x) && std.f64.is_finite(y) {
+                    out.push(geom.Pt.new(x, y))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn cr_ml_parse_sel_op(p: std.json.DocNode) -> photo.SelectOp {
+    let s = if p.get("op") is .Some(_) { jdoc_str(p, "op") ?? "" } else { jdoc_str(p, "mode") ?? "" }
+    match std.text.ascii_lower_str(s.trim()) {
+        "add" | "union" => .Add,
+        "subtract" | "sub" => .Subtract,
+        "intersect" | "intersection" | "and" => .Intersect,
+        _ => .Replace,
+    }
+}
+
+priv fn cr_ml_fg_pts_missed(m: photo.MaskSurface, fg: [geom.Pt], sw: u32, sh: u32) -> bool {
+    if fg.is_empty() { return false }
+    let swi = sw.to_i64()
+    let shi = sh.to_i64()
+    let in_cnt: u64 = 0u64
+    let hit_cnt: u64 = 0u64
+    for i in 0u64..fg.len() {
+        let ix = std.f64.floor(fg[i].x).to_i64()
+        let iy = std.f64.floor(fg[i].y).to_i64()
+        if ix >= 0i64 && iy >= 0i64 && ix < swi && iy < shi {
+            in_cnt += 1u64
+            if m.get(ix.to_i32(), iy.to_i32()) >= 128u8 { hit_cnt += 1u64 }
+        }
+    }
+    in_cnt > 0u64 && hit_cnt == 0u64
+}
+
+priv fn cr_ml_insert_mask(mut store: photo.PhotoStore, move m: photo.MaskSurface) -> u64 {
+    let id = store.next_id
+    store.next_id += 1u64
+    m.id = id
+    let coords = m.tile_coords()
+    for i in 0u64..coords.len() {
+        m.mark_dirty(coords[i].tx, coords[i].ty)
+    }
+    m.default_dirty = true
+    let idx = store.masks.len()
+    store.masks.push(move m)
+    store.mask_map.insert(id, idx)
+    id
+}
+
+priv fn cr_ml_ensure_sel_mask(mut ctx: agent.AgentCtx, mut store: photo.PhotoStore, w: u32, h: u32) -> u64 {
+    let cw = if w == 0u32 { 1024u32 } else if w > CR_ML_MAX_PIXEL_DIM { CR_ML_MAX_PIXEL_DIM } else { w }
+    let ch = if h == 0u32 { 1024u32 } else if h > CR_ML_MAX_PIXEL_DIM { CR_ML_MAX_PIXEL_DIM } else { h }
+    if ctx.sel_mask_id != 0u64 {
+        if store.mask_idx(ctx.sel_mask_id) is .Some(mi) {
+            if store.masks[mi].width < cw { store.masks[mi].width = cw }
+            if store.masks[mi].height < ch { store.masks[mi].height = ch }
+            return mi
+        }
+    }
+    let mid = store.create_mask(cw, ch, 0u8)
+    ctx.sel_mask_id = mid
+    store.mask_idx(mid) ?? 0u64
+}
+
+priv fn cli_resample_rgba(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    if sw == 0u32 || sh == 0u32 || dw == 0u32 || dh == 0u32 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(dw.to_u64() * dh.to_u64() * 4u64)
+    let sx_max = (sw - 1u32).to_f64()
+    let sy_max = (sh - 1u32).to_f64()
+    let step_x = sw.to_f64() / dw.to_f64()
+    let step_y = sh.to_f64() / dh.to_f64()
+    let stride = sw.to_u64() * 4u64
+    let y: u32 = 0u32
+    while y < dh {
+        let fy = geom.clamp_f64((y.to_f64() + 0.5) * step_y - 0.5, 0.0, sy_max)
+        let y0 = std.f64.floor(fy).to_u64()
+        let y1 = if y0 + 1u64 < sh.to_u64() { y0 + 1u64 } else { y0 }
+        let ty = fy - y0.to_f64()
+        let x: u32 = 0u32
+        while x < dw {
+            let fx = geom.clamp_f64((x.to_f64() + 0.5) * step_x - 0.5, 0.0, sx_max)
+            let x0 = std.f64.floor(fx).to_u64()
+            let x1 = if x0 + 1u64 < sw.to_u64() { x0 + 1u64 } else { x0 }
+            let tx = fx - x0.to_f64()
+            let o00 = y0 * stride + x0 * 4u64
+            let o10 = y0 * stride + x1 * 4u64
+            let o01 = y1 * stride + x0 * 4u64
+            let o11 = y1 * stride + x1 * 4u64
+            for c in 0u64..4u64 {
+                let top = src[o00 + c].to_f64() * (1.0 - tx) + src[o10 + c].to_f64() * tx
+                let bot = src[o01 + c].to_f64() * (1.0 - tx) + src[o11 + c].to_f64() * tx
+                let v = geom.clamp_f64(std.f64.round(top * (1.0 - ty) + bot * ty), 0.0, 255.0)
+                out.push(v.to_u8())
+            }
+            x += 1u32
+        }
+        y += 1u32
+    }
+    out
+}
+
+/// Populates empty `TileSurface`s created by headless `pixel.rasterize` on image-fill nodes
+/// from their matching embedded asset blob (`pr.source_asset`), so downstream pixel/ML tools
+/// such as `pixel.remove_bg` operate on the real decoded image instead of blank alpha=0.
+priv fn cli_hydrate_rasterized_assets(
+    d: doc.Doc,
+    mut store: photo.PhotoStore,
+    assets: [codec.BleedAssetBlob],
+    ids: [geom.NodeId],
+) -> bool {
+    if ids.is_empty() || assets.is_empty() { return false }
+    let any = false
+    for i in 0u64..ids.len() {
+        let .Some(ni) = d.idx_of(ids[i]) else { continue }
+        if d.nodes[ni].deleted { continue }
+        let .Some(pr) = d.nodes[ni].pixel.clone() else { continue }
+        if pr.source_asset.is_empty() || pr.width == 0u32 || pr.height == 0u32 { continue }
+        if pr.width > CR_ML_MAX_PIXEL_DIM || pr.height > CR_ML_MAX_PIXEL_DIM { continue }
+        let .Some(si) = store.surface_idx(pr.surface_id) else { continue }
+        if store.surfaces[si].map.len() != 0u64 { continue }
+        let want_name = if d.assets.lookup_str(pr.source_asset) is .Some(am) { am.name.clone() } else { "" }
+        let found: Option<u64> = .None
+        for ai in 0u64..assets.len() {
+            let a = assets[ai]
+            if a.bytes.is_empty() || a.bytes.len() > MAX_ASSET_FILE_BYTES { continue }
+            let fname = if a.ext.is_empty() { a.hash.clone() } else { "${a.hash}.${a.ext}" }
+            if a.hash == pr.source_asset || fname == pr.source_asset || (!want_name.is_empty() && fname == want_name) {
+                found = .Some(ai)
+                break
+            }
+        }
+        let .Some(ai) = found else { continue }
+        let .Ok(img) = raster.decode_image_bytes(assets[ai].bytes.view_of()) else { continue }
+        if img.w == 0u32 || img.h == 0u32 || img.rgba.len() != img.w.to_u64() * img.h.to_u64() * 4u64 { continue }
+        let surf = if img.w == pr.width && img.h == pr.height {
+            photo.TileSurface.from_rgba(pr.surface_id, img.w, img.h, img.rgba.view_of())
+        } else {
+            let scaled = cli_resample_rgba(img.rgba.view_of(), img.w, img.h, pr.width, pr.height)
+            photo.TileSurface.from_rgba(pr.surface_id, pr.width, pr.height, scaled.view_of())
+        }
+        surf.mark_all_dirty()
+        store.surfaces[si] = move surf
+        any = true
+    }
+    any
+}
+
+// ---------------------------------------------------------------------------
+// Command routing & shared headless ML execution (MCP + one-shot CLI `exec`)
+// ---------------------------------------------------------------------------
+
+priv fn cli_canon_ml_cmd(tool_name: str, eff_cmd: str) -> str {
+    let raw = if tool_name == "exec" || tool_name.is_empty() { eff_cmd } else { tool_name }
+    match raw.trim() {
+        "ml.status" | "ml_status" => "ml.status",
+        "ml.preload" | "ml_preload" => "ml.preload",
+        "select.subject" | "select_subject" => "select.subject",
+        "select.object" | "select_object" => "select.object",
+        "pixel.remove_bg" | "pixel_remove_bg" | "remove_bg" => "pixel.remove_bg",
+        _ => "",
+    }
+}
+
+priv fn cli_is_ml_cmd(cmd: str) -> bool {
+    !cli_canon_ml_cmd("", cmd).is_empty()
+}
+
+priv fn cr_ml_fmt_ok(is_mcp: bool, id_raw: str, res_json: str, turn_id: u64, rev: u64) -> str {
+    if is_mcp {
+        agent.format_mcp_tool_ok(id_raw, res_json)
+    } else {
+        agent.format_rpc_ok(id_raw, res_json, turn_id, rev)
+    }
+}
+
+priv fn cr_ml_fmt_err(is_mcp: bool, id_raw: str, code: str, msg: str) -> str {
+    if is_mcp {
+        agent.format_mcp_tool_err(id_raw, "$code: $msg")
+    } else {
+        agent.format_rpc_err(id_raw, code, msg)
+    }
+}
+
+/// Intercepts `ml.status`, `ml.preload`, `select.subject`, `select.object`, and `pixel.remove_bg`
+/// in headless mode using the browser sidecar's WebGPU `/js/bd-ml.js` runtime.
+/// Returns `.None` to fall through to `pkg/agent` (e.g. `model: "classic"`, `dry_run`, or `--renderer cpu`
+/// segmentation, which runs the classic CPU saliency implementation).
+priv fn cr_try_handle_ml_cmd(
+    mut sc: CrSidecar,
+    cmd_ch: std.sync.Channel<CrSrvCmd>,
+    ready_ch: std.sync.Channel<CrSrvReady>,
+    slot: std.sync.Shared<std.sync.Mutex<CrDocSlot>>,
+    cmd: str,
+    params_raw: str,
+    expect_digest: str,
+    req_turn_id: u64,
+    is_mcp: bool,
+    id_raw: str,
+    mut ctx: agent.AgentCtx,
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+    assets: [codec.BleedAssetBlob],
+    mut hist: crdt.History,
+    mut sessions: agent.SessionStore,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, WinApi }
+{
+    if cmd.is_empty() { return .None }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(pd) = (try std.json.Doc.parse_with(params_raw, opts)) else { return .None }
+    let p = pd.root()
+    if !p.is_object() { return .None }
+    if cr_ml_jbool(p, "dry_run", false) { return .None }
+
+    if !expect_digest.trim().is_empty() {
+        let want_d = std.text.ascii_lower_str(expect_digest.trim())
+        let cur_d = agent.doc_digest(d)
+        if want_d != cur_d {
+            return .Some(cr_ml_fmt_err(is_mcp, id_raw, "stale_digest", "Document digest changed since expect_digest"))
+        }
+    }
+
+    let models_dir = cr_models_cache_dir()
+    if cmd == "ml.status" {
+        if !ctx.scope.allows(.Read) { return .None }
+        let st = cr_ml_status(mut sc, cmd_ch, ready_ch, slot, models_dir)
+        return .Some(cr_ml_fmt_ok(is_mcp, id_raw, cr_ml_status_json(st), 0u64, d.rev))
+    }
+    if cmd == "ml.preload" {
+        if !ctx.scope.allows(.Edit) { return .None }
+        let mr = std.text.ascii_lower_str((jdoc_str(p, "model") ?? "").trim())
+        let model = if mr.is_empty() { "fast" } else { mr }
+        if model != "fast" && model != "hd" && model != "ultra" {
+            return .Some(cr_ml_fmt_err(is_mcp, id_raw, "bad_args", "Invalid model '$model' (expected fast, hd, or ultra)"))
+        }
+        let (ok, st, reason) = cr_ml_preload(mut sc, cmd_ch, ready_ch, slot, models_dir, model)
+        return .Some(cr_ml_fmt_ok(is_mcp, id_raw, cr_ml_preload_json(ok, model, st, reason), 0u64, d.rev))
+    }
+
+    if !ctx.scope.allows(.Edit) { return .None }
+    let turn_sid = ctx.agent_sid.clone()
+    if req_turn_id > doc.MAX_SAFE_SEQ {
+        return .Some(cr_ml_fmt_err(is_mcp, id_raw, "bad_args", "'turn_id' exceeds maximum safe integer (${doc.MAX_SAFE_SEQ})"))
+    }
+    if req_turn_id != 0u64 && sessions.turn_owned_by_other(req_turn_id, turn_sid) is .Some(owner) {
+        return .Some(cr_ml_fmt_err(is_mcp, id_raw, "turn_owned_by_other", "Turn $req_turn_id belongs to another agent session ($owner)"))
+    }
+
+    let m_raw = std.text.ascii_lower_str((jdoc_str(p, "model") ?? "").trim())
+    let model_code: u8 = match m_raw {
+        "" | "auto" => 0u8,
+        "fast" => 1u8,
+        "hd" => 2u8,
+        "ultra" => 3u8,
+        "classic" => return .None,
+        _ => return .Some(cr_ml_fmt_err(is_mcp, id_raw, "bad_args", "Invalid model '$m_raw' (expected auto, fast, hd, ultra, or classic)")),
+    }
+
+    // Resolve target pixel layer (matching `host_io.blood` and `rpc.blood` `find_pixel_target`).
+    let id_str = if p.get("id") is .Some(v) && !v.is_null() { jdoc_str(p, "id") ?? "" }
+        else if p.get("node_id") is .Some(v) && !v.is_null() { jdoc_str(p, "node_id") ?? "" }
+        else if p.get("layer") is .Some(v) && !v.is_null() { jdoc_str(p, "layer") ?? "" }
+        else { "" }
+    let nid = if !id_str.is_empty() {
+        let .Some(parsed) = geom.NodeId.parse(id_str.trim()) else { return .None }
+        parsed
+    } else {
+        let pick = geom.NodeId.none()
+        for i in 0u64..ctx.selection.len() {
+            let cid = ctx.selection[i]
+            if d.idx_of(cid) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].pixel is .Some(_) {
+                pick = cid
+                break
+            }
+        }
+        if pick.is_none() { return .None }
+        pick
+    }
+    let .Some(ni) = d.idx_of(nid) else { return .None }
+    if d.nodes[ni].deleted { return .None }
+    let .Some(pr) = d.nodes[ni].pixel.clone() else {
+        if d.nodes[ni].has_image_fill() {
+            return .Some(cr_ml_fmt_err(is_mcp, id_raw, "bad_args", "Node is not a pixel layer yet (call pixel.rasterize first): ${nid.to_key()}"))
+        }
+        return .None
+    }
+    let .Some(si) = store.surface_idx(pr.surface_id) else { return .None }
+    if store.surfaces[si].map.len() == 0u64 && !pr.source_asset.is_empty() {
+        if cli_hydrate_rasterized_assets(d, mut store, assets, [nid]) {
+            ctx.doc_mutated = true
+        }
+    }
+    if sc.mode is .Cpu { return .None }
+    let sw = store.surfaces[si].width
+    let sh = store.surfaces[si].height
+    if sw == 0u32 || sh == 0u32 { return .None }
+
+    let is_select_subj = cmd == "select.subject"
+    let is_select_obj = cmd == "select.object"
+    let sel_op = cr_ml_parse_sel_op(p)
+    let refine = cr_ml_jbool(p, "refine", true)
+    let as_mask = cr_ml_jbool(p, "as_mask", true)
+    let decontam: f32 = if p.get("decontaminate") is .Some(dv) && !dv.is_null() {
+        if dv.as_bool() is .Some(bv) { if bv { 0.7f32 } else { 0.0f32 } }
+        else if dv.as_f64() is .Some(fv) && std.f64.is_finite(fv) { geom.clamp_f32(fv.to_f32(), 0.0f32, 1.0f32) }
+        else { if as_mask { 0.0f32 } else { 0.7f32 } }
+    } else {
+        if as_mask { 0.0f32 } else { 0.7f32 }
+    }
+
+    let coord_space = "surface"
+    let coord_sx = 1.0
+    let coord_sy = 1.0
+    let has_raw_bbox = false
+    let raw_x0 = 0.0; let raw_y0 = 0.0; let raw_x1 = 0.0; let raw_y1 = 0.0
+    let box_rect: Option<geom.Rect> = .None
+    let fg_pts: Vec<geom.Pt> = []
+    let bg_pts: Vec<geom.Pt> = []
+    if is_select_obj {
+        let normalized = cr_ml_jbool(p, "normalized", false)
+        let surface_space = cr_ml_jbool(p, "surface_space", false)
+        let node_space = cr_ml_jbool(p, "node_space", false)
+        let (sx, sy): (f64, f64) = if normalized {
+            coord_space = "normalized"
+            (sw.to_f64(), sh.to_f64())
+        } else if node_space && !surface_space {
+            coord_space = "node"
+            let nw = d.nodes[ni].w
+            let nh = d.nodes[ni].h
+            (if nw > 1.0e-6 && std.f64.is_finite(nw) { sw.to_f64() / nw } else { 1.0 },
+             if nh > 1.0e-6 && std.f64.is_finite(nh) { sh.to_f64() / nh } else { 1.0 })
+        } else {
+            (1.0, 1.0)
+        }
+        coord_sx = sx
+        coord_sy = sy
+        if p.get("fg") is .Some(fga) && fga.is_array() {
+            let rfg = cr_ml_parse_pts(fga)
+            for i in 0u64..rfg.len() {
+                agent.rpc_expand_raw_bbox(mut has_raw_bbox, mut raw_x0, mut raw_y0, mut raw_x1, mut raw_y1, rfg[i].x, rfg[i].y)
+                fg_pts.push(geom.Pt.new(rfg[i].x * sx, rfg[i].y * sy))
+            }
+        }
+        if p.get("bg") is .Some(bga) && bga.is_array() {
+            let rbg = cr_ml_parse_pts(bga)
+            for i in 0u64..rbg.len() {
+                agent.rpc_expand_raw_bbox(mut has_raw_bbox, mut raw_x0, mut raw_y0, mut raw_x1, mut raw_y1, rbg[i].x, rbg[i].y)
+                bg_pts.push(geom.Pt.new(rbg[i].x * sx, rbg[i].y * sy))
+            }
+        }
+        let bx_o = cr_ml_jf64(p, "x")
+        let by_o = cr_ml_jf64(p, "y")
+        let bw_o: Option<f64> = if cr_ml_jf64(p, "w") is .Some(v) { .Some(v) } else { cr_ml_jf64(p, "width") }
+        let bh_o: Option<f64> = if cr_ml_jf64(p, "h") is .Some(v) { .Some(v) } else { cr_ml_jf64(p, "height") }
+        if bx_o is .Some(bx) && by_o is .Some(by) && bw_o is .Some(bw) && bh_o is .Some(bh) && bw > 0.0 && bh > 0.0 {
+            agent.rpc_expand_raw_bbox(mut has_raw_bbox, mut raw_x0, mut raw_y0, mut raw_x1, mut raw_y1, bx, by)
+            agent.rpc_expand_raw_bbox(mut has_raw_bbox, mut raw_x0, mut raw_y0, mut raw_x1, mut raw_y1, bx + bw, by + bh)
+            box_rect = .Some(geom.Rect.new(bx * sx, by * sy, bw * sx, bh * sy).normalize())
+        }
+        if box_rect is .None && fg_pts.is_empty() { return .None }
+    }
+
+    let (crop, clip_box) = cr_ml_seg_crop_for_box(sw, sh, box_rect)
+    if crop.is_empty() { return .None }
+    let (proxy_rgba, pw, ph) = cr_ml_extract_proxy(store.surfaces[si], crop, cr_ml_max_dim(model_code))
+    if pw == 0u32 || ph == 0u32 || proxy_rgba.is_empty() { return .None }
+
+    let seg_out = match cr_ml_segment(mut sc, cmd_ch, ready_ch, slot, models_dir, model_code, pw, ph, move proxy_rgba) {
+        .Ok(so) => move so,
+        .Err(err) => {
+            if sc.mode is .Browser && model_code != 0u8 {
+                return .Some(cr_ml_fmt_err(is_mcp, id_raw, "ml_unavailable", "Headless WebGPU segmentation failed: $err"))
+            }
+            std.sys.Stdio.eprintln("ml warning: browser WebGPU segmentation unavailable ($err); falling back to classic")
+            CrMlSegOut {}
+        }
+    }
+    let eff_code = seg_out.model_code
+    let model_used = if eff_code != 0u8 { cr_ml_model_name(eff_code) } else { "classic" }
+    let arch = cr_ml_model_arch(eff_code)
+    let eff_ms = if eff_code != 0u8 { seg_out.ms } else { 0u32 }
+
+    if is_select_subj || is_select_obj {
+        let mi = cr_ml_ensure_sel_mask(mut ctx, mut store, sw, sh)
+        let dst = std.mem.replace(mut store.masks[mi], photo.MaskSurface.new(0u64, 1u32, 1u32, 0u8))
+        if sel_op is .Replace && (dst.width != sw || dst.height != sh) {
+            dst.clear(); dst.width = sw; dst.height = sh
+        }
+        let used_neural = false
+        if eff_code != 0u8 {
+            if is_select_obj && !fg_pts.is_empty() {
+                let tmp = photo.MaskSurface.new(0u64, sw, sh, 0u8)
+                photo.apply_neural_matte(store.surfaces[si], seg_out.matte.view_of(), seg_out.mw, seg_out.mh, crop, clip_box, fg_pts.view_of(), bg_pts.view_of(), refine, mut tmp, .Replace)
+                let (cov, _, _) = agent.mask_metrics(tmp)
+                if cov >= 0.2 && !cr_ml_fg_pts_missed(tmp, fg_pts.view_of(), sw, sh) {
+                    dst.combine(tmp, sel_op)
+                    used_neural = true
+                }
+            } else {
+                photo.apply_neural_matte(store.surfaces[si], seg_out.matte.view_of(), seg_out.mw, seg_out.mh, crop, clip_box, fg_pts.view_of(), bg_pts.view_of(), refine, mut dst, sel_op)
+                used_neural = true
+            }
+        }
+        if !used_neural {
+            eff_code = 0u8; model_used = "classic"; arch = "classic"; eff_ms = 0u32
+            if is_select_subj {
+                photo.select_subject(store.surfaces[si], mut dst, sel_op)
+            } else if !fg_pts.is_empty() {
+                if box_rect is .Some(br) {
+                    photo.select_object_box_points(store.surfaces[si], mut dst, br, fg_pts.view_of(), bg_pts.view_of(), sel_op)
+                } else {
+                    photo.select_object_points(store.surfaces[si], mut dst, fg_pts.view_of(), bg_pts.view_of(), sel_op)
+                }
+            } else if box_rect is .Some(br) {
+                photo.select_object_box(store.surfaces[si], mut dst, br, sel_op)
+            }
+        }
+        let warn = if is_select_obj {
+            let (nw, nh, fx, fy) = match d.idx_of(nid) {
+                .Some(wni) => (d.nodes[wni].w, d.nodes[wni].h, d.nodes[wni].flip_x, d.nodes[wni].flip_y),
+                .None => (sw.to_f64(), sh.to_f64(), false, false),
+            }
+            agent.rpc_coord_space_warning(
+                coord_space, has_raw_bbox,
+                raw_x0, raw_y0, raw_x1, raw_y1,
+                coord_sx, coord_sy,
+                nw, nh, sw, sh,
+                dst.is_empty() && (sel_op is .Replace),
+                fx, fy,
+            )
+        } else { "" }
+        let res_json = agent.format_seg_select_json(dst, model_used, arch, eff_ms, coord_space, sw, sh, warn)
+        store.masks[mi] = move dst
+        ctx.selection_changed = true
+        return .Some(cr_ml_fmt_ok(is_mcp, id_raw, res_json, 0u64, d.rev))
+    }
+
+    // pixel.remove_bg
+    let before_node = d.nodes[ni].clone()
+    let s = std.mem.replace(mut store.surfaces[si], photo.TileSurface.new(0u64, 1u32, 1u32))
+    let u = photo.TileUndo.begin(s)
+    let mask = photo.MaskSurface.new(0u64, sw, sh, 0u8)
+    let no_pts: Vec<geom.Pt> = []
+    if eff_code != 0u8 {
+        photo.apply_neural_matte(s, seg_out.matte.view_of(), seg_out.mw, seg_out.mh, crop, clip_box, no_pts.view_of(), no_pts.view_of(), refine, mut mask, .Replace)
+    } else {
+        photo.select_subject(s, mut mask, .Replace)
+    }
+    // BiRefNet-lite `hd` (512) can suppress tiny/distant subjects; retry once at `ultra` (1024)
+    // on hardware GPUs reusing the already-loaded weights (matching `host_io.blood`).
+    if mask.is_empty() && eff_code == 2u8 && !seg_out.fallback {
+        let (urgba, upw, uph) = cr_ml_extract_proxy(s, crop, cr_ml_max_dim(3u8))
+        if upw > 0u32 && uph > 0u32 && !urgba.is_empty() {
+            if cr_ml_segment(mut sc, cmd_ch, ready_ch, slot, models_dir, 3u8, upw, uph, move urgba) is .Ok(uso) {
+                eff_code = uso.model_code
+                model_used = cr_ml_model_name(eff_code)
+                arch = cr_ml_model_arch(eff_code)
+                eff_ms = uso.ms
+                photo.apply_neural_matte(s, uso.matte.view_of(), uso.mw, uso.mh, crop, clip_box, no_pts.view_of(), no_pts.view_of(), refine, mut mask, .Replace)
+            }
+        }
+    }
+    if mask.is_empty() && !as_mask {
+        store.surfaces[si] = move s
+        return .Some(cr_ml_fmt_err(is_mcp, id_raw, "refused", "No foreground subject detected; layer left unchanged (try model:'fast' or 'classic', or as_mask:true)"))
+    }
+    if decontam > 0.001f32 && !mask.is_empty() {
+        photo.decontaminate_colors(mut s, mask, decontam, mut u)
+    }
+    if !as_mask {
+        u.capture_all(s)
+        photo.apply_mask_to_surface(mut s, mask, false)
+        s.mark_all_dirty()
+    }
+    store.surfaces[si] = move s
+
+    let mask_id: u64 = 0u64
+    let res_json = ""
+    if as_mask {
+        mask_id = cr_ml_insert_mask(mut store, move mask)
+        if store.mask_idx(mask_id) is .Some(mi) {
+            res_json = agent.format_seg_remove_bg_json(nid, mask_id, true, store.masks[mi], model_used, arch, eff_ms)
+        }
+        let npr = pr.clone()
+        npr.mask_surface_id = mask_id
+        npr.mask_enabled = true
+        npr.mask_inverted = false
+        npr.mask_density = 1.0f32
+        npr.mask_feather = 0.0f32
+        d.nodes[ni].pixel = .Some(move npr)
+        d.nodes[ni].rev += 1u64
+    } else {
+        res_json = agent.format_seg_remove_bg_json(nid, 0u64, false, mask, model_used, arch, eff_ms)
+        d.nodes[ni].rev += 1u64
+    }
+    if ctx.now_ms > 0u64 { d.updated_ms = ctx.now_ms }
+    d.bump()
+
+    let turn_id = if req_turn_id != 0u64 { req_turn_id }
+        else if ctx.active_turn_id != 0u64 { ctx.active_turn_id }
+        else { sessions.alloc_turn_id() }
+    let step_label = if ctx.agent_name.is_empty() { "pixel.remove_bg" } else { "${ctx.agent_name}: pixel.remove_bg" }
+    let after_node = d.get_cloned(nid)
+    let deltas: Vec<crdt.NodeDelta> = [crdt.NodeDelta { id: nid, before: .Some(move before_node), after: move after_node }]
+    agent.clear_agent_redo_branch(mut hist, ctx.agent_peer)
+    let tu_id = store.commit_tile_undo(move u)
+    let _ = hist.push(crdt.HistoryEntry {
+        actor_peer: ctx.agent_peer,
+        is_agent: true,
+        agent_turn_id: turn_id,
+        label: step_label.clone(),
+        ts_ms: ctx.now_ms,
+        deltas: move deltas,
+        has_tile_undo: tu_id != 0u64,
+        tile_undo_id: tu_id,
+    })
+    sessions.record_turn(turn_id, turn_sid, ctx.agent_name, step_label, 1u32, ctx.now_ms)
+    if !ctx.touched_ids.contains(nid) { ctx.touched_ids.push(nid) }
+    ctx.rendered_since_edit = false
+    ctx.doc_mutated = true
+    .Some(cr_ml_fmt_ok(is_mcp, id_raw, res_json, turn_id, d.rev))
+}
+
+/// One-shot sidecar wrapper for `bleed --file/--dir exec` ML commands.
+priv fn cr_try_handle_ml_once(
+    mode: CrRendererMode,
+    explicit_chrome: str,
+    dist_dir: str,
+    tmp_dir: str,
+    cmd: str,
+    params_raw: str,
+    id_raw: str,
+    mut ctx: agent.AgentCtx,
+    mut d: doc.Doc,
+    mut store: photo.PhotoStore,
+    assets: [codec.BleedAssetBlob],
+    mut hist: crdt.History,
+    mut sessions: agent.SessionStore,
+) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, WinApi }
+{
+    let canon = cli_canon_ml_cmd("", cmd)
+    if canon.is_empty() { return .None }
+    let cmd_ch = std.sync.Channel.new<CrSrvCmd>(4u64)
+    let ready_ch = std.sync.Channel.new<CrSrvReady>(4u64)
+    let slot = std.sync.Shared.new_mutex<CrDocSlot>(CrDocSlot {})
+    let res = scope {
+        let t_srv = fork {
+            cr_server_worker(cmd_ch, ready_ch, slot)
+        }
+        let sc = cr_sidecar_new(mode, explicit_chrome, dist_dir, tmp_dir)
+        let out = cr_try_handle_ml_cmd(
+            mut sc, cmd_ch, ready_ch, slot,
+            canon, params_raw, "", 0u64, false, id_raw,
+            mut ctx, mut d, mut store, assets, mut hist, mut sessions,
+        )
+        cr_sidecar_shutdown(move sc)
+        cmd_ch.close()
+        std.tasks.Task.join_ok<()>(move t_srv)
+        out
+    }
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.close_drain(move ready_ch) { move item => cr_drop_srv_ready(move item) }
+    std.sync.Shared.release_mutex(move slot)
+    res
+}
+
+test "cli_ml canonicalizes commands, allowlists cached models, crops boxes, and hydrates rasterized assets" {
+    assert cli_canon_ml_cmd("ml_status", "ml_status") == "ml.status"
+    assert cli_canon_ml_cmd("pixel_remove_bg", "pixel_remove_bg") == "pixel.remove_bg"
+    assert cli_canon_ml_cmd("exec", "select.subject") == "select.subject"
+    assert cli_canon_ml_cmd("exec", "select.object") == "select.object"
+    assert cli_canon_ml_cmd("", "ml.preload") == "ml.preload"
+    assert cli_canon_ml_cmd("exec", "node.create") == ""
+
+    assert cr_ml_model_rel_leaf("data/models/birefnet-lite-q8.bin") == .Some("birefnet-lite-q8.bin")
+    assert cr_ml_model_rel_leaf("data/u2netp-q8.bin") == .Some("u2netp-q8.bin")
+    assert cr_ml_model_rel_leaf("data/models/other.bin") is .None
+    assert cr_ml_model_rel_leaf("data/fonts-catalog.json") is .None
+
+    let (crop, clip) = cr_ml_seg_crop_for_box(200u32, 100u32, .Some(geom.Rect.new(50.0, 20.0, 100.0, 40.0)))
+    assert crop.x == 35i32 && crop.y == 14i32 && crop.w == 130i32 && crop.h == 52i32
+    assert clip == .Some(photo.IRect.new(50i32, 20i32, 100i32, 40i32))
+
+    let s = photo.TileSurface.new(1u64, 16u32, 8u32)
+    s.fill_rect(photo.IRect.new(0i32, 0i32, 16i32, 8i32), geom.Color.rgb_u32(0xcc4422u32))
+    let (px, pw, ph) = cr_ml_extract_proxy(s, photo.IRect.new(0i32, 0i32, 16i32, 8i32), 8u32)
+    assert pw == 8u32 && ph == 4u32 && px.len() == 128u64 && px[0u64] == 0xccu8 && px[3u64] == 255u8
+
+    let src: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8]
+    let rs = cli_resample_rgba(src.view_of(), 2u32, 2u32, 4u32, 4u32)
+    assert rs.len() == 64u64 && rs[0u64] == 255u8 && rs[1u64] == 0u8 && rs[3u64] == 255u8
+
+    // Hydrate an empty rasterized surface from a real PNG asset (1x1 opaque green #00ff00).
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNg+M/wHwAEAQH/cetH5QAAAABJRU5ErkJggg=="
+    let png_b64_b: [u8] = png_b64
+    let .Ok(png) = (try std.enc.base64_decode_vec(png_b64_b, .Standard)) else { assert false; return }
+    let hash = crdt.sha256_hex(png.view_of())
+    let d = doc.Doc.new("hyd", "Hyd", 1u64)
+    let page = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let sid = store.create_surface(2u32, 2u32)
+    let pn = doc.Node.new(geom.NodeId.none(), .Pixel, "Photo")
+    pn.w = 2.0; pn.h = 2.0
+    pn.pixel = .Some(doc.PixelRef { surface_id: sid, width: 2u32, height: 2u32, source_asset: hash.clone() })
+    let pid = d.add_node(page, move pn)
+    let blobs: Vec<codec.BleedAssetBlob> = [codec.BleedAssetBlob { hash, ext: "png", mime: "image/png", bytes: move png }]
+    assert cli_hydrate_rasterized_assets(d, mut store, blobs.view_of(), [pid])
+    let .Some(si) = store.surface_idx(sid) else { assert false; return }
+    let got = store.surfaces[si].to_rgba(photo.IRect.new(0i32, 0i32, 2i32, 2i32))
+    assert got[0u64] == 0u8 && got[1u64] == 255u8 && got[2u64] == 0u8 && got[3u64] == 255u8
+}

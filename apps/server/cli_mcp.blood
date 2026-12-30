@@ -1845,6 +1845,27 @@ priv fn cm_extract_render_orig_args(tool_name: str, args_raw: str) -> str {
     args_raw.clone()
 }
 
+priv fn cm_extract_ml_exec_meta(tool_name: str, args_raw: str) -> (str, str, u64, str) {
+    if tool_name != "exec" { return (args_raw.clone(), "", 0u64, "") }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH }
+    let .Ok(jd) = (try std.json.Doc.parse_with(args_raw, opts)) else { return ("{}", "", 0u64, "") }
+    let r = jd.root()
+    let params = if r.get("params") is .Some(pv) && pv.is_object() { pv.encode() } else { "{}" }
+    let dig = (jdoc_str(r, "expect_digest") ?? "").trim().clone()
+    let tid: u64 = 0u64
+    let terr = ""
+    if r.get("turn_id") is .Some(tv) && !tv.is_null() {
+        match tv.as_u64() {
+            .Some(x) => {
+                if x > doc.MAX_SAFE_SEQ { terr = "'turn_id' exceeds maximum safe integer (${doc.MAX_SAFE_SEQ})" }
+                else { tid = x }
+            }
+            .None => { terr = "'turn_id' must be a non-negative safe integer (<= ${doc.MAX_SAFE_SEQ})" }
+        }
+    }
+    (params, dig, tid, terr)
+}
+
 priv fn cm_ensure_cpu_images(mut st: CmState) needs { std.sys.Fs, std.os.Libc } {
     if st.images_loaded { return }
     st.images = cli_bleed_decode_assets(st.assets.view_of(), st.d)
@@ -2102,15 +2123,35 @@ priv fn cm_handle_local_doc_call(
         || eff_cmd == "text.set" || eff_cmd == "text.style" || eff_cmd == "text.replace"
         || eff_cmd == "fonts.replace_missing" || eff_cmd == "batch.run"
     )
+    let is_font_check = !dry_run && (
+        eff_cmd == "fonts.missing" || tool_name == "fonts_missing"
+        || eff_cmd == "agent.turn_end"
+        || ((eff_cmd == "rules.check" || tool_name == "rules_check") && args_raw.contains("is_turn_end"))
+        || (eff_cmd == "batch.run" && (args_raw.contains("fonts.missing") || args_raw.contains("agent.turn_end") || args_raw.contains("is_turn_end")))
+    )
+    let unprobed_faces = if is_font_check && !(sc.mode is .Cpu) {
+        cr_unprobed_doc_faces(sc.has_face_state, sc.loaded_faces.view_of(), sc.failed_faces.view_of(), st.d, st.catalog)
+    } else {
+        []
+    }
     let metrics_changed = false
     let pre_measured = false
-    if is_layout_run && !has_expect_digest && !(sc.mode is .Cpu) && cr_has_estimated_text(st.d) {
+    let want_pre_measure = !has_expect_digest && !(sc.mode is .Cpu) && (
+        (is_layout_run && cr_has_estimated_text(st.d))
+        || (is_font_check && (!unprobed_faces.is_empty() || (sc.started && cr_has_estimated_text(st.d))))
+    )
+    if want_pre_measure {
         let was_unavail = sc.unavailable
         match cr_measure_doc(
             mut sc, cr_cmd_ch, cr_ready_ch, cr_slot,
-            st.doc_gen, mut st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json, [],
+            st.doc_gen, mut st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json,
+            unprobed_faces.view_of(),
         ) {
-            .Ok(ch) => { if ch { metrics_changed = true }; pre_measured = true }
+            .Ok(ch) => {
+                if ch { metrics_changed = true }
+                pre_measured = true
+                if sc.has_face_state { cr_sync_catalog_loaded(sc.loaded_faces.view_of(), mut st.catalog) }
+            }
             .Err(err) => {
                 if !was_unavail {
                     std.sys.Stdio.eprintln("mcp measure: browser sidecar unavailable ($err); keeping estimated text metrics")
@@ -2119,12 +2160,21 @@ priv fn cm_handle_local_doc_call(
         }
     }
 
+    if sc.has_face_state {
+        cr_sync_catalog_loaded(sc.loaded_faces.view_of(), mut st.catalog)
+    }
     st.ctx.doc_mutated = false
     st.ctx.pending_render = .None
     st.ctx.pending_assets.clear()
     st.ctx.pending_font_loads.clear()
+    st.ctx.pending_rasterize = .None
+    st.ctx.pending_rasterize_ids.clear()
     st.ctx.has_font_face_state = sc.has_face_state
-    if sc.has_face_state && (eff_cmd == "fonts.missing" || tool_name == "fonts_missing" || args_raw.contains("fonts.missing")) {
+    let needs_face_lists = eff_cmd.starts_with("fonts.") || tool_name.starts_with("fonts_")
+        || eff_cmd.starts_with("rules.") || tool_name.starts_with("rules_")
+        || eff_cmd == "agent.turn_end" || eff_cmd == "batch.run"
+        || args_raw.contains("fonts.missing")
+    if sc.has_face_state && needs_face_lists {
         st.ctx.loaded_font_faces = sc.loaded_faces.clone()
         st.ctx.failed_font_faces = sc.failed_faces.clone()
     } else {
@@ -2133,10 +2183,29 @@ priv fn cm_handle_local_doc_call(
     }
     st.ctx.now_ms = wall_now_ms()
 
-    let reply = st.bridge.handle_json(
-        line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
-        mut st.snaps, mut st.catalog, mut st.sessions,
-    )
+    let ml_cmd = if !dry_run { cli_canon_ml_cmd(tool_name, eff_cmd) } else { "" }
+    let ml_reply: Option<str> = if !ml_cmd.is_empty() {
+        let (ml_params, ml_dig, ml_tid, ml_tid_err) = cm_extract_ml_exec_meta(tool_name, args_raw)
+        if !ml_tid_err.is_empty() {
+            .Some(agent.format_mcp_tool_err(id_raw, "bad_args: $ml_tid_err"))
+        } else {
+            cr_try_handle_ml_cmd(
+                mut sc, cr_cmd_ch, cr_ready_ch, cr_slot,
+                ml_cmd, ml_params, ml_dig, ml_tid, true, id_raw,
+                mut st.ctx, mut st.d, mut st.store, st.assets.view_of(),
+                mut st.hist, mut st.sessions,
+            )
+        }
+    } else {
+        .None
+    }
+    let reply = match move ml_reply {
+        .Some(r) => move r,
+        .None => st.bridge.handle_json(
+            line, mut st.ctx, mut st.d, mut st.store, mut st.hist,
+            mut st.snaps, mut st.catalog, mut st.sessions,
+        ),
+    }
     let newly_granted: Vec<str> = []
     for i in 0u64..st.ctx.pending_assets.len() {
         let pa = st.ctx.pending_assets[i]
@@ -2146,6 +2215,11 @@ priv fn cm_handle_local_doc_call(
     }
     let added_assets = cli_bleed_merge_pending_assets(mut st.assets, st.ctx.pending_assets.view_of())
     if added_assets { st.images_loaded = false }
+    if !st.ctx.pending_rasterize_ids.is_empty() {
+        if cli_hydrate_rasterized_assets(st.d, mut st.store, st.assets.view_of(), st.ctx.pending_rasterize_ids.view_of()) {
+            st.ctx.doc_mutated = true
+        }
+    }
 
     if st.ctx.pending_render is .Some(rreq) && !reply.is_empty() {
         let orig_args = cm_extract_render_orig_args(tool_name, args_raw)
@@ -2158,6 +2232,7 @@ priv fn cm_handle_local_doc_call(
                 rreq, orig_args, 0u32, false,
             ) {
                 .Ok(rr) => {
+                    if sc.has_face_state { cr_sync_catalog_loaded(sc.loaded_faces.view_of(), mut st.catalog) }
                     if rreq.kind != "specimen" && !rr.metrics.is_empty() {
                         if cr_apply_text_metrics(mut st.d, rr.metrics.view_of()) {
                             metrics_changed = true
@@ -2214,7 +2289,10 @@ priv fn cm_handle_local_doc_call(
                 st.doc_gen, mut st.d, st.store, st.assets, st.fonts_v, st.luts, st.rules_json,
                 st.ctx.pending_font_loads.view_of(),
             ) {
-                .Ok(ch) => { if ch { metrics_changed = true } }
+                .Ok(ch) => {
+                    if ch { metrics_changed = true }
+                    if sc.has_face_state { cr_sync_catalog_loaded(sc.loaded_faces.view_of(), mut st.catalog) }
+                }
                 .Err(err) => {
                     if !was_unavail {
                         std.sys.Stdio.eprintln("mcp measure: browser sidecar unavailable ($err); keeping estimated text metrics")
