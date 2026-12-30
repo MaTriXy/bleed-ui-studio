@@ -17,7 +17,7 @@ This repository doesn't take external pull requests. You're welcome to read the 
 
 You don't need an account. Leave a way to reach you if you'd like a reply.
 
-**On GitHub.** [Open an issue](https://github.com/R44VC0RP/bleed/issues/new/choose). This is better for anything with steps, screenshots, or a file attached. Issues are public, so don't attach work you want to keep private, or paste a room link or an agent code.
+**On GitHub.** [Open an issue](https://github.com/anomalyco/bleed/issues/new/choose). This is better for anything with steps, screenshots, or a file attached. Issues are public, so don't attach work you want to keep private, or paste a room link or an agent code.
 
 A good bug report says what you did, what you expected, and what happened, along with your browser and operating system. A small `.bleed` file that shows the problem helps a lot.
 
@@ -26,7 +26,7 @@ A good bug report says what you did, what you expected, and what happened, along
 The quickest way is Docker:
 
 ```sh
-git clone https://github.com/R44VC0RP/bleed.git
+git clone https://github.com/anomalyco/bleed.git
 cd bleed
 docker build -t bleed .
 docker run --rm -p 127.0.0.1:48995:48995 bleed

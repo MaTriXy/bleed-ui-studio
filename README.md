@@ -13,7 +13,7 @@
 Layout, photo editing, live shaders, and code share one canvas.<br>
 People and agents can work on the same file.
 
-[**Open the editor**](https://bleed.build/app) &nbsp;·&nbsp; [Website](https://bleed.build) &nbsp;·&nbsp; [Agent docs](https://bleed.build/llms.txt) &nbsp;·&nbsp; [Report an issue](https://github.com/R44VC0RP/bleed/issues/new/choose)
+[**Open the editor**](https://bleed.build/app) &nbsp;·&nbsp; [Website](https://bleed.build) &nbsp;·&nbsp; [Agent docs](https://bleed.build/llms.txt) &nbsp;·&nbsp; [Report an issue](https://github.com/anomalyco/bleed/issues/new/choose)
 
 </div>
 
@@ -21,7 +21,7 @@ People and agents can work on the same file.
 
 Bleed is free and needs no account. Your files stay on your computer, in browser storage, a folder, or a `.bleed` file. It is written in [Blood](https://github.com/anomalyco/blood) (~88% of the repo, ~285k lines; compiled to WebAssembly for the web and native binaries for desktop).
 
-**Desktop (alpha).** Native builds for [macOS](https://bleed.build/download/macos-arm64) (Apple silicon), [Windows](https://bleed.build/download/windows-x86_64) (x64), and [Linux](https://bleed.build/download/linux-x86_64) (x64), with the `bleed` command included. See [Releases](https://github.com/R44VC0RP/bleed/releases) for signing and install notes.
+**Desktop (alpha).** Native builds for [macOS](https://bleed.build/download/macos-arm64) (Apple silicon), [Windows](https://bleed.build/download/windows-x86_64) (x64), and [Linux](https://bleed.build/download/linux-x86_64) (x64), with the `bleed` command included. See [Releases](https://github.com/anomalyco/bleed/releases) for signing and install notes.
 
 ## One canvas, four ways to work
 
@@ -125,7 +125,7 @@ Renders use WebGPU and real fonts when Chrome is installed, and a CPU renderer w
 With Docker:
 
 ```sh
-git clone https://github.com/R44VC0RP/bleed.git
+git clone https://github.com/anomalyco/bleed.git
 cd bleed
 docker build -t bleed .
 docker run --rm -p 127.0.0.1:48995:48995 bleed
@@ -191,7 +191,7 @@ scripts/        builds and asset tools
 Found a bug, or want something Bleed doesn't do?
 
 - **In the app:** choose **Feedback** in the [editor](https://bleed.build/app), at the bottom of the left rail or on the Home bar. It's also in the **?** menu and under <kbd>⌘</kbd> <kbd>K</kbd>.
-- **On GitHub:** [open an issue](https://github.com/R44VC0RP/bleed/issues/new/choose).
+- **On GitHub:** [open an issue](https://github.com/anomalyco/bleed/issues/new/choose).
 
 External pull requests are turned off. [CONTRIBUTING.md](CONTRIBUTING.md) has the details.
 
