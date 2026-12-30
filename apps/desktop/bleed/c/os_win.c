@@ -228,3 +228,10 @@ uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size
 }
 
 void bd_os_pump(void) {}
+
+uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap) {
+    (void)ui_host; (void)out; (void)cap;
+    return 0;
+}
+
+void bd_os_titlebar_action(uint64_t ui_host) { (void)ui_host; }

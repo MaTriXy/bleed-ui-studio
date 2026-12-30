@@ -193,3 +193,10 @@ uint32_t bd_os_clip_read(uint32_t kind, uint8_t *out, size_t cap) {
     gtk_selection_data_free(sel);
     return n > 0 ? (uint32_t)n : 0;
 }
+
+uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap) {
+    (void)ui_host; (void)out; (void)cap;
+    return 0;
+}
+
+void bd_os_titlebar_action(uint64_t ui_host) { (void)ui_host; }

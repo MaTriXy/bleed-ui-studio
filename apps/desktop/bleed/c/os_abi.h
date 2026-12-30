@@ -13,6 +13,11 @@ uint32_t bd_os_clip_write(const uint8_t *text, size_t t, const uint8_t *html, si
 // kind: plain text = 0, HTML = 1, SVG = 2, PNG = 3. Returns required byte count.
 uint32_t bd_os_clip_read(uint32_t kind, uint8_t *out, size_t cap);
 void bd_os_pump(void);
+// macOS full-size-content titlebar double-click bridge (no-op on Windows/Linux).
+// Pass ui_host == 0 to uninstall the monitor. Writes [x, y, bar_h] (top-left pt) and returns 1.
+uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap);
+// Performs the user's AppleActionOnDoubleClick window action (zoom, minimize, or none).
+void bd_os_titlebar_action(uint64_t ui_host);
 #ifdef _WIN32
 uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n);
 #endif
