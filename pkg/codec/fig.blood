@@ -2740,6 +2740,12 @@ priv fn fig_finish_bindings(mut d: doc.Doc, mut vars: FigVariables) {
         for j in 0u64..strokes.len() { fig_finish_paint(mut strokes[j].paint, d, vars, id) }
         d.nodes[i].fills = move fills
         d.nodes[i].strokes = move strokes
+        let patches = std.mem.take(mut d.nodes[i].lazy_overrides)
+        for j in 0u64..patches.len() {
+            for k in 0u64..patches[j].fills.len() { fig_finish_paint(mut patches[j].fills[k], d, vars, id) }
+            for k in 0u64..patches[j].strokes.len() { fig_finish_paint(mut patches[j].strokes[k], d, vars, id) }
+        }
+        d.nodes[i].lazy_overrides = move patches
     }
 }
 
@@ -3786,27 +3792,21 @@ priv struct FigInstances {
     geom_used: u64
     lookup_left: u64 = FIG_MAX_SKIP_STEPS
     copy_bytes_left: u64 = FIG_MAX_BLOB_TOTAL
+    lazy: bool = false
+    indexed: Set<u64> = Set.new()
+    by_scope: Map<str, u64> = Map.new()
+    hops_left: u64 = 4_194_304u64
+    patches_left: u64 = doc.DOC_MAX_LAZY_OVERRIDES
 }
 
 priv fn fig_charge_clone(n: doc.Node, mut ctx: FigInstances) -> Result<(), str> {
     if n.vector is .Some(v) {
         fig_charge_geom(mut ctx.geom_used, v.verbs.len() + v.pts.len() * 2u64)?
     }
-    // Bound amplification of variable-size data as well as the number of nodes.
-    let bytes = n.name.len() + n.children.len() * 16u64 + n.effects.len() * 128u64
-        + n.overrides.len() * 96u64 + n.exports.len() * 64u64 + n.mode_overrides.len() * 64u64
-    for i in 0u64..n.fills.len() {
-        bytes += 512u64 + n.fills[i].stops.len() * 64u64 + n.fills[i].asset_hash.len()
-    }
-    for i in 0u64..n.strokes.len() {
-        let s = n.strokes[i]
-        bytes += 640u64 + s.dash.len() * 8u64 + s.paint.stops.len() * 64u64 + s.paint.asset_hash.len()
-    }
-    for i in 0u64..n.exports.len() { bytes += n.exports[i].suffix.len() }
-    if n.text is .Some(td) {
-        bytes += td.content.len() + td.style.font_family.len() + td.spans.len() * 256u64
-        for i in 0u64..td.spans.len() { bytes += td.spans[i].style.font_family.len() }
-    }
+    fig_charge_bytes(n.copy_bytes(), mut ctx)
+}
+
+priv fn fig_charge_bytes(bytes: u64, mut ctx: FigInstances) -> Result<(), str> {
     if bytes > ctx.copy_bytes_left { return .Err(".fig instance data budget exceeded") }
     ctx.copy_bytes_left -= bytes
     .Ok(())
@@ -3842,11 +3842,44 @@ priv fn fig_guid_matches(nc: FigNodeRaw, key: u64) -> bool {
     false
 }
 
+// Build the lookup table once per queried scope, in the same preorder as the
+// eager search. Stop at each instance; its component starts a separate scope.
+priv fn fig_index_scope(
+    d: doc.Doc, nodes: [FigNodeRaw], mut ctx: FigInstances, scope: u64, parent: u64, depth: u32,
+) -> Result<(), str> {
+    if depth >= FIG_MAX_DEPTH { return .Ok(()) }
+    for i in 0u64..d.nodes[parent].children.len() {
+        if ctx.lookup_left == 0u64 { return .Err(".fig instance override lookup limit exceeded") }
+        ctx.lookup_left -= 1u64
+        let .Some(ci) = d.idx_of(d.nodes[parent].children[i]) else { continue }
+        let ri = ctx.raw_at[ci]
+        if ri < nodes.len() {
+            if nodes[ri].has_guid {
+                let key = "${scope}:${fig_guid_key(nodes[ri].guid)}"
+                if !ctx.by_scope.contains(key) { ctx.by_scope.insert(move key, ci) }
+            }
+            if nodes[ri].override_key is .Some(g) {
+                let key = "${scope}:${fig_guid_key(g)}"
+                if !ctx.by_scope.contains(key) { ctx.by_scope.insert(move key, ci) }
+            }
+        }
+        if !(d.nodes[ci].kind is .Instance) && !d.nodes[ci].children.is_empty() {
+            fig_index_scope(d, nodes, mut ctx, scope, ci, depth + 1u32)?
+        }
+    }
+    .Ok(())
+}
 // Ordinary groups can be omitted from a GUID path. Each nested instance starts
 // a new scope, so a repeated component cannot capture another copy's override.
 priv fn fig_find_override(
     d: doc.Doc, nodes: [FigNodeRaw], mut ctx: FigInstances, parent: u64, key: u64, depth: u32,
 ) -> Result<Option<u64>, str> {
+    if ctx.lazy {
+        if ctx.lookup_left == 0u64 { return .Err(".fig instance override lookup limit exceeded") }
+        ctx.lookup_left -= 1u64
+        if ctx.indexed.insert(parent) { fig_index_scope(d, nodes, mut ctx, parent, parent, 0u32)? }
+        return .Ok(ctx.by_scope.lookup("${parent}:$key"))
+    }
     if depth >= FIG_MAX_DEPTH { return .Ok(.None) }
     for i in 0u64..d.nodes[parent].children.len() {
         if ctx.lookup_left == 0u64 { return .Err(".fig instance override lookup limit exceeded") }
@@ -3869,107 +3902,131 @@ priv fn fig_pin(mut d: doc.Doc, instance: u64, target: u64, prop: str) {
     d.nodes[instance].overrides.push(doc.PropOverride { key: move key, val: "" })
 }
 
-priv fn fig_apply_override(
-    mut d: doc.Doc, instance: u64, target: u64, ov: FigNodeRaw, split_vector: bool,
-    asset_dims: Map<str, (u32, u32)>, has_bundle: bool, vars: FigVariables, mut warnings: Vec<str>,
-) {
-    if !ov.mode_choices.is_empty() {
-        d.nodes[target].mode_overrides = fig_mode_choices(vars, ov.mode_choices.view_of())
+priv fn fig_record_override(
+    mut d: doc.Doc, mut ctx: FigInstances, instance: u64, target: u64,
+    hops: [geom.NodeId], move p: doc.LazyOverride,
+) -> Result<(), str> {
+    let id = d.nodes[target].id
+    if ctx.lazy && instance != target {
+        if hops.len() >= FIG_MAX_DEPTH.to_u64() || hops.len() + 1u64 > ctx.hops_left
+            || d.nodes[instance].lazy_overrides.len() >= doc.DOC_MAX_NODE_OVERRIDES
+            || ctx.patches_left == 0u64 { return .Err(".fig instance override limit exceeded") }
+        ctx.patches_left -= 1u64
+        ctx.hops_left -= hops.len() + 1u64
+        for j in 0u64..hops.len() { p.path.push(hops[j]) }
+        p.path.push(id)
+        fig_charge_bytes(p.copy_bytes(), mut ctx)?
+        d.nodes[instance].lazy_overrides.push(move p)
+    } else {
+        d.nodes[target].apply_lazy_override(p)
+        p.pin(id, mut d.nodes[instance].overrides)
     }
-    if ov.has_name {
-        d.nodes[target].name = ov.name.clone()
-        fig_pin(mut d, instance, target, "name")
-    }
-    if ov.has_visible {
-        d.nodes[target].visible = ov.visible
-        fig_pin(mut d, instance, target, "visible")
-    }
-    if ov.has_opacity {
-        d.nodes[target].opacity = ov.opacity
-        fig_pin(mut d, instance, target, "opacity")
-    }
-    if ov.has_blend {
-        d.nodes[target].blend = fig_map_blend(ov.blend_name, mut warnings)
-        fig_pin(mut d, instance, target, "blend")
-    }
-    if ov.has_size {
-        d.nodes[target].w = ov.size_x
-        d.nodes[target].h = ov.size_y
-        fig_pin(mut d, instance, target, "size")
-    }
-    if ov.has_corner_radius || ov.has_smoothing || ov.has_r_tl || ov.has_r_tr || ov.has_r_br || ov.has_r_bl {
-        fig_apply_radii(mut d.nodes[target].radii, ov)
-        fig_pin(mut d, instance, target, "radii")
-    }
-    if ov.has_effects {
-        let effects = fig_effects(ov.effects.view_of(), mut d, mut warnings)
-        d.nodes[target].effects = move effects
-        fig_pin(mut d, instance, target, "effects")
-    }
-    let fi = target
-    let si = target
-    if split_vector && d.nodes[target].children.len() == 2u64 {
-        if d.idx_of(d.nodes[target].children[0u64]) is .Some(i) { fi = i }
-        if d.idx_of(d.nodes[target].children[1u64]) is .Some(i) { si = i }
-    }
-    if ov.has_fills {
-        let fills = fig_fills(ov.fills.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
-        d.nodes[fi].fills = move fills
-        fig_pin(mut d, instance, fi, "fills")
-    }
-    if ov.has_strokes {
-        let paints = fig_fills(ov.strokes.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
-        let strokes: Vec<doc.Stroke> = []
-        for i in 0u64..paints.len() {
-            let stroke = if i < d.nodes[si].strokes.len() {
-                std.mem.replace(mut d.nodes[si].strokes[i], doc.Stroke {})
-            } else {
-                doc.Stroke { align: .Center }
-            }
-            stroke.paint = std.mem.replace(mut paints[i], doc.Paint {})
-            strokes.push(move stroke)
-        }
-        d.nodes[si].strokes = move strokes
-    }
-    if ov.has_stroke_weight {
-        for i in 0u64..d.nodes[si].strokes.len() {
-            d.nodes[si].strokes[i].weight = ov.stroke_weight
-            d.nodes[si].strokes[i].sides = geom.Insets.all(ov.stroke_weight)
-            d.nodes[si].strokes[i].per_side = false
-        }
-    }
-    if ov.has_strokes || ov.has_stroke_weight { fig_pin(mut d, instance, si, "strokes") }
-    let style = ov.has_font || ov.has_font_size || ov.has_line_height || ov.has_letter_spacing
-        || ov.has_para_spacing || ov.has_para_indent || ov.has_fills || ov.text_data.has_styles
-        || !ov.text_decor.is_empty() || !ov.text_case.is_empty() || !ov.text_align_h.is_empty()
-        || !ov.text_align_v.is_empty() || !ov.text_auto_resize.is_empty() || !ov.text_truncation.is_empty() || ov.has_max_lines
-    if d.nodes[target].kind is .Text && (ov.has_text || style) {
-        let prev = std.mem.replace(mut d.nodes[target].text, .None)
-        if prev is .Some(td) {
-            fig_apply_text(mut td, ov, d.nodes[target].fills.view_of(), vars, mut warnings)
-            d.nodes[target].text = .Some(move td)
-            if ov.text_data.has_characters { fig_pin(mut d, instance, target, "text") }
-            if style { fig_pin(mut d, instance, target, "text_style") }
-        }
-    }
+    .Ok(())
 }
 
+priv fn fig_apply_override(
+    mut d: doc.Doc, mut ctx: FigInstances, instance: u64, target: u64, hops: [geom.NodeId],
+    ov: FigNodeRaw, split_vector: bool, asset_dims: Map<str, (u32, u32)>, has_bundle: bool,
+    vars: FigVariables, mut warnings: Vec<str>,
+) -> Result<(), str> {
+    let p = doc.LazyOverride {}
+    if !ov.mode_choices.is_empty() {
+        p.has_modes = true
+        p.mode_overrides = fig_mode_choices(vars, ov.mode_choices.view_of())
+    }
+    if ov.has_name { p.name = .Some(ov.name.clone()) }
+    if ov.has_visible { p.visible = .Some(ov.visible) }
+    if ov.has_opacity { p.opacity = .Some(ov.opacity) }
+    if ov.has_blend { p.blend = .Some(fig_map_blend(ov.blend_name, mut warnings)) }
+    if ov.has_size { p.size = .Some((ov.size_x, ov.size_y)) }
+    if ov.has_corner_radius { p.radii_mask = 15u32 }
+    if !ov.has_radii_indep || ov.radii_indep {
+        if ov.has_r_tl { p.radii_mask = p.radii_mask | 1u32 }
+        if ov.has_r_tr { p.radii_mask = p.radii_mask | 2u32 }
+        if ov.has_r_br { p.radii_mask = p.radii_mask | 4u32 }
+        if ov.has_r_bl { p.radii_mask = p.radii_mask | 8u32 }
+    }
+    if ov.has_smoothing { p.radii_mask = p.radii_mask | 16u32 }
+    fig_apply_radii(mut p.radii, ov)
+    if ov.has_effects {
+        p.has_effects = true
+        p.effects = fig_effects(ov.effects.view_of(), mut d, mut warnings)
+    }
+    if ov.has_fills {
+        p.has_fills = true
+        p.fills = fig_fills(ov.fills.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
+    }
+    if ov.has_strokes {
+        p.has_strokes = true
+        p.strokes = fig_fills(ov.strokes.view_of(), asset_dims, has_bundle, vars, mut d, mut warnings)
+    }
+    if ov.has_stroke_weight { p.stroke_weight = .Some(ov.stroke_weight) }
+    if split_vector && d.nodes[target].children.len() == 2u64 {
+        if p.has_fills && d.idx_of(d.nodes[target].children[0u64]) is .Some(fi) {
+            let fp = doc.LazyOverride { has_fills: true, fills: std.mem.take(mut p.fills) }
+            p.has_fills = false
+            fig_record_override(mut d, mut ctx, instance, fi, hops, move fp)?
+        }
+        if (p.has_strokes || p.stroke_weight.is_some()) && d.idx_of(d.nodes[target].children[1u64]) is .Some(si) {
+            let sp = doc.LazyOverride { has_strokes: p.has_strokes, strokes: std.mem.take(mut p.strokes), stroke_weight: p.stroke_weight }
+            p.has_strokes = false
+            p.stroke_weight = .None
+            fig_record_override(mut d, mut ctx, instance, si, hops, move sp)?
+        }
+    }
+    if d.nodes[target].kind is .Text && d.nodes[target].text is .Some(td) {
+        let mask = 0u32
+        if ov.has_font { mask = mask | doc.TEXT_FONT }
+        if ov.has_font_size { mask = mask | doc.TEXT_SIZE }
+        if ov.has_line_height { mask = mask | doc.TEXT_LINE }
+        if ov.has_letter_spacing { mask = mask | doc.TEXT_LETTER }
+        if ov.has_para_spacing { mask = mask | doc.TEXT_SPACING }
+        if ov.has_para_indent { mask = mask | doc.TEXT_INDENT }
+        if !ov.text_decor.is_empty() { mask = mask | doc.TEXT_DECOR }
+        if !ov.text_case.is_empty() { mask = mask | doc.TEXT_CASE }
+        if ov.has_fills { mask = mask | doc.TEXT_COLOR }
+        if !ov.text_align_h.is_empty() { mask = mask | doc.TEXT_ALIGN_H }
+        if !ov.text_align_v.is_empty() { mask = mask | doc.TEXT_ALIGN_V }
+        if !ov.text_auto_resize.is_empty() || !ov.text_truncation.is_empty() { mask = mask | doc.TEXT_RESIZE }
+        if ov.has_max_lines { mask = mask | doc.TEXT_LINES }
+        if ov.text_data.has_styles { mask = mask | doc.TEXT_SPANS }
+        p.has_text_chars = ov.text_data.has_characters
+        p.has_text_style = mask != 0u32
+        p.text_mask = mask
+        if p.has_text_chars || p.has_text_style {
+            p.text.style = td.style.clone()
+            if ov.text_data.has_styles && !p.has_text_chars { p.text.content = td.content.clone() }
+            fig_apply_text(mut p.text, ov, p.fills.view_of(), vars, mut warnings)
+        }
+    }
+    fig_record_override(mut d, mut ctx, instance, target, hops, move p)
+}
 priv fn fig_apply_overrides(
     mut d: doc.Doc, nodes: [FigNodeRaw], mut ctx: FigInstances, instance: u64, base: u64,
     overrides: [FigNodeRaw], asset_dims: Map<str, (u32, u32)>, has_bundle: bool,
-    vars: FigVariables, mut warnings: Vec<str>, depth: u32,
+    vars: FigVariables, mut warnings: Vec<str>, depth: u32, prefix: [geom.NodeId],
 ) -> Result<(), str> {
     if depth > FIG_MAX_DEPTH { return .Err(".fig instance override depth limit exceeded") }
     for i in 0u64..overrides.len() {
         let ov = overrides[i]
         let .Some(path) = ov.guid_path else { continue }
         let target = base
+        let hops: Vec<geom.NodeId> = []
+        for k in 0u64..prefix.len() { hops.push(prefix[k]) }
         let found = true
         for j in 0u64..path.len() {
             let key = fig_guid_key(path[j])
             if j == 0u64 && d.idx_of(d.nodes[base].component_id) is .Some(ci) {
                 let ri = ctx.raw_at[ci]
                 if ri < nodes.len() && fig_guid_matches(nodes[ri], key) { continue }
+            }
+            if ctx.lazy && d.nodes[target].lazy_children {
+                let .Some(mi) = d.idx_of(d.nodes[target].component_id) else { found = false; break }
+                if target != instance {
+                    if hops.len() >= FIG_MAX_DEPTH.to_u64() { return .Err(".fig instance override depth limit exceeded") }
+                    hops.push(d.nodes[target].id)
+                }
+                target = mi
             }
             let .Some(child) = fig_find_override(d, nodes, mut ctx, target, key, 0u32)? else {
                 found = false
@@ -3983,7 +4040,7 @@ priv fn fig_apply_overrides(
         }
         let ri = ctx.raw_at[target]
         let split = ri < nodes.len() && nodes[ri].node_type == "VECTOR" && d.nodes[target].kind is .Group
-        fig_apply_override(mut d, instance, target, ov, split, asset_dims, has_bundle, vars, mut warnings)
+        fig_apply_override(mut d, mut ctx, instance, target, hops.view_of(), ov, split, asset_dims, has_bundle, vars, mut warnings)?
         if ov.has_symbol_id {
             let .Some(ci) = d.idx_of(d.nodes[target].component_id) else { continue }
             let cri = ctx.raw_at[ci]
@@ -3994,7 +4051,7 @@ priv fn fig_apply_overrides(
         }
         if !ov.symbol_overrides.is_empty() {
             fig_apply_overrides(mut d, nodes, mut ctx, instance, target, ov.symbol_overrides.view_of(),
-                asset_dims, has_bundle, vars, mut warnings, depth + 1u32)?
+                asset_dims, has_bundle, vars, mut warnings, depth + 1u32, hops.view_of())?
         }
     }
     .Ok(())
@@ -4037,13 +4094,23 @@ priv fn fig_inherit_instance(mut d: doc.Doc, ii: u64, ci: u64, nc: FigNodeRaw) {
     if d.nodes[ii].radii != d.nodes[ci].radii { fig_pin(mut d, ii, ii, "radii") }
 }
 
-// Count the expanded tree before allocating any copies. A small chain of components
-// that each contain two instances of the next component can otherwise exhaust memory.
+// Count the virtual tree once per node. Saturate the estimate, but keep walking
+// every dependency to validate cycles and the longest path through shared masters.
+priv const FIG_EAGER_NODES: u64 = 65_536u64
+priv const FIG_EAGER_GEOM: u64 = 1_000_000u64
+
 priv struct FigInstancePlan {
     state: Vec<u8>
     sizes: Vec<u64>
-    remaining: u64
+    geometry: Vec<u64>
+    heights: Vec<u32>
+    nodes: u64
+    geom_items: u64 = 0u64
     order: Vec<(u64, u64)> = []
+}
+
+priv fn fig_estimate(a: u64, b: u64, limit: u64) -> u64 {
+    if a >= limit || b > limit - a { limit } else { a + b }
 }
 
 priv fn fig_plan_subtree(
@@ -4054,39 +4121,55 @@ priv fn fig_plan_subtree(
         fig_warn(mut warnings, "fig.instance_cycle: skipped expansion of a cyclic component reference")
         return .Ok(0u64)
     }
-    if plan.state[ni] == 2u8 { return .Ok(plan.sizes[ni]) }
+    if plan.state[ni] == 2u8 {
+        if depth + plan.heights[ni] > FIG_MAX_DEPTH { return .Err(".fig instance dependency depth limit exceeded") }
+        return .Ok(plan.sizes[ni])
+    }
     plan.state[ni] = 1u8
     let size = 1u64
+    let items = d.nodes[ni].geometry_items()
+    let height = 0u32
     if d.nodes[ni].kind is .Instance && d.nodes[ni].children.is_empty()
         && d.idx_of(d.nodes[ni].component_id) is .Some(ci) && d.nodes[ci].kind is .Component
-        && !d.nodes[ci].children.is_empty() {
+        && !d.nodes[ci].deleted && !d.nodes[ci].children.is_empty() {
         size = fig_plan_subtree(d, ci, mut plan, depth + 1u32, mut warnings)?
+        height = plan.heights[ci] + 1u32
+        items = plan.geometry[ci]
         if size != 0u64 {
-            // The root is already serialized. Descendants will be fresh copies.
-            if size - 1u64 > plan.remaining { return .Err(".fig instance expansion exceeds node limit") }
-            plan.remaining -= size - 1u64
+            plan.nodes = fig_estimate(plan.nodes, size - 1u64, FIG_EAGER_NODES + 1u64)
+            plan.geom_items = fig_estimate(plan.geom_items, items, FIG_EAGER_GEOM + 1u64)
             plan.order.push((ni, ci))
         }
     } else {
         for i in 0u64..d.nodes[ni].children.len() {
             let .Some(child) = d.idx_of(d.nodes[ni].children[i]) else { continue }
+            if d.nodes[child].deleted { continue }
             let child_size = fig_plan_subtree(d, child, mut plan, depth + 1u32, mut warnings)?
-            if child_size == 0u64 { size = 0u64; break }
-            size += child_size
+            if child_size == 0u64 { size = 0u64 }
+            else if size != 0u64 { size = fig_estimate(size, child_size, FIG_EAGER_NODES + 2u64) }
+            items = fig_estimate(items, plan.geometry[child], FIG_EAGER_GEOM + 1u64)
+            if plan.heights[child] + 1u32 > height { height = plan.heights[child] + 1u32 }
         }
     }
     plan.state[ni] = 2u8
     plan.sizes[ni] = size
+    plan.geometry[ni] = items
+    plan.heights[ni] = height
     .Ok(size)
 }
 
-priv fn fig_plan_instances(d: doc.Doc, mut warnings: Vec<str>) -> Result<Vec<(u64, u64)>, str> {
+priv fn fig_plan_instances(d: doc.Doc, mut warnings: Vec<str>) -> Result<(Vec<(u64, u64)>, bool), str> {
     let n = d.nodes.len()
     if n > FIG_MAX_NODES { return .Err(".fig instance expansion exceeds node limit") }
     let plan = FigInstancePlan {
         state: Vec.zeroed_u8(n),
         sizes: Vec.filled(n, 0u64),
-        remaining: FIG_MAX_NODES - n,
+        geometry: Vec.filled(n, 0u64),
+        heights: Vec.filled(n, 0u32),
+        nodes: n,
+    }
+    for i in 0u64..n {
+        plan.geom_items = fig_estimate(plan.geom_items, d.nodes[i].geometry_items(), FIG_EAGER_GEOM + 1u64)
     }
     // Seed only from instances reachable from visible document pages; fig_plan_subtree
     // pulls in referenced detached (internalOnly) component masters transitively.
@@ -4113,7 +4196,8 @@ priv fn fig_plan_instances(d: doc.Doc, mut warnings: Vec<str>) -> Result<Vec<(u6
             }
         }
     }
-    .Ok(move plan.order)
+    let lazy = plan.nodes > FIG_EAGER_NODES || plan.geom_items > FIG_EAGER_GEOM
+    .Ok((move plan.order, lazy))
 }
 
 /// Drops `internalOnly`-canvas `SYMBOL` subtrees that no kept visible-page node references
@@ -4395,8 +4479,8 @@ priv fn fig_build_doc(
 
     d.rebuild_tree()
     if has_instances {
-        // Pass 4: materialize nested instances before the trees that contain them.
-        let order = fig_plan_instances(d, mut warnings)?
+        // Pass 4: inherit in dependency order, keeping large graphs as references.
+        let (order, lazy) = fig_plan_instances(d, mut warnings)?
         // Pass 3 already enforced FIG_MAX_GEOM_ITEMS on decode work (including discarded
         // duplicate fillGeometry); charge instance cloning against actual retained geometry.
         let retained_geom: u64 = 0u64
@@ -4406,18 +4490,19 @@ priv fn fig_build_doc(
                 retained_geom = if cost > FIG_MAX_GEOM_ITEMS - retained_geom { FIG_MAX_GEOM_ITEMS } else { retained_geom + cost }
             }
         }
-        let ctx = FigInstances { raw_at: Vec.filled(d.nodes.len(), n), geom_used: retained_geom }
+        let ctx = FigInstances { raw_at: Vec.filled(d.nodes.len(), n), geom_used: retained_geom, lazy }
         for j in 0u64..n {
             if d.idx_of(kept_id[j]) is .Some(ni) { ctx.raw_at[ni] = j }
         }
         for j in 0u64..order.len() {
             let (ii, ci) = order[j]
             let raw = ctx.raw_at[ii]
-            fig_charge_clone(d.nodes[ci], mut ctx)?
+            fig_charge_bytes(d.nodes[ci].copy_bytes(false), mut ctx)?
             fig_inherit_instance(mut d, ii, ci, msg.nodes[raw])
-            fig_clone_children(mut d, ci, ii, mut ctx, 0u32)?
+            if lazy { d.nodes[ii].lazy_children = true; d.nodes[ii].expanded = false }
+            else { fig_clone_children(mut d, ci, ii, mut ctx, 0u32)? }
             fig_apply_overrides(mut d, msg.nodes.view_of(), mut ctx, ii, ii, msg.nodes[raw].symbol_overrides.view_of(),
-                asset_dims, has_bundle, vars, mut warnings, 0u32)?
+                asset_dims, has_bundle, vars, mut warnings, 0u32, [])?
         }
         if !order.is_empty() { d.recompute_all_transforms() }
     }
@@ -6226,8 +6311,8 @@ test ".fig import: repeated nested instances are bounded before cloning" {
         master = parent
     }
     let warnings: Vec<str> = []
-    let .Err(err) = fig_plan_instances(d, mut warnings) else { assert false; return }
-    assert err.contains("node limit") && d.nodes.len() == 64u64
+    let .Ok((order, lazy)) = fig_plan_instances(d, mut warnings) else { assert false; return }
+    assert lazy && order.len() == 40u64 && d.nodes.len() == 64u64
 }
 
 priv fn fig_test_put_gh8_nc(
@@ -6333,8 +6418,139 @@ test ".fig import: unused internalOnly nested symbols are pruned while reachable
     let .Some(first_a) = imp_b.doc.get_cloned(use_b.children[0u64]) else { assert false; return }
     assert first_a.children.len() == 32u64
 
-    // 3. Referencing C from the visible page still enforces the node-expansion budget.
+    // 3. C stays small until explicitly expanded. A deep request is atomic.
     let raw_c = fig_test_build_internal_lib(2u32, false)
-    let .Err(err) = import_fig(raw_c.view_of(), "use-c.fig", 1u64) else { assert false; return }
-    assert err.contains("node limit")
+    let .Ok(imp_c) = import_fig(raw_c.view_of(), "use-c.fig", 1u64) else { assert false; return }
+    let d = imp_c.doc
+    let .Some(page) = d.get_cloned(d.pages[0u64]) else { assert false; return }
+    let id = page.children[1u64]
+    assert d.has_lazy_children(id) && d.live_count() < 600u64
+    assert d.expand_instance_shallow(id) == .Ok(true)
+    let .Some(use_c) = d.get_cloned(id) else { assert false; return }
+    assert use_c.children.len() == 480u64 && d.has_lazy_children(use_c.children[0u64])
+    let count = d.nodes.len()
+    let .Err(err) = d.expand_instance_deep(id, FIG_MAX_NODES, FIG_MAX_GEOM_ITEMS) else { assert false; return }
+    assert err.contains("node limit") && d.nodes.len() == count
+}
+
+priv fn fig_test_graph_node(id: u32, parent: u32, kind: str, master: u32) -> FigNodeRaw {
+    let n = fig_node_raw_default()
+    n.has_guid = true
+    n.guid = FigGuid { session: 1u32, local: id }
+    n.node_type = kind.clone()
+    n.has_parent = parent != 0u32
+    n.parent_guid = FigGuid { session: 1u32, local: parent }
+    n.has_size = true
+    n.size_x = 120.0
+    n.size_y = 40.0
+    n.has_symbol_id = master != 0u32
+    n.symbol_id = FigGuid { session: 1u32, local: master }
+    n
+}
+
+test ".fig lazy import: 615090 descendants on one page, 794870 total, nested overrides and exports" {
+    let msg = FigMessageRaw { msg_type: "", paste_asset_type: "", nodes: [], blobs: [] }
+    for i in 1u32..4u32 {
+        let page = fig_test_graph_node(i, 0u32, "CANVAS", 0u32)
+        page.internal_only = i == 3u32
+        msg.nodes.push(move page)
+    }
+    msg.nodes.push(fig_test_graph_node(4u32, 3u32, "SYMBOL", 0u32))
+    msg.nodes.push(fig_test_graph_node(5u32, 3u32, "SYMBOL", 0u32))
+    for i in 0u32..10u32 {
+        let nested = fig_test_graph_node(i + 10u32, 4u32, "INSTANCE", 5u32)
+        nested.has_visible = true
+        nested.visible = i == 0u32
+        nested.override_key = .Some(FigGuid { session: 2u32, local: i + 10u32 })
+        msg.nodes.push(move nested)
+    }
+    for i in 0u32..100u32 {
+        let leaf = fig_test_graph_node(i + 20u32, 5u32, if i == 0u32 { "TEXT" } else { "ROUNDED_RECTANGLE" }, 0u32)
+        leaf.has_visible = true
+        leaf.visible = i == 1u32
+        if i == 0u32 {
+            leaf.has_text = true
+            leaf.text_data.has_characters = true
+            leaf.text_data.characters = "Source"
+        }
+        msg.nodes.push(move leaf)
+    }
+    msg.nodes.push(fig_test_graph_node(120u32, 1u32, "FRAME", 0u32))
+    for i in 0u32..787u32 {
+        let inst = fig_test_graph_node(121u32 + i, if i < 609u32 { 120u32 } else { 2u32 }, "INSTANCE", 4u32)
+        inst.has_visible = true
+        inst.visible = i == 0u32
+        if i == 0u32 {
+            let ov = fig_node_raw_default()
+            ov.guid_path = .Some([msg.nodes[3u64].guid, FigGuid { session: 2u32, local: 10u32 }])
+            let text = fig_node_raw_default()
+            text.guid_path = .Some([FigGuid { session: 1u32, local: 20u32 }])
+            text.has_visible = true
+            text.visible = true
+            text.has_text = true
+            text.text_data.has_characters = true
+            text.text_data.characters = "Live copy"
+            ov.symbol_overrides.push(move text)
+            inst.symbol_overrides.push(move ov)
+            let fill = fig_node_raw_default()
+            fill.guid_path = .Some([FigGuid { session: 1u32, local: 10u32 }, FigGuid { session: 1u32, local: 21u32 }])
+            let paint = fig_default_paint()
+            paint.color = geom.Color.rgb_u32(0x00ff00u32)
+            fill.has_fills = true
+            fill.fills.push(move paint)
+            inst.symbol_overrides.push(move fill)
+        }
+        msg.nodes.push(move inst)
+    }
+    let warnings: Vec<str> = []
+    let dims: Map<str, (u32, u32)> = Map.new()
+    let .Ok(d) = fig_build_doc(msg, "Large", 1u64, dims, false, mut warnings) else { assert false; return }
+    assert warnings.is_empty() && d.pages.len() == 2u64 && d.live_count() < 1000u64
+    let .Some(page) = d.get_cloned(d.pages[0u64]) else { assert false; return }
+    let .Some(frame) = d.get_cloned(page.children[0u64]) else { assert false; return }
+    assert frame.children.len() == 609u64
+    let svg = export_svg(d, [frame.id])
+    assert svg.contains("Live copy") && svg.contains("#00ff00") && !svg.contains("Source")
+    assert export_html(d, frame.id, false).contains("Live copy")
+    assert !export_pdf(d, [frame.id]).is_empty()
+    let files = export_project_files(d)
+    let .Ok(reopened) = import_project_files(files.view_of()) else { assert false; return }
+    assert reopened.live_count() == d.live_count() && reopened.has_lazy_children(frame.children[0u64])
+    assert export_svg(reopened, [frame.id]) == svg
+    assert gen_code_limited(reopened, frame.id, "html", 10u32).contains("Live copy")
+    assert gen_react(reopened, frame.children[0u64]).contains("Live copy")
+    assert d.live_count() < 1000u64
+}
+
+test ".fig lazy import: exponential component pairs remain bounded and longest paths are checked" {
+    let msg = FigMessageRaw { msg_type: "", paste_asset_type: "", nodes: [], blobs: [] }
+    msg.nodes.push(fig_test_graph_node(1u32, 0u32, "CANVAS", 0u32))
+    let lib = fig_test_graph_node(2u32, 0u32, "CANVAS", 0u32)
+    lib.internal_only = true
+    msg.nodes.push(move lib)
+    msg.nodes.push(fig_test_graph_node(3u32, 1u32, "INSTANCE", 4u32))
+    for i in 0u32..31u32 {
+        let id = 4u32 + i * 3u32
+        msg.nodes.push(fig_test_graph_node(id, 2u32, "SYMBOL", 0u32))
+        for j in 1u32..3u32 {
+            if i == 30u32 { msg.nodes.push(fig_test_graph_node(id + j, id, "ROUNDED_RECTANGLE", 0u32)) }
+            else { msg.nodes.push(fig_test_graph_node(id + j, id, "INSTANCE", id + 3u32)) }
+        }
+    }
+    let warnings: Vec<str> = []
+    let dims: Map<str, (u32, u32)> = Map.new()
+    let .Ok(d) = fig_build_doc(msg, "Pairs", 1u64, dims, false, mut warnings) else { assert false; return }
+    let .Some(pg) = d.get_cloned(d.pages[0u64]) else { assert false; return }
+    let id = pg.children[0u64]
+    assert d.has_lazy_children(id) && d.live_count() < 100u64
+    let .Err(e) = d.expand_instance_deep(id, FIG_MAX_NODES, FIG_MAX_GEOM_ITEMS) else { assert false; return }
+    assert e.contains("node limit") && d.live_count() < 100u64
+    // A second root reaches the cached graph via two extra component boundaries.
+    msg.nodes.push(fig_test_graph_node(101u32, 1u32, "INSTANCE", 102u32))
+    msg.nodes.push(fig_test_graph_node(102u32, 2u32, "SYMBOL", 0u32))
+    msg.nodes.push(fig_test_graph_node(103u32, 102u32, "INSTANCE", 104u32))
+    msg.nodes.push(fig_test_graph_node(104u32, 2u32, "SYMBOL", 0u32))
+    msg.nodes.push(fig_test_graph_node(105u32, 104u32, "INSTANCE", 4u32))
+    let .Err(depth_err) = fig_build_doc(msg, "Deep", 1u64, dims, false, mut warnings) else { assert false; return }
+    assert depth_err.contains("depth")
 }

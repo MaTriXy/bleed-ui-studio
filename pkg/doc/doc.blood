@@ -575,6 +575,12 @@ pub fn Doc.recompute_all_transforms(mut d: Doc) {
     for i in 0u64..pages.len() {
         d.recompute_xf_rec(pages[i], geom.Affine.identity(), 0u32, mut seen)
     }
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].kind is .Component && d.nodes[i].parent.is_none() {
+            let id = d.nodes[i].id
+            d.recompute_xf_rec(id, geom.Affine.identity(), 0u32, mut seen)
+        }
+    }
 }
 
 /// Recomputes `world_xf` and `world_bounds` for `id` and all its descendants.
@@ -889,11 +895,37 @@ pub fn Doc.would_create_component_cycle(d: Doc, comp_id: geom.NodeId, parent_id:
 }
 
 /// Creates a linked `Instance` of component `comp_id` under `parent` at `(x, y)`.
-pub fn Doc.instantiate_component(mut d: Doc, comp_id: geom.NodeId, parent: geom.NodeId, x: f64, y: f64) -> Option<geom.NodeId> {
+pub fn Doc.instantiate_component(mut d: Doc, comp_id: geom.NodeId, parent: geom.NodeId, x: f64, y: f64, prefer_lazy: bool = false) -> Option<geom.NodeId> {
     let .Some(ci) = d.idx_of(comp_id) else { return .None }
     if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) { return .None }
     if parent.is_some() && !d.contains(parent) { return .None }
     if d.would_create_component_cycle(comp_id, parent) { return .None }
+    if d.nodes.len() >= DOC_MAX_EXPAND_NODES { return .None }
+    // Keep a large swap or reset as a reference, including when its source
+    // happens to have been materialized by an earlier edit.
+    if !d.nodes[ci].children.is_empty() {
+        let available = DOC_MAX_EXPAND_NODES - d.nodes.len()
+        let plan = ExpandPlan {
+            deep: false, max_nodes: if available > 65_536u64 { 65_536u64 } else { available },
+            max_geom: 1_000_000u64,
+        }
+        if prefer_lazy || d.expand_cost(ci, true, 0u32, mut plan) is .Err {
+            let copy = d.nodes[ci].clone()
+            copy.id = geom.NodeId.none()
+            copy.kind = .Instance
+            copy.component_id = comp_id
+            copy.source_node_id = comp_id
+            copy.lazy_children = true
+            copy.children.clear()
+            copy.overrides.clear()
+            copy.lazy_overrides.clear()
+            copy.expanded = false
+            copy.x = x
+            copy.y = y
+            copy.order_key = d.next_order_key(parent)
+            return .Some(d.add_node(parent, move copy))
+        }
+    }
     let ox = d.nodes[ci].x
     let oy = d.nodes[ci].y
     let nid = d.dup_rec(comp_id, parent, x - ox, y - oy, true, 0u32)
@@ -1534,7 +1566,10 @@ priv fn Doc.sync_node_rec(
         d.nodes[di].rev += 1u64
     }
 
-    let src_kids = src.children
+    if d.nodes[di].lazy_children { return (node_changed, geom_changed) }
+    let src_kids = if src.lazy_children && d.idx_of(src.component_id) is .Some(mi) {
+        d.nodes[mi].children.clone()
+    } else { src.children }
     let dst_kids = d.nodes[di].children.clone()
     if src_kids.is_empty() || dst_kids.is_empty() {
         return (node_changed, geom_changed)
@@ -1692,10 +1727,567 @@ pub fn Doc.sync_all_instances(mut d: Doc) -> bool {
     any_changed
 }
 
+pub const DOC_MAX_EXPAND_NODES: u64 = 500_000u64
+pub const DOC_MAX_EXPAND_GEOM: u64 = 4_000_000u64
+pub const DOC_MAX_EXPAND_DEPTH: u32 = 64u32
+pub const DOC_MAX_LAZY_OVERRIDES: u64 = 196_608u64
+pub const DOC_MAX_NODE_OVERRIDES: u64 = 65_536u64
+priv const EXPAND_MAX_BYTES: u64 = 268_435_456u64
+
+pub fn Doc.has_lazy_children(d: Doc, id: geom.NodeId) -> bool {
+    let .Some(i) = d.idx_of(id) else { return false }
+    let n = d.nodes[i]
+    if n.deleted || !(n.kind is .Instance) || !n.lazy_children || !n.children.is_empty() { return false }
+    let .Some(ci) = d.idx_of(n.component_id) else { return false }
+    if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) { return false }
+    for k in 0u64..d.nodes[ci].children.len() {
+        if d.contains(d.nodes[ci].children[k]) { return true }
+    }
+    false
+}
+
+pub fn Node.geometry_items(n: Node) -> u64 {
+    if n.vector is .Some(v) { return v.verbs.len() + v.pts.len() * 2u64 }
+    0u64
+}
+
+priv fn paint_copy_bytes(p: Paint) -> u64 {
+    512u64 + p.stops.len() * 64u64 + p.asset_hash.len() + p.shader_code.len()
+}
+
+priv fn text_copy_bytes(t: TextData) -> u64 {
+    let cost = t.content.len() + t.style.font_family.len() + t.spans.len() * 256u64
+    for i in 0u64..t.spans.len() { cost += t.spans[i].style.font_family.len() }
+    cost
+}
+
+pub fn LazyOverride.copy_bytes(p: LazyOverride) -> u64 {
+    let cost = 640u64 + p.path.len() * 16u64 + p.effects.len() * 128u64 + p.mode_overrides.len() * 64u64
+    if p.name is .Some(v) { cost += v.len() }
+    for j in 0u64..p.fills.len() { cost += paint_copy_bytes(p.fills[j]) }
+    for j in 0u64..p.strokes.len() { cost += paint_copy_bytes(p.strokes[j]) }
+    cost + text_copy_bytes(p.text)
+}
+
+/// Charge variable-size data separately from nodes and vector geometry.
+pub fn Node.copy_bytes(n: Node, include_children: bool = true) -> u64 {
+    let cost = n.name.len() + n.effects.len() * 128u64 + n.code_html.len()
+        + n.overrides.len() * 96u64 + n.exports.len() * 64u64 + n.mode_overrides.len() * 64u64
+    if include_children { cost += n.children.len() * 16u64 }
+    for i in 0u64..n.fills.len() { cost += paint_copy_bytes(n.fills[i]) }
+    for i in 0u64..n.strokes.len() {
+        cost += paint_copy_bytes(n.strokes[i].paint) + 128u64 + n.strokes[i].dash.len() * 8u64
+    }
+    for i in 0u64..n.exports.len() { cost += n.exports[i].suffix.len() }
+    if n.text is .Some(t) { cost += text_copy_bytes(t) }
+    for i in 0u64..n.lazy_overrides.len() { cost += n.lazy_overrides[i].copy_bytes() }
+    cost
+}
+
+// Preflight uses the serialized DAG, counting repeated references by addition.
+// A memoized height still rejects a longer path to an already visited master.
+@derive(Copy)
+priv struct ExpandCost {
+    nodes: u64 = 0u64
+    geom_items: u64 = 0u64
+    bytes: u64 = 0u64
+    patches: u64 = 0u64
+    chain: u64 = 0u64
+    height: u32 = 0u32
+}
+
+priv struct ExpandPlan {
+    deep: bool
+    max_nodes: u64
+    max_geom: u64
+    active: Set<u64> = Set.new()
+    memo: Map<u64, ExpandCost> = Map.new()
+    heights: Map<u64, u32> = Map.new()
+}
+
+// Even a shallow open must not turn a cycle into an endless sequence of new
+// lazy copies. Check the unexpanded frontier once per source, without adding
+// its descendants to the allocation cost.
+priv fn Doc.reference_height(d: Doc, ni: u64, depth: u32, mut plan: ExpandPlan) -> Result<u32, str> {
+    if depth > DOC_MAX_EXPAND_DEPTH { return .Err("Instance depth limit exceeded") }
+    if plan.active.contains(ni) { return .Err("Instance cycle") }
+    if plan.heights.lookup(ni) is .Some(h) {
+        if depth + h > DOC_MAX_EXPAND_DEPTH { return .Err("Instance depth limit exceeded") }
+        return .Ok(h)
+    }
+    let _ = plan.active.insert(ni)
+    let n = d.nodes[ni]
+    let height = 0u32
+    if n.lazy_children {
+        let .Some(mi) = d.idx_of(n.component_id) else { return .Err("Missing component") }
+        if d.nodes[mi].deleted || !(d.nodes[mi].kind is .Component) { return .Err("Missing component") }
+        height = d.reference_height(mi, depth, mut plan)?
+    } else {
+        for j in 0u64..n.children.len() {
+            let .Some(ci) = d.idx_of(n.children[j]) else { continue }
+            if d.nodes[ci].deleted { continue }
+            let h = d.reference_height(ci, depth + 1u32, mut plan)?
+            if h + 1u32 > height { height = h + 1u32 }
+        }
+    }
+    let _ = plan.active.remove(ni)
+    plan.heights.insert(ni, height)
+    .Ok(height)
+}
+
+
+priv fn Doc.expand_cost(d: Doc, ni: u64, copy: bool, depth: u32, mut plan: ExpandPlan) -> Result<ExpandCost, str> {
+    if depth > DOC_MAX_EXPAND_DEPTH { return .Err("Instance depth limit exceeded") }
+    if plan.active.contains(ni) { return .Err("Instance cycle") }
+    if copy && plan.memo.lookup(ni) is .Some(prev) {
+        if depth + prev.height > DOC_MAX_EXPAND_DEPTH { return .Err("Instance depth limit exceeded") }
+        return .Ok(prev)
+    }
+    let _ = plan.active.insert(ni)
+    let n = d.nodes[ni]
+    let cost = ExpandCost {}
+    if copy {
+        cost.nodes = 1u64
+        cost.geom_items = n.geometry_items()
+        cost.bytes = n.copy_bytes()
+        cost.patches = n.lazy_overrides.len()
+    }
+    let parent = ni
+    let lazy = n.kind is .Instance && n.lazy_children && n.children.is_empty()
+    if lazy {
+        let .Some(ci) = d.idx_of(n.component_id) else { return .Err("Missing component") }
+        if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) { return .Err("Missing component") }
+        if plan.active.contains(ci) || d.is_ancestor(n.component_id, n.id) { return .Err("Instance cycle") }
+        parent = ci
+        if !plan.deep && copy { cost.height = d.reference_height(ci, depth, mut plan)? }
+        let _ = plan.active.insert(ci)
+    }
+    if plan.deep || !copy || !lazy {
+        for k in 0u64..d.nodes[parent].children.len() {
+            let .Some(ch) = d.idx_of(d.nodes[parent].children[k]) else { continue }
+            if d.nodes[ch].deleted { continue }
+            let c = d.expand_cost(ch, copy || lazy, depth + 1u32, mut plan)?
+            cost.nodes += c.nodes
+            cost.geom_items += c.geom_items
+            cost.bytes += c.bytes
+            cost.patches += c.patches
+            if c.chain > cost.chain { cost.chain = c.chain }
+            if c.height + 1u32 > cost.height { cost.height = c.height + 1u32 }
+            if cost.nodes > plan.max_nodes { return .Err("Instance expansion exceeds node limit") }
+            if cost.geom_items > plan.max_geom { return .Err("Instance expansion exceeds geometry limit") }
+            if cost.patches > DOC_MAX_LAZY_OVERRIDES { return .Err("Instance override limit exceeded") }
+            if cost.bytes > EXPAND_MAX_BYTES { return .Err("Instance data limit exceeded") }
+        }
+    }
+    cost.chain += n.lazy_overrides.len()
+    if cost.chain > DOC_MAX_NODE_OVERRIDES { return .Err("Instance override limit exceeded") }
+    if lazy { let _ = plan.active.remove(parent) }
+    let _ = plan.active.remove(ni)
+    if copy { plan.memo.insert(ni, cost) }
+    .Ok(cost)
+}
+
+/// Index each patch by its next boundary. Links preserve serialized order and
+/// refer back to the original payload; a virtual walk never copies a patch list.
+@derive(Copy)
+priv struct PatchRef {
+    owner: u64
+    index: u64
+    hop: u64
+    next: u64 = 0u64
+}
+
+priv struct PatchIndex {
+    heads: Map<geom.NodeId, u64> = Map.new()
+    tails: Map<geom.NodeId, u64> = Map.new()
+    entries: Vec<PatchRef> = []
+}
+
+// Opening an instance inside a master creates real child IDs. Other copies
+// still store the original path. Resolve just these crossings by source ID,
+// without rewriting unrelated instances or their undo history.
+priv struct OpenedSources {
+    indexed: Set<u64> = Set.new()
+    by_source: Map<str, geom.NodeId> = Map.new()
+    left: u64 = DOC_MAX_EXPAND_NODES
+}
+
+priv fn OpenedSources.collect(mut sources: OpenedSources, d: Doc, root: u64, ni: u64, depth: u32) {
+    if depth >= DOC_MAX_EXPAND_DEPTH { return }
+    for k in 0u64..d.nodes[ni].children.len() {
+        if sources.left == 0u64 { return }
+        sources.left -= 1u64
+        let .Some(ci) = d.idx_of(d.nodes[ni].children[k]) else { continue }
+        let child = d.nodes[ci]
+        if child.deleted { continue }
+        if child.source_node_id.is_some() {
+            sources.by_source.insert("${root}/${child.source_node_id.to_key()}", child.id)
+        }
+        if !(child.kind is .Instance) && !child.children.is_empty() {
+            sources.collect(d, root, ci, depth + 1u32)
+        }
+    }
+}
+
+priv fn PatchIndex.add(mut index: PatchIndex, d: Doc, entry: PatchRef, mut sources: OpenedSources) {
+    let r = entry
+    let p = d.nodes[r.owner].lazy_overrides[r.index]
+    if r.hop >= p.path.len() { return }
+    let key = p.path[r.hop]
+    while r.hop + 1u64 < p.path.len() {
+        let .Some(si) = d.idx_of(key) else { return }
+        if d.nodes[si].lazy_children || d.nodes[si].children.is_empty() { break }
+        if sources.indexed.insert(si) { sources.collect(d, si, si, 0u32) }
+        r.hop += 1u64
+        let .Some(child) = sources.by_source.lookup("${si}/${p.path[r.hop].to_key()}") else { return }
+        key = child
+    }
+    let pos = index.entries.len() + 1u64
+    if index.tails.lookup(key) is .Some(last) { index.entries[last - 1u64].next = pos }
+    else { index.heads.insert(key, pos) }
+    index.tails.insert(key, pos)
+    index.entries.push(r)
+}
+
+priv fn Doc.patch_index(d: Doc, owner: u64, mut sources: OpenedSources) -> PatchIndex {
+    let idx = PatchIndex {}
+    for i in 0u64..d.nodes[owner].lazy_overrides.len() {
+        idx.add(d, PatchRef { owner, index: i, hop: 0u64 }, mut sources)
+    }
+    idx
+}
+
+// Free-layout constraints use the same 1/64-unit grid as interactive resize.
+priv fn snap_instance(v: f64) -> f64 { std.f64.round(v * 64.0) / 64.0 }
+
+priv fn Node.fit_instance(mut n: Node, master: Node, w: f64, h: f64) {
+    if !(master.layout.mode is .Free) && !n.layout.abs_in_flow { return }
+    let dx = w - master.w
+    let dy = h - master.h
+    if dx != 0.0 {
+        match n.layout.constraint_h {
+            .Right => n.x = snap_instance(n.x + dx),
+            .Center => n.x = snap_instance(n.x + dx * 0.5),
+            .LeftRight => n.w = snap_instance(geom.max_f64(0.0, n.w + dx)),
+            .Scale => if master.w > 1.0e-9 { n.x = snap_instance(n.x * w / master.w); n.w = snap_instance(n.w * w / master.w) },
+            _ => {},
+        }
+    }
+    if dy != 0.0 {
+        match n.layout.constraint_v {
+            .Bottom => n.y = snap_instance(n.y + dy),
+            .Center => n.y = snap_instance(n.y + dy * 0.5),
+            .TopBottom => n.h = snap_instance(geom.max_f64(0.0, n.h + dy)),
+            .Scale => if master.h > 1.0e-9 { n.y = snap_instance(n.y * h / master.h); n.h = snap_instance(n.h * h / master.h) },
+            _ => {},
+        }
+    }
+}
+
+priv fn Doc.copy_instance_children(mut d: Doc, src: u64, dst: u64, root: u64, index: PatchIndex, deep: bool) {
+    let count = d.nodes[src].children.len()
+    for i in 0u64..count {
+        let sid = d.nodes[src].children[i]
+        let .Some(si) = d.idx_of(sid) else { continue }
+        if d.nodes[si].deleted { continue }
+        let child = d.nodes[si].clone()
+        child.id = d.alloc_id()
+        child.source_node_id = sid
+        child.parent = d.nodes[dst].id
+        child.children = []
+        child.fit_instance(d.nodes[src], d.nodes[dst].w, d.nodes[dst].h)
+        let pos = index.heads.lookup(sid) ?? 0u64
+        let pins: Vec<PropOverride> = []
+        if child.x != d.nodes[si].x { pins.push(PropOverride { key: "${child.id.to_key()}:x", val: "" }) }
+        if child.y != d.nodes[si].y { pins.push(PropOverride { key: "${child.id.to_key()}:y", val: "" }) }
+        if child.w != d.nodes[si].w || child.h != d.nodes[si].h {
+            pins.push(PropOverride { key: "${child.id.to_key()}:size", val: "" })
+        }
+        while pos != 0u64 {
+            let r = index.entries[pos - 1u64]
+            pos = r.next
+            let p = d.nodes[root].lazy_overrides[r.index]
+            if p.path.len() == r.hop + 1u64 {
+                child.apply_lazy_override(p)
+                p.pin(child.id, mut pins)
+            } else if child.lazy_children {
+                let forwarded = p.clone()
+                let path: Vec<geom.NodeId> = []
+                for j in (r.hop + 1u64)..p.path.len() { path.push(p.path[j]) }
+                forwarded.path = move path
+                child.lazy_overrides.push(move forwarded)
+            }
+        }
+        for k in 0u64..pins.len() {
+            // A nested instance becomes its own sync root when the parent detaches.
+            if child.kind is .Instance { child.overrides.push(pins[k].clone()) }
+            d.nodes[root].overrides.push(pins[k].clone())
+        }
+        let ci = d.upsert_node(move child)
+        if d.nodes[ci].lazy_children {
+            if deep { d.materialize_rec(ci, true) }
+        } else if !d.nodes[si].children.is_empty() {
+            d.copy_instance_children(si, ci, root, index, deep)
+        }
+    }
+}
+
+priv fn Doc.materialize_rec(mut d: Doc, ni: u64, deep: bool) {
+    if d.nodes[ni].lazy_children && d.nodes[ni].kind is .Instance && d.nodes[ni].children.is_empty() {
+        let .Some(ci) = d.idx_of(d.nodes[ni].component_id) else { return }
+        let sources = OpenedSources {}
+        let index = d.patch_index(ni, mut sources)
+        d.copy_instance_children(ci, ni, ni, index, deep)
+        d.nodes[ni].lazy_children = false
+        d.nodes[ni].lazy_overrides.clear()
+        d.nodes[ni].rev += 1u64
+    } else if deep {
+        for k in 0u64..d.nodes[ni].children.len() {
+            if d.idx_of(d.nodes[ni].children[k]) is .Some(ch) && !d.nodes[ch].deleted { d.materialize_rec(ch, true) }
+        }
+    }
+}
+
+priv fn Doc.expand_checked(mut d: Doc, id: geom.NodeId, deep: bool, max_nodes: u64, max_geom: u64) -> Result<u64, str> {
+    let .Some(ni) = d.idx_of(id) else { return .Ok(0u64) }
+    if d.nodes[ni].deleted || !(d.nodes[ni].kind is .Instance) { return .Ok(0u64) }
+    let cap = if max_nodes < DOC_MAX_EXPAND_NODES { max_nodes } else { DOC_MAX_EXPAND_NODES }
+    let geom_cap = if max_geom < DOC_MAX_EXPAND_GEOM { max_geom } else { DOC_MAX_EXPAND_GEOM }
+    if d.nodes.len() > cap { return .Err("Instance expansion exceeds node limit") }
+    let used = 0u64
+    let patches = 0u64
+    let bytes = 0u64
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].source_node_id.is_some() {
+            bytes += d.nodes[i].copy_bytes()
+            if bytes > EXPAND_MAX_BYTES { return .Err("Instance data limit exceeded") }
+        }
+        used += d.nodes[i].geometry_items()
+        if used > geom_cap { return .Err("Instance expansion exceeds geometry limit") }
+        patches += d.nodes[i].lazy_overrides.len()
+    }
+    let plan = ExpandPlan { deep, max_nodes: cap - d.nodes.len(), max_geom: geom_cap - used }
+    let cost = d.expand_cost(ni, false, 0u32, mut plan)?
+    if cost.bytes > EXPAND_MAX_BYTES - bytes { return .Err("Instance data limit exceeded") }
+    if cost.patches + patches > DOC_MAX_LAZY_OVERRIDES { return .Err("Instance override limit exceeded") }
+    if cost.nodes == 0u64 { return .Ok(0u64) }
+    d.materialize_rec(ni, deep)
+    d.recompute_subtree_transforms(id)
+    d.bump_layout()
+    .Ok(cost.nodes)
+}
+
+pub fn Doc.expand_instance_shallow(mut d: Doc, id: geom.NodeId) -> Result<bool, str> {
+    if !d.has_lazy_children(id) {
+        if d.idx_of(id) is .Some(i) && !d.nodes[i].deleted && d.nodes[i].lazy_children {
+            return .Err("Missing component children")
+        }
+        return .Ok(false)
+    }
+    let count = d.expand_checked(id, false, DOC_MAX_EXPAND_NODES, DOC_MAX_EXPAND_GEOM)?
+    .Ok(count > 0u64)
+}
+
+/// The limits include existing records (including tombstones) and retained paths.
+pub fn Doc.expand_instance_deep(mut d: Doc, id: geom.NodeId, max_nodes: u64, max_geom: u64) -> Result<u64, str> {
+    d.expand_checked(id, true, max_nodes, max_geom)
+}
+/// A stack of source references shared by the renderer and vector exporters.
+/// A scope is pushed only at an instance boundary, never for ordinary groups.
+pub struct InstanceView {
+    components: Vec<u64> = []
+    scopes: Vec<PatchIndex> = []
+    sources: OpenedSources = OpenedSources {}
+    modes: Vec<ModeOverride> = []
+    root: geom.NodeId = geom.NodeId { peer: 0u64, seq: 0u64 }
+    frames: Vec<ViewFrame> = []
+    steps: u64 = 4_194_304u64
+    bytes: u64 = 268_435_456u64
+    geometry: u64 = 4_000_000u64
+}
+
+@derive(Copy)
+priv struct ViewFrame {
+    parent: u64
+    world: geom.Affine
+    w: f64
+    h: f64
+    modes: u64
+    boundary: bool
+    hash: u64
+}
+
+pub fn InstanceView.exhausted(v: InstanceView) -> bool { v.steps == 0u64 }
+
+pub fn InstanceView.active(v: InstanceView) -> bool { !v.frames.is_empty() }
+
+pub fn InstanceView.path_hash(v: InstanceView) -> u64 {
+    if v.frames.is_empty() { 0u64 } else { v.frames[v.frames.len() - 1u64].hash }
+}
+
+/// Returns the index whose children should be walked, or none at a cycle or cap.
+/// Pair each successful enter with a leave, even if the child list is empty.
+pub fn InstanceView.enter(mut v: InstanceView, d: Doc, ni: u64, n: Node) -> Option<u64> {
+    if v.frames.len() >= DOC_MAX_EXPAND_DEPTH.to_u64() || v.steps == 0u64 { return .None }
+    let boundary = n.lazy_children && n.kind is .Instance && d.nodes[ni].children.is_empty()
+    let parent = ni
+    if boundary {
+        let .Some(ci) = d.idx_of(n.component_id) else { return .None }
+        if d.nodes[ci].deleted || !(d.nodes[ci].kind is .Component) || v.components.contains(ci) { return .None }
+        if d.nodes[ni].lazy_overrides.len() > v.steps { v.steps = 0u64; return .None }
+        v.steps -= d.nodes[ni].lazy_overrides.len()
+        parent = ci
+        let index = d.patch_index(ni, mut v.sources)
+        if !v.scopes.is_empty() {
+            let outer = v.scopes[v.scopes.len() - 1u64]
+            let pos = outer.heads.lookup(n.id) ?? 0u64
+            while pos != 0u64 {
+                if v.steps == 0u64 { return .None }
+                v.steps -= 1u64
+                let r = outer.entries[pos - 1u64]
+                pos = r.next
+                index.add(d, PatchRef { owner: r.owner, index: r.index, hop: r.hop + 1u64 }, mut v.sources)
+            }
+        } else {
+            v.root = n.id
+        }
+        v.components.push(ci)
+        v.scopes.push(move index)
+    } else if v.scopes.is_empty() { return .None }
+    let hash = v.path_hash().wrapping_mul(0x9e3779b185ebca87u64) ^ n.id.hash64()
+    v.frames.push(ViewFrame { parent, world: n.world_xf, w: n.w, h: n.h, modes: v.modes.len(), boundary, hash })
+    for j in 0u64..n.mode_overrides.len() { v.modes.push(n.mode_overrides[j].clone()) }
+    .Some(parent)
+}
+
+pub fn InstanceView.leave(mut v: InstanceView) {
+    let i = v.frames.len() - 1u64
+    let f = v.frames[i]
+    v.modes.truncate(f.modes)
+    if f.boundary {
+        v.components.truncate(v.components.len() - 1u64)
+        v.scopes.truncate(v.scopes.len() - 1u64)
+    }
+    v.frames.truncate(i)
+}
+
+pub fn InstanceView.visible(mut v: InstanceView, d: Doc, ni: u64) -> bool {
+    let n = d.nodes[ni]
+    let result = n.visible
+    if v.scopes.is_empty() { return result }
+    let idx = v.scopes[v.scopes.len() - 1u64]
+    let pos = idx.heads.lookup(n.id) ?? 0u64
+    while pos != 0u64 {
+        if v.steps == 0u64 { return false }
+        v.steps -= 1u64
+        let r = idx.entries[pos - 1u64]
+        pos = r.next
+        let p = d.nodes[r.owner].lazy_overrides[r.index]
+        if r.hop + 1u64 == p.path.len() && p.visible is .Some(b) { result = b }
+    }
+    result
+}
+
+priv fn InstanceView.color(v: InstanceView, d: Doc, id: geom.NodeId, fallback: geom.Color) -> geom.Color {
+    if id.is_some() && d.var_with_modes(id, v.root, v.modes.view_of()) is .Some(raw) {
+        return geom.Color.parse_hex(raw) ?? fallback
+    }
+    fallback
+}
+
+priv fn InstanceView.paint(v: InstanceView, d: Doc, mut p: Paint) {
+    p.color = v.color(d, p.var_id, p.color)
+    p.var_id = geom.NodeId.none()
+    for i in 0u64..p.stops.len() {
+        p.stops[i].color = v.color(d, p.stops[i].var_id, p.stops[i].color)
+        p.stops[i].var_id = geom.NodeId.none()
+    }
+}
+
+priv fn InstanceView.resolve_modes(mut v: InstanceView, d: Doc, mut n: Node) {
+    let start = v.modes.len()
+    for j in 0u64..n.mode_overrides.len() { v.modes.push(n.mode_overrides[j].clone()) }
+    let bound = d.resolve_node_color_binding(n)
+    for i in 0u64..n.fills.len() {
+        if n.fills[i].var_id.is_none() { n.fills[i].var_id = bound }
+        v.paint(d, mut n.fills[i])
+    }
+    for i in 0u64..n.strokes.len() { v.paint(d, mut n.strokes[i].paint) }
+    let text = std.mem.replace(mut n.text, .None)
+    if text is .Some(t) {
+        let id = if t.style.color_var_id.is_some() { t.style.color_var_id } else { bound }
+        if id.is_some() {
+            t.style.color = v.color(d, id, t.style.color)
+            t.style.color_var_id = geom.NodeId.none()
+            t.style.has_color = true
+        }
+        for j in 0u64..t.spans.len() {
+            let st = t.spans[j].style
+            if st.color_var_id.is_some() {
+                let c = v.color(d, st.color_var_id, st.color)
+                t.spans[j].style.color = c
+                t.spans[j].style.color_var_id = geom.NodeId.none()
+                t.spans[j].style.has_color = true
+            }
+        }
+        n.text = .Some(move t)
+    }
+    n.bindings.clear()
+    v.modes.truncate(start)
+}
+
+/// Produce only the current draw record. Children, vector paths and deferred
+/// edits remain borrowed from the source node by index throughout traversal.
+pub fn InstanceView.project(mut v: InstanceView, d: Doc, ni: u64) -> Option<Node> {
+    if v.frames.is_empty() || v.steps == 0u64 { return .None }
+    v.steps -= 1u64
+    let src = d.nodes[ni]
+    let cost = src.copy_bytes(false)
+    let items = src.geometry_items()
+    if cost > v.bytes || items > v.geometry { v.steps = 0u64; return .None }
+    v.bytes -= cost
+    v.geometry -= items
+    let n = Node {
+        id: src.id, kind: src.kind, name: src.name.clone(), parent: src.parent, rev: src.rev,
+        x: src.x, y: src.y, w: src.w, h: src.h, rotation: src.rotation, flip_x: src.flip_x, flip_y: src.flip_y,
+        visible: src.visible, opacity: src.opacity, fill_opacity: src.fill_opacity,
+        blend: src.blend, blend_if: src.blend_if, clip_content: src.clip_content,
+        mask: src.mask, clipped_to_below: src.clipped_to_below, radii: src.radii,
+        fills: src.fills.clone(), strokes: src.strokes.clone(), effects: src.effects.clone(),
+        adjustments: src.adjustments.clone(), layout: src.layout.clone(), shape: src.shape,
+        text: src.text.clone(), pixel: src.pixel.clone(), component_id: src.component_id,
+        lazy_children: src.lazy_children, bindings: src.bindings.clone(), mode_overrides: src.mode_overrides.clone(),
+    }
+    let frame = v.frames[v.frames.len() - 1u64]
+    n.fit_instance(d.nodes[frame.parent], frame.w, frame.h)
+    let idx = v.scopes[v.scopes.len() - 1u64]
+    let pos = idx.heads.lookup(n.id) ?? 0u64
+    while pos != 0u64 {
+        if v.steps == 0u64 { return .None }
+        v.steps -= 1u64
+        let r = idx.entries[pos - 1u64]
+        pos = r.next
+        let p = d.nodes[r.owner].lazy_overrides[r.index]
+        if r.hop + 1u64 != p.path.len() { continue }
+        let bytes = p.copy_bytes()
+        if bytes > v.bytes { v.steps = 0u64; return .None }
+        v.bytes -= bytes
+        n.apply_lazy_override(p)
+    }
+    if !d.variables.is_empty() { v.resolve_modes(d, mut n) }
+    n.world_xf = frame.world.mul(n.local_transform())
+    n.world_bounds = n.world_xf.transform_rect(geom.Rect.new(0.0, 0.0, n.w, n.h))
+    .Some(move n)
+}
 /// Detaches an `Instance` back into an ordinary `Frame`.
 pub fn Doc.detach_instance(mut d: Doc, id: geom.NodeId) -> bool {
     let .Some(i) = d.idx_of(id) else { return false }
-    if !(d.nodes[i].kind is .Instance) { return false }
+    if d.nodes[i].deleted || !(d.nodes[i].kind is .Instance) { return false }
+    if d.nodes[i].lazy_children {
+        let .Ok(true) = d.expand_instance_shallow(id) else { return false }
+    }
+    d.nodes[i].lazy_children = false
+    d.nodes[i].lazy_overrides.clear()
     d.nodes[i].kind = .Frame
     d.nodes[i].component_id = geom.NodeId.none()
     d.nodes[i].source_node_id = geom.NodeId.none()
@@ -1805,6 +2397,10 @@ pub fn Doc.effective_mode(d: Doc, collection_id: geom.NodeId, context_node: geom
 
 /// Resolves a variable's raw string value (following up to 16 alias hops to prevent cycles).
 pub fn Doc.resolve_var_raw(d: Doc, var_id: geom.NodeId, context_node: geom.NodeId) -> Option<str> {
+    d.var_with_modes(var_id, context_node, [])
+}
+
+priv fn Doc.var_with_modes(d: Doc, var_id: geom.NodeId, context_node: geom.NodeId, modes: [ModeOverride]) -> Option<str> {
     let cur = var_id
     let hops: u32 = 0u32
     while cur.is_some() && hops < 16u32 {
@@ -1813,6 +2409,9 @@ pub fn Doc.resolve_var_raw(d: Doc, var_id: geom.NodeId, context_node: geom.NodeI
             if d.variables[i].id == cur && !d.variables[i].deleted {
                 found = true
                 let mode = d.effective_mode(d.variables[i].collection_id, context_node)
+                for j in 0u64..modes.len() {
+                    if modes[j].collection_id == d.variables[i].collection_id { mode = modes[j].mode_id.clone() }
+                }
                 let chosen: Option<VarValue> = .None
                 for v in 0u64..d.variables[i].values.len() {
                     if d.variables[i].values[v].mode_id == mode {
@@ -2735,4 +3334,155 @@ test "apply_variable_bindings resolves number, string, bool, aliases, and mode o
     assert b2.w == 32.0 && b2.h == 32.0 && !b2.visible
     assert d.nodes[d.idx_of(txt_id) ?? 0u64].text is .Some(t2) && t2.content == "42"
     assert d.nodes[d.idx_of(pc_id) ?? 0u64].w == 16.0 // ancestor override wins
+}
+
+test "lazy instances: persistence, transitive assets, duplication, pins, sync and detach" {
+    let d = Doc.new("lazy", "Library", 1u64)
+    let none = geom.NodeId.none()
+    let pg = d.pages[0u64]
+    let a = d.add_node(none, Node.new(none, .Component, "A"))
+    let b = d.add_node(none, Node.new(none, .Component, "B"))
+    let unused = d.add_node(none, Node.new(none, .Component, "Unused"))
+    let _ = d.delete_node(unused)
+    let label = Node.new(none, .Text, "Title")
+    label.text = .Some(TextData { content: "Original" })
+    label.fills = [Paint.image("master", 8u32, 8u32, .Fill)]
+    let tid = d.add_node(b, move label)
+    let inner = Node.new(none, .Instance, "Inner")
+    inner.component_id = b
+    inner.source_node_id = b
+    inner.lazy_children = true
+    inner.lazy_overrides = [LazyOverride {
+        path: [tid], has_text_style: true, text_mask: TEXT_SIZE,
+        text: TextData { style: TextStyle { font_size: 27.0 } },
+        visible: .Some(false), radii_mask: 1u32, radii: geom.Radii.all(9.0),
+    }]
+    let nested = d.add_node(a, move inner)
+    let outer = Node.new(none, .Instance, "Outer")
+    outer.component_id = a
+    outer.source_node_id = a
+    outer.lazy_children = true
+    outer.lazy_overrides = [
+        LazyOverride { path: [nested], name: .Some("Renamed"), opacity: .Some(0.5f32) },
+        LazyOverride {
+            path: [nested, tid], has_text_chars: true, text: TextData { content: "Edited" },
+            visible: .Some(true), blend: .Some(.Multiply), size: .Some((123.0, 45.0)),
+            has_fills: true, fills: [Paint.image("fill", 1u32, 1u32, .Fill)],
+            has_strokes: true, strokes: [Paint.image("line", 2u32, 2u32, .Fill)], stroke_weight: .Some(2.0),
+            has_effects: true, has_modes: true, mode_overrides: [ModeOverride { collection_id: a, mode_id: "dark" }],
+            radii_mask: 2u32, radii: geom.Radii.all(4.0),
+        },
+    ]
+    let id = d.add_node(pg, move outer)
+    let ids: Set<geom.NodeId> = Set.new()
+    let _ = ids.insert(id)
+    let hashes = d.asset_hashes_for_nodes(ids)
+    assert hashes.contains("master") && hashes.contains("fill") && hashes.contains("line")
+    let .Ok(r) = decode_doc(encode_doc_share(d)) else { assert false; return }
+    assert r.has_lazy_children(id) && r.contains(a) && r.contains(b) && !r.contains(unused)
+    let .Some(ri) = r.idx_of(id) else { assert false; return }
+    let .Some(ori) = d.idx_of(id) else { assert false; return }
+    assert r.nodes[ri].lazy_overrides == d.nodes[ori].lazy_overrides
+    let .Some(ai) = r.idx_of(a) else { assert false; return }
+    r.nodes[ai].opacity = 0.75
+    assert r.sync_all_instances() && r.nodes[ri].opacity == 0.75 && r.has_lazy_children(id)
+    let count = r.nodes.len()
+    let .Some(dup) = r.duplicate_subtree(id, pg, 4.0, 5.0) else { assert false; return }
+    assert r.nodes.len() == count + 1u64 && r.has_lazy_children(dup)
+    assert r.detach_instance(dup)
+    let .Some(det) = r.get_cloned(dup) else { assert false; return }
+    assert det.kind is .Frame && !det.lazy_children && det.lazy_overrides.is_empty() && r.has_lazy_children(det.children[0u64])
+    let _ = r.sync_all_instances()
+    let .Some(linked) = r.get_cloned(det.children[0u64]) else { assert false; return }
+    assert linked.opacity == 0.5f32 && linked.name == "Renamed"
+    assert r.expand_instance_shallow(id) == .Ok(true) && r.nodes[ri].children.len() == 1u64
+    let cid = r.nodes[ri].children[0u64]
+    let .Some(c) = r.get_cloned(cid) else { assert false; return }
+    assert r.has_lazy_children(cid) && c.lazy_overrides.len() == 2u64 && c.lazy_overrides[1u64].path == [tid]
+    assert c.source_node_id == nested && c.name == "Renamed" && c.opacity == 0.5f32
+    assert r.nodes[ri].overrides[0u64].key == "${cid.to_key()}:name"
+    assert r.expand_instance_shallow(cid) == .Ok(true)
+    let _ = r.sync_all_instances()
+    let .Some(cc) = r.get_cloned(cid) else { assert false; return }
+    let .Some(t) = r.get_cloned(cc.children[0u64]) else { assert false; return }
+    let .Some(td) = t.text else { assert false; return }
+    assert cc.name == "Renamed" && cc.opacity == 0.5f32 && cc.lazy_overrides.is_empty()
+    assert td.content == "Edited" && td.style.font_size == 27.0 && t.visible
+    assert t.radii.tl == 9.0 && t.radii.tr == 4.0 && t.strokes[0u64].weight == 2.0
+    assert t.w == 123.0 && t.h == 45.0 && t.fills[0u64].asset_hash == "fill"
+}
+
+test "lazy instances: preflight rejects node, geometry, cycle, depth and override path limits atomically" {
+    let d = Doc.new("limits", "Library", 1u64)
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, Node.new(none, .Component, "Master"))
+    let shape = Node.new(none, .Vector, "Path")
+    shape.vector = .Some(VectorData { verbs: [VERB_MOVE], pts: [geom.Pt { x: 1.0, y: 1.0 }] })
+    let _ = d.add_node(master, move shape)
+    let inst = Node.new(none, .Instance, "Copy")
+    inst.component_id = master
+    inst.lazy_children = true
+    let pg = d.pages[0u64]
+    let id = d.add_node(pg, move inst)
+    let count = d.nodes.len()
+    let rev = d.rev
+    let .Err(node_err) = d.expand_instance_deep(id, count, 6u64) else { assert false; return }
+    let .Err(geom_err) = d.expand_instance_deep(id, count + 1u64, 5u64) else { assert false; return }
+    assert node_err.contains("node limit") && geom_err.contains("geometry limit") && d.rev == rev && d.nodes.len() == count
+    assert d.expand_instance_deep(id, count + 1u64, 6u64) == .Ok(1u64)
+    let bad = Node.new(none, .Instance, "Cycle")
+    bad.component_id = master
+    bad.lazy_children = true
+    let cycle = d.add_node(master, move bad)
+    assert d.expand_instance_shallow(cycle) is .Err && !d.detach_instance(cycle)
+    assert d.has_lazy_children(cycle) && d.expand_instance_deep(cycle, DOC_MAX_EXPAND_NODES, DOC_MAX_EXPAND_GEOM) is .Err
+    let huge = Node.new(none, .Instance, "Depth")
+    huge.lazy_children = true
+    huge.lazy_overrides = [LazyOverride { path: Vec.filled(65u64, master) }]
+    assert decode_node(encode_node(huge)) is .Err
+    huge.lazy_overrides.clear()
+    let m = d.add_node(none, Node.new(none, .Component, "Deep"))
+    huge.component_id = m
+    let root = d.add_node(pg, move huge)
+    for i in 0u32..65u32 { m = d.add_node(m, Node.new(none, .Group, "Level")) }
+    let .Err(depth_err) = d.expand_instance_shallow(root) else { assert false; return }
+    assert depth_err.contains("depth") && d.has_lazy_children(root) && !d.detach_instance(root)
+}
+
+test "lazy instances: an opened source keeps pending paths valid in siblings" {
+    let d = Doc.new("source", "Master", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let a = d.add_node(none, Node.new(none, .Component, "A"))
+    let b = d.add_node(none, Node.new(none, .Component, "B"))
+    let leaf = d.add_node(b, Node.new(none, .Rect, "Original"))
+    let .Some(ab) = d.instantiate_component(b, a, 0.0, 0.0, true) else { assert false; return }
+    let .Some(root) = d.instantiate_component(a, pg, 0.0, 0.0, true) else { assert false; return }
+    let .Some(ri) = d.idx_of(root) else { assert false; return }
+    d.nodes[ri].lazy_overrides = [LazyOverride { path: [ab, leaf], name: .Some("Patched") }]
+    assert d.expand_instance_shallow(ab) == .Ok(true)
+    let v = InstanceView {}
+    let .Some(ai) = v.enter(d, ri, d.nodes[ri]) else { assert false; return }
+    let .Some(bi) = d.idx_of(d.nodes[ai].children[0u64]) else { assert false; return }
+    let .Some(inner) = v.project(d, bi) else { assert false; return }
+    assert v.enter(d, bi, inner).is_some()
+    let .Some(li) = d.idx_of(d.nodes[bi].children[0u64]) else { assert false; return }
+    let .Some(projected) = v.project(d, li) else { assert false; return }
+    assert projected.name == "Patched" && d.nodes[li].name == "Original"
+    v.leave()
+    v.leave()
+    assert d.expand_instance_shallow(root) == .Ok(true)
+    let _ = d.sync_all_instances()
+    let .Some(copy) = d.get_cloned(d.nodes[ri].children[0u64]) else { assert false; return }
+    let .Some(real) = d.get_cloned(copy.children[0u64]) else { assert false; return }
+    assert real.name == "Patched"
+    let edge = Node.new(none, .Instance, "Back")
+    edge.lazy_children = true
+    edge.component_id = a
+    let _ = d.add_node(b, move edge)
+    let .Some(abi) = d.idx_of(ab) else { assert false; return }
+    let _ = d.delete_node(d.nodes[abi].children[0u64])
+    d.nodes[abi].lazy_children = true
+    let before = d.nodes.len()
+    assert d.expand_instance_shallow(ab) is .Err && !d.detach_instance(ab) && d.nodes.len() == before
 }

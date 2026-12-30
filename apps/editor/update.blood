@@ -659,6 +659,11 @@ priv fn up_swap_instance(mut d: doc.Doc, inst_id: geom.NodeId, target_comp_id: g
             d.nodes[ii].name = new_comp_name
         }
         d.nodes[ii].component_id = cid
+        d.nodes[ii].source_node_id = cid
+        d.nodes[ii].lazy_children = tmp.lazy_children
+        d.nodes[ii].lazy_overrides.clear()
+        d.nodes[ii].mode_overrides = tmp.mode_overrides.clone()
+        if tmp.lazy_children { d.nodes[ii].expanded = false }
         d.nodes[ii].w = tmp.w
         d.nodes[ii].h = tmp.h
         d.nodes[ii].opacity = tmp.opacity
@@ -698,6 +703,24 @@ priv fn up_swap_instance(mut d: doc.Doc, inst_id: geom.NodeId, target_comp_id: g
     .Some(move created)
 }
 
+/// Materializing a branch is a representation change. Keep it outside edit
+/// history so the next undo still targets the user's previous edit.
+priv fn up_expand_reference(mut a: App, id: geom.NodeId, mut reqs: Vec<SideReq>, refresh: bool = true) -> bool {
+    if !a.d.has_lazy_children(id) { return true }
+    match a.d.expand_instance_shallow(id) {
+        .Err(e) => {
+            a.push_toast(e, .Warning)
+            false
+        },
+        .Ok(opened) => {
+            if opened {
+                if a.d.idx_of(id) is .Some(i) { a.d.nodes[i].expanded = true }
+                if refresh { up_after_doc_edit(mut a, true, mut reqs) }
+            }
+            opened
+        },
+    }
+}
 priv fn up_after_doc_edit(mut a: App, relayout: bool, mut reqs: Vec<SideReq>) {
     let synced = a.d.sync_all_instances()
     if relayout || synced {
@@ -3961,6 +3984,16 @@ priv fn up_encode_clipboard(a: App) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+priv fn up_remap_reference(mut n: doc.Node, ids: Map<geom.NodeId, geom.NodeId>) {
+    if ids.lookup(n.component_id) is .Some(id) { n.component_id = id }
+    if ids.lookup(n.source_node_id) is .Some(id) { n.source_node_id = id }
+    for i in 0u64..n.lazy_overrides.len() {
+        for j in 0u64..n.lazy_overrides[i].path.len() {
+            let old = n.lazy_overrides[i].path[j]
+            if ids.lookup(old) is .Some(id) { n.lazy_overrides[i].path[j] = id }
+        }
+    }
+}
 priv fn up_paste_bd_clip(mut a: App, clip_json: str, mut reqs: Vec<SideReq>) -> bool {
     let t = clip_json.trim()
     if !t.contains("\"bd_clip\"") { return false }
@@ -3996,7 +4029,7 @@ priv fn up_paste_bd_clip(mut a: App, clip_json: str, mut reqs: Vec<SideReq>) -> 
     }
     let root_set: Set<geom.NodeId> = Set.new()
     for i in 0u64..roots.len() { root_set.insert(roots[i]) }
-    let target_parent = if a.single_selected() is .Some(si) && a.d.nodes[si].kind.is_frame_like() {
+    let target_parent = if a.single_selected() is .Some(si) && a.d.nodes[si].kind.is_frame_like() && !a.d.nodes[si].lazy_children {
         a.d.nodes[si].id
     } else {
         a.page_id
@@ -4008,6 +4041,7 @@ priv fn up_paste_bd_clip(mut a: App, clip_json: str, mut reqs: Vec<SideReq>) -> 
         let old_id = n.id
         let .Some(new_id) = id_map.lookup(old_id) else { continue }
         n.id = new_id
+        up_remap_reference(mut n, id_map)
         n.children = []
         n.deleted = false
         let is_root = root_set.contains(old_id) || id_map.lookup(n.parent) is .None
@@ -4073,8 +4107,11 @@ pub fn handle_paste(mut a: App, text: str, html: str, mut reqs: Vec<SideReq>) ->
                 let .Some(nid) = id_map.lookup(sn.id) else { continue }
                 let n = sn.clone()
                 n.id = nid
+                up_remap_reference(mut n, id_map)
                 n.children = []
-                if sn.parent == src_page || id_map.lookup(sn.parent) is .None {
+                if sn.parent.is_none() && sn.kind is .Component {
+                    n.parent = geom.NodeId.none()
+                } else if sn.parent == src_page || id_map.lookup(sn.parent) is .None {
                     n.parent = a.page_id
                     n.order_key = a.d.next_order_key(a.page_id)
                     new_roots.push(nid)
@@ -4807,6 +4844,11 @@ pub fn handle_key(mut a: App, mut ts: ToolSession, is_up: bool, payload: str, mu
                 cmds.prevent_default()
                 let id = a.d.nodes[ni].id
                 reqs.push(.OpenTextEdit(id))
+                return true
+            }
+            let selected_id = a.d.nodes[ni].id
+            if a.d.has_lazy_children(selected_id) && !up_expand_reference(mut a, selected_id, mut reqs) {
+                cmds.prevent_default()
                 return true
             }
             if k.is_container() && !a.d.nodes[ni].children.is_empty() {
@@ -6024,6 +6066,10 @@ priv fn up_handle_msg_inner(
         }
         .ToggleLayerExpand(id) => {
             cmds.stop_propagation()
+            if a.d.has_lazy_children(id) {
+                let _ = up_expand_reference(mut a, id, mut reqs)
+                return true
+            }
             if a.d.idx_of(id) is .Some(ni) {
                 a.d.nodes[ni].expanded = !a.d.nodes[ni].expanded
                 a.rebuild_flat_layers()
@@ -6731,14 +6777,21 @@ priv fn up_handle_msg_inner(
         .DetachInstance => {
             if a.selection.is_empty() { return false }
             let before = snapshot_nodes(a.d, a.selection.view_of())
+            let created: Vec<geom.NodeId> = []
+            let start = a.d.nodes.len()
             let any = false
+            let failed = false
             for i in 0u64..a.selection.len() {
-                if a.d.detach_instance(a.selection[i]) { any = true }
+                let id = a.selection[i]
+                if a.d.detach_instance(id) { any = true }
+                else if a.d.idx_of(id) is .Some(ii) && a.d.nodes[ii].lazy_children { failed = true }
             }
             a.menu = .None
-            if !any { return false }
-            record_doc_undo(mut a, "Detach instance", before)
-            up_after_doc_edit(mut a, false, mut reqs)
+            if failed { a.push_toast("Could not expand the instance. It remains linked.", .Warning) }
+            if !any { return failed }
+            for i in start..a.d.nodes.len() { created.push(a.d.nodes[i].id) }
+            up_record_undo_full(mut a, "Detach instance", move before, created.view_of(), "")
+            up_after_doc_edit(mut a, true, mut reqs)
             true
         }
         .GoToMainComponent => {
@@ -6774,8 +6827,9 @@ priv fn up_handle_msg_inner(
             let x = a.d.nodes[ni].x
             let y = a.d.nodes[ni].y
             let before = up_snapshot_subtrees(a.d, [id])
-            let _ = a.d.delete_node(id)
-            if a.d.instantiate_component(cid, parent, x, y) is .Some(nid) {
+            let lazy = a.d.nodes[ni].lazy_children
+            if a.d.instantiate_component(cid, parent, x, y, lazy) is .Some(nid) {
+                let _ = a.d.delete_node(id)
                 if a.d.idx_of(nid) is .Some(nni) {
                     a.d.nodes[nni].name = orig_name
                     a.d.nodes[nni].rev += 1u64
@@ -11571,4 +11625,52 @@ test "editor logic: w7b crop undo, single bake, adjust reorder, shortcuts, hex4,
     let hash_pos = std.text.find(a.share_snap_url, "#") catch { _ => 0u64 }
     let .Ok(snap_json) = crdt.decode_share_fragment(a.share_snap_url[hash_pos..a.share_snap_url.len()]) else { assert false; return }
     assert !snap_json.contains("TOP_SECRET_DELETED_LAYER")
+}
+
+test "editor lazy instances: layer expansion, Enter, detach history, reset and swap" {
+    let d = doc.Doc.new("links", "Components", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Master"))
+    let leaf = d.add_node(none, doc.Node.new(none, .Component, "Leaf"))
+    let rid = d.add_node(leaf, doc.Node.new(none, .Rect, "Background"))
+    let .Some(child) = d.instantiate_component(leaf, master, 0.0, 0.0, true) else { assert false; return }
+    let .Some(root) = d.instantiate_component(master, pg, 0.0, 0.0, true) else { assert false; return }
+    let .Some(ri) = d.idx_of(root) else { assert false; return }
+    d.nodes[ri].lazy_overrides = [doc.LazyOverride { path: [child, rid], name: .Some("Override") }]
+    let a = App.new(1u64, move d)
+    let ts = ToolSession.new()
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    let reqs: Vec<SideReq> = []
+    a.ensure_flat_layers()
+    assert a.flat_layers.len() == 1u64 && a.flat_layers[0u64].has_children && !a.flat_layers[0u64].expanded
+    a.selection = [root]
+    let start = a.d.live_count()
+    assert handle_msg(mut a, mut ts, .DetachInstance, web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.live_count() == start + 1u64 && a.d.nodes[ri].kind is .Frame
+    assert handle_msg(mut a, mut ts, .Undo, web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.live_count() == start && a.d.has_lazy_children(root) && a.d.nodes[ri].lazy_overrides.len() == 1u64
+    assert handle_msg(mut a, mut ts, .Redo, web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.live_count() == start + 1u64 && a.d.nodes[ri].kind is .Frame
+    assert handle_msg(mut a, mut ts, .Undo, web.Event.empty(), mut cmds, mut reqs)
+    a.selection = [root]
+    assert handle_msg(mut a, mut ts, .ResetOverrides, web.Event.empty(), mut cmds, mut reqs)
+    let reset = a.selection[0u64]
+    let .Some(reset_node) = a.d.get_cloned(reset) else { assert false; return }
+    assert reset_node.lazy_children && reset_node.lazy_overrides.is_empty()
+    assert handle_msg(mut a, mut ts, .Undo, web.Event.empty(), mut cmds, mut reqs)
+    a.selection = [root]
+    assert handle_msg(mut a, mut ts, .SwapInstance(leaf), web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.nodes[ri].component_id == leaf && a.d.nodes[ri].lazy_overrides.is_empty()
+    assert handle_msg(mut a, mut ts, .Undo, web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.has_lazy_children(root) && a.d.nodes[ri].lazy_overrides.len() == 1u64
+    assert handle_msg(mut a, mut ts, .ToggleLayerExpand(root), web.Event.empty(), mut cmds, mut reqs)
+    assert a.d.nodes[ri].expanded && a.d.live_count() == start + 1u64 && !a.history.can_undo()
+    let next = a.d.nodes[ri].children[0u64]
+    assert a.d.has_lazy_children(next)
+    a.selection = [next]
+    assert handle_key(mut a, mut ts, false, "Enter\tEnter\t0\t0\t0\t0", mut cmds, mut reqs)
+    assert a.scope_parent == next && a.selection.len() == 1u64
+    let .Some(last) = a.d.get_cloned(a.selection[0u64]) else { assert false; return }
+    assert last.name == "Override" && last.parent == next && last.source_node_id == rid
 }

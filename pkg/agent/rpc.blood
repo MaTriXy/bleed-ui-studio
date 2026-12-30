@@ -307,7 +307,7 @@ pub fn command_catalog() -> Vec<CmdSpec> {
     // node (10)
     v.push(spec("node.get", .Read, "Return full JSON for a single node including world bounds and children.", id_req))
     v.push(spec("node.create", .Edit, "Create a node of any kind (frame, rect, ellipse, text, vector, shader, pixel, etc.). Supports optional placement via exactly one of index (0 = back/bottom), before (behind sibling ID), or after (in front of sibling ID).", r#"{"type":"object","properties":{"kind":{"type":"string"},"parent":{"type":"string"},"index":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"},"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"rotation":{"type":"number"},"opacity":{"type":"number"},"fill":{},"stroke":{},"stroke_width":{"type":"number"},"radius":{},"text":{},"font_family":{"type":"string"},"font_size":{"type":"number"},"font_weight":{"type":"integer"},"layout":{},"shader":{},"d":{"type":"string"},"clip":{"type":"boolean"},"visible":{"type":"boolean"},"locked":{"type":"boolean"},"select":{"type":"boolean"}}}"#))
-    v.push(spec("node.update", .Edit, "Update geometry, appearance, text, layout, or metadata on an existing node.", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"rotation":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"fill":{},"stroke":{},"radius":{},"clip":{"type":"boolean"},"visible":{"type":"boolean"},"locked":{"type":"boolean"},"text":{},"layout":{},"alt_text":{"type":"string"},"notes":{"type":"string"},"props":{"type":"object"}},"required":["id"]}"#))
+    v.push(spec("node.update", .Edit, "Update a node. Set expanded to true to open one level of a reference marked lazy_children.", r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"w":{"type":"number"},"h":{"type":"number"},"rotation":{"type":"number"},"opacity":{"type":"number"},"blend":{"type":"string"},"fill":{},"stroke":{},"radius":{},"clip":{"type":"boolean"},"visible":{"type":"boolean"},"locked":{"type":"boolean"},"expanded":{"type":"boolean"},"text":{},"layout":{},"alt_text":{"type":"string"},"notes":{"type":"string"},"props":{"type":"object"}},"required":["id"]}"#))
     v.push(spec("node.delete", .Edit, "Delete a node (or array of node IDs) and its descendants.", r#"{"type":"object","properties":{"id":{"type":"string"},"ids":{"type":"array","items":{"type":"string"}}}}"#))
     v.push(spec("node.duplicate", .Edit, "Duplicate a node subtree with optional parent and dx/dy offset.", r#"{"type":"object","properties":{"id":{"type":"string"},"parent":{"type":"string"},"dx":{"type":"number"},"dy":{"type":"number"},"name":{"type":"string"}},"required":["id"]}"#))
     v.push(spec("node.move", .Edit, "Reparent a node into another container at an optional index, before, or after sibling ID (parent may be omitted when before/after is given).", r#"{"type":"object","properties":{"id":{"type":"string"},"parent":{"type":"string"},"index":{"type":"integer"},"before":{"type":"string"},"after":{"type":"string"},"keep_world":{"type":"boolean"}},"required":["id"]}"#))
@@ -1923,6 +1923,7 @@ priv fn push_node_summary(mut out: std.bytes.Bytes, n: doc.Node) {
     push_bool_json(mut out, n.visible)
     out.push_str(",\"locked\":")
     push_bool_json(mut out, n.locked)
+    if n.lazy_children { out.push_str(",\"lazy_children\":true") }
     out.push_byte('}')
 }
 
@@ -1955,6 +1956,7 @@ priv fn push_tree_rec(
     doc.push_json_f64(mut out, n.w)
     out.push_str(",\"h\":")
     doc.push_json_f64(mut out, n.h)
+    if n.lazy_children { out.push_str(",\"lazy_children\":true") }
     if !n.visible { out.push_str(",\"visible\":false") }
     if n.locked { out.push_str(",\"locked\":true") }
     if !(n.layout.mode is .Free) {
@@ -2934,6 +2936,17 @@ priv fn handle_node_layout(
             let old_h = d.nodes[idx].h
             let n = d.nodes[idx].clone()
             let gd = apply_node_props(mut d, mut n, p, mut ctx, false)?
+            if n.lazy_children && j_bool(p, "expanded") == .Some(true) {
+                match d.expand_instance_shallow(id) {
+                    .Err(e) => return .Err(refused(e)),
+                    .Ok(true) => {
+                        n.lazy_children = false
+                        n.lazy_overrides.clear()
+                        n.overrides = d.nodes[idx].overrides.clone()
+                    },
+                    _ => {},
+                }
+            }
             let new_w = n.w
             let new_h = n.h
             let is_free_frame = n.kind.is_frame_like() && n.layout.mode is .Free
@@ -3773,6 +3786,9 @@ priv fn handle_style_text_vector_comp(
         "component.detach" => {
             let (id, _) = req_live_node(d, p)?
             if !d.detach_instance(id) {
+                if d.idx_of(id) is .Some(ii) && d.nodes[ii].lazy_children {
+                    return .Err(refused("Could not expand instance; it remains linked"))
+                }
                 return .Err(refused("Node is not a component instance"))
             }
             .Ok(out_mut("{\"id\":${doc.json_escape(id.to_key())},\"detached\":true}", true))
@@ -9585,4 +9601,28 @@ test "agent code access pauses across document switches without disclosing the a
     assert resumed.contains("Original") && ctx.active_turn_id == 0u64
     assert dispatch_envelope(write, mut ctx, mut a, mut store, mut hist, mut snaps, mut catalog, mut sessions, mut bridge).contains(r#""ok":true"#)
     assert a.live_count() == 2u64
+}
+
+test "agent lazy instances: tree discovery and explicit expansion through node.update" {
+    let d = doc.Doc.new("lazy", "Components", 1u64)
+    let page = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Master"))
+    let _ = d.add_node(master, doc.Node.new(none, .Rect, "Child"))
+    let .Some(id) = d.instantiate_component(master, page, 0.0, 0.0, true) else { assert false; return }
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let ctx = AgentCtx { page_id: page, scope: .Edit, agent_peer: 55u64, now_ms: 900u64 }
+    let tree = dispatch_rpc(r#"{"v":1,"id":1,"cmd":"tree.get"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert tree.contains(r#""lazy_children":true"#) && !tree.contains("Child")
+    let cmd = "{\"v\":1,\"id\":2,\"cmd\":\"node.update\",\"params\":{\"id\":\"${id.to_key()}\",\"expanded\":true}}"
+    let reply = dispatch_rpc(cmd, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert reply.contains(r#""ok":true"#)
+    let .Some(copy) = d.get_cloned(id) else { assert false; return }
+    assert copy.expanded && !copy.lazy_children && copy.children.len() == 1u64
+    let again = dispatch_rpc(r#"{"v":1,"id":3,"cmd":"tree.get"}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert !again.contains("lazy_children") && again.contains("Child")
 }

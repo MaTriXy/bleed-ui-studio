@@ -112,6 +112,7 @@ priv fn pdf_make_stream_obj(dict_extra: str, raw: [u8], compress: bool) -> Vec<u
 // ============================================================================
 
 priv struct PdfRes {
+    walk: CcWalk = CcWalk {}
     pub gs_map: Map<str, (str, u32)> = Map.new()
     pub gs_list: Vec<(str, u32)> = []
     pub font_map: Map<str, (str, u32)> = Map.new()
@@ -640,9 +641,25 @@ priv fn pdf_emit_node(
     depth: u32,
 ) {
     if depth > 128u32 { return }
+    if res.walk.view.active() {
+        if res.walk.left == 0u64 { return }
+        res.walk.left -= 1u64
+    }
     let .Some(ni) = d.idx_of(id) else { return }
-    let n = d.nodes[ni]
-    if n.deleted || !n.visible || n.kind is .Slice || n.kind is .Adjustment { return }
+    if d.nodes[ni].deleted || !res.walk.view.visible(d, ni) { return }
+    if res.walk.view.active() {
+        let .Some(v) = res.walk.view.project(d, ni) else { return }
+        pdf_emit_value(mut cs, mut w, mut res, d, v, v.local_transform(), parent_alpha, depth)
+    } else {
+        pdf_emit_value(mut cs, mut w, mut res, d, d.nodes[ni], xf, parent_alpha, depth)
+    }
+}
+
+priv fn pdf_emit_value(
+    mut cs: std.bytes.Bytes, mut w: PdfWriter, mut res: PdfRes, d: doc.Doc,
+    n: doc.Node, xf: geom.Affine, parent_alpha: f64, depth: u32,
+) {
+    if n.kind is .Slice || n.kind is .Adjustment { return }
     let alpha = geom.clamp_f64(parent_alpha * n.opacity.to_f64(), 0.0, 1.0)
     if alpha <= 0.0001 { return }
 
@@ -662,23 +679,29 @@ priv fn pdf_emit_node(
             if plain { pdf_push_rect_op(mut cs, 0.0, 0.0, bw, bh) } else { let _ = pdf_push_path(mut cs, vd) }
             cs.push_str("W n\n")
         }
-        let kids = cc_sorted_children(d, n.id)
+        let (kids, entered) = cc_walk_children(mut res.walk, d, n)
         for i in 0u64..kids.len() {
-            if d.idx_of(kids[i]) is .Some(ci) {
-                pdf_emit_node(mut cs, mut w, mut res, d, kids[i], d.nodes[ci].local_transform(), alpha, depth + 1u32)
+            if entered && res.walk.left == 0u64 { break }
+            let k = if n.layout.first_on_top { kids.len() - i - 1u64 } else { i }
+            if d.idx_of(kids[k]) is .Some(ci) {
+                pdf_emit_node(mut cs, mut w, mut res, d, kids[k], d.nodes[ci].local_transform(), alpha, depth + 1u32)
             }
         }
+        if entered { res.walk.view.leave() }
         if n.clip_content && bw > 0.0 && bh > 0.0 {
             cs.push_str("Q\n")
         }
         pdf_paint_shape(mut cs, mut w, mut res, d, n, plain, vd, alpha, false, true)
     } else if n.kind is .Group {
-        let kids = cc_sorted_children(d, n.id)
+        let (kids, entered) = cc_walk_children(mut res.walk, d, n)
         for i in 0u64..kids.len() {
-            if d.idx_of(kids[i]) is .Some(ci) {
-                pdf_emit_node(mut cs, mut w, mut res, d, kids[i], d.nodes[ci].local_transform(), alpha, depth + 1u32)
+            if entered && res.walk.left == 0u64 { break }
+            let k = if n.layout.first_on_top { kids.len() - i - 1u64 } else { i }
+            if d.idx_of(kids[k]) is .Some(ci) {
+                pdf_emit_node(mut cs, mut w, mut res, d, kids[k], d.nodes[ci].local_transform(), alpha, depth + 1u32)
             }
         }
+        if entered { res.walk.view.leave() }
     } else if n.kind is .Rect || n.kind is .Shader || n.kind is .Pixel || n.kind is .Code {
         let rc = n.radii.clamped(bw, bh)
         let plain = rc.is_zero()
@@ -691,7 +714,7 @@ priv fn pdf_emit_node(
         let vd = vector.shape_to_path(n.kind, bw, bh, n.radii, n.shape)
         pdf_paint_shape(mut cs, mut w, mut res, d, n, false, vd, alpha, false, true)
     } else if n.kind is .Vector {
-        if n.vector is .Some(vd) {
+        if d.idx_of(n.id) is .Some(si) && d.nodes[si].vector is .Some(vd) {
             pdf_paint_shape(mut cs, mut w, mut res, d, n, false, vd, alpha, true, true)
         }
     } else if n.kind is .Boolean {
@@ -831,27 +854,35 @@ priv fn pdf_str_has_non_winansi(s: str) -> bool {
     false
 }
 
-priv fn pdf_node_has_non_winansi(d: doc.Doc, id: geom.NodeId, depth: u32, mut visited: u64) -> bool {
-    if depth > 128u32 || visited >= 65_536u64 { return false }
+priv fn pdf_node_has_non_winansi(d: doc.Doc, id: geom.NodeId, depth: u32, mut walk: CcWalk) -> bool {
+    if depth > 128u32 || walk.left == 0u64 { return false }
+    walk.left -= 1u64
     let .Some(ni) = d.idx_of(id) else { return false }
-    let n = d.nodes[ni]
-    if n.deleted || !n.visible { return false }
-    visited += 1u64
-    if n.kind is .Text && n.text is .Some(td) {
-        if pdf_str_has_non_winansi(td.content) { return true }
+    if d.nodes[ni].deleted || !walk.view.visible(d, ni) { return false }
+    if walk.view.active() {
+        let .Some(v) = walk.view.project(d, ni) else { return false }
+        return pdf_check_text(d, v, depth, mut walk)
     }
-    for i in 0u64..n.children.len() {
-        if pdf_node_has_non_winansi(d, n.children[i], depth + 1u32, mut visited) { return true }
-    }
-    false
+    pdf_check_text(d, d.nodes[ni], depth, mut walk)
 }
 
+priv fn pdf_check_text(d: doc.Doc, n: doc.Node, depth: u32, mut walk: CcWalk) -> bool {
+    if n.kind is .Text && n.text is .Some(td) { return pdf_str_has_non_winansi(td.content) }
+    let (kids, entered) = cc_walk_children(mut walk, d, n)
+    let found = false
+    for i in 0u64..kids.len() {
+        if walk.left == 0u64 { break }
+        if pdf_node_has_non_winansi(d, kids[i], depth + 1u32, mut walk) { found = true; break }
+    }
+    if entered { walk.view.leave() }
+    found
+}
 /// Returns true when any visible text node under `ids` contains characters outside PDF Base-14
 /// `WinAnsiEncoding` (for example Arabic, Hebrew, Cyrillic, Greek, CJK, or emoji).
 pub fn pdf_has_non_winansi_text(d: doc.Doc, ids: [geom.NodeId]) -> bool {
-    let visited: u64 = 0u64
+    let walk = CcWalk { left: 65_536u64 }
     for i in 0u64..ids.len() {
-        if pdf_node_has_non_winansi(d, ids[i], 0u32, mut visited) { return true }
+        if pdf_node_has_non_winansi(d, ids[i], 0u32, mut walk) { return true }
     }
     false
 }
@@ -1089,4 +1120,32 @@ test "pdf export produces valid PDF 1.7 with exact xref offsets and multi-page" 
     assert rtxt.contains("/SMask ") && rtxt.contains("/MediaBox [0 0 100 50]")
     assert !pdf_str_has_non_winansi("Hello — €100, café?")
     assert pdf_str_has_non_winansi("تجربة نص عربي")
+}
+
+test "a virtual export budget never hides later ordinary layers" {
+    let d = doc.Doc.new("quota", "Layers", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Card"))
+    for i in 0u64..3u64 {
+        let rect = doc.Node.new(none, .Rect, "Detail")
+        rect.fills = [doc.Paint.solid(geom.Color.black())]
+        let _ = d.add_node(master, move rect)
+    }
+    let parent = d.add_node(pg, doc.Node.new(none, .Group, "Group"))
+    let .Some(_) = d.instantiate_component(master, parent, 0.0, 0.0, true) else { assert false; return }
+    let last = doc.Node.new(none, .Rect, "After")
+    last.fills = [doc.Paint.solid(geom.Color.white())]
+    let _ = d.add_node(parent, move last)
+    let svg = std.bytes.Bytes.new()
+    let ctx = SvgExpCtx { walk: CcWalk { left: 1u64 } }
+    svg_emit_node(mut svg, mut ctx, d, parent, geom.Affine.identity(), 0u32)
+    let text = std.bytes.Bytes.into_str_lossy(move svg)
+    assert ctx.walk.left == 0u64 && text.contains("Detail") && text.contains("After")
+    let cs = std.bytes.Bytes.new()
+    let w = PdfWriter {}
+    let res = PdfRes { walk: CcWalk { left: 1u64 } }
+    pdf_emit_node(mut cs, mut w, mut res, d, parent, geom.Affine.identity(), 1.0, 0u32)
+    let stream = std.bytes.Bytes.into_str_lossy(move cs)
+    assert res.walk.left == 0u64 && stream.contains("1 1 1 rg") && stream.contains("0 0 0 rg")
 }

@@ -51,10 +51,14 @@ priv struct EncCtx {
     tol: f64
     aa_px: f64
     max_nodes: u64
+    virtual: bool = false
 }
 
 priv struct EncState {
     visited: u64 = 0u64
+    view: doc.InstanceView = doc.InstanceView {}
+    overflow_chunk: bool = false
+    bounds: MasterBounds = MasterBounds {}
     text_dedup: Map<u64, (u32, u32)> = Map.new()
     chunk_root_armed: bool = false
     chunk_op_start: u32 = 0u32
@@ -365,6 +369,57 @@ priv fn enc_is_fancy_cap(c: doc.StrokeCap) -> bool {
     }
 }
 
+/// Conservative master-local content bounds for unclipped references. Include
+/// hidden children (visibility can be overridden). Empty means unknown: fall
+/// back to visiting the children instead of losing overflow at the viewport edge.
+priv struct MasterBounds {
+    boxes: Map<u64, geom.Rect> = Map.new()
+    remaining: u64 = 250_000u64
+}
+
+priv fn master_content_bounds(d: doc.Doc, pi: u64, depth: u32, mut cache: MasterBounds) -> geom.Rect {
+    if depth > doc.DOC_MAX_EXPAND_DEPTH || cache.remaining == 0u64 { return geom.Rect.empty() }
+    if cache.boxes.lookup(pi) is .Some(b) { return b }
+    cache.boxes.insert(pi, geom.Rect.empty())
+    let box = geom.Rect.new(0.0, 0.0, d.nodes[pi].w, d.nodes[pi].h)
+    for j in 0u64..d.nodes[pi].children.len() {
+        if cache.remaining == 0u64 { return geom.Rect.empty() }
+        cache.remaining -= 1u64
+        let .Some(ci) = d.idx_of(d.nodes[pi].children[j]) else { continue }
+        let c = d.nodes[ci]
+        if c.deleted { continue }
+        let local = geom.Rect.new(0.0, 0.0, c.w, c.h)
+        if c.kind is .Text && c.text is .Some(td) { local = local.union(enc_text_overflow_local_rect(c, td, false)) }
+        if !c.clip_content && (c.lazy_children || !c.children.is_empty()) {
+            let src = ci
+            if c.lazy_children {
+                let .Some(mi) = d.idx_of(c.component_id) else { return geom.Rect.empty() }
+                if !c.lazy_overrides.is_empty() || c.w != d.nodes[mi].w || c.h != d.nodes[mi].h { return geom.Rect.empty() }
+                src = mi
+            }
+            let content = master_content_bounds(d, src, depth + 1u32, mut cache)
+            if !content.is_valid() { return geom.Rect.empty() }
+            local = local.union(content)
+        }
+        box = box.union(c.local_transform().transform_rect(local.expand(enc_effect_pad(c))))
+    }
+    cache.boxes.insert(pi, box)
+    box
+}
+
+priv fn lazy_world_bounds(d: doc.Doc, n: doc.Node, mut cache: MasterBounds) -> geom.Rect {
+    let .Some(mi) = d.idx_of(n.component_id) else { return geom.Rect.empty() }
+    if n.w != d.nodes[mi].w || n.h != d.nodes[mi].h { return geom.Rect.empty() }
+    for i in 0u64..n.lazy_overrides.len() {
+        let p = n.lazy_overrides[i]
+        if p.size.is_some() || p.has_effects || p.has_strokes || p.stroke_weight.is_some() || p.has_text_style || p.has_text_chars {
+            return geom.Rect.empty()
+        }
+    }
+    let local = master_content_bounds(d, mi, 0u32, mut cache)
+    if !local.is_valid() { return geom.Rect.empty() }
+    n.world_xf.transform_rect(local).expand(enc_effect_pad(n))
+}
 /// Computes world-space padding needed around `n.world_bounds` for strokes, shadows, and blurs.
 priv fn enc_effect_pad(n: doc.Node) -> f64 {
     let pad = 0.0
@@ -1397,7 +1452,7 @@ priv fn enc_emit_text(
     let ix = fb.push_text_meta(
         n.world_xf, ctx.anchor_x, ctx.anchor_y,
         w, h,
-        n.id.hash64(), node_rev, clip_ix,
+        n.id.hash64() ^ st.view.path_hash(), node_rev, clip_ix,
         pi.fill_col.to_abgr_u32(), eff_op,
         joff, jlen, flags,
         max_fs, desc_hash,
@@ -1525,6 +1580,7 @@ priv fn enc_layer_bounds(d: doc.Doc, n: doc.Node, editing_text: geom.NodeId, dep
     } else {
         n.world_bounds
     }
+    if n.lazy_children && !n.clip_content { return geom.Rect.empty() }
     let self_bb = if depth > 0u32 { base_bb.expand(enc_effect_pad(n)) } else { base_bb }
     if depth >= 8u32 || n.clip_content || n.kind is .Boolean || n.children.len() == 0u64 {
         return self_bb
@@ -1538,6 +1594,7 @@ priv fn enc_layer_bounds(d: doc.Doc, n: doc.Node, editing_text: geom.NodeId, dep
     for k in 0u64..lim {
         if d.idx_of(n.children[k]) is .Some(ci) && !d.nodes[ci].deleted && d.nodes[ci].visible {
             let cb = enc_layer_bounds(d, d.nodes[ci], editing_text, depth + 1u32)
+            if !cb.is_valid() { return geom.Rect.empty() }
             bb = bb.union(cb)
         }
     }
@@ -1687,7 +1744,10 @@ priv fn enc_push_layer_fx(
 ) -> (u32, u32) {
     let first = fb.fx_count()
     let ed_id = if ctx.is_export { geom.NodeId.none() } else { ctx.editing_text }
-    let wb = enc_layer_bounds(d, n, ed_id, 0u32)
+    // Empty bounds select the full parent scissor for unbounded content.
+    let wb = if !n.clip_content && (n.lazy_children || (ctx.virtual && n.kind.is_container())) {
+        geom.Rect.empty()
+    } else { enc_layer_bounds(d, n, ed_id, 0u32) }
     let nb = n.world_bounds
     let pad = enc_layer_blur_pad(n, include_shadows)
     // p0..p3 = union bounds (scissor + unclipped shadow silhouette);
@@ -2147,15 +2207,17 @@ priv fn enc_children(
         let .Some(ci) = d.idx_of(cid) else { step += 1u64; continue }
         if d.nodes[ci].deleted { step += 1u64; continue }
 
-        if !d.nodes[ci].visible {
+        if !st.view.visible(d, ci) {
+            if ctx.virtual { st.visited += 1u64 }
             // Skip any consecutive `clipped_to_below` siblings attached to a hidden base.
             step += 1u64
-            while step < clen {
+            while step < clen && st.visited < ctx.max_nodes {
                 let nid = d.nodes[parent_ix].children[enc_back_idx(clen, step, fot)]
                 let .Some(ni) = d.idx_of(nid) else { step += 1u64; continue }
                 if d.nodes[ni].deleted { step += 1u64; continue }
                 if !d.nodes[ni].clipped_to_below { break }
                 step += 1u64
+                if ctx.virtual { st.visited += 1u64 }
             }
             continue
         }
@@ -2176,12 +2238,13 @@ priv fn enc_children(
         // Look ahead for a `clipped_to_below` clipping-mask run attached to `ci`.
         let run_end = step + 1u64
         let has_vis_clipped = false
-        while run_end < clen {
+        while run_end < clen && (!ctx.virtual || run_end - step < ctx.max_nodes - st.visited) {
             let nid = d.nodes[parent_ix].children[enc_back_idx(clen, run_end, fot)]
             let .Some(ni) = d.idx_of(nid) else { run_end += 1u64; continue }
             if d.nodes[ni].deleted { run_end += 1u64; continue }
             if !d.nodes[ni].clipped_to_below { break }
-            if d.nodes[ni].visible { has_vis_clipped = true }
+            if st.view.visible(d, ni) { has_vis_clipped = true }
+            else if ctx.virtual { st.visited += 1u64 }
             run_end += 1u64
         }
 
@@ -2190,7 +2253,7 @@ priv fn enc_children(
                 .Some(cr) => {
                     let bn = d.nodes[ci]
                     let bc = (bn.kind.is_container() || bn.kind is .Code) && !bn.clip_content && bn.children.len() > 0u64 && !(bn.kind is .Boolean)
-                    bc || bn.world_bounds.expand(enc_effect_pad(bn)).intersects(cr)
+                    ctx.virtual || (bn.lazy_children && !bn.clip_content) || bc || bn.world_bounds.expand(enc_effect_pad(bn)).intersects(cr)
                 },
                 .None => true,
             }
@@ -2198,14 +2261,16 @@ priv fn enc_children(
                 // Render base once into mask_rt, seed content_rt with its unpremultiplied RGB (a=1)
                 // so clipped layers blend against the real base (C300/C225) without AA edge fringes,
                 // then mask by base alpha and composite with base's blend mode at OP_POP_MASK.
-                let base_bl = d.nodes[ci].blend.to_u32()
+                let base_bl = if ctx.virtual && st.view.project(d, ci) is .Some(base) {
+                    base.blend.to_u32()
+                } else { d.nodes[ci].blend.to_u32() }
                 fb.push_op(OP_PUSH_MASK, 0u32, 0u32, 2u32)
                 enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                 fb.push_op(OP_APPLY_MASK, 0u32, 0u32, 2u32 | ENC_MASK_SEED_BASE)
                 for j in (step + 1u64)..run_end {
                     if st.visited >= ctx.max_nodes { break }
                     let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
-                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && d.nodes[ji].visible {
+                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && st.view.visible(d, ji) {
                         enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                     }
                 }
@@ -2218,6 +2283,7 @@ priv fn enc_children(
             if want_chunk {
                 fb.last_op_kind = 0u32
                 let op_start = fb.op_count()
+                st.overflow_chunk = false
                 st.chunk_root_armed = true
                 st.chunk_op_start = op_start
                 st.chunk_first_fill_end = op_start
@@ -2230,7 +2296,7 @@ priv fn enc_children(
                 let ffe = st.chunk_first_fill_end
                 let op_end = fb.op_count()
                 fb.last_op_kind = 0u32
-                enc_finish_chunk(d, ci, op_start, op_end, ffe, chunk_has_ed, ctx, mut fb)
+                if !st.overflow_chunk { enc_finish_chunk(d, ci, op_start, op_end, ffe, chunk_has_ed, ctx, mut fb) }
             } else {
                 enc_node(d, ci, clip_ix, ctx, depth + 1u32, mut st, mut fb)
             }
@@ -2238,7 +2304,7 @@ priv fn enc_children(
                 for j in (step + 1u64)..run_end {
                     if st.visited >= ctx.max_nodes { break }
                     let jid = d.nodes[parent_ix].children[enc_back_idx(clen, j, fot)]
-                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && d.nodes[ji].visible {
+                    if d.idx_of(jid) is .Some(ji) && !d.nodes[ji].deleted && st.view.visible(d, ji) {
                         enc_node(d, ji, clip_ix, ctx, depth + 1u32, mut st, mut fb)
                     }
                 }
@@ -2263,7 +2329,50 @@ priv fn enc_node(
     mut st: EncState,
     mut fb: FrameBuf,
 ) {
-    enc_node_val(d, ni, d.nodes[ni], true, clip_ix, ctx, depth, mut st, mut fb)
+    if ctx.virtual {
+        if st.visited >= ctx.max_nodes { return }
+        let .Some(n) = st.view.project(d, ni) else { st.visited += 1u64; return }
+        enc_node_val(d, ni, n, true, clip_ix, ctx, depth, mut st, mut fb)
+    } else {
+        enc_node_val(d, ni, d.nodes[ni], true, clip_ix, ctx, depth, mut st, mut fb)
+    }
+}
+
+// Reuse the normal sibling, mask and compositing path at every virtual level.
+// The source indices stay stable; only the current draw record is projected.
+priv fn enc_descend(
+    d: doc.Doc, ni: u64, n: doc.Node, clip_ix: u32, ctx: EncCtx, depth: u32,
+    mut st: EncState, mut fb: FrameBuf,
+) {
+    if !st.view.active() && !n.lazy_children {
+        enc_children(d, ni, clip_ix, ctx, depth, false, mut st, mut fb)
+        return
+    }
+    if n.lazy_children && n.clip_content && !ctx.is_export
+        && geom.max_f64(n.world_bounds.w, n.world_bounds.h) * ctx.zoom < 1.5 { fb.lazy_lod = true; return }
+    let .Some(parent) = st.view.enter(d, ni, n) else { return }
+    let child_ctx = EncCtx { editing_text: geom.NodeId.none(), virtual: true, ..ctx }
+    // At overview scale a dense, clipped instance can spend the whole visit
+    // budget on subpixel detail. Use its actual opaque background, including
+    // the projected fill override, when that layer covers the complete box.
+    let master = d.nodes[parent]
+    if n.lazy_children && n.clip_content && !ctx.is_export && !ctx.outline
+        && master.children.len() >= 32u64 && st.visited < ctx.max_nodes
+        && geom.max_f64(n.world_bounds.w, n.world_bounds.h) * ctx.zoom <= 12.0 {
+        let back = enc_back_idx(master.children.len(), 0u64, master.layout.first_on_top)
+        if d.idx_of(master.children[back]) is .Some(bi) && d.nodes[bi].kind is .Rect
+            && !d.nodes[bi].deleted && d.nodes[bi].mask is .None && !d.nodes[bi].clipped_to_below
+            && st.view.project(d, bi) is .Some(base) && base.visible && base.rotation == 0.0
+            && base.x == 0.0 && base.y == 0.0 && base.w == n.w && base.h == n.h
+            && enc_has_opaque_fill(d, base) {
+            fb.lazy_lod = true
+            enc_node_val(d, bi, base, false, clip_ix, child_ctx, depth + 1u32, mut st, mut fb)
+            st.view.leave()
+            return
+        }
+    }
+    enc_children(d, parent, clip_ix, child_ctx, depth, false, mut st, mut fb)
+    st.view.leave()
 }
 
 priv fn enc_node_val(
@@ -2280,7 +2389,10 @@ priv fn enc_node_val(
     let is_chunk_root = st.chunk_root_armed
     st.chunk_root_armed = false
     if depth > ENC_MAX_DEPTH || st.visited >= ctx.max_nodes { return }
+    if ctx.virtual { st.visited += 1u64 }
     if n.deleted || !n.visible { return }
+    let has_children = !d.nodes[ni].children.is_empty() || n.lazy_children
+    if n.lazy_children && !n.clip_content { st.overflow_chunk = true }
     if n.kind is .Slice || n.kind is .Page { return }
     let is_editing_text = n.kind is .Text && ctx.editing_text.is_some() && n.id == ctx.editing_text && !ctx.is_export
     let raw_op = geom.clamp_f32(enc_fin_f32(n.opacity, 1.0f32), 0.0f32, 1.0f32)
@@ -2291,14 +2403,17 @@ priv fn enc_node_val(
     if !is_editing_text && ctx.cull_rect is .Some(cr) {
         let pad = enc_effect_pad(n)
         if !n.world_bounds.expand(pad).intersects(cr) {
-            if !is_container || n.clip_content || n.children.len() == 0u64 || n.kind is .Boolean {
+            if !is_container || n.clip_content || !has_children || n.kind is .Boolean {
                 return
+            }
+            if n.lazy_children && !ctx.virtual {
+                let overflow = lazy_world_bounds(d, n, mut st.bounds)
+                if overflow.is_valid() && !overflow.intersects(cr) { return }
             }
             self_visible = false
         }
     }
-
-    st.visited += 1u64
+    if !ctx.virtual { st.visited += 1u64 }
 
     // Determine whether this node needs an isolated offscreen `OP_PUSH_LAYER` / `OP_POP_LAYER`.
     let analytic_sh = enc_has_analytic_shadow(n)
@@ -2394,11 +2509,11 @@ priv fn enc_node_val(
                 }
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if draw_children && n.children.len() > 0u64 {
+            if draw_children && has_children {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
+                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
             }
             if self_visible {
                 enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
@@ -2416,11 +2531,11 @@ priv fn enc_node_val(
                 had_fill = enc_emit_box_fills(d, n, false, false, fill_op, inner_clip, ctx, mut fb)
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if draw_children && n.children.len() > 0u64 {
+            if draw_children && has_children {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
+                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
             }
             if self_visible {
                 enc_emit_analytic_shadows(n, true, false, node_op, inner_clip, ctx, mut fb)
@@ -2433,7 +2548,7 @@ priv fn enc_node_val(
             }
         },
         .Group => {
-            if draw_children && n.children.len() > 0u64 {
+            if draw_children && has_children {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
@@ -2441,7 +2556,7 @@ priv fn enc_node_val(
                     let gp = enc_layer_blur_pad(n, has_fx_shadow)
                     if gp > 0.0 { EncCtx { cull_rect: .Some(cr.expand(gp)), ..ctx } } else { ctx }
                 } else { ctx }
-                enc_children(d, ni, cc, gctx, depth, false, mut st, mut fb)
+                enc_descend(d, ni, n, cc, gctx, depth, mut st, mut fb)
             }
         },
         .Rect => {
@@ -2476,7 +2591,7 @@ priv fn enc_node_val(
             enc_emit_vector_data(d, n, vd, fill_op, node_op, inner_clip, ctx, mut fb)
         },
         .Vector => {
-            if n.vector is .Some(vd) {
+            if d.nodes[ni].vector is .Some(vd) {
                 let cr = enc_vector_corner_radius(n)
                 if cr > 0.0 {
                     let rvd = vector.round_path_corners(vd, cr)
@@ -2549,11 +2664,11 @@ priv fn enc_node_val(
                 }
             }
             enc_mark_chunk_fill_end(is_chunk_root, needs_layer, self_visible, self_has_bd, mut st, mut fb)
-            if draw_children && n.children.len() > 0u64 {
+            if draw_children && has_children {
                 let cc = if n.clip_content {
                     fb.push_clip(n.world_xf, ctx.anchor_x, ctx.anchor_y, wf, hf, rc, inner_clip, 0u32)
                 } else { inner_clip }
-                enc_children(d, ni, cc, ctx, depth, false, mut st, mut fb)
+                enc_descend(d, ni, n, cc, ctx, depth, mut st, mut fb)
             } else if self_visible && !ctx.outline && n.children.len() == 0u64 && (draw_children || d.nodes[ni].children.len() == 0u64) {
                 enc_emit_code_placeholder(n, node_op, inner_clip, ctx, mut fb)
             }
@@ -2582,6 +2697,22 @@ priv fn enc_aa_px(zoom: f64, dpr: f64) -> f64 {
     geom.clamp_f64(0.75 / geom.max_f64(zoom * d, 0.25), 0.05, 1.0)
 }
 
+/// The overscan rectangle is reusable while it contains the viewport. After a
+/// budget stop, prioritize the new viewport on the very next camera movement.
+pub fn FrameBuf.needs_lazy_refresh(fb: FrameBuf, cam: Camera) -> bool {
+    let .Some(coverage) = fb.lazy_coverage else { return false }
+    let vis = cam.visible_world_rect()
+    if !coverage.contains_rect(vis) { return true }
+    if fb.lazy_capped && fb.lazy_viewport != vis { return true }
+    (fb.lazy_lod && cam.zoom >= fb.lazy_zoom * 1.2) || cam.zoom < fb.lazy_zoom * 0.67
+}
+
+pub fn page_has_lazy_instances(d: doc.Doc, page_id: geom.NodeId) -> bool {
+    for i in 0u64..d.nodes.len() {
+        if d.nodes[i].lazy_children && !d.nodes[i].deleted && d.page_of(d.nodes[i].id) == page_id { return true }
+    }
+    false
+}
 /// Encodes `page_id` (or `opts.only_node` when set) into `fb` and seals the scene string arena.
 pub fn encode_page(d: doc.Doc, page_id: geom.NodeId, opts: EncodeOpts, mut fb: FrameBuf) {
     fb.clear_scene()
@@ -2602,7 +2733,7 @@ pub fn encode_page(d: doc.Doc, page_id: geom.NodeId, opts: EncodeOpts, mut fb: F
         zoom: z,
         tol,
         aa_px,
-        max_nodes: opts.max_nodes,
+        max_nodes: if opts.max_nodes > 250_000u64 { 250_000u64 } else { opts.max_nodes },
     }
     let st = EncState {}
     if opts.only_node.is_some() {
@@ -2616,6 +2747,8 @@ pub fn encode_page(d: doc.Doc, page_id: geom.NodeId, opts: EncodeOpts, mut fb: F
     } else if d.idx_of(page_id) is .Some(pi) && !d.nodes[pi].deleted {
         enc_children(d, pi, NO_CLIP, ctx, 0u32, true, mut st, mut fb)
     }
+    fb.lazy_zoom = z
+    fb.lazy_capped = st.visited >= ctx.max_nodes || st.view.exhausted()
     fb.seal_scene_strings()
 }
 
@@ -2692,7 +2825,7 @@ pub fn encode_transition(
         zoom: z,
         tol: 0.25,
         aa_px: enc_aa_px(z, opts.dpr),
-        max_nodes: opts.max_nodes,
+        max_nodes: if opts.max_nodes > 250_000u64 { 250_000u64 } else { opts.max_nodes },
     }
     let fr = d.nodes[fi].world_bounds
     let tr = d.nodes[ti].world_bounds
@@ -3064,7 +3197,7 @@ pub fn encode_smart_animate(
         zoom: z,
         tol: 0.25,
         aa_px: enc_aa_px(z, opts.dpr),
-        max_nodes: opts.max_nodes,
+        max_nodes: if opts.max_nodes > 250_000u64 { 250_000u64 } else { opts.max_nodes },
     }
     let tr = d.nodes[ti].world_bounds
     let w = geom.max_f64(1.0, tr.w)
@@ -4234,4 +4367,212 @@ test "encode_smart_animate morphs matched solids, cross-fades text/gradient/imag
     // Missing from_id falls back to encode_page(only_node: to_id).
     encode_smart_animate(d, none, fb_id, 0.5, geom.Color.clear(), false, zr, empty_layers.view_of(), EncodeOpts {}, mut fb)
     assert fb.text_count() == 1u32 && fb.img_count() == 1u32
+}
+test "lazy render: nested overrides, visibility, cache identity, clipping, zoom and materialized parity" {
+    let d = doc.Doc.new("lazy", "Scene", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let leaf = d.add_node(none, doc.Node.new(none, .Component, "Leaf"))
+    let label = doc.Node.new(none, .Text, "Label")
+    label.text = .Some(doc.TextData { content: "Source" })
+    label.x = 7.0
+    label.visible = false
+    let tid = d.add_node(leaf, move label)
+    let rect = doc.Node.new(none, .Rect, "Hidden by override")
+    rect.fills = [doc.Paint.solid(geom.Color.white())]
+    let rid = d.add_node(leaf, move rect)
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Master"))
+    let child = doc.Node.new(none, .Instance, "Child")
+    child.x = 9.0
+    child.component_id = leaf
+    child.lazy_children = true
+    child.lazy_overrides = [doc.LazyOverride { path: [tid], has_text_style: true, text_mask: doc.TEXT_SIZE,
+        text: doc.TextData { style: doc.TextStyle { font_size: 22.0 } } }]
+    let nested = d.add_node(master, move child)
+    let ids: Vec<geom.NodeId> = []
+    for i in 0u64..2u64 {
+        let n = doc.Node.new(none, .Instance, "Copy")
+        n.component_id = master
+        n.lazy_children = true
+        n.x = 100.0 + 150.0 * i.to_f64()
+        n.lazy_overrides = [
+            doc.LazyOverride { path: [nested, tid], visible: .Some(true), has_text_chars: true,
+                text: doc.TextData { content: if i == 0u64 { "First" } else { "Second" } },
+                has_fills: true, fills: [doc.Paint.solid(if i == 0u64 { geom.Color.black() } else { geom.Color.white() })] },
+            doc.LazyOverride { path: [nested, rid], visible: .Some(false) },
+        ]
+        ids.push(d.add_node(pg, move n))
+    }
+    let fb = FrameBuf.new()
+    let opts = EncodeOpts { editing_text: tid }
+    encode_page(d, pg, opts, mut fb)
+    assert fb.text_count() == 2u32 && fb.shape_count() == 0u32
+    let strings = std.text.from_utf8_lossy(fb.strings.view_of())
+    assert strings.contains("First") && strings.contains("Second") && !strings.contains("Source")
+    assert std.f32.from_bits(read_u32_le(fb.texts, 16u64)) == 116.0f32
+    assert std.f32.from_bits(read_u32_le(fb.texts, 68u64)) == 22.0f32
+    assert read_u32_le(fb.texts, 32u64) != read_u32_le(fb.texts, STRIDE_TEXT + 32u64)
+    assert read_u32_le(fb.texts, 48u64) != read_u32_le(fb.texts, STRIDE_TEXT + 48u64)
+    assert read_u32_le(fb.texts, 64u64) == 0u32
+    let expected = fb.texts.clone()
+    assert hit_test(d, pg, geom.Pt { x: 130.0, y: 10.0 }, 1.0, false, none, []) == ids[0u64]
+    encode_page(d, pg, EncodeOpts { cull_rect: .Some(geom.Rect.new(105.0, 0.0, 50.0, 60.0)) }, mut fb)
+    assert fb.text_count() == 1u32
+    encode_page(d, pg, EncodeOpts { zoom: 0.01 }, mut fb)
+    assert fb.lazy_lod && fb.text_count() == 0u32
+    encode_page(d, pg, EncodeOpts { zoom: 0.01, is_export: true }, mut fb)
+    assert fb.text_count() == 2u32
+    for i in 0u64..ids.len() { assert d.expand_instance_deep(ids[i], 100u64, 100u64) == .Ok(3u64) }
+    encode_page(d, pg, opts, mut fb)
+    assert fb.text_count() == 2u32 && strings == std.text.from_utf8_lossy(fb.strings.view_of())
+    for i in 0u64..2u64 {
+        let base = i * STRIDE_TEXT
+        for j in 0u64..20u64 {
+            if j == 8u64 || j == 9u64 { continue }
+            let off = base + j * 4u64
+            assert read_u32_le(expected, off) == read_u32_le(fb.texts, off)
+        }
+    }
+}
+
+test "lazy render: exponential graph obeys visit budget and active component guard" {
+    let d = doc.Doc.new("lazy", "Bounded", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Bottom"))
+    let bottom = master
+    let rect = doc.Node.new(none, .Rect, "Dot")
+    rect.fills = [doc.Paint.solid(geom.Color.white())]
+    let _ = d.add_node(master, move rect)
+    for i in 0u32..30u32 {
+        let m = d.add_node(none, doc.Node.new(none, .Component, "Pair"))
+        for k in 0u32..2u32 {
+            let n = doc.Node.new(none, .Instance, "Branch")
+            n.lazy_children = true
+            n.component_id = master
+            let _ = d.add_node(m, move n)
+        }
+        master = m
+    }
+    let root = doc.Node.new(none, .Instance, "Root")
+    root.component_id = master
+    root.lazy_children = true
+    let id = d.add_node(pg, move root)
+    let fb = FrameBuf.new()
+    encode_page(d, pg, EncodeOpts { max_nodes: 64u64 }, mut fb)
+    assert fb.lazy_capped && fb.shape_count() > 0u32 && fb.shape_count() <= 64u32 && fb.clip_count() <= 64u32
+    let .Some(ii) = d.idx_of(id) else { assert false; return }
+    d.nodes[ii].component_id = bottom
+    let cycle = doc.Node.new(none, .Instance, "Loop")
+    cycle.component_id = bottom
+    cycle.lazy_children = true
+    let _ = d.add_node(bottom, move cycle)
+    encode_page(d, pg, EncodeOpts { max_nodes: 10u64 }, mut fb)
+    assert !fb.lazy_capped && fb.shape_count() == 1u32
+}
+
+test "lazy scene coverage: pan and zoom recull only cached reference pages, including unclipped overflow" {
+    let d = doc.Doc.new("camera", "Coverage", 1u64)
+    let pg = d.pages[0u64]
+    let fb = FrameBuf.new()
+    let cam = Camera.new()
+    let vis = cam.visible_world_rect()
+    assert !page_has_lazy_instances(d, pg) && !fb.needs_lazy_refresh(cam)
+    let none = geom.NodeId.none()
+    let m = d.add_node(none, doc.Node.new(none, .Component, "Master"))
+    let r = doc.Node.new(none, .Rect, "Overflow")
+    r.x = 1500.0
+    r.fills = [doc.Paint.solid(geom.Color.white())]
+    let _ = d.add_node(m, move r)
+    let n = doc.Node.new(none, .Instance, "Reference")
+    n.x = -1500.0
+    n.lazy_children = true
+    n.component_id = m
+    n.clip_content = false
+    let _ = d.add_node(pg, move n)
+    assert page_has_lazy_instances(d, pg)
+    encode_page(d, pg, EncodeOpts { cull_rect: .Some(vis) }, mut fb)
+    assert fb.shape_count() == 1u32
+    assert hit_test(d, pg, geom.Pt.new(10.0, 10.0), 1.0, true, none, []).is_some()
+    fb.lazy_coverage = .Some(vis.expand(200.0))
+    fb.lazy_viewport = vis
+    cam.x = 50.0
+    assert !fb.needs_lazy_refresh(cam)
+    cam.x = 500.0
+    assert fb.needs_lazy_refresh(cam)
+    cam.x = 0.0
+    fb.lazy_lod = true
+    cam.zoom = 1.01
+    assert !fb.needs_lazy_refresh(cam)
+    cam.zoom = 1.6
+    assert fb.needs_lazy_refresh(cam)
+    fb.clear_scene()
+    assert !fb.needs_lazy_refresh(cam)
+}
+
+test "lazy render: nested masks balance and variable paints follow the instance mode" {
+    let d = doc.Doc.new("modes", "Color", 1u64)
+    let none = geom.NodeId.none()
+    let pg = d.pages[0u64]
+    let col = d.alloc_id()
+    let token = d.alloc_id()
+    d.collections.push(doc.VarCollection {
+        id: col, name: "Theme", default_mode: "day",
+        modes: [doc.VarMode { id: "day", name: "Day" }, doc.VarMode { id: "night", name: "Night" }],
+    })
+    d.variables.push(doc.Variable { id: token, collection_id: col, name: "Ink", kind: .Color,
+        values: [doc.VarValue { mode_id: "day", raw: "#000000" }, doc.VarValue { mode_id: "night", raw: "#ffffff" }] })
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Mask"))
+    let mask = doc.Node.new(none, .Rect, "Cutout")
+    mask.mask = .Alpha
+    mask.fills = [doc.Paint.solid(geom.Color.white())]
+    let _ = d.add_node(master, move mask)
+    let rect = doc.Node.new(none, .Rect, "Ink")
+    let paint = doc.Paint.solid(geom.Color.black())
+    paint.var_id = token
+    rect.fills = [move paint]
+    let _ = d.add_node(master, move rect)
+    let .Some(first) = d.instantiate_component(master, pg, 0.0, 0.0, true) else { assert false; return }
+    let .Some(second) = d.instantiate_component(master, pg, 120.0, 0.0, true) else { assert false; return }
+    let .Some(si) = d.idx_of(second) else { assert false; return }
+    d.nodes[si].mode_overrides = [doc.ModeOverride { collection_id: col, mode_id: "night" }]
+    let fb = FrameBuf.new()
+    encode_page(d, pg, EncodeOpts {}, mut fb)
+    assert fb.shape_count() == 4u32 && fb.clip_count() == 2u32
+    assert read_u32_le(fb.shapes, STRIDE_SHAPE + 64u64) == 0xff000000u32
+    assert read_u32_le(fb.shapes, 3u64 * STRIDE_SHAPE + 64u64) == 0xffffffffu32
+    let expected = fb.shapes.clone()
+    let masks = fb.ops.clone()
+    assert d.expand_instance_shallow(first) == .Ok(true)
+    assert d.expand_instance_shallow(second) == .Ok(true)
+    encode_page(d, pg, EncodeOpts {}, mut fb)
+    assert masks == fb.ops && expected == fb.shapes
+}
+
+test "lazy render: a dense overview preserves overridden backgrounds across the viewport" {
+    let d = doc.Doc.new("overview", "Overview", 1u64)
+    let pg = d.pages[0u64]
+    let none = geom.NodeId.none()
+    let master = d.add_node(none, doc.Node.new(none, .Component, "Tile"))
+    let bg = doc.Node.new(none, .Rect, "Background")
+    bg.fills = [doc.Paint.solid(geom.Color.black())]
+    let bid = d.add_node(master, move bg)
+    for i in 0u64..40u64 {
+        let detail = doc.Node.new(none, .Rect, "Detail")
+        detail.w = 1.0
+        detail.h = 1.0
+        detail.fills = [doc.Paint.solid(geom.Color.black())]
+        let _ = d.add_node(master, move detail)
+    }
+    for i in 0u64..8u64 {
+        let .Some(id) = d.instantiate_component(master, pg, i.to_f64() * 100.0, 0.0, true) else { assert false; return }
+        let .Some(ii) = d.idx_of(id) else { assert false; return }
+        d.nodes[ii].lazy_overrides = [doc.LazyOverride { path: [bid], has_fills: true, fills: [doc.Paint.solid(geom.Color.white())] }]
+    }
+    let fb = FrameBuf.new()
+    encode_page(d, pg, EncodeOpts { zoom: 0.08, max_nodes: 20u64 }, mut fb)
+    assert fb.lazy_lod && !fb.lazy_capped && fb.shape_count() == 8u32
+    assert read_u32_le(fb.shapes, 7u64 * STRIDE_SHAPE + 64u64) == 0xffffffffu32
+    encode_page(d, pg, EncodeOpts { zoom: 0.08, is_export: true }, mut fb)
+    assert !fb.lazy_lod && fb.shape_count() == 328u32
 }

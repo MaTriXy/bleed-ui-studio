@@ -278,7 +278,10 @@ priv fn ht_text_local_rect(n: doc.Node) -> geom.Rect {
 
 /// Tests whether `world_pt` hits node `ni`'s own geometry (ignoring children).
 priv fn ht_node_self(d: doc.Doc, ni: u64, world_pt: geom.Pt, z: f64, is_top_frame: bool) -> bool {
-    let n = d.nodes[ni]
+    ht_node_value(d, ni, d.nodes[ni], world_pt, z, is_top_frame)
+}
+
+priv fn ht_node_value(d: doc.Doc, ni: u64, n: doc.Node, world_pt: geom.Pt, z: f64, is_top_frame: bool) -> bool {
     if n.kind is .Group || n.kind is .Page { return false }
     let world_slop = HT_STROKE_SLOP_PX / z
     if n.strokes.len() == 0u64 && !(n.kind is .Arrow) && !(n.kind is .Text)
@@ -422,6 +425,34 @@ priv fn ht_front_idx(len: u64, step: u64, first_on_top: bool) -> u64 {
     if first_on_top { step } else { len - 1u64 - step }
 }
 
+// The normal frame hit covers a transparent lazy instance's own box. For an
+// unclipped overflow, walk the visible content without exposing master IDs.
+priv struct LazyHit {
+    view: doc.InstanceView = doc.InstanceView {}
+    bounds: MasterBounds = MasterBounds {}
+    left: u64 = 4_096u64
+}
+
+priv fn ht_lazy_content(d: doc.Doc, ni: u64, n: doc.Node, pt: geom.Pt, z: f64, mut hit: LazyHit) -> bool {
+    if hit.left == 0u64 { return false }
+    let .Some(pi) = hit.view.enter(d, ni, n) else { return false }
+    let found = false
+    let count = d.nodes[pi].children.len()
+    for k in 0u64..count {
+        if hit.left == 0u64 { break }
+        hit.left -= 1u64
+        let id = d.nodes[pi].children[ht_front_idx(count, k, n.layout.first_on_top)]
+        let .Some(ci) = d.idx_of(id) else { continue }
+        if d.nodes[ci].deleted || d.nodes[ci].locked || !hit.view.visible(d, ci) { continue }
+        let .Some(c) = hit.view.project(d, ci) else { continue }
+        if c.opacity <= 0.0 { continue }
+        if ht_node_value(d, ci, c, pt, z, false) { found = true; break }
+        if (c.lazy_children || !d.nodes[ci].children.is_empty()) && (!c.clip_content || ht_inside_clip(c, pt))
+            && ht_lazy_content(d, ci, c, pt, z, mut hit) { found = true; break }
+    }
+    hit.view.leave()
+    found
+}
 priv fn ht_pick_node(
     d: doc.Doc,
     id: geom.NodeId,
@@ -431,6 +462,7 @@ priv fn ht_pick_node(
     scope: geom.NodeId,
     parent_is_canvas: bool,
     depth: u32,
+    mut lazy: LazyHit,
 ) -> geom.NodeId {
     if depth > HT_MAX_DEPTH { return geom.NodeId.none() }
     let .Some(ni) = d.idx_of(id) else { return geom.NodeId.none() }
@@ -473,7 +505,7 @@ priv fn ht_pick_node(
                 let fot = n.layout.first_on_top
                 for s in 0u64..clen {
                     let cid = n.children[ht_front_idx(clen, s, fot)]
-                    let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, child_canvas, depth + 1u32)
+                    let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, child_canvas, depth + 1u32, mut lazy)
                     if hit.is_some() {
                         return if pass_through { hit } else { id }
                     }
@@ -486,6 +518,11 @@ priv fn ht_pick_node(
         }
         if ht_node_self(d, ni, world_pt, z, is_artboard) {
             return id
+        }
+        if n.lazy_children && !n.clip_content && lazy.left > 0u64 {
+            let bounds = lazy_world_bounds(d, n, mut lazy.bounds)
+            if (!bounds.is_valid() || bounds.expand(HT_STROKE_SLOP_PX / z).contains(world_pt))
+                && ht_lazy_content(d, ni, n, world_pt, z, mut lazy) { return id }
         }
         return geom.NodeId.none()
     }
@@ -531,12 +568,13 @@ pub fn hit_test(
     let .Some(pi) = d.idx_of(page_id) else { return geom.NodeId.none() }
     if d.nodes[pi].deleted { return geom.NodeId.none() }
     let z = ht_safe_zoom(zoom)
+    let lazy = LazyHit {}
     let scope = ht_effective_scope(d, page_id, scope_parent, current_sel)
     let clen = d.nodes[pi].children.len()
     let fot = d.nodes[pi].layout.first_on_top
     for s in 0u64..clen {
         let cid = d.nodes[pi].children[ht_front_idx(clen, s, fot)]
-        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32)
+        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32, mut lazy)
         if hit.is_some() { return hit }
     }
     geom.NodeId.none()
@@ -562,7 +600,8 @@ pub fn hit_test_in_root(d: doc.Doc, root_id: geom.NodeId, world_pt: geom.Pt, zoo
     }
     // For frame-like roots, `ht_inside_clip` already excluded the title bar above `world_bounds.y`,
     // while `parent_is_canvas = is_frame` keeps hollow/stroked root frames returning `root_id`.
-    ht_pick_node(d, root_id, world_pt, z, true, geom.NodeId.none(), is_frame, 0u32)
+    let lazy = LazyHit {}
+    ht_pick_node(d, root_id, world_pt, z, true, geom.NodeId.none(), is_frame, 0u32, mut lazy)
 }
 
 /// BVH-accelerated companion to `hit_test`. Lazily builds a top-level BVH when `page_id` has
@@ -601,12 +640,13 @@ pub fn hit_test_with_bvh(
     let cands: Vec<u64> = []
     bvh_query_rect_top_down(bvh, qr, mut cands)
     if cands.len() == 0u64 { return geom.NodeId.none() }
+    let lazy = LazyHit {}
     let scope = ht_effective_scope(d, page_id, scope_parent, current_sel)
     for i in 0u64..cands.len() {
         let ci = cands[i]
         if ci >= d.nodes.len() { continue }
         let cid = d.nodes[ci].id
-        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32)
+        let hit = ht_pick_node(d, cid, world_pt, z, deep, scope, true, 0u32, mut lazy)
         if hit.is_some() { return hit }
     }
     geom.NodeId.none()
