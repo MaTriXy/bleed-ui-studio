@@ -10,9 +10,10 @@ import { createStorageShim } from "./bd-storage-shim.js";
 const HOST_FONTS_READY = 12, HOST_EXT = 21, HOST_EXT_BIN = 22, CMD_EXT = 28, CMD_EXT_BIN = 29;
 const te = new TextEncoder(), td = new TextDecoder("utf-8");
 const ROTATE_CUR = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M6.5 14.5a6.5 6.5 0 0 1 6.5-6.5h2.5M13.5 5l3.5 3-3.5 3M3.5 12.5l3 3.5 3-3.5' fill='none' stroke='%23fff' stroke-width='3' stroke-linecap='round' stroke-linejoin='round'/%3E%3Cpath d='M6.5 14.5a6.5 6.5 0 0 1 6.5-6.5h2.5M13.5 5l3.5 3-3.5 3M3.5 12.5l3 3.5 3-3.5' fill='none' stroke='%23111' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") 12 12, alias";
+const COMMENT_CUR = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M2.75 11.5A8.75 8.75 0 1 1 11.5 20.25H4.25A1.5 1.5 0 0 1 2.75 18.75Z' fill='%23fff' stroke='%23fff' stroke-width='3.5' stroke-linejoin='round'/%3E%3Cpath d='M2.75 11.5A8.75 8.75 0 1 1 11.5 20.25H4.25A1.5 1.5 0 0 1 2.75 18.75Z' fill='%2318181a'/%3E%3Cpath d='M11.5 8v7M8 11.5h7' stroke='%23fff' stroke-width='1.6' stroke-linecap='round'/%3E%3C/svg%3E\") 2 21, crosshair";
 const CURSORS = [
   "default", "crosshair", "grab", "grabbing", "move", "text", "pointer", "nwse-resize", "nesw-resize",
-  "ew-resize", "ns-resize", "none", "copy", "zoom-in", "zoom-out", "not-allowed", "cell", ROTATE_CUR,
+  "ew-resize", "ns-resize", "none", "copy", "zoom-in", "zoom-out", "not-allowed", "cell", ROTATE_CUR, COMMENT_CUR,
 ];
 const modsOf = (e) => (e?.shiftKey ? 1 : 0) | (e?.ctrlKey ? 2 : 0) | (e?.altKey ? 4 : 0) | (e?.metaKey ? 8 : 0);
 const ptypeOf = (t) => (t === "pen" ? 1 : t === "touch" ? 2 : 0);
@@ -49,7 +50,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const memoryRef = { memory: null }, randBuf = new Uint8Array(8), randDv = new DataView(randBuf.buffer);
   const pendingIn = [], pendingQa = new Map(), pendingRpc = new Map(), exportMeta = new Map(), cleanups = [];
   let app = null, rhi = null, destroyed = false, inWasm = false, isReady = false, resolveReady;
-  let canvasEl = null, overlayEl = null, stageEl = null, rxEl = null, ryEl = null, ro = null;
+  let canvasEl = null, overlayEl = null, stageEl = null, rxEl = null, ryEl = null, talksEl = null, talksObs = null, ro = null;
   let needStageSync = false, stageSyncQueued = false, stageRaf = 0;
   const stageTransitions = new Set();
   let rafId = 0, rafChained = false, schedAt = 0, settleTimer = 0, forceNext = false, lastTs = 0, frameCount = 0, lastFrameMs = 0, lastCur = -1, wantCoalesce = false;
@@ -143,7 +144,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     const t0 = performance.now();
     const bits = withWasm(() => app.ex.bd_frame(app.handle, Date.now(), dtMs, flags) >>> 0);
     lastFrameMs = performance.now() - t0; frameCount++;
-    wantCoalesce = !!(bits & 16); handleRet(bits); flushIn();
+    wantCoalesce = !!(bits & 16); handleRet(bits, null, true); flushIn();
     return bits;
   }
 
@@ -214,6 +215,21 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
       if (stageEl) ro?.observe(stageEl);
     }
     if ((rxEl && rxEl !== prevRx) || (ryEl && ryEl !== prevRy)) scheduleFrame(true);
+    if (!talksEl?.isConnected && (talksEl = root.querySelector(".bd-comments"))) {
+      talksObs?.disconnect();
+      (talksObs ??= new MutationObserver(onTalkGone)).observe(talksEl, { childList: true });
+    }
+  }
+  // A comment that closes leaves an inert copy for one beat, so its bubbles fold back into the pin.
+  function onTalkGone(muts) {
+    for (const m of muts) for (const n of m.removedNodes) {
+      if (!n.matches?.(".bd-talk:not([data-state])") || n.isConnected || !m.target.isConnected) continue;
+      const g = n.cloneNode(true);
+      g.dataset.state = "closed"; g.inert = true; g.removeAttribute("role");
+      for (const el of g.querySelectorAll("[id], [autofocus]")) { el.removeAttribute("id"); el.removeAttribute("autofocus"); }
+      m.target.append(g);
+      win.setTimeout(() => g.remove(), 170);
+    }
   }
 
   const sendRgba = (reqId, w, h, u8) => sendBin(packTag(8, 12, (dv) => {
@@ -688,7 +704,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (button?.closest(`${rightDock}, .bd-popover, .bd-hud`) &&
         !e.target.closest('input, textarea, select, [contenteditable], [aria-modal="true"], .bd-dialog, dialog')) e.preventDefault();
   }, true);
-  const openOverlaySel = ':is([aria-modal="true"], .bd-popover, .bd-menu):not([data-state="closed"], [data-state="closed"] *)';
+  const openOverlaySel = ':is([aria-modal="true"], .bd-popover, .bd-talk, .bd-menu):not([data-state="closed"], [data-state="closed"] *)';
   const refocusTextAfterOverlay = () => win.setTimeout(() => {
     if (destroyed || !text.isTextEditOpen() || canvasEl?.inert) return;
     if (!root.querySelector(openOverlaySel)) text.focusTextEdit();
@@ -707,6 +723,12 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(root, "keydown", (e) => { if (e.cancelBubble) returnFromInspector(e); }, true);
   // Also return focus to the active text edit when Escape dismisses a popover/menu from body (e.g. after reverting a dirty field).
   on(doc, "keydown", (e) => {
+    if (e.target?.id === "bd-comment-input" && (e.key === "Enter" || e.key === "Escape")) {
+      if (e.isComposing || e.keyCode === 229) { e.stopPropagation(); return; }
+      // Posting or closing hands focus back to the canvas without its keyboard focus ring.
+      canvasEl.dataset.ptrFocus = "1";
+      win.setTimeout(() => { if (doc.activeElement !== canvasEl) delete canvasEl?.dataset.ptrFocus; }, 0);
+    }
     if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && text.isTextEditOpen() && root.querySelector(openOverlaySel)) {
       refocusTextAfterOverlay();
     }
@@ -793,8 +815,15 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   on(root, "contextmenu", (e) => {
     if (!isEditable(e.target) && e.target?.closest?.(".bd-menu, .bd-scrim-hit")) e.preventDefault();
   });
-  on(canvasEl, "wheel", (e) => {
+  const onWheel = (e) => {
     if (!destroyed && app && !inWasm) handleRet(withWasm(() => app.ex.bd_wheel(app.handle, e.clientX, e.clientY, e.deltaX, e.deltaY, e.deltaMode >>> 0, modsOf(e)) >>> 0), e);
+  };
+  on(canvasEl, "wheel", onWheel, { passive: false });
+  // Comment bubbles ride on the canvas, so panning and pinching keep going when one slides under the pointer.
+  on(root, "wheel", (e) => {
+    if (!e.target?.closest?.(".bd-comments")) return;
+    const pane = !e.ctrlKey && !e.metaKey && e.target.closest(".bd-talk-list, .bd-say-text, .bd-write > textarea");
+    if (!pane || pane.scrollHeight <= pane.clientHeight + 1) onWheel(e);
   }, { passive: false });
 
   if (typeof ResizeObserver === "function") { ro = new ResizeObserver(() => syncResize(false)); ro.observe(root); if (stageEl) ro.observe(stageEl); }
@@ -891,7 +920,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
     if (tickId) win.clearInterval(tickId);
     if (fontsTimer) win.clearTimeout(fontsTimer);
     if (swTimer) win.clearTimeout(swTimer);
-    dragCleanup?.(); ro?.disconnect(); cleanups.forEach((fn) => fn());
+    dragCleanup?.(); ro?.disconnect(); talksObs?.disconnect(); cleanups.forEach((fn) => fn());
     mlP?.then((m) => m?.dispose?.()).catch(noop);
     for (const s of [rhi, img, text, net, storage]) s?.destroy();
     pairBc?.close();

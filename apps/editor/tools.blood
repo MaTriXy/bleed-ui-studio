@@ -319,7 +319,7 @@ priv fn tl_cursor_for_tool(t: Tool, space_pan: bool) -> u32 {
         .Move | .DirectSelect | .Scale => scene.CUR_DEFAULT,
         .Hand => scene.CUR_GRAB,
         .Text => scene.CUR_TEXT,
-        .Comment => scene.CUR_POINTER,
+        .Comment => scene.CUR_COMMENT,
         .Eyedropper => scene.CUR_CROSSHAIR,
         .Brush | .PixelPencil | .Eraser | .SpotHeal | .Heal | .CloneStamp
         | .Smudge | .BlurBrush | .SharpenBrush | .Dodge | .Burn | .Sponge
@@ -449,20 +449,35 @@ priv fn tl_update_alt_measures(mut a: App) {
     a.measures.clear()
 }
 
+/// Comment bubbles are drawn in the window but sit on the canvas, so moving the canvas moves them.
+priv fn tl_comments_on_canvas(a: App) -> bool {
+    a.popover is .CommentNew || a.popover is .CommentThread(_) || a.hovered_comment.is_some()
+}
+
 priv fn tl_hit_comment_pin(a: App, wp: geom.Pt) -> geom.NodeId {
-    let show = a.tool is .Comment || (a.rail is .Tools && a.tools_tab is .Comments) || a.active_comment.is_some()
+    let show = a.tool is .Comment
+        || (a.rail is .Tools && a.tools_tab is .Comments)
+        || a.active_comment.is_some()
+        || a.popover is .CommentNew
+        || a.popover is .CommentThread(_)
     if !show { return geom.NodeId.none() }
-    let r = 14.0 / geom.max_f64(0.01, a.cam.zoom)
-    let r2 = r * r
+    // Matches the 28x28 teardrop drawn in overlay_c2d.blood: bottom-left nib at (cm.x, cm.y),
+    // circle center at (+14 px, -14 px), with a 2 px forgiving hit margin.
+    let inv_z = 1.0 / geom.max_f64(0.01, a.cam.zoom)
+    let r = 14.0 * inv_z
+    let pad = 2.0 * inv_z
+    let hr = r + pad
+    let hr2 = hr * hr
     let i = a.d.comments.len()
     while i > 0u64 {
         i -= 1u64
         let cm = a.d.comments[i]
         if cm.deleted || cm.page_id != a.page_id { continue }
-        if cm.resolved && !a.show_resolved_comments { continue }
-        let dx = wp.x - cm.x
-        let dy = wp.y - cm.y
-        if dx * dx + dy * dy <= r2 { return cm.id }
+        if cm.resolved && !a.show_resolved_comments && cm.id != a.active_comment { continue }
+        let dx = wp.x - (cm.x + r)
+        let dy = wp.y - (cm.y - r)
+        let in_tip = wp.x >= cm.x - pad && wp.x <= cm.x + r && wp.y >= cm.y - r && wp.y <= cm.y + pad
+        if dx * dx + dy * dy <= hr2 || in_tip { return cm.id }
     }
     geom.NodeId.none()
 }
@@ -1760,8 +1775,18 @@ priv fn tl_handle_down(
     }
 
     // Close transient popovers (keep ColorPicker only while using Eyedropper).
+    let was_comment_pop = a.popover is .CommentNew || a.popover is .CommentThread(_)
+    // An unsent comment moves to the next click instead of being thrown away.
+    let carried = if (a.popover is .CommentNew) && (a.tool is .Comment) && button == 0u32 && !a.comment_draft.trim().is_empty() { a.comment_draft.clone() } else { "" }
+    let prev_comment_id = match a.popover { .CommentThread { id } => id, _ => geom.NodeId.none() }
     if !(a.popover is .None) && !(a.tool is .Eyedropper && a.popover is .ColorPicker) {
-        if a.popover is .CommentNew || a.popover is .CommentThread(_) || a.popover is .Share || a.popover is .FontPicker || a.popover is .ColorPicker {
+        if was_comment_pop || a.popover is .Share || a.popover is .FontPicker || a.popover is .ColorPicker {
+            if was_comment_pop {
+                a.comment_draft = ""
+                a.active_comment = geom.NodeId.none()
+                a.armed_confirm = 0u32
+                a.overlay_dirty = true
+            }
             a.popover = .None
             a.grad_edit = .None
             chrome = true
@@ -1822,15 +1847,32 @@ priv fn tl_handle_down(
         ts.dbl_armed = true
     }
 
-    // Comment pins always clickable in Comment tool or Comments panel.
+    // Comment pins always clickable in Comment tool or Comments panel (clicking the open pin toggles it closed).
     let cpin = tl_hit_comment_pin(a, wp)
     if cpin.is_some() {
+        if prev_comment_id.is_some() && cpin == prev_comment_id {
+            a.hovered_comment = geom.NodeId.none()
+            return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_POINTER)
+        }
         a.active_comment = cpin
+        a.hovered_comment = geom.NodeId.none()
+        a.comment_draft = ""
+        a.armed_confirm = 0u32
         a.popover = .CommentThread { id: cpin }
-        a.popover_x = sx
-        a.popover_y = sy
+        for ci in 0u64..a.d.comments.len() {
+            if a.d.comments[ci].id != cpin { continue }
+            let tip = a.cam.world_to_screen(a.d.comments[ci].x, a.d.comments[ci].y)
+            a.popover_x = tip.x
+            a.popover_y = tip.y
+        }
         a.overlay_dirty = true
         return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_POINTER)
+    }
+    // Clicking empty canvas while a comment bubble is open in Comment tool dismisses it cleanly
+    // instead of immediately spawning a second empty bubble.
+    if was_comment_pop && (a.tool is .Comment) && carried.is_empty() {
+        a.cursor_id = scene.CUR_COMMENT
+        return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_COMMENT)
     }
 
     // Ruler guide drag when rulers are shown and pressing inside the 20px ruler gutter.
@@ -2182,12 +2224,16 @@ priv fn tl_handle_down(
         }
         .Comment => {
             a.comment_new_pt = wp
-            a.comment_draft = ""
+            a.comment_draft = move carried
+            a.active_comment = geom.NodeId.none()
+            a.hovered_comment = geom.NodeId.none()
+            a.armed_confirm = 0u32
             a.popover = .CommentNew
             a.popover_x = sx
             a.popover_y = sy
             a.overlay_dirty = true
-            tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_POINTER)
+            a.cursor_id = scene.CUR_COMMENT
+            tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_COMMENT)
         }
         .Measure => {
             let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
@@ -2787,20 +2833,31 @@ priv fn tl_handle_move(
                     tl_update_alt_measures(mut a)
                 }
             }
+            let hc = if !a.space_pan && !(a.popover is .CommentNew) { tl_hit_comment_pin(a, wp) } else { geom.NodeId.none() }
+            let peeked = hc != a.hovered_comment
+            if peeked {
+                a.hovered_comment = hc
+                a.overlay_dirty = true
+                a.chrome_dirty = true
+                frame = true
+            }
+            if hc.is_some() { cur = scene.CUR_POINTER }
             a.cursor_id = cur
-            tl_pack(if frame { TL_RET_FRAME } else { 0u32 }, cur)
+            tl_pack((if frame { TL_RET_FRAME } else { 0u32 }) | (if peeked { TL_RET_CHROME } else { 0u32 }), cur)
         }
         .Pan => {
             let unfollowed = a.following_peer != 0u64
+            let pinned_bubble = tl_comments_on_canvas(a)
             if unfollowed {
                 a.following_peer = 0u64
                 a.chrome_dirty = true
             }
+            if pinned_bubble { a.chrome_dirty = true }
             a.cam.pan_by_screen(sdx, sdy)
             if a.cam.maybe_reanchor() { a.scene_dirty = true }
             a.scrollbars_until_ms = a.now_ms + 800u64
             a.overlay_dirty = true
-            tl_pack(TL_RET_FRAME | TL_RET_PREVENT | (if unfollowed { TL_RET_CHROME } else { 0u32 }), scene.CUR_GRABBING)
+            tl_pack(TL_RET_FRAME | TL_RET_PREVENT | (if unfollowed || pinned_bubble { TL_RET_CHROME } else { 0u32 }), scene.CUR_GRABBING)
         }
         .Move => {
             if !ts.moved { return tl_pack(0u32, a.cursor_id) }
@@ -4340,10 +4397,13 @@ pub fn handle_pointer(
         return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_DEFAULT)
     }
     if kind == scene.PTR_LEAVE {
-        let changed = a.hovered.is_some() || a.tool.is_brush_like() || a.tool is .Eyedropper
+        let peeked = a.hovered_comment.is_some()
+        let changed = a.hovered.is_some() || peeked || a.tool.is_brush_like() || a.tool is .Eyedropper
         a.hovered = geom.NodeId.none()
+        a.hovered_comment = geom.NodeId.none()
         if changed { a.overlay_dirty = true }
-        return tl_pack(if changed { TL_RET_FRAME } else { 0u32 }, a.cursor_id)
+        if peeked { a.chrome_dirty = true }
+        return tl_pack((if changed { TL_RET_FRAME } else { 0u32 }) | (if peeked { TL_RET_CHROME } else { 0u32 }), a.cursor_id)
     }
     tl_pack(0u32, a.cursor_id)
 }
@@ -4534,7 +4594,7 @@ pub fn handle_wheel(mut a: App, sx: f64, sy: f64, dx: f64, dy: f64, mode: u32, m
         a.overlay_dirty = true
         let new_pct = std.f64.round(a.cam.zoom * 100.0)
         // Coalesce zoom-label updates into the next bd_frame instead of syncing chrome per raw wheel event.
-        if old_pct != new_pct && (!(a.ui_chrome is .CanvasOnly) || (a.menu is .Zoom)) {
+        if tl_comments_on_canvas(a) || (old_pct != new_pct && (!(a.ui_chrome is .CanvasOnly) || (a.menu is .Zoom))) {
             a.chrome_dirty = true
         }
         let bits = TL_RET_FRAME | TL_RET_PREVENT | (if unfollowed { TL_RET_CHROME } else { 0u32 })
@@ -4549,6 +4609,7 @@ pub fn handle_wheel(mut a: App, sx: f64, sy: f64, dx: f64, dy: f64, mode: u32, m
         a.cam.pan_by_screen(-pdx, -pdy)
     }
     if a.cam.maybe_reanchor() { a.scene_dirty = true }
+    if tl_comments_on_canvas(a) { a.chrome_dirty = true }
     a.overlay_dirty = true
     tl_pack(TL_RET_FRAME | TL_RET_PREVENT | (if unfollowed { TL_RET_CHROME } else { 0u32 }), a.cursor_id)
 }
@@ -4612,6 +4673,7 @@ pub fn build_overlay_input(a: App, ts: ToolSession) -> scene.OverlayInput {
         show_comments,
         show_resolved_comments: a.show_resolved_comments,
         active_comment: a.active_comment,
+        hovered_comment: a.hovered_comment,
         proto_drag: a.proto_drag,
         vector_edit_id: a.vector_edit_id,
         vector_anchors: a.vector_anchors.clone(),

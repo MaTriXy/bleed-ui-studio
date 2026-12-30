@@ -1312,6 +1312,7 @@ priv fn up_adopt_doc(mut a: App, move nd: doc.Doc, page_idx: u64, sample_tag: st
     a.find_cursor = 0u64
     a.comment_draft = ""
     a.active_comment = geom.NodeId.none()
+    a.hovered_comment = geom.NodeId.none()
     a.font_preview_orig.clear()
     a.font_orig_family = ""
     a.font_hovered = -1i32
@@ -1646,6 +1647,16 @@ priv fn up_set_tool(mut a: App, mut ts: ToolSession, t: Tool, mut reqs: Vec<Side
     if t is .DirectSelect && a.vector_edit_id.is_none() && a.single_selected() is .Some(dni)
         && a.d.nodes[dni].kind is .Vector && !a.d.nodes[dni].locked && up_enter_vector_edit(mut a) {
         vop_clear_sel(mut a)
+    }
+    if !(a.tool is .Comment) {
+        if a.popover is .CommentNew {
+            a.popover = .None
+            a.comment_draft = ""
+        }
+        if !(a.popover is .CommentThread(_)) {
+            a.active_comment = geom.NodeId.none()
+        }
+        a.hovered_comment = geom.NodeId.none()
     }
     a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
     a.overlay_dirty = true
@@ -4723,6 +4734,9 @@ pub fn handle_key(mut a: App, mut ts: ToolSession, is_up: bool, payload: str, mu
         if a.agent_prompt is .Some(_) && (a.menu is .None) {
             return up_dispatch_shortcut(mut a, mut ts, .DismissAgentPrompt, mut cmds, mut reqs)
         }
+        if a.armed_confirm != 0u32 && (a.popover is .CommentThread(_)) && (a.menu is .None) && (a.modal is .None) {
+            return up_dispatch_shortcut(mut a, mut ts, .ConfirmCancel, mut cmds, mut reqs)
+        }
         if !(a.modal is .None) || !(a.menu is .None) || !(a.popover is .None) || a.font_studio_open {
             return up_dispatch_shortcut(mut a, mut ts, .CloseOverlays, mut cmds, mut reqs)
         }
@@ -5675,6 +5689,12 @@ pub fn handle_msg(
         a.menu = .None
         changed = true
     }
+    // An open comment is held to the canvas, so a zoom command lands at once instead of leaving it behind.
+    if a.cam.animating && tl_comments_on_canvas(a) {
+        let _ = a.cam.step(0.0, true)
+        a.overlay_dirty = true
+        changed = true
+    }
     if vop_warp_stale(a) { warp_ended = vop_cancel_warp(mut a, mut reqs) || warp_ended }
     if vop_fx3d_stale(a) { a.popover = .None; changed = true }
     // Choosing another layer, in the Layers panel for example, ends point editing.
@@ -5871,7 +5891,13 @@ priv fn up_handle_msg_inner(
         .CloseOverlays => {
             let rev = up_revert_font_preview(mut a, mut reqs)
             let had = rev || a.font_studio_open || !(a.menu is .None) || !(a.popover is .None) || !(a.modal is .None) || a.renaming_file || a.renaming_page.is_some() || a.renaming_layer.is_some() || a.armed_confirm != 0u32
+            let was_comment = a.popover is .CommentNew || a.popover is .CommentThread(_)
             if a.kbd_nav || a.menu_at >= 0i32 { up_focus_opener(a.menu, a.popover, mut cmds) }
+            else if was_comment { cmds.focus_sel("canvas.bd-canvas") }
+            if was_comment {
+                a.comment_draft = ""
+                a.active_comment = geom.NodeId.none()
+            }
             a.font_studio_open = false
             a.menu = .None
             a.menu_sub = 0u32
@@ -5925,6 +5951,29 @@ priv fn up_handle_msg_inner(
                 if pk is .FontPicker {
                     up_refresh_font_results(mut a)
                     cmds.focus_sel("[data-field='font-search'] input, #font-search")
+                }
+                if pk is .CommentNew {
+                    // Opened by a command rather than a click on the canvas: the pin goes to the middle of the stage.
+                    let cam = a.cam
+                    let on_stage = cx > cam.stage_x && cx < cam.stage_x + cam.stage_w && cy > cam.stage_y && cy < cam.stage_y + cam.stage_h
+                    a.popover_x = if on_stage { cx } else { cam.stage_x + cam.stage_w * 0.5 }
+                    a.popover_y = if on_stage { cy } else { cam.stage_y + cam.stage_h * 0.5 }
+                    a.comment_new_pt = a.cam.screen_to_world(a.popover_x, a.popover_y)
+                    a.comment_draft = ""
+                    a.armed_confirm = 0u32
+                    cmds.focus_sel("#bd-comment-input")
+                }
+                if pk is .CommentThread { id: tid } {
+                    for ci in 0u64..a.d.comments.len() {
+                        if a.d.comments[ci].id != tid { continue }
+                        let tip = a.cam.world_to_screen(a.d.comments[ci].x, a.d.comments[ci].y)
+                        a.popover_x = tip.x
+                        a.popover_y = tip.y
+                    }
+                    a.active_comment = tid
+                    a.comment_draft = ""
+                    a.armed_confirm = 0u32
+                    cmds.focus_sel("#bd-comment-input")
                 }
                 if pk is .ShaderEditor { fill_idx } {
                     if a.first_selected() is .Some(ni) && fill_idx.to_u64() < a.d.nodes[ni].fills.len() {
@@ -10108,6 +10157,22 @@ priv fn up_handle_msg_inner(
             true
         }
         .SetCommentDraft => { a.comment_draft = ev.value.clone(); true }
+        .CommentKeyDown => {
+            let ke = web.KeyEvent.parse(ev.value)
+            if ke.key == "Enter" && (ke.mods & (scene.MOD_SHIFT | scene.MOD_ALT)) == 0u32 {
+                cmds.prevent_default()
+                if a.comment_draft.trim().is_empty() { return false }
+                let sub: Option<Msg> = match a.popover {
+                    .CommentNew => .Some(.SubmitComment),
+                    .CommentThread { id } => .Some(.SubmitCommentReply(id)),
+                    _ => .None,
+                }
+                if sub is .Some(sm) {
+                    return handle_msg(mut a, mut ts, sm, web.Event.empty(), mut cmds, mut reqs)
+                }
+            }
+            false
+        }
         .SubmitComment => {
             let txt = a.comment_draft.trim()
             if txt.is_empty() { return false }
@@ -10125,8 +10190,11 @@ priv fn up_handle_msg_inner(
                 created_ms: a.now_ms,
             })
             a.comment_draft = ""
-            a.active_comment = cid
+            a.armed_confirm = 0u32
+            a.active_comment = if a.tool is .Comment { geom.NodeId.none() } else { cid }
             a.popover = .None
+            a.overlay_dirty = true
+            cmds.focus_sel("canvas.bd-canvas")
             a.d.bump(); a.mark_doc_changed()
             reqs.push(.RequestFrame(false))
             true
@@ -10144,7 +10212,9 @@ priv fn up_handle_msg_inner(
                         created_ms: a.now_ms,
                     })
                     a.comment_draft = ""
+                    a.overlay_dirty = true
                     a.d.bump(); a.mark_doc_changed()
+                    reqs.push(.RequestFrame(false))
                     return true
                 }
             }
@@ -10154,6 +10224,7 @@ priv fn up_handle_msg_inner(
             for i in 0u64..a.d.comments.len() {
                 if a.d.comments[i].id == cid {
                     a.d.comments[i].resolved = !a.d.comments[i].resolved
+                    a.overlay_dirty = true
                     a.d.bump(); a.mark_doc_changed()
                     reqs.push(.RequestFrame(false))
                     return true
@@ -10165,8 +10236,15 @@ priv fn up_handle_msg_inner(
             for i in 0u64..a.d.comments.len() {
                 if a.d.comments[i].id == cid {
                     a.d.comments[i].deleted = true
+                    a.armed_confirm = 0u32
                     if a.active_comment == cid { a.active_comment = geom.NodeId.none() }
-                    if a.popover is .CommentThread(_) { a.popover = .None }
+                    if a.hovered_comment == cid { a.hovered_comment = geom.NodeId.none() }
+                    if a.popover is .CommentThread(_) {
+                        a.popover = .None
+                        a.comment_draft = ""
+                        cmds.focus_sel("canvas.bd-canvas")
+                    }
+                    a.overlay_dirty = true
                     a.d.bump(); a.mark_doc_changed()
                     reqs.push(.RequestFrame(false))
                     return true
@@ -10181,10 +10259,14 @@ priv fn up_handle_msg_inner(
                     if cm.page_id.is_some() && a.d.contains(cm.page_id) { a.page_id = cm.page_id }
                     a.cam.x = cm.x; a.cam.y = cm.y
                     a.active_comment = cid
+                    a.hovered_comment = geom.NodeId.none()
+                    a.comment_draft = ""
+                    a.armed_confirm = 0u32
                     let sp = a.cam.world_to_screen(cm.x, cm.y)
                     a.popover = .CommentThread { id: cid }
                     a.popover_x = sp.x; a.popover_y = sp.y
                     a.overlay_dirty = true
+                    cmds.focus_sel("#bd-comment-input")
                     reqs.push(.RequestFrame(true))
                     return true
                 }
@@ -10588,8 +10670,15 @@ priv fn up_handle_msg_inner(
         .ToggleCtxBar => { a.show_ctx_bar = !a.show_ctx_bar; true }
 
         // ── Global / Misc ───────────────────────────────────────────────────
-        .ConfirmArm(id) => { a.armed_confirm = if a.armed_confirm == id { 0u32 } else { id }; true }
-        .ConfirmCancel => { a.armed_confirm = 0u32; a.armed_delete_project = -1i32; true }
+        .ConfirmArm(id) => {
+            a.armed_confirm = if a.armed_confirm == id { 0u32 } else { id }
+            if a.armed_confirm == CONFIRM_DEL_COMMENT { cmds.focus_sel(".bd-say-delete") }
+            true
+        }
+        .ConfirmCancel => {
+            if a.armed_confirm == CONFIRM_DEL_COMMENT { cmds.focus_sel("#bd-comment-input") }
+            a.armed_confirm = 0u32; a.armed_delete_project = -1i32; true
+        }
         .StressGenerate(count) => {
             let n = std.num.max(1u32, std.num.min(count, 200000u32))
             let d = samples.build_stress(n)
@@ -12116,4 +12205,63 @@ test "editor logic: arrow and Shift+arrow keys reorder in-flow auto-layout child
     assert handle_key(mut a, mut ts, false, "ArrowRight\tArrowRight\t1\t0\t0\t0", mut cmds, mut reqs)
     let .Some(iabs) = a.d.idx_of(id_abs) else { assert false; return }
     assert geom.approx_eq(a.d.nodes[iabs].x, 60.0, 1.0e-6)
+}
+
+test "editor logic: comment cursor, pin hit-test, Enter submit, and bubble placement" {
+    let a = App.new(1u64, doc.Doc.new("cm-ui", "Comments", 1u64))
+    a.cam.win_w = 1280.0; a.cam.win_h = 800.0
+    a.cam.stage_x = 0.0; a.cam.stage_y = 0.0; a.cam.stage_w = 1280.0; a.cam.stage_h = 800.0
+    a.cam.zoom = 1.0; a.ui_chrome = .CanvasOnly
+    let ts = ToolSession.new()
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    let reqs: Vec<SideReq> = []
+
+    assert handle_msg(mut a, mut ts, .SetTool(.Comment), web.Event.empty(), mut cmds, mut reqs)
+    assert a.cursor_id == scene.CUR_COMMENT
+
+    // Open composer, verify Shift+Enter does not submit, empty Enter does not submit, Enter submits.
+    a.comment_new_pt = geom.Pt.new(100.0, 100.0)
+    a.popover = .CommentNew; a.popover_x = 640.0; a.popover_y = 400.0
+    let ev_enter = web.Event { kind: web.EVENT_KEYDOWN, value: "Enter\tEnter\t0\t0" }
+    let ev_shift = web.Event { kind: web.EVENT_KEYDOWN, value: "Enter\tEnter\t1\t0" }
+    assert !handle_msg(mut a, mut ts, .CommentKeyDown, ev_enter, mut cmds, mut reqs)
+    assert a.d.comments.is_empty() && cmds.prevent_def
+    a.comment_draft = "Tighten gap"
+    cmds = web.Cmds.new()
+    assert !handle_msg(mut a, mut ts, .CommentKeyDown, ev_shift, mut cmds, mut reqs)
+    assert a.d.comments.is_empty() && !cmds.prevent_def
+    assert handle_msg(mut a, mut ts, .CommentKeyDown, ev_enter, mut cmds, mut reqs)
+    assert a.d.comments.len() == 1u64 && (a.popover is .None) && a.comment_draft.is_empty()
+
+    // Teardrop pin covers its full 28x28 body up-and-right of (100, 100), plus the tip.
+    let cid = a.d.comments[0u64].id
+    assert tl_hit_comment_pin(a, geom.Pt.new(100.0, 100.0)) == cid
+    assert tl_hit_comment_pin(a, geom.Pt.new(114.0, 86.0)) == cid
+    assert tl_hit_comment_pin(a, geom.Pt.new(124.0, 76.0)) == cid
+    assert tl_hit_comment_pin(a, geom.Pt.new(88.0, 112.0)).is_none()
+
+    // An unsent comment follows the next click on empty canvas; an empty one just closes.
+    a.d.comments[0u64].deleted = true
+    a.cam.x = 0.0; a.cam.y = 0.0
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 300.0, 300.0, 0.5, 0u32, 1u32, 0u32, 1u32, 0u32, mut reqs)
+    assert a.popover is .CommentNew
+    a.comment_draft = "Half a thought"
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 500.0, 360.0, 0.5, 0u32, 1u32, 0u32, 1u32, 0u32, mut reqs)
+    assert (a.popover is .CommentNew) && a.comment_draft == "Half a thought" && a.popover_x == 500.0
+    a.comment_draft = ""
+    let _ = handle_pointer(mut a, mut ts, scene.PTR_DOWN, 700.0, 300.0, 0.5, 0u32, 1u32, 0u32, 1u32, 0u32, mut reqs)
+    assert a.popover is .None
+
+    // Bubbles sit right of the pin and grow around it, then turn away from the right, top and bottom edges.
+    let mid = vo_comment_place(a, 0.0, 0.0, false, 46.0, 40.0)
+    assert !mid.left && mid.fit == "mid" && mid.w == 264.0
+    let edge = vo_comment_place(a, 600.0, -390.0, false, 46.0, 40.0)
+    assert edge.left && edge.fit == "down"
+    let low = vo_comment_place(a, 0.0, 380.0, false, 46.0, 120.0)
+    assert !low.left && low.fit == "up"
+
+    // The choice is made where the thread opened, so panning never flips it mid-gesture.
+    a.popover = .CommentThread { id: cid }; a.popover_x = 640.0; a.popover_y = 400.0
+    let held = vo_comment_place(a, 600.0, -390.0, true, 46.0, 40.0)
+    assert !held.left && held.fit == "mid" && held.x == 1240.0
 }

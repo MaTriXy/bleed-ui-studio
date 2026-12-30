@@ -19,6 +19,9 @@ namespace editor
 pub fn draw_overlays(a: App, mut v: web.View<Msg>) {
     let menu_open = !(a.menu is .None)
     let pop_open = !(a.popover is .None)
+    // Comments sit on the canvas, so the canvas under them stays live: no backdrop to click through.
+    let pop_open = pop_open && !(a.popover is .CommentNew || a.popover is .CommentThread(_))
+    vo_comments(a, mut v)
     if menu_open || pop_open {
         let _ = v.open("div")
         v.key("vo-hit")
@@ -1408,8 +1411,7 @@ priv fn vo_popover(a: App, mut v: web.View<Msg>) {
         .VarBind { target, .. } => vo_var_bind(a, mut v, target),
         .Share => vo_share(a, mut v),
         .ShaderEditor { fill_idx } => vo_shader_editor(a, mut v, fill_idx),
-        .CommentThread { id } => vo_comment_thread(a, mut v, id),
-        .CommentNew => vo_comment_new(a, mut v),
+        .CommentThread(_) | .CommentNew => {}
         .BrushTips => vo_brush_tips(a, mut v),
         .ColorRange => vo_color_range(a, mut v),
         .GridSettings { idx } => vo_grid_settings(a, mut v, idx),
@@ -3738,72 +3740,319 @@ priv fn vo_ago(now_ms: u64, then_ms: u64) -> str {
     "${vo_plural(secs / 31536000u64, "year", "years")} ago"
 }
 
-priv fn vo_comment(a: App, mut v: web.View<Msg>, author: str, agent: bool, text: str, at_ms: u64) {
-    v.div { v =>
-        v.class("bd-comment")
-        uikit.avatar(mut v, author, is_agent: agent, peer: if agent { "var(--bd-peer-1)" } else { "var(--bd-peer-6)" })
-        v.div { v =>
-            v.class("bd-comment-by")
-            v.span { v => v.text(author) }
-            v.el("time") { v => v.text(vo_ago(a.now_ms, at_ms)) }
-        }
-        v.div { v =>
-            v.class("bd-comment-text")
-            v.text(text)
-        }
+pub const CONFIRM_DEL_COMMENT: u32 = 9001u32
+
+/// Compact timestamp for a message ("now", "4m", "2h", "3d").
+priv fn vo_ago_short(now_ms: u64, then_ms: u64) -> str {
+    if then_ms == 0u64 { return "" }
+    let secs = if now_ms > then_ms { (now_ms - then_ms) / 1000u64 } else { 0u64 }
+    if secs < 60u64 { return "now" }
+    if secs < 3600u64 { return "${secs / 60u64}m" }
+    if secs < 86400u64 { return "${secs / 3600u64}h" }
+    if secs < 2592000u64 { return "${secs / 86400u64}d" }
+    if secs < 31536000u64 { return "${secs / 2592000u64}mo" }
+    "${secs / 31536000u64}y"
+}
+
+/// Where a comment's bubbles go around its 28px pin, whose nib is at `(x, y)` in the window.
+priv struct VoTalkPlace {
+    x: f64
+    y: f64
+    /// The widest a bubble gets. They hug their text up to it.
+    w: f64
+    /// Bubbles go left of the pin instead of right.
+    left: bool
+    /// "mid" has the first message level with the pin, growing up, and the rest under it. "down" and
+    /// "up" stack everything one way, near the top and bottom of the stage.
+    fit: str
+    list_h: f64
+    text_h: f64
+}
+
+/// The stretch of the window where the canvas shows.
+priv fn vo_comment_span(a: App) -> (f64, f64) {
+    if a.cam.win_w <= 900.0 { (0.0, a.cam.win_w) } else { vo_free_span(a) }
+}
+
+/// Places a comment at world point `(wx, wy)`. `held` picks the side and fit from where it opened, so
+/// panning moves the bubbles with the pin and never flips them. `first_h` and `rest_h` are estimates.
+priv fn vo_comment_place(a: App, wx: f64, wy: f64, held: bool, first_h: f64, rest_h: f64) -> VoTalkPlace {
+    let tip = a.cam.world_to_screen(wx, wy)
+    let opened = held && (a.popover_x > 0.0 || a.popover_y > 0.0)
+    let at = if opened { geom.Pt.new(a.popover_x, a.popover_y) } else { tip }
+    let (lo, hi) = vo_comment_span(a)
+    // 19px of it is the send button, which only the box you write in needs.
+    let room_r = hi - 27.0 - (at.x + 34.0)
+    let room_l = at.x - 25.0 - (lo + 8.0)
+    let left = room_r < 264.0 && room_l > room_r
+    let w = geom.clamp_f64(if left { room_l } else { room_r }, 148.0, 264.0)
+
+    let has_belt = a.screen is .Editor && !(a.rail is .Variables) && !(a.ui_chrome is .CanvasOnly)
+    let bottom = a.cam.win_h - (if has_belt { 68.0 } else { 8.0 })
+    let ruler_h = if a.show_rulers && !(a.mode is .Dev) { 20.0 } else { 0.0 }
+    let top = if a.cam.win_w <= 900.0 { 60.0 } else { a.cam.stage_y + ruler_h + 8.0 }
+    let over = at.y - top
+    let under = bottom - at.y - 6.0
+    let fit = if first_h > over && under > over { "down" }
+        else if rest_h > under && under < 220.0 && over > under { "up" }
+        else { "mid" }
+    let whole = if fit == "down" { under + 34.0 } else { over }
+    let text_h = if fit == "mid" { over - 30.0 } else { whole - geom.min_f64(rest_h, 160.0) - 40.0 }
+    let list_h = if fit == "mid" { under - 34.0 } else { whole - first_h - 40.0 }
+    VoTalkPlace {
+        x: tip.x, y: tip.y, w, left, fit,
+        list_h: geom.clamp_f64(list_h, 64.0, 320.0),
+        text_h: geom.max_f64(text_h, 48.0),
     }
 }
 
-priv fn vo_comment_box(a: App, mut v: web.View<Msg>, label: str, hint: str, action: str, msg: Msg) {
+/// About how tall a bubble with this text is, for `vo_comment_place`.
+priv fn vo_say_h(text: str, w: f64, named: bool) -> f64 {
+    let per_line = geom.max_f64(1.0, (w - 22.0) / 6.2)
+    let lines = 0.0
+    let run = 0.0
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            lines += geom.max_f64(1.0, std.f64.ceil(run / per_line))
+            run = 0.0
+        } else if (b & 0xc0u8) != 0x80u8 { run += 1.0 }
+    }
+    lines += geom.max_f64(1.0, std.f64.ceil(run / per_line))
+    lines * 16.0 + 12.0 + (if named { 18.0 } else { 0.0 })
+}
+
+priv fn vo_talk_attrs(a: App, mut v: web.View<Msg>, kind: str, at: VoTalkPlace) {
+    let (lo, _) = vo_comment_span(a)
+    v.class("bd-talk")
+    v.data("kind", kind)
+    v.data("side", if at.left { "left" } else { "right" })
+    v.data("fit", at.fit)
+    v.style_attr("--x:${geom.fmt_num(at.x - lo, 2u32)}px;--y:${geom.fmt_num(at.y, 2u32)}px;--w:${vo_n0(at.w)}px;--list-h:${vo_n0(at.list_h)}px;--text-h:${vo_n0(at.text_h)}px")
+}
+
+priv fn vo_peer(agent: bool) -> str { if agent { "var(--bd-peer-1)" } else { "var(--bd-peer-6)" } }
+
+/// The bubble you type in. It hugs the text, and the send button arrives with the first letter.
+priv fn vo_comment_write(a: App, mut v: web.View<Msg>, label: str, hint: str, send: str, msg: Msg) {
+    let empty = a.comment_draft.trim().is_empty()
     v.div { v =>
-        v.class("bd-comment-reply")
-        v.style_attr("margin-bottom:-12px")
+        v.class("bd-write")
+        v.data("empty", vo_tf(empty))
         v.textarea { v =>
             v.id("bd-comment-input")
-            v.class("bd-textarea")
+            v.attr("rows", "1")
             v.aria_label(label)
-            if !hint.is_empty() { v.placeholder(hint) }
+            v.placeholder(hint)
+            v.bool_attr("autofocus", true)
+            v.data("live-sync", "true")
             v.value_prop(a.comment_draft)
             v.on_input(.SetCommentDraft)
+            v.on_keydown(.CommentKeyDown)
             v.text(a.comment_draft)
         }
-        uikit.btn(mut v, action, msg, kind: .Primary, disabled: a.comment_draft.trim().is_empty())
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bd-write-send")
+            v.aria_label(send)
+            if empty { v.bool_attr("disabled", true) }
+            v.on_click(msg)
+            uikit.icon16(mut v, "arrow-up")
+        }
     }
 }
 
-priv fn vo_comment_thread(a: App, mut v: web.View<Msg>, id: geom.NodeId) {
-    let at: Option<u64> = .None
-    for i in 0u64..a.d.comments.len() {
-        if a.d.comments[i].id == id && !a.d.comments[i].deleted { at = .Some(i) }
+/// An avatar beside a reply. The agent's star is the one the canvas draws on its pins.
+priv fn vo_talk_face(mut v: web.View<Msg>, author: str, agent: bool) {
+    v.span { v =>
+        v.class("bd-avatar")
+        v.style_attr("--peer:${vo_peer(agent)}")
+        v.title_attr(author)
+        if agent {
+            v.data("kind", "agent")
+            v.svg("-6 -6 12 12") { v =>
+                v.class("bd-icon")
+                v.aria_hidden()
+                v.svg_path("M0-6Q.67-.67 6 0Q.67.67 0 6Q-.67.67-6 0Q-.67-.67 0-6Z")
+            }
+        } else {
+            v.text(uikit.initials(author))
+        }
     }
-    let .Some(ci) = at else { return }
+}
+
+priv fn vo_say_act(mut v: web.View<Msg>, icon: str, label: str, on: bool, msg: Msg) {
+    v.button { v =>
+        v.key(icon)
+        v.type_attr("button")
+        v.class("bd-say-act")
+        v.data("icon", icon)
+        if on { v.data("on", "true") }
+        v.aria_label(label)
+        v.title_attr(label)
+        v.on_click(msg)
+        uikit.icon16(mut v, icon)
+    }
+}
+
+priv fn vo_say_by(a: App, mut v: web.View<Msg>, author: str, at_ms: u64) {
+    v.span { v => v.class("bd-say-name"); v.text(author) }
+    let ago = vo_ago_short(a.now_ms, at_ms)
+    if !ago.is_empty() {
+        v.el("time") { v =>
+            v.title_attr(vo_ago(a.now_ms, at_ms))
+            v.text(ago)
+        }
+    }
+}
+
+/// One comment, beside the pin that serves as the first message's avatar. Hovering the pin shows just the
+/// first message. Opening it keeps that same bubble and adds the replies, the actions and a place to write.
+priv fn vo_comment_talk(a: App, mut v: web.View<Msg>, ci: u64, open: bool) {
     let c = a.d.comments[ci]
-    vo_pop(a, mut v, "Comment ${c.num}", 288.0, geom.min_f64(200.0 + c.replies.len().to_f64() * 72.0, 520.0)) { v =>
+    let first_h = vo_say_h(c.text, 264.0, true)
+    let rest_h = 34.0
+    for i in 0u64..c.replies.len() { rest_h += vo_say_h(c.replies[i].text, 264.0, true) + 6.0 }
+    let at = vo_comment_place(a, c.x, c.y, open, first_h, rest_h)
+    let armed = open && a.armed_confirm == CONFIRM_DEL_COMMENT
+    let _ = v.open("div")
+    v.key("cm-${c.id.to_key()}")
+    vo_talk_attrs(a, mut v, if open { "thread" } else { "peek" }, at)
+    if c.resolved { v.data("resolved", "true") }
+    if open {
+        v.role("dialog")
+        v.aria_label("Comment ${c.num}")
+    } else {
+        v.aria("hidden", "true")
+    }
+
+    v.div { v =>
+        v.key("first")
+        v.class("bd-msg")
+        v.data("first", "true")
         v.div { v =>
-            v.class("bd-scroll")
-            v.data("bar", "none")
-            v.style_attr("max-height:min(376px, calc(100vh - 200px))")
-            vo_comment(a, mut v, c.author, c.is_agent, c.text, c.created_ms)
-            for i in 0u64..c.replies.len() {
-                let r = c.replies[i]
-                vo_comment(a, mut v, r.author, r.is_agent, r.text, r.created_ms)
+            v.class("bd-say")
+            v.data("tail", "true")
+            if armed { v.data("armed", "true") }
+            v.div { v =>
+                v.class("bd-say-by")
+                vo_say_by(a, mut v, c.author, c.created_ms)
+                if !open && !c.replies.is_empty() {
+                    v.span { v => v.class("bd-say-more"); v.text("· ${vo_plural(c.replies.len(), "reply", "replies")}") }
+                }
+                if open {
+                    v.div { v =>
+                        v.key("acts")
+                        v.class("bd-say-acts")
+                        if armed {
+                            v.button { v =>
+                                v.key("no")
+                                v.type_attr("button")
+                                v.class("bd-say-keep")
+                                v.on_click(.ConfirmCancel)
+                                v.text("Cancel")
+                            }
+                            v.button { v =>
+                                v.key("yes")
+                                v.type_attr("button")
+                                v.class("bd-say-delete")
+                                v.on_click(.DeleteComment(c.id))
+                                v.text("Delete")
+                            }
+                        } else {
+                            vo_say_act(mut v, "trash", "Delete comment", false, .ConfirmArm(CONFIRM_DEL_COMMENT))
+                            vo_say_act(mut v, "check", if c.resolved { "Reopen comment" } else { "Resolve comment" }, c.resolved, .ToggleCommentResolved(c.id))
+                        }
+                    }
+                }
+            }
+            v.div { v =>
+                v.class("bd-say-text")
+                v.text(c.text)
             }
         }
-        vo_line(mut v) { v =>
-            uikit.btn(mut v, if c.resolved { "Reopen" } else { "Resolve" }, .ToggleCommentResolved(id), kind: .Ghost, icon: if c.resolved { "restart" } else { "check" })
-            uikit.btn(mut v, "Delete", .DeleteComment(id), kind: .Danger)
-        }
-        vo_comment_box(a, mut v, "Reply", "Reply", "Send", .SubmitCommentReply(id))
     }
+
+    if open {
+        if !c.replies.is_empty() {
+            v.div { v =>
+                v.key("list")
+                v.class("bd-talk-list")
+                v.div { v =>
+                    // A run of messages from one person within five minutes has one name on top and one
+                    // avatar at the bottom. The pin already stands for whoever wrote the first.
+                    let by_first = true
+                    for i in 0u64..c.replies.len() {
+                        let r = c.replies[i]
+                        let after = if i == 0u64 { vo_same_run(c.author, c.is_agent, c.created_ms, r) } else {
+                            vo_same_run(c.replies[i - 1u64].author, c.replies[i - 1u64].is_agent, c.replies[i - 1u64].created_ms, r)
+                        }
+                        let before = i + 1u64 < c.replies.len() && vo_same_run(r.author, r.is_agent, r.created_ms, c.replies[i + 1u64])
+                        if !after { by_first = false }
+                        let tail = !by_first && !before
+                        v.div { v =>
+                            v.key(r.id.to_key())
+                            v.class("bd-msg")
+                            if after { v.data("after", "true") }
+                            if before { v.data("before", "true") }
+                            if a.now_ms >= r.created_ms && a.now_ms - r.created_ms < 900u64 { v.data("fresh", "true") }
+                            if tail { vo_talk_face(mut v, r.author, r.is_agent) }
+                            v.div { v =>
+                                v.class("bd-say")
+                                if tail { v.data("tail", "true") }
+                                if !after { v.div { v => v.class("bd-say-by"); vo_say_by(a, mut v, r.author, r.created_ms) } }
+                                v.div { v => v.class("bd-say-text"); v.text(r.text) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vo_comment_write(a, mut v, "Reply", "Reply…", "Send reply", .SubmitCommentReply(c.id))
+    }
+    v.close()
 }
 
+priv fn vo_same_run(author: str, agent: bool, at_ms: u64, next: doc.CommentReply) -> bool {
+    next.author == author && next.is_agent == agent && at_ms > 0u64
+        && next.created_ms >= at_ms && next.created_ms - at_ms < 300_000u64
+}
+
+/// The comment being written: your pin where you clicked, and an empty bubble beside it.
 priv fn vo_comment_new(a: App, mut v: web.View<Msg>) {
-    vo_pop(a, mut v, "New comment", 288.0, 89.0) { v =>
-        v.div { v =>
-            v.style_attr("margin-top:-8px")
-            vo_comment_box(a, mut v, "Add a comment", "", "Post", .SubmitComment)
-        }
+    let at = vo_comment_place(a, a.comment_new_pt.x, a.comment_new_pt.y, true, 108.0, 0.0)
+    let _ = v.open("div")
+    // A fresh pin per spot, so moving an unsent comment drops it again with the caret still in it.
+    v.key("cm-new-${vo_n0(a.comment_new_pt.x)},${vo_n0(a.comment_new_pt.y)}")
+    vo_talk_attrs(a, mut v, "new", at)
+    v.role("dialog")
+    v.aria_label("New comment")
+    v.span { v =>
+        v.class("bd-pin")
+        v.style_attr("--peer:${vo_peer(false)}")
+        v.span { v => v.text(uikit.initials(a.peer_name)) }
     }
+    vo_comment_write(a, mut v, "Comment", "Add a comment…", "Post comment", .SubmitComment)
+    v.close()
+}
+
+/// Everything comments show in the window. The layer ends at the docks, so bubbles slide under them with
+/// the canvas instead of floating over the panels.
+priv fn vo_comments(a: App, mut v: web.View<Msg>) {
+    if !(a.screen is .Editor) { return }
+    let (lo, hi) = vo_comment_span(a)
+    let _ = v.open("div")
+    v.key("bd-comments")
+    v.class("bd-comments")
+    v.style_attr("--l:${vo_n0(lo)}px;--r:${vo_n0(a.cam.win_w - hi)}px")
+    for i in 0u64..a.d.comments.len() {
+        let c = a.d.comments[i]
+        if c.deleted { continue }
+        let open = match a.popover { .CommentThread { id } => id == c.id, _ => false }
+        if open || (a.hovered_comment.is_some() && a.hovered_comment == c.id) { vo_comment_talk(a, mut v, i, open) }
+    }
+    if a.popover is .CommentNew { vo_comment_new(a, mut v) }
+    v.close()
 }
 
 /// A button that carries `data-action`, for checks that drive the page.
