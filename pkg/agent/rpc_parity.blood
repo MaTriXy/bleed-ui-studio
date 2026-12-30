@@ -192,7 +192,7 @@ priv fn rp_append_catalog(mut v: Vec<CmdSpec>) {
     v.push(spec("shader.set_code", .Edit, "Set custom shader code on a node fill and parse its @param uniforms (read via param(0u)..param(15u)). WebGPU expects WGSL 'fn shade(uv: vec2f, t: f32, res: vec2f) -> vec4f' (or a raw body); WebGL2 fallback expects GLSL ES 3.00 'vec4 shade(vec2 uv, float t, vec2 res)'.", r#"{"type":"object","properties":{"id":{"type":"string"},"code":{"type":"string"},"index":{"type":"integer"},"shader_id":{"type":"string"},"params":{"type":"object"},"preserve_params":{"type":"boolean"},"append":{"type":"boolean"}},"required":["id","code"]}"#))
 
     // text & fonts (4)
-    v.push(spec("text.set_spans", .Edit, "Set multi-span rich-text formatting ranges on a text node (start/end are 0-based Unicode scalar/character indices, not UTF-8 bytes).", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"spans":{"type":"array","items":{"type":"object","properties":{"start":{"type":"integer"},"end":{"type":"integer"},"font":{"type":"string"},"weight":{"type":"integer"},"italic":{"type":"boolean"},"size":{"type":"number"},"line_height":{},"color":{},"decor":{"type":"string"}},"required":["start","end"]}}},"required":["id","spans"]}"#))
+    v.push(spec("text.set_spans", .Edit, "Set multi-span rich-text formatting ranges on a text node (start/end are 0-based Unicode scalar/character indices, not UTF-8 bytes). Supports color variables via color_token, color_var_id, or color.", r#"{"type":"object","properties":{"id":{"type":"string"},"text":{"type":"string"},"spans":{"type":"array","items":{"type":"object","properties":{"start":{"type":"integer"},"end":{"type":"integer"},"font":{"type":"string"},"weight":{"type":"integer"},"italic":{"type":"boolean"},"size":{"type":"number"},"line_height":{},"color":{},"color_token":{"type":"string"},"color_var_id":{"type":"string"},"decor":{"type":"string"}},"required":["start","end"]}}},"required":["id","spans"]}"#))
     v.push(spec("text.find_replace", .Edit, "Find and replace text across the active page or entire document.", r#"{"type":"object","properties":{"find":{"type":"string"},"replace":{"type":"string"},"page_id":{"type":"string"},"scope":{"type":"string","enum":["page","doc"]},"case_sensitive":{"type":"boolean"},"all":{"type":"boolean"}},"required":["find","replace"]}"#))
     v.push(spec("fonts.load", .Edit, "Queue a font family (and weight/italic) to be loaded by the host.", r#"{"type":"object","properties":{"family":{"type":"string"},"weight":{"type":"integer"},"weights":{"type":"array","items":{"type":"integer"}},"italic":{"type":"boolean"}},"required":["family"]}"#))
     v.push(spec("fonts.replace_missing", .Edit, "Replace one missing font family or all missing fonts with catalog suggestions.", r#"{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"all":{"type":"boolean"}}}"#))
@@ -463,24 +463,93 @@ priv fn rp_subst_params(sp: std.json.DocNode, bindings: [(str, str)]) -> Option<
     }
 }
 
-priv fn rp_record_touched_from_diff(mut ctx: AgentCtx, before: doc.Doc, mut after: doc.Doc) {
+priv fn rp_push_visible_descendants(
+    d: doc.Doc,
+    idx: u64,
+    depth: u32,
+    mut seen: Set<geom.NodeId>,
+    mut out: Vec<geom.NodeId>,
+) {
+    if depth > 64u32 { return }
+    for i in 0u64..d.nodes[idx].children.len() {
+        let cid = d.nodes[idx].children[i]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted || !d.nodes[ci].visible || d.nodes[ci].opacity <= 0.01f32 { continue }
+        if !seen.contains(cid) {
+            seen.insert(cid)
+            out.push(cid)
+        }
+        if !d.nodes[ci].children.is_empty() {
+            rp_push_visible_descendants(d, ci, depth + 1u32, mut seen, mut out)
+        }
+    }
+}
+
+priv fn rp_collect_diff(
+    before: doc.Doc,
+    mut after: doc.Doc,
+    bump_rev: bool,
+    mut touched: Vec<geom.NodeId>,
+    mut revealed: Vec<geom.NodeId>,
+    mut pages: Vec<geom.NodeId>,
+) {
     let cur_rev = after.rev
+    let seen_t: Set<geom.NodeId> = []
+    for i in 0u64..touched.len() { seen_t.insert(touched[i]) }
+    let seen_r: Set<geom.NodeId> = []
+    for i in 0u64..revealed.len() { seen_r.insert(revealed[i]) }
     for i in 0u64..after.nodes.len() {
         if after.nodes[i].deleted { continue }
         let id = after.nodes[i].id
+        let just_revealed = false
         let changed = match before.idx_of(id) {
-            .Some(bi) => before.nodes[bi] != after.nodes[i],
+            .Some(bi) => {
+                if before.nodes[bi] == after.nodes[i] {
+                    false
+                } else {
+                    let was_hidden = !before.nodes[bi].visible || before.nodes[bi].opacity <= 0.01f32
+                    let now_vis = after.nodes[i].visible && after.nodes[i].opacity > 0.01f32
+                    just_revealed = was_hidden && now_vis && !(after.nodes[i].kind is .Page)
+                    true
+                }
+            }
             .None => true,
         }
-        if changed {
-            if after.nodes[i].rev < cur_rev {
-                after.nodes[i].rev = cur_rev
+        if !changed { continue }
+        if bump_rev && after.nodes[i].rev < cur_rev {
+            after.nodes[i].rev = cur_rev
+        }
+        let pid = after.page_of(id)
+        if pid.is_some() && !pages.contains(pid) { pages.push(pid) }
+        if !(after.nodes[i].kind is .Page) {
+            if !seen_t.contains(id) {
+                seen_t.insert(id)
+                touched.push(id)
             }
-            if !(after.nodes[i].kind is .Page) {
-                push_unique_id(mut ctx.touched_ids, id)
+            if just_revealed {
+                if !seen_r.contains(id) {
+                    seen_r.insert(id)
+                    revealed.push(id)
+                }
+                rp_push_visible_descendants(after, i, 0u32, mut seen_t, mut touched)
+                rp_push_visible_descendants(after, i, 0u32, mut seen_r, mut revealed)
             }
         }
     }
+    for bi in 0u64..before.nodes.len() {
+        if before.nodes[bi].deleted || before.nodes[bi].kind is .Page { continue }
+        let id = before.nodes[bi].id
+        if !after.contains(id) {
+            let pid = before.page_of(id)
+            if pid.is_some() && after.contains(pid) && !pages.contains(pid) { pages.push(pid) }
+        }
+    }
+}
+
+priv fn rp_record_touched_from_diff(mut ctx: AgentCtx, before: doc.Doc, mut after: doc.Doc) {
+    let rev_ids: Vec<geom.NodeId> = []
+    let pages: Vec<geom.NodeId> = []
+    rp_collect_diff(before, mut after, true, mut ctx.touched_ids, mut rev_ids, mut pages)
 }
 
 priv fn rp_batch_lint_json(d: doc.Doc, page_id: geom.NodeId, touched: [geom.NodeId], rules: lint.DesignRules) -> str {
@@ -2058,18 +2127,19 @@ priv fn rp_handle_node(
             } else {
                 p
             }
-            let backup_doc = d.clone()
-            let backup_store = store.clone()
-            let backup_touched = ctx.touched_ids.clone()
-            let backup_sel = ctx.selection.clone()
+            let defer_batch = ctx.in_atomic_batch
+            let backup_doc: Option<doc.Doc> = if defer_batch { .None } else { .Some(d.clone()) }
+            let backup_store: Option<photo.PhotoStore> = if defer_batch { .None } else { .Some(store.clone_without_undo()) }
+            let backup_touched: Vec<geom.NodeId> = if defer_batch { [] } else { ctx.touched_ids.clone() }
+            let backup_sel: Vec<geom.NodeId> = if defer_batch { [] } else { ctx.selection.clone() }
             let backup_sel_changed = ctx.selection_changed
             let ids: Vec<geom.NodeId> = []
             let refs: Vec<(str, str)> = []
             let root_id = match rp_create_tree_rec(root_spec, parent, 0u32, mut ctx, mut d, mut store, mut ids, mut refs) {
                 .Ok(rid) => rid,
                 .Err(e) => {
-                    d = move backup_doc
-                    store = move backup_store
+                    if move backup_doc is .Some(bd) { d = move bd }
+                    if move backup_store is .Some(bs) { store.restore_without_undo(move bs) }
                     return .Err(e)
                 }
             }
@@ -2081,22 +2151,30 @@ priv fn rp_handle_node(
                 if d.idx_of(ids[i]) is .Some(ni) {
                     if d.nodes[ni].rev < cur_rev { d.nodes[ni].rev = cur_rev }
                 }
-                push_unique_id(mut ctx.touched_ids, ids[i])
+                if !defer_batch { push_unique_id(mut ctx.touched_ids, ids[i]) }
             }
             if j_bool(p, "select") ?? false {
                 ctx.selection = [root_id]
                 ctx.selection_changed = true
             }
-            let page_id = d.page_of(root_id)
-            let lint_json = match rr_eval_mutation(d, page_id, ids.view_of(), p, ctx, catalog, mut sessions) {
-                .Ok(lj) => lj,
-                .Err(e) => {
-                    d = move backup_doc
-                    store = move backup_store
-                    ctx.touched_ids = move backup_touched
-                    ctx.selection = move backup_sel
-                    ctx.selection_changed = backup_sel_changed
-                    return .Err(e)
+            // Inside an atomic batch.run, defer rule evaluation to the batch's final state so
+            // later steps can finish populating or styling the tree before strict mode checks it.
+            let lint_json = if defer_batch {
+                let inline_ovs = rr_parse_overrides_arr(p)?
+                for oi in 0u64..inline_ovs.len() { ctx.batch_overrides.push(inline_ovs[oi].clone()) }
+                ""
+            } else {
+                let page_id = d.page_of(root_id)
+                match rr_eval_mutation(d, page_id, ids.view_of(), p, ctx, catalog, mut sessions) {
+                    .Ok(lj) => lj,
+                    .Err(e) => {
+                        if move backup_doc is .Some(bd) { d = move bd }
+                        if move backup_store is .Some(bs) { store.restore_without_undo(move bs) }
+                        ctx.touched_ids = move backup_touched
+                        ctx.selection = move backup_sel
+                        ctx.selection_changed = backup_sel_changed
+                        return .Err(e)
+                    }
                 }
             }
             let out = std.bytes.Bytes.with_capacity(256u64 + ids.len() * 20u64 + lint_json.len())
@@ -3196,12 +3274,44 @@ priv fn rp_handle_text_fonts_comp_vec(
                 let e = offs[ec_i]
                 if e <= s { continue }
                 let st = td.style.clone()
+                // Spans without an explicit color inherit the node's fill (and its token binding).
+                st.has_color = false
+                st.color_var_id = geom.NodeId.none()
                 apply_text_style_fields(mut st, el, mut ctx)
+                if rpc_color_token_key(el) is .Some(tk) {
+                    let .Some(vi) = find_var_idx(d, tk) else { return .Err(not_found("Token not found: $tk")) }
+                    let vid = d.variables[vi].id
+                    let .Some(rc) = d.resolve_var_color(vid, id) else {
+                        return .Err(bad_args("Token '$tk' is not a color variable"))
+                    }
+                    st.color_var_id = vid
+                    st.color = rc
+                    st.has_color = true
+                } else if el.get("color") is .Some(cn) && !cn.is_null() && parse_color_node(cn) is .None {
+                    if cn.as_str() is .Some(cs) && find_var_idx(d, cs) is .Some(vi) {
+                        let vid = d.variables[vi].id
+                        let .Some(rc) = d.resolve_var_color(vid, id) else {
+                            return .Err(bad_args("Token '$cs' is not a color variable"))
+                        }
+                        st.color_var_id = vid
+                        st.color = rc
+                        st.has_color = true
+                    } else {
+                        return .Err(bad_args("Span $i has invalid 'color' (expected hex/rgb color or color token)"))
+                    }
+                }
                 spans.push(doc.TextSpan { start: s.to_u32(), end: e.to_u32(), style: move st })
             }
             let sc = spans.len()
-            td.spans = move spans
             let node = d.nodes[ni].clone()
+            node.bindings.retain { b => !b.prop.starts_with("span_color:") }
+            for si in 0u64..sc {
+                let cv = spans[si].style.color_var_id
+                if cv.is_some() {
+                    rpc_set_binding_entry(mut node.bindings, "span_color:$si", cv)
+                }
+            }
+            td.spans = move spans
             node.text = .Some(move td)
             refresh_text_metrics(mut node, false, false)
             node.rev += 1u64

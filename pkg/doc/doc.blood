@@ -1520,14 +1520,24 @@ priv fn Doc.sync_node_rec(
     let auto_h_text = if d.nodes[di].text is .Some(dt) {
         dt.auto_resize is .WidthAndHeight || dt.auto_resize is .Height
     } else { false }
-    let keep_w = (ovm & OV_W) != 0u32 || (is_root && d.nodes[di].layout.sizing_w is .Fill) || (ov_text && auto_wh_text)
+    let parent_in_flow = if !is_root && !d.nodes[di].layout.abs_in_flow {
+        if d.idx_of(d.nodes[di].parent) is .Some(pi) {
+            !d.nodes[pi].deleted && !(d.nodes[pi].layout.mode is .Free)
+        } else { false }
+    } else { false }
+    let self_auto = !(d.nodes[di].layout.mode is .Free)
+    let fill_w = (is_root || parent_in_flow) && d.nodes[di].layout.sizing_w is .Fill
+    let hug_w = self_auto && d.nodes[di].layout.sizing_w is .Hug
+    let keep_w = (ovm & OV_W) != 0u32 || fill_w || hug_w || ((ov_text || ov_tstyle) && auto_wh_text)
     if !keep_w && !geom.approx_eq(d.nodes[di].w, src.w, 1.0e-6) {
         d.nodes[di].w = src.w
         node_changed = true
         geom_changed = true
     }
     let diff_w_wrap = auto_h_text && !auto_wh_text && !geom.approx_eq(d.nodes[di].w, src.w, 0.01)
-    let keep_h = (ovm & OV_H) != 0u32 || (is_root && d.nodes[di].layout.sizing_h is .Fill) || (ov_text && auto_h_text) || diff_w_wrap
+    let fill_h = (is_root || parent_in_flow) && d.nodes[di].layout.sizing_h is .Fill
+    let hug_h = self_auto && d.nodes[di].layout.sizing_h is .Hug
+    let keep_h = (ovm & OV_H) != 0u32 || fill_h || hug_h || ((ov_text || ov_tstyle) && auto_h_text) || diff_w_wrap
     if !keep_h && !geom.approx_eq(d.nodes[di].h, src.h, 1.0e-6) {
         d.nodes[di].h = src.h
         node_changed = true
@@ -1535,12 +1545,13 @@ priv fn Doc.sync_node_rec(
     }
 
     if !is_root {
-        if (ovm & OV_X) == 0u32 && !geom.approx_eq(d.nodes[di].x, src.x, 1.0e-6) {
+        // In-flow auto-layout children are positioned by layout_page, not by the master's cached x/y.
+        if !parent_in_flow && (ovm & OV_X) == 0u32 && !geom.approx_eq(d.nodes[di].x, src.x, 1.0e-6) {
             d.nodes[di].x = src.x
             node_changed = true
             geom_changed = true
         }
-        if (ovm & OV_Y) == 0u32 && !geom.approx_eq(d.nodes[di].y, src.y, 1.0e-6) {
+        if !parent_in_flow && (ovm & OV_Y) == 0u32 && !geom.approx_eq(d.nodes[di].y, src.y, 1.0e-6) {
             d.nodes[di].y = src.y
             node_changed = true
             geom_changed = true
@@ -1674,6 +1685,13 @@ priv fn Doc.sync_node_rec(
 /// `.Instance` nodes in topological dependency order (cycle-safe, zero-alloc when no instances exist).
 /// Returns `true` if any instance node changed.
 pub fn Doc.sync_all_instances(mut d: Doc) -> bool {
+    let geom_pages: Vec<geom.NodeId> = []
+    d.sync_all_instances_ex(mut geom_pages)
+}
+
+/// Like `sync_all_instances`, and appends every distinct page containing an instance whose
+/// geometry or layout changed into `geom_pages` so callers can re-run layout on inactive pages too.
+pub fn Doc.sync_all_instances_ex(mut d: Doc, mut geom_pages: Vec<geom.NodeId>) -> bool {
     let has_inst = false
     for i in 0u64..d.nodes.len() {
         if !d.nodes[i].deleted && d.nodes[i].kind is .Instance && d.nodes[i].component_id.is_some() {
@@ -1721,6 +1739,10 @@ pub fn Doc.sync_all_instances(mut d: Doc) -> bool {
         if g {
             any_geom = true
             d.recompute_subtree_transforms(iid)
+            let pid = d.page_of(iid)
+            if pid.is_some() && !geom_pages.contains(pid) {
+                geom_pages.push(pid)
+            }
         }
     }
     if any_geom {
@@ -1729,6 +1751,198 @@ pub fn Doc.sync_all_instances(mut d: Doc) -> bool {
         d.bump()
     }
     any_changed
+}
+
+/// A text-content override matched by layer name across an instance/variant swap.
+@derive(Eq, Show)
+pub struct SwapTextOverride {
+    pub old_key: str
+    pub target_src_id: geom.NodeId
+    pub content: str
+}
+
+priv fn doc_is_text_content_prop(prop: str) -> bool {
+    match prop {
+        "text" | "content" | "characters" | "text.content" | "text_content" | "label" => true,
+        _ => false,
+    }
+}
+
+priv fn doc_split_last_colon(k: str) -> Option<(str, str)> {
+    let i = k.len()
+    while i > 0u64 {
+        i -= 1u64
+        if k.byte(i) == ':' {
+            if i == 0u64 || i + 1u64 >= k.len() { return .None }
+            return .Some((k[0u64..i].clone(), k[(i + 1u64)..k.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn doc_upsert_prop_override(mut list: Vec<PropOverride>, key: str, val: str) {
+    for i in 0u64..list.len() {
+        if list[i].key == key {
+            list[i].val = val.clone()
+            return
+        }
+    }
+    list.push(PropOverride { key: key.clone(), val: val.clone() })
+}
+
+priv fn doc_collect_text_desc(
+    d: Doc,
+    root: geom.NodeId,
+    prefix: str,
+    depth: u32,
+    mut out: Vec<(geom.NodeId, geom.NodeId, str, str, str)>,
+) {
+    if depth > 64u32 { return }
+    let .Some(ri) = d.idx_of(root) else { return }
+    for i in 0u64..d.nodes[ri].children.len() {
+        let cid = d.nodes[ri].children[i]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        if d.nodes[ci].deleted { continue }
+        let nm = d.nodes[ci].name.trim()
+        let path = if prefix.is_empty() { nm.clone() } else { "$prefix/$nm" }
+        if d.nodes[ci].kind is .Text && !nm.is_empty() {
+            if d.nodes[ci].text is .Some(td) {
+                out.push((cid, d.nodes[ci].source_node_id, nm.clone(), path.clone(), td.content.clone()))
+            }
+        }
+        if !d.nodes[ci].children.is_empty() {
+            doc_collect_text_desc(d, cid, path, depth + 1u32, mut out)
+        }
+    }
+}
+
+priv fn doc_pick_swap_text_target(
+    new_texts: [(geom.NodeId, geom.NodeId, str, str, str)],
+    used: [bool],
+    name: str,
+    path: str,
+) -> Option<u64> {
+    if !path.is_empty() {
+        for j in 0u64..new_texts.len() {
+            if !used[j] && new_texts[j].3 == path { return .Some(j) }
+        }
+    }
+    for j in 0u64..new_texts.len() {
+        if !used[j] && new_texts[j].2 == name { return .Some(j) }
+    }
+    let lo = std.text.ascii_lower_str(name)
+    for j in 0u64..new_texts.len() {
+        if !used[j] && std.text.ascii_lower_str(new_texts[j].2) == lo { return .Some(j) }
+    }
+    .None
+}
+
+/// Matches overridden descendant `.Text` content on `inst_id` to `.Text` layers inside
+/// `target_comp_id` with the same name (preferring matching ancestor-name path, then exact name,
+/// then case-insensitive name). Each target layer matches at most once.
+pub fn Doc.match_swap_text_overrides(d: Doc, inst_id: geom.NodeId, target_comp_id: geom.NodeId) -> Vec<SwapTextOverride> {
+    let out: Vec<SwapTextOverride> = []
+    let .Some(ii) = d.idx_of(inst_id) else { return out }
+    if d.nodes[ii].deleted || !(d.nodes[ii].kind is .Instance) { return out }
+    let new_texts: Vec<(geom.NodeId, geom.NodeId, str, str, str)> = []
+    doc_collect_text_desc(d, target_comp_id, "", 0u32, mut new_texts)
+    if new_texts.is_empty() { return out }
+    let old_texts: Vec<(geom.NodeId, geom.NodeId, str, str, str)> = []
+    doc_collect_text_desc(d, inst_id, "", 0u32, mut old_texts)
+    let used_new: Vec<bool> = Vec.filled(new_texts.len(), false)
+    let used_old: Vec<bool> = Vec.filled(old_texts.len(), false)
+
+    for k in 0u64..d.nodes[ii].overrides.len() {
+        let ov = d.nodes[ii].overrides[k]
+        let .Some((head, prop_raw)) = doc_split_last_colon(ov.key) else { continue }
+        let prop = std.text.ascii_lower_str(prop_raw.trim())
+        if !doc_is_text_content_prop(prop) { continue }
+        let head_t = head.trim()
+        let head_lo = std.text.ascii_lower_str(head_t)
+        let found_old: Option<u64> = .None
+        for oi in 0u64..old_texts.len() {
+            if old_texts[oi].1.is_some() && old_texts[oi].1.to_key() == head_t { found_old = .Some(oi); break }
+            if old_texts[oi].0.to_key() == head_t { found_old = .Some(oi); break }
+        }
+        if found_old.is_none() {
+            for oi in 0u64..old_texts.len() {
+                if !used_old[oi] && std.text.ascii_lower_str(old_texts[oi].2) == head_lo { found_old = .Some(oi); break }
+            }
+        }
+        let (name, path, content) = if found_old is .Some(oi) {
+            used_old[oi] = true
+            (old_texts[oi].2.clone(), old_texts[oi].3.clone(), old_texts[oi].4.clone())
+        } else if geom.NodeId.parse(head_t) is .Some(hid) {
+            if d.idx_of(hid) is .Some(hi) && d.nodes[hi].kind is .Text {
+                (d.nodes[hi].name.trim(), "", ov.val.clone())
+            } else {
+                ("", "", "")
+            }
+        } else {
+            (head_t.clone(), "", ov.val.clone())
+        }
+        if name.is_empty() { continue }
+        if doc_pick_swap_text_target(new_texts.view_of(), used_new.view_of(), name, path) is .Some(nj) {
+            used_new[nj] = true
+            out.push(SwapTextOverride { old_key: ov.key.clone(), target_src_id: new_texts[nj].0, content })
+        }
+    }
+
+    for oi in 0u64..old_texts.len() {
+        if used_old[oi] { continue }
+        let .Some(oni) = d.idx_of(old_texts[oi].0) else { continue }
+        let has_local = false
+        let sid = old_texts[oi].1
+        for k in 0u64..d.nodes[oni].overrides.len() {
+            let lov = d.nodes[oni].overrides[k]
+            if !doc_is_text_content_prop(std.text.ascii_lower_str(lov.key.trim())) { continue }
+            if sid.is_some() && d.idx_of(sid) is .Some(si) && ov_in_list(d.nodes[si].overrides.view_of(), lov) { continue }
+            has_local = true
+            break
+        }
+        if !has_local { continue }
+        if doc_pick_swap_text_target(new_texts.view_of(), used_new.view_of(), old_texts[oi].2, old_texts[oi].3) is .Some(nj) {
+            used_new[nj] = true
+            out.push(SwapTextOverride { old_key: "", target_src_id: new_texts[nj].0, content: old_texts[oi].4.clone() })
+        }
+    }
+    out
+}
+
+/// Applies text overrides returned by `match_swap_text_overrides` onto the freshly swapped
+/// descendants of `inst_id` and records the new override keys. Returns updated `.Text` node IDs.
+pub fn Doc.apply_swap_text_overrides(mut d: Doc, inst_id: geom.NodeId, matched: [SwapTextOverride]) -> Vec<geom.NodeId> {
+    let updated: Vec<geom.NodeId> = []
+    if matched.is_empty() { return updated }
+    let cur_texts: Vec<(geom.NodeId, geom.NodeId, str, str, str)> = []
+    doc_collect_text_desc(d, inst_id, "", 0u32, mut cur_texts)
+    for m in 0u64..matched.len() {
+        let tsrc = matched[m].target_src_id
+        let val = matched[m].content.clone()
+        let hit = geom.NodeId.none()
+        for ci in 0u64..cur_texts.len() {
+            if cur_texts[ci].1 == tsrc { hit = cur_texts[ci].0; break }
+        }
+        if hit.is_some() && d.idx_of(hit) is .Some(ni) {
+            if d.nodes[ni].text is .Some(td) {
+                let nt = td.clone()
+                nt.content = val.clone()
+                nt.spans.clear()
+                nt.measured_w = 0.0
+                nt.measured_h = 0.0
+                nt.measured_for_w = -1.0
+                d.nodes[ni].text = .Some(move nt)
+                d.nodes[ni].bindings.retain { b => !b.prop.starts_with("span_color:") }
+                doc_upsert_prop_override(mut d.nodes[ni].overrides, "text", val)
+                d.nodes[ni].rev += 1u64
+                updated.push(hit)
+            }
+        }
+        if d.idx_of(inst_id) is .Some(ii) {
+            doc_upsert_prop_override(mut d.nodes[ii].overrides, "${tsrc.to_key()}:text", val)
+        }
+    }
+    updated
 }
 
 pub const DOC_MAX_EXPAND_NODES: u64 = 500_000u64
@@ -3489,4 +3703,46 @@ test "lazy instances: an opened source keeps pending paths valid in siblings" {
     d.nodes[abi].lazy_children = true
     let before = d.nodes.len()
     assert d.expand_instance_shallow(ab) is .Err && !d.detach_instance(ab) && d.nodes.len() == before
+}
+
+test "sync_all_instances_ex keeps in-flow positions and reports only geometry-changed pages" {
+    let d = Doc.new("sync-flow", "SyncFlow", 1u64)
+    let p1 = d.pages[0u64]
+    let p2 = d.add_page("Page 2")
+    let none = geom.NodeId.none()
+
+    let ic_n = Node.new(none, .Component, "Icon")
+    ic_n.w = 16.0; ic_n.h = 16.0
+    let ic = d.add_node(p1, move ic_n)
+
+    let btn_n = Node.new(none, .Component, "Btn")
+    btn_n.w = 28.0; btn_n.h = 28.0
+    btn_n.layout.mode = .Horizontal
+    btn_n.layout.align_main = .Center
+    btn_n.layout.align_cross = .Center
+    btn_n.layout.pad = geom.Insets.all(6.0)
+    let btn = d.add_node(p1, move btn_n)
+    let .Some(_) = d.instantiate_component(ic, btn, 6.0, 6.0) else { assert false; return }
+
+    let .Some(bi) = d.instantiate_component(btn, p2, 0.0, 0.0) else { assert false; return }
+    let .Some(bii) = d.idx_of(bi) else { assert false; return }
+    d.nodes[bii].w = 44.0; d.nodes[bii].h = 44.0
+    d.nodes[bii].overrides.push(PropOverride { key: "w", val: "1" })
+    d.nodes[bii].overrides.push(PropOverride { key: "h", val: "1" })
+    let child = d.nodes[bii].children[0u64]
+    let .Some(ci) = d.idx_of(child) else { assert false; return }
+    d.nodes[ci].x = 14.0; d.nodes[ci].y = 14.0
+
+    // Unrelated sync must not snap the in-flow nested instance back to (6, 6).
+    let gp: Vec<geom.NodeId> = []
+    assert !d.sync_all_instances_ex(mut gp)
+    assert gp.is_empty()
+    let .Some(ci2) = d.idx_of(child) else { assert false; return }
+    assert geom.approx_eq(d.nodes[ci2].x, 14.0, 1.0e-6) && geom.approx_eq(d.nodes[ci2].y, 14.0, 1.0e-6)
+
+    // Changing the master's padding marks p2 in geom_pages without touching p1.
+    let .Some(bt_i) = d.idx_of(btn) else { assert false; return }
+    d.nodes[bt_i].layout.pad = geom.Insets.all(10.0)
+    assert d.sync_all_instances_ex(mut gp)
+    assert gp.len() == 1u64 && gp[0u64] == p2
 }

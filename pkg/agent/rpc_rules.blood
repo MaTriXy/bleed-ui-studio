@@ -587,6 +587,15 @@ priv fn rr_inline_lint_json(rep: lint.EvalReport) -> str {
     w.field_u64("advisory_count", rep.advisory_count.to_u64())
     w.field_u64("overridden_count", rep.overridden_count.to_u64())
     w.field_u64("total_findings", rep.findings.len())
+    w.key("genres")
+    w.begin_array()
+    for i in 0u64..rep.genres.len() {
+        w.begin_object()
+        w.field_str("frame_id", rep.genres[i].0.to_key())
+        w.field_str("genre", rep.genres[i].1.tag())
+        w.end_object()
+    }
+    w.end_array()
     w.key("findings")
     w.begin_array()
     let shown = 0u64
@@ -617,6 +626,45 @@ priv fn rr_inline_lint_json(rep: lint.EvalReport) -> str {
 /// Returns `.Ok("")` when rules are `.Off`, `.Ok(lint_json)` when allowed, or
 /// `.Err(design_rules_failed)` in `.Strict` mode outside an open `agent.turn_begin`
 /// so the caller can roll back cleanly.
+priv fn rr_eval_mutation_one(
+    d: doc.Doc,
+    page_id: geom.NodeId,
+    touched: [geom.NodeId],
+    move ovs: Vec<lint.OverrideReq>,
+    cfg: lint.RulesConfig,
+    facts: [lint.FontFact],
+    ctx: AgentCtx,
+    catalog: fonts.FontCatalog,
+    sessions: SessionStore,
+    mut ov_store: lint.OverrideStore,
+) -> lint.EvalReport {
+    let tid = rr_active_turn_id(ctx, sessions)
+    let in_open_turn = tid != 0u64
+    let touched_vec: Vec<geom.NodeId> = Vec.with_capacity(touched.len())
+    for i in 0u64..touched.len() { touched_vec.push(touched[i]) }
+    let facts_vec: Vec<lint.FontFact> = Vec.with_capacity(facts.len())
+    for i in 0u64..facts.len() { facts_vec.push(facts[i].clone()) }
+    let (cur_bm, cur_bds) = rr_bitmap_for_rev(sessions, ctx.agent_sid, d.rev)
+    let inp = lint.EvalInput {
+        is_agent: true,
+        is_turn_end: false,
+        rendered_since_edit: ctx.rendered_since_edit,
+        turn_id: tid,
+        sid: ctx.agent_sid.clone(),
+        agent_name: ctx.agent_name.clone(),
+        now_ms: ctx.now_ms,
+        touched_ids: move touched_vec,
+        baseline_keys: if in_open_turn { rr_baseline_clone(sessions, ctx.agent_sid) } else { [] },
+        overrides: move ovs,
+        font_facts: move facts_vec,
+        bitmap: cur_bm,
+        text_backdrops: move cur_bds,
+        catalog_loaded: catalog.catalog_loaded,
+        repair_round: rr_repair_round(sessions, ctx.agent_sid),
+    }
+    lint.evaluate_design(d, page_id, cfg, inp, mut ov_store)
+}
+
 priv fn rr_eval_mutation(
     d: doc.Doc,
     page_id: geom.NodeId,
@@ -631,39 +679,110 @@ priv fn rr_eval_mutation(
         return .Ok("")
     }
     let tid = rr_active_turn_id(ctx, sessions)
-    let in_open_turn = tid != 0u64
     let inline_ovs = rr_parse_overrides_arr(p)?
     let facts = rr_build_font_facts(d, catalog, sessions.vibe)
-    let touched_vec: Vec<geom.NodeId> = Vec.with_capacity(touched.len())
-    for i in 0u64..touched.len() { touched_vec.push(touched[i]) }
-    let (cur_bm, cur_bds) = rr_bitmap_for_rev(sessions, ctx.agent_sid, d.rev)
-    let inp = lint.EvalInput {
-        is_agent: true,
-        is_turn_end: false,
-        rendered_since_edit: ctx.rendered_since_edit,
-        turn_id: tid,
-        sid: ctx.agent_sid.clone(),
-        agent_name: ctx.agent_name.clone(),
-        now_ms: ctx.now_ms,
-        touched_ids: move touched_vec,
-        baseline_keys: if in_open_turn { rr_baseline_clone(sessions, ctx.agent_sid) } else { [] },
-        overrides: move inline_ovs,
-        font_facts: move facts,
-        bitmap: cur_bm,
-        text_backdrops: move cur_bds,
-        catalog_loaded: catalog.catalog_loaded,
-        repair_round: rr_repair_round(sessions, ctx.agent_sid),
-    }
-    let strict_gate = (cfg.base.mode is .Strict) && !in_open_turn
+    let strict_gate = (cfg.base.mode is .Strict) && tid == 0u64
     let rep = if strict_gate {
         let tmp_store = sessions.overrides.clone()
-        let r = lint.evaluate_design(d, page_id, cfg, inp, mut tmp_store)
+        let r = rr_eval_mutation_one(d, page_id, touched, move inline_ovs, cfg, facts.view_of(), ctx, catalog, sessions, mut tmp_store)
         if !r.blocked {
             sessions.overrides = move tmp_store
         }
         r
     } else {
-        lint.evaluate_design(d, page_id, cfg, inp, mut sessions.overrides)
+        let tmp_store = std.mem.replace(mut sessions.overrides, lint.OverrideStore {})
+        let r = rr_eval_mutation_one(d, page_id, touched, move inline_ovs, cfg, facts.view_of(), ctx, catalog, sessions, mut tmp_store)
+        sessions.overrides = move tmp_store
+        r
+    }
+    let rep_json = rr_inline_lint_json(rep)
+    rr_set_eval_json(mut sessions, ctx.agent_sid, rep_json)
+    if strict_gate && rep.blocked {
+        let msg = "Mutation blocked by strict design rules (${rep.hard_count} hard, ${rep.justifiable_count} justifiable)"
+        return .Err(RpcErr {
+            code: "design_rules_failed",
+            message: move msg,
+            details_json: move rep_json,
+        })
+    }
+    .Ok(move rep_json)
+}
+
+/// Evaluates `lint.evaluate_design` strictly scoped to `touched` across every page those nodes
+/// live on (including inactive pages), merging deferred inline overrides from atomic batch steps.
+priv fn rr_eval_mutation_pages(
+    d: doc.Doc,
+    touched: [geom.NodeId],
+    p: std.json.DocNode,
+    extra_ovs: [lint.OverrideReq],
+    ctx: AgentCtx,
+    catalog: fonts.FontCatalog,
+    mut sessions: SessionStore,
+) -> Result<str, RpcErr> {
+    if touched.is_empty() { return .Ok("") }
+    let cfg = rr_effective_cfg(ctx, sessions)
+    if cfg.base.mode is .Off || cfg.base.preset is .Off {
+        return .Ok("")
+    }
+    let pages: Vec<geom.NodeId> = []
+    for i in 0u64..touched.len() {
+        let pg = d.page_of(touched[i])
+        if pg.is_some() && !pages.contains(pg) { pages.push(pg) }
+    }
+    if pages.is_empty() { return .Ok("") }
+    let outer_ovs = rr_parse_overrides_arr(p)?
+    let all_ovs: Vec<lint.OverrideReq> = Vec.with_capacity(extra_ovs.len() + outer_ovs.len())
+    for i in 0u64..extra_ovs.len() { all_ovs.push(extra_ovs[i].clone()) }
+    for i in 0u64..outer_ovs.len() { all_ovs.push(outer_ovs[i].clone()) }
+    let facts = rr_build_font_facts(d, catalog, sessions.vibe)
+    let tid = rr_active_turn_id(ctx, sessions)
+    let strict_gate = (cfg.base.mode is .Strict) && tid == 0u64
+    let work_store = if strict_gate {
+        sessions.overrides.clone()
+    } else {
+        std.mem.replace(mut sessions.overrides, lint.OverrideStore {})
+    }
+    let merged_opt: Option<lint.EvalReport> = .None
+    for pi in 0u64..pages.len() {
+        let pg = pages[pi]
+        let pg_ids: Vec<geom.NodeId> = []
+        if pages.len() == 1u64 {
+            for i in 0u64..touched.len() { pg_ids.push(touched[i]) }
+        } else {
+            for i in 0u64..touched.len() {
+                if d.page_of(touched[i]) == pg { pg_ids.push(touched[i]) }
+            }
+        }
+        let pg_ovs: Vec<lint.OverrideReq> = []
+        for i in 0u64..all_ovs.len() {
+            if pages.len() == 1u64 || all_ovs[i].node_id.is_none() || d.page_of(all_ovs[i].node_id) == pg {
+                pg_ovs.push(all_ovs[i].clone())
+            }
+        }
+        let r = rr_eval_mutation_one(d, pg, pg_ids.view_of(), move pg_ovs, cfg, facts.view_of(), ctx, catalog, sessions, mut work_store)
+        if std.mem.replace(mut merged_opt, .None) is .Some(acc) {
+            acc.passed = acc.passed && r.passed
+            acc.blocked = acc.blocked || r.blocked
+            acc.escalate_to_human = acc.escalate_to_human || r.escalate_to_human
+            acc.checked_nodes += r.checked_nodes
+            acc.hard_count += r.hard_count
+            acc.justifiable_count += r.justifiable_count
+            acc.advisory_count += r.advisory_count
+            acc.overridden_count += r.overridden_count
+            acc.unused_overrides += r.unused_overrides
+            for gi in 0u64..r.genres.len() { acc.genres.push(r.genres[gi]) }
+            for fi in 0u64..r.findings.len() { acc.findings.push(r.findings[fi].clone()) }
+            merged_opt = .Some(move acc)
+        } else {
+            merged_opt = .Some(move r)
+        }
+    }
+    let .Some(rep) = move merged_opt else {
+        if !strict_gate { sessions.overrides = move work_store }
+        return .Ok("")
+    }
+    if !strict_gate || !rep.blocked {
+        sessions.overrides = move work_store
     }
     let rep_json = rr_inline_lint_json(rep)
     rr_set_eval_json(mut sessions, ctx.agent_sid, rep_json)
@@ -2424,6 +2543,218 @@ test "strict turn_begin -> slop edit -> turn_end blocked with design_rules_faile
     )
     assert blocked_tree.contains(r#""code":"design_rules_failed""#)
     assert d.live_count() == before_cnt
+}
+
+test "strict batch scoping, deferred atomic lint, hidden root check, and reveal gate" {
+    let d = doc.Doc.new("rr-batch", "BatchScope", 1u64)
+    let p1 = d.pages[0u64]
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let ctx = AgentCtx.new(p1, .Edit)
+
+    // Create a failing frame in Warn mode so ctx.touched_ids contains it.
+    let bad = dispatch_rpc(
+        r##"{"v":1,"id":1,"cmd":"node.create_tree","params":{"kind":"frame","name":"Frame 1","x":0,"y":0,"w":400,"h":300,"fill":"#ffffff","children":[{"kind":"text","name":"Low","text":"low","color":"#f5f5f5","size":8}]}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert bad.contains(r#""ok":true"#)
+
+    // Switch to Strict mode: read-only batch and batch on an unrelated layer must both succeed.
+    sessions.rules_cfg.base.mode = .Strict
+    let ro = dispatch_rpc(
+        r#"{"v":1,"id":2,"cmd":"batch.run","params":{"commands":[{"cmd":"doc.stats","params":{}}]}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert ro.contains(r#""ok":true"#)
+
+    let other = dispatch_rpc(
+        r##"{"v":1,"id":3,"cmd":"batch.run","params":{"commands":[{"cmd":"node.create","params":{"kind":"rect","name":"Swatch","x":1000,"y":0,"w":48,"h":48,"fill":"#111111"}}]}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert other.contains(r#""ok":true"#)
+
+    // Atomic batch defers node.create_tree lint until the final step fixes the contrast.
+    let two = dispatch_rpc(
+        r##"{"v":1,"id":4,"cmd":"batch.run","params":{"commands":[{"cmd":"node.create_tree","as":"card","params":{"kind":"frame","name":"Action card","x":1200,"y":0,"w":240,"h":96,"fill":"#ffffff","layout":{"mode":"horizontal","pad":32,"gap":8},"children":[{"kind":"text","name":"Label","text":"Save","color":"#ffffff","size":14}]}},{"cmd":"style.set_fill","params":{"id":"$card","color":"#111111"}}]}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert two.contains(r#""ok":true"#)
+    assert two.contains(r#""genres""#)
+
+    // Atomic batch that still fails at the end is rejected and rolled back.
+    let cnt_before = d.live_count()
+    let still_bad = dispatch_rpc(
+        r##"{"v":1,"id":5,"cmd":"batch.run","params":{"commands":[{"cmd":"node.create_tree","as":"c2","params":{"kind":"frame","name":"Bad card","x":1600,"y":0,"w":240,"h":80,"fill":"#ffffff","children":[{"kind":"text","name":"Label","text":"Save","color":"#ffffff","size":7}]}}]}}"##,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert still_bad.contains(r#""code":"design_rules_failed""#)
+    assert d.live_count() == cnt_before
+
+    // Hidden frame: rules.check(frame_id) reports full findings including non-contrast child rules,
+    // and revealing it (via batch.run or standalone node.update) is blocked in strict mode.
+    let hf_n = doc.Node.new(geom.NodeId.none(), .Frame, "Hidden Card")
+    hf_n.x = 2000.0; hf_n.y = 0.0; hf_n.w = 320.0; hf_n.h = 160.0; hf_n.visible = false
+    hf_n.fills.push(doc.Paint.solid(geom.Color.white()))
+    let hf = d.add_node(p1, move hf_n)
+    let tn = doc.Node.new(geom.NodeId.none(), .Text, "Tiny")
+    tn.x = 24.0; tn.y = 24.0; tn.w = 80.0; tn.h = 12.0
+    tn.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x111111u32)))
+    tn.text = .Some(doc.TextData { content: "Hello", style: doc.TextStyle { font_size: 7.0 } })
+    let _ = d.add_node(hf, move tn)
+    d.recompute_all_transforms()
+    let hfk = doc.json_escape(hf.to_key())
+
+    let rc_h = dispatch_rpc(
+        "{\"v\":1,\"id\":6,\"cmd\":\"rules.check\",\"params\":{\"frame_id\":$hfk}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert rc_h.contains("type-min-size") && rc_h.contains(r#""checked_nodes":2"#)
+
+    let rev_b = dispatch_rpc(
+        "{\"v\":1,\"id\":7,\"cmd\":\"batch.run\",\"params\":{\"commands\":[{\"cmd\":\"node.update\",\"params\":{\"id\":$hfk,\"visible\":true}}]}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert rev_b.contains(r#""code":"design_rules_failed""#)
+    let .Some(hfi1) = d.idx_of(hf) else { assert false; return }
+    assert !d.nodes[hfi1].visible
+
+    let rev_s = dispatch_rpc(
+        "{\"v\":1,\"id\":8,\"cmd\":\"node.update\",\"params\":{\"id\":$hfk,\"visible\":true}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert rev_s.contains(r#""code":"design_rules_failed""#)
+    let .Some(hfi2) = d.idx_of(hf) else { assert false; return }
+    assert !d.nodes[hfi2].visible
+
+    // Deleting a top-level frame (empty batch_touched) is not blocked by the unrelated bad frame.
+    let del_b = dispatch_rpc(
+        "{\"v\":1,\"id\":9,\"cmd\":\"batch.run\",\"params\":{\"commands\":[{\"cmd\":\"node.delete\",\"params\":{\"id\":$hfk}}]}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert del_b.contains(r#""ok":true"#)
+}
+
+test "nested instance overrides, inactive-page layout, swap text, token.bind, set_spans, and per-side stroke" {
+    let d = doc.Doc.new("rpc-fb", "RpcFixes", 1u64)
+    let p1 = d.pages[0u64]
+    let p2 = d.add_page("Page 2")
+    let store = photo.PhotoStore.new()
+    let hist = crdt.History.new()
+    let snaps = crdt.SnapshotStore.new()
+    let catalog = fonts.FontCatalog.new()
+    let sessions = SessionStore.new()
+    let ctx = AgentCtx.new(p1, .Edit)
+    let none = geom.NodeId.none()
+
+    // Nested instance visibility (showing a hidden icon) and freeform position override.
+    let ic_n = doc.Node.new(none, .Component, "Icon")
+    ic_n.w = 16.0; ic_n.h = 16.0
+    let ic = d.add_node(p1, move ic_n)
+    let card_n = doc.Node.new(none, .Component, "Card")
+    card_n.w = 100.0; card_n.h = 100.0
+    let card = d.add_node(p1, move card_n)
+    let .Some(hic) = d.instantiate_component(ic, card, 6.0, 6.0) else { assert false; return }
+    if d.idx_of(hic) is .Some(hi) { d.nodes[hi].visible = false }
+    let .Some(ci) = d.instantiate_component(card, p2, 0.0, 0.0) else { assert false; return }
+    let .Some(cii) = d.idx_of(ci) else { assert false; return }
+    let mic = d.nodes[cii].children[0u64]
+    let mick = doc.json_escape(mic.to_key())
+    let ru = dispatch_rpc(
+        "{\"v\":1,\"id\":1,\"cmd\":\"node.update\",\"params\":{\"id\":$mick,\"visible\":true,\"x\":20,\"y\":24}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert ru.contains(r#""ok":true"#)
+    let .Some(mici) = d.idx_of(mic) else { assert false; return }
+    assert d.nodes[mici].visible && geom.approx_eq(d.nodes[mici].x, 20.0, 1.0e-6) && geom.approx_eq(d.nodes[mici].y, 24.0, 1.0e-6)
+    assert ctx.mutated_pages.contains(p2)
+
+    // Inactive-page auto-layout instance centers its nested instance immediately and stays centered.
+    let btn_n = doc.Node.new(none, .Component, "Btn")
+    btn_n.w = 28.0; btn_n.h = 28.0
+    btn_n.layout.mode = .Horizontal
+    btn_n.layout.align_main = .Center
+    btn_n.layout.align_cross = .Center
+    btn_n.layout.pad = geom.Insets.all(6.0)
+    let btn = d.add_node(p1, move btn_n)
+    let .Some(_) = d.instantiate_component(ic, btn, 6.0, 6.0) else { assert false; return }
+    let .Some(bi) = d.instantiate_component(btn, p2, 0.0, 120.0) else { assert false; return }
+    let bik = doc.json_escape(bi.to_key())
+    let _ = dispatch_rpc(
+        "{\"v\":1,\"id\":2,\"cmd\":\"node.update\",\"params\":{\"id\":$bik,\"w\":44,\"h\":44}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    let .Some(bii) = d.idx_of(bi) else { assert false; return }
+    let bic = d.nodes[bii].children[0u64]
+    let .Some(bici1) = d.idx_of(bic) else { assert false; return }
+    assert geom.approx_eq(d.nodes[bici1].x, 14.0, 1.0e-6) && geom.approx_eq(d.nodes[bici1].y, 14.0, 1.0e-6)
+    let _ = dispatch_rpc(
+        r#"{"v":1,"id":3,"cmd":"node.create","params":{"kind":"rect","name":"Unrelated","x":300,"y":300,"w":10,"h":10}}"#,
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    let .Some(bici2) = d.idx_of(bic) else { assert false; return }
+    assert geom.approx_eq(d.nodes[bici2].x, 14.0, 1.0e-6) && geom.approx_eq(d.nodes[bici2].y, 14.0, 1.0e-6)
+
+    // component.swap keeps text overrides on matching-name text layers without allow_drop_overrides.
+    let v1 = d.add_node(p1, doc.Node.new(none, .Component, "V1"))
+    let v1t = doc.Node.new(none, .Text, "Label")
+    v1t.text = .Some(doc.TextData { content: "Default" })
+    let _ = d.add_node(v1, move v1t)
+    let v2 = d.add_node(p1, doc.Node.new(none, .Component, "V2"))
+    let v2t = doc.Node.new(none, .Text, "Label")
+    v2t.text = .Some(doc.TextData { content: "Default" })
+    let _ = d.add_node(v2, move v2t)
+    let .Some(vi) = d.instantiate_component(v1, p1, 0.0, 0.0) else { assert false; return }
+    let .Some(vii) = d.idx_of(vi) else { assert false; return }
+    let vlbl = d.nodes[vii].children[0u64]
+    let _ = dispatch_rpc(
+        "{\"v\":1,\"id\":4,\"cmd\":\"text.set\",\"params\":{\"id\":${doc.json_escape(vlbl.to_key())},\"text\":\"Save changes\"}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    let rsw = dispatch_rpc(
+        "{\"v\":1,\"id\":5,\"cmd\":\"component.swap\",\"params\":{\"id\":${doc.json_escape(vi.to_key())},\"component_id\":${doc.json_escape(v2.to_key())}}}",
+        mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions,
+    )
+    assert rsw.contains(r#""swapped":true"#) && rsw.contains(r#""dropped_overrides":[]"#)
+    let .Some(vii2) = d.idx_of(vi) else { assert false; return }
+    let .Some(nlbl) = d.idx_of(d.nodes[vii2].children[0u64]) else { assert false; return }
+    let .Some(ntd) = d.nodes[nlbl].text.clone() else { assert false; return }
+    assert ntd.content == "Save changes"
+
+    // token.bind rejects unknown prop names with valid list; accepts pad_left.
+    let _ = dispatch_rpc(r#"{"v":1,"id":6,"cmd":"token.set","params":{"name":"space/4","kind":"number","value":16}}"#, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    let _ = dispatch_rpc(r##"{"v":1,"id":7,"cmd":"token.set","params":{"name":"color/accent","kind":"color","value":"#e12631"}}"##, mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    let box_id = d.add_node(p1, doc.Node.new(none, .Frame, "Box"))
+    let bk = doc.json_escape(box_id.to_key())
+    let tb_bad = dispatch_rpc("{\"v\":1,\"id\":8,\"cmd\":\"token.bind\",\"params\":{\"id\":$bk,\"prop\":\"pad_l\",\"token\":\"space/4\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert tb_bad.contains(r#""code":"bad_args""#) && tb_bad.contains("pad_left")
+    let tb_ok = dispatch_rpc("{\"v\":1,\"id\":9,\"cmd\":\"token.bind\",\"params\":{\"id\":$bk,\"prop\":\"pad_left\",\"token\":\"space/4\"}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert tb_ok.contains(r#""bound":true"#)
+
+    // text.set_spans binds color variables and rejects invalid color strings.
+    let tx_n = doc.Node.new(none, .Text, "Rich")
+    tx_n.text = .Some(doc.TextData { content: "Hello world" })
+    let tx = d.add_node(p1, move tx_n)
+    let txk = doc.json_escape(tx.to_key())
+    let sp_ok = dispatch_rpc("{\"v\":1,\"id\":10,\"cmd\":\"text.set_spans\",\"params\":{\"id\":$txk,\"spans\":[{\"start\":0,\"end\":5,\"color\":\"color/accent\"},{\"start\":6,\"end\":11,\"color_token\":\"color/accent\"}]}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert sp_ok.contains(r#""ok":true"#)
+    let .Some(txi) = d.idx_of(tx) else { assert false; return }
+    let .Some(rtd) = d.nodes[txi].text.clone() else { assert false; return }
+    assert rtd.spans.len() == 2u64 && rtd.spans[0u64].style.color_var_id.is_some() && rtd.spans[1u64].style.color_var_id.is_some()
+    assert rtd.spans[0u64].style.has_color && rtd.spans[0u64].style.color.to_hex6() == "E12631"
+    let sp_bad = dispatch_rpc("{\"v\":1,\"id\":11,\"cmd\":\"text.set_spans\",\"params\":{\"id\":$txk,\"spans\":[{\"start\":0,\"end\":5,\"color\":\"no/such-token\"}]}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert sp_bad.contains(r#""code":"bad_args""#)
+
+    // style.set_stroke supports per-side borders via array and object.
+    let ss1 = dispatch_rpc("{\"v\":1,\"id\":12,\"cmd\":\"style.set_stroke\",\"params\":{\"id\":$bk,\"color\":\"#111111\",\"sides\":{\"bottom\":2}}}", mut ctx, mut d, mut store, mut hist, mut snaps, mut catalog, mut sessions)
+    assert ss1.contains(r#""ok":true"#)
+    let .Some(bxi) = d.idx_of(box_id) else { assert false; return }
+    assert d.nodes[bxi].strokes[0u64].per_side
+    assert geom.approx_eq(d.nodes[bxi].strokes[0u64].sides.top, 0.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bxi].strokes[0u64].sides.bottom, 2.0, 1.0e-6)
+    assert geom.approx_eq(d.nodes[bxi].strokes[0u64].weight, 2.0, 1.0e-6)
 }
 
 test "fonts vibe/curated/like_paid/pair/match_frame/presets/specimen, inspect.contrast APCA, and unique catalog" {
