@@ -70,6 +70,7 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const sendExt = (obj) => enqueue(HOST_EXT, JSON.stringify(obj)), sendBin = (u8) => enqueue(HOST_EXT_BIN, u8);
 
   // Tabs of one paired browser share its policy and its end. Only the public pairing ID is sent.
+  try { if (localStorage.getItem("bd-desktop-hint") === "1") doc.documentElement.dataset.desktopHint = "off"; } catch {}
   const pairBc = typeof BroadcastChannel === "function" ? new BroadcastChannel("bleed-browser-pair") : null;
   if (pairBc) pairBc.onmessage = (e) => { const d = e?.data; if (d && typeof d === "object" && typeof d.kind === "string") sendExt({ op: "pair.sync", kind: d.kind, bid: String(d.bid || ""), value: Boolean(d.value) }); };
 
@@ -408,6 +409,36 @@ export async function bootEditor(root = document.getElementById("app"), opts = {
   const extOps = {
     frame: (m) => scheduleFrame(!!m.force),
     theme: (m) => { const t = m.dark ? "dark" : "light"; doc.documentElement.dataset.theme = t; try { localStorage.setItem("bd-theme", t); } catch {} },
+    "desktop_hint.dismiss": () => { doc.documentElement.dataset.desktopHint = "off"; try { localStorage.setItem("bd-desktop-hint", "1"); } catch {} },
+    "link.share": async () => {
+      // Share only public sample/view links or explicit #s=/#room= links; never local ?doc= or pairing/drop secrets.
+      let url = "https://bleed.build/";
+      try {
+        const cur = new URL(location.href);
+        const h = cur.hash || "";
+        const keepHash = h.startsWith("#s=") || h.startsWith("#room=") ? h : "";
+        const sp = new URLSearchParams();
+        const sample = cur.searchParams.get("sample");
+        const view = cur.searchParams.get("view");
+        if (sample && /^[a-z0-9_-]{1,24}$/i.test(sample)) sp.set("sample", sample);
+        else if (view && (view === "home" || view === "ds")) sp.set("view", view);
+        const qs = sp.toString();
+        if (keepHash || qs) url = `https://bleed.build/app${qs ? `?${qs}` : ""}${keepHash}`;
+      } catch {}
+      if (typeof navigator.share === "function") {
+        try { await navigator.share({ title: "Bleed", text: "Open Bleed on desktop", url }); return; }
+        catch (err) { if (err && err.name === "AbortError") return; }
+      }
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(url);
+          const btn = root.querySelector(".bd-desktop-hint-send");
+          if (btn) { btn.textContent = "Copied"; setTimeout(() => { if (btn.isConnected) btn.textContent = "Send link"; }, 2200); }
+          return;
+        } catch {}
+      }
+      location.href = `mailto:?subject=${encodeURIComponent("Open Bleed on desktop")}&body=${encodeURIComponent(url)}`;
+    },
     "hash.set": (m) => { try { history.replaceState(null, "", location.pathname + location.search + (m.hash || "")); } catch {} },
     "url.set_doc": (m) => { try { if (!m.id) return; const u = new URL(location.href); u.pathname = "/app"; u.searchParams.delete("sample"); u.searchParams.delete("new"); u.searchParams.delete("view"); u.searchParams.set("doc", String(m.id)); const next = u.pathname + u.search + u.hash; if (next !== location.pathname + location.search + location.hash) history.replaceState(null, "", next); } catch {} },
     "url.open": (m) => {

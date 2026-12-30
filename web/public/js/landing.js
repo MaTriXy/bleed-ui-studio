@@ -2036,4 +2036,36 @@ function agents() {
   settle();
   new ResizeObserver(settle).observe(phone);
 }
-for (const start of [hero, shots, bench, type, photo, shapes, agents]) start();
+function sendLinks() {
+  for (const el of $$('[data-send-link]')) {
+    const label = el.textContent;
+    let timer = 0;
+    const flash = (msg) => {
+      clearTimeout(timer);
+      el.textContent = msg;
+      timer = setTimeout(() => { el.textContent = label; }, 2200);
+    };
+    el.addEventListener('click', async (e) => {
+      const url = el.dataset.sendLink || 'https://bleed.build/';
+      if (typeof navigator.share === 'function') {
+        e.preventDefault();
+        try {
+          await navigator.share({ title: 'Bleed', text: 'Open Bleed on desktop', url });
+          return;
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+        }
+      }
+      if (navigator.clipboard?.writeText) {
+        e.preventDefault();
+        try {
+          await navigator.clipboard.writeText(url);
+          flash('Link copied');
+          return;
+        } catch {}
+      }
+      if (e.defaultPrevented) location.href = el.href;
+    });
+  }
+}
+for (const start of [hero, shots, bench, type, photo, shapes, agents, sendLinks]) start();
