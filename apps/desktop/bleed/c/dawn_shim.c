@@ -33,6 +33,7 @@ extern uint64_t blood_mac_set_external_texture(
 #include <d3d12.h>
 #include <dxgi1_6.h>
 extern WGPUInstance bd_dawn_create_instance_win(const WGPUInstanceDescriptor *desc);
+extern int bd_dawn_has_valid_local_dxc_win(void);
 extern uint64_t blood_win_d3d12_device(uint64_t host);
 extern uint64_t blood_win_set_external_d3d12_handle_synced(
     uint64_t host, uint64_t slot, uint64_t shared_handle,
@@ -161,17 +162,6 @@ static void on_mapped(WGPUMapAsyncStatus status, WGPUStringView msg, void *u1, v
     *(uint32_t *)u1 = (status == WGPUMapAsyncStatus_Success) ? 1u : 0u;
 }
 
-#if defined(_WIN32)
-static int has_local_dxc(void) {
-    wchar_t path[MAX_PATH + 32];
-    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) return 0;
-    while (n > 0 && path[n - 1] != L'\\' && path[n - 1] != L'/') n--;
-    wcscpy(path + n, L"dxcompiler.dll");
-    DWORD attrs = GetFileAttributesW(path);
-    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
-}
-#endif
 
 static void free_present_slot(PresentSlot *s) {
     if (s->srgb_view) { wgpuTextureViewRelease(s->srgb_view); s->srgb_view = NULL; }
@@ -267,10 +257,11 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
         .disabledToggleCount = 1,
         .disabledToggles = disabled_toggles,
     };
+    int use_dxc = bd_dawn_has_valid_local_dxc_win();
     if (ui_host != 0) {
         int quiet = 1;
         ao.backendType = WGPUBackendType_D3D12;
-        if (!has_local_dxc()) ao.nextInChain = &toggles.chain;
+        if (!use_dxc) ao.nextInChain = &toggles.chain;
         WGPURequestAdapterCallbackInfo dcb0 = {
             .mode = WGPUCallbackMode_WaitAnyOnly,
             .callback = on_adapter,
@@ -281,7 +272,7 @@ uint64_t bd_dawn_create(uint64_t ui_host) {
     }
     if (!g->adapter) {
         ao.backendType = WGPUBackendType_Undefined;
-        ao.nextInChain = has_local_dxc() ? NULL : &toggles.chain;
+        ao.nextInChain = use_dxc ? NULL : &toggles.chain;
         WGPURequestAdapterCallbackInfo acb = {
             .mode = WGPUCallbackMode_WaitAnyOnly,
             .callback = on_adapter,

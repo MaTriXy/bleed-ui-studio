@@ -30,11 +30,107 @@ if (!$CrtDir) {
     }
 }
 if (!$CrtDir) { throw 'Specify -CrtDir with the x64 Microsoft.VC*.CRT redistributable directory.' }
+# Use the pinned, SHA-256-verified DXC pair staged by fetch-desktop-deps.ps1 rather
+# than Windows Kits\10\Redist\D3D\x64 (which can retain an older 101.6.x dxil.dll
+# beside a newer 1.8.x dxcompiler.dll and fail SM 6.7+ compilation on Windows 11).
 if (!$DxcDir) {
-    $redist = "${env:ProgramFiles(x86)}\Windows Kits\10\Redist"
-    $DxcDir = Get-ChildItem "$redist\*\D3D\x64\dxcompiler.dll", "$redist\D3D\x64\dxcompiler.dll" -ErrorAction SilentlyContinue |
-        Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty DirectoryName
+    $DxcDir = Join-Path $root 'apps\desktop\bleed\third_party\dxc'
 }
+$dxcPath = Join-Path $DxcDir 'dxcompiler.dll'
+$dxilPath = Join-Path $DxcDir 'dxil.dll'
+if (!(Test-Path -LiteralPath $dxcPath -PathType Leaf) -or !(Test-Path -LiteralPath $dxilPath -PathType Leaf)) {
+    throw "Missing dxcompiler.dll or dxil.dll in '$DxcDir'. Run scripts\fetch-desktop-deps.ps1 or pass -DxcDir."
+}
+$DxcDir = (Resolve-Path -LiteralPath $DxcDir).Path
+
+# Verify IDxcVersionInfo in a child process so neither DLL stays locked in this shell.
+# FileVersion is intentionally NOT used because older dxil.dll reports major 101 (e.g. 101.6.2112.13).
+$dxcProbe = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+public static class BleedDxcVer {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+    static extern IntPtr GetProcAddress(IntPtr mod, string name);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int CreateFn(ref Guid clsid, ref Guid iid, out IntPtr obj);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int QiFn(IntPtr self, ref Guid iid, out IntPtr obj);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate uint RelFn(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    delegate int GetVerFn(IntPtr self, out uint major, out uint minor);
+    static T Slot<T>(IntPtr obj, int idx) where T : class {
+        IntPtr vt = Marshal.ReadIntPtr(obj);
+        return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vt, idx * IntPtr.Size), typeof(T));
+    }
+    public static string Query(string path, string clsidStr) {
+        // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR (0x100) | LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800)
+        IntPtr mod = LoadLibraryExW(path, IntPtr.Zero, 0x900u);
+        if (mod == IntPtr.Zero) throw new InvalidOperationException("LoadLibraryExW failed for " + path + ": " + Marshal.GetLastWin32Error());
+        IntPtr proc = GetProcAddress(mod, "DxcCreateInstance");
+        if (proc == IntPtr.Zero) throw new InvalidOperationException("DxcCreateInstance missing in " + path);
+        var create = (CreateFn)Marshal.GetDelegateForFunctionPointer(proc, typeof(CreateFn));
+        Guid clsid = new Guid(clsidStr);
+        Guid iidUnk = new Guid("00000000-0000-0000-c000-000000000046");
+        Guid iidVer = new Guid("b04f5b50-2059-4f12-a8ff-a1e0cde1cc7e");
+        IntPtr unk;
+        int hr = create(ref clsid, ref iidUnk, out unk);
+        if (hr < 0 || unk == IntPtr.Zero) throw new InvalidOperationException("DxcCreateInstance failed: 0x" + hr.ToString("X8"));
+        IntPtr ver;
+        try {
+            hr = Slot<QiFn>(unk, 0)(unk, ref iidVer, out ver);
+            if (hr < 0 || ver == IntPtr.Zero) throw new InvalidOperationException("IDxcVersionInfo QI failed: 0x" + hr.ToString("X8"));
+        } finally {
+            Slot<RelFn>(unk, 2)(unk);
+        }
+        try {
+            uint maj, min;
+            hr = Slot<GetVerFn>(ver, 3)(ver, out maj, out min);
+            if (hr < 0) throw new InvalidOperationException("GetVersion failed: 0x" + hr.ToString("X8"));
+            return maj + "." + min;
+        } finally {
+            Slot<RelFn>(ver, 2)(ver);
+        }
+    }
+}
+"@
+$d = $env:BLEED_DXC_CHECK_DIR
+$v = [BleedDxcVer]::Query((Join-Path $d 'dxil.dll'), '8ca3e215-f728-4cf3-8cdd-88af917587a1')
+$c = [BleedDxcVer]::Query((Join-Path $d 'dxcompiler.dll'), '73e22d93-e6ce-47f3-b5bf-f0664f39c1b0')
+Write-Output "$c $v"
+'@
+$prevDxcEnv = $env:BLEED_DXC_CHECK_DIR
+$env:BLEED_DXC_CHECK_DIR = $DxcDir
+try {
+    $psExe = (Get-Process -Id $PID).Path
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($dxcProbe))
+    $verOut = (& $psExe -NoProfile -NonInteractive -EncodedCommand $enc | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch '^(\d+)\.(\d+)\s+(\d+)\.(\d+)$') {
+        throw "Failed to inspect IDxcVersionInfo in '$DxcDir': $verOut"
+    }
+    $cMaj = [uint64]$Matches[1]; $cMin = [uint64]$Matches[2]
+    $vMaj = [uint64]$Matches[3]; $vMin = [uint64]$Matches[4]
+} finally {
+    $env:BLEED_DXC_CHECK_DIR = $prevDxcEnv
+}
+$cKey = ($cMaj -shl 32) -bor $cMin
+$vKey = ($vMaj -shl 32) -bor $vMin
+# Pinned Dawn v20261208.191541 (without Agility SDK) targets up to Shader Model 6.9 (DXC/DXIL 1.9).
+$minKey = ([uint64]1 -shl 32) -bor [uint64]9
+if ($vKey -lt $cKey) {
+    throw "Mismatched DXC pair in '$DxcDir': dxil.dll validator $vMaj.$vMin is older than dxcompiler.dll $cMaj.$cMin."
+}
+if ($cKey -lt $minKey) {
+    throw "DXC pair in '$DxcDir' is too old: dxcompiler.dll $cMaj.$cMin (need >= 1.9 for Shader Model 6.9)."
+}
+$cFv = (Get-Item -LiteralPath $dxcPath).VersionInfo.FileVersion
+$vFv = (Get-Item -LiteralPath $dxilPath).VersionInfo.FileVersion
+Write-Host "dxc verified: dxcompiler.dll $cMaj.$cMin ($cFv), dxil.dll $vMaj.$vMin ($vFv)"
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
@@ -73,12 +169,16 @@ try {
         Copy-Item -LiteralPath (Join-Path $CrtDir $dll) -Destination $stage
     }
     Copy-Item -LiteralPath (Join-Path $CrtDir 'vcruntime140.dll') -Destination $cli
-    if ($DxcDir) {
-        foreach ($dll in 'dxcompiler.dll','dxil.dll') {
-            Copy-Item -LiteralPath (Join-Path $DxcDir $dll) -Destination $stage
+    foreach ($dll in 'dxcompiler.dll','dxil.dll') {
+        Copy-Item -LiteralPath (Join-Path $DxcDir $dll) -Destination $stage
+    }
+    foreach ($lic in 'LICENSE-LLVM.txt','LICENSE-MS.txt') {
+        $lp = Join-Path $DxcDir $lic
+        if (Test-Path -LiteralPath $lp -PathType Leaf) {
+            $licDir = Join-Path $stage 'licenses'
+            New-Item -ItemType Directory -Force -Path $licDir | Out-Null
+            Copy-Item -LiteralPath $lp -Destination (Join-Path $licDir "DXC-$lic")
         }
-    } else {
-        Write-Warning 'No SDK DXC redistributables found. Bleed will use the system shader compiler.'
     }
 
     Add-Type -AssemblyName System.IO.Compression

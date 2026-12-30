@@ -1,6 +1,7 @@
-// Creates a Dawn WGPUInstance on Windows with System32 registered in
-// additionalRuntimeSearchPaths so Dawn loads d3dcompiler_47.dll and
-// vulkan-1.dll cleanly without copying system DLLs next to Bleed.exe.
+// Windows helpers for Dawn: registers Bleed.exe's directory ahead of System32
+// in additionalRuntimeSearchPaths (so bundled dxcompiler.dll wins while
+// d3dcompiler_47.dll and vulkan-1.dll resolve from System32) and validates the
+// local dxcompiler.dll + dxil.dll pair via IDxcVersionInfo before enabling DXC.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,25 +9,202 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <unknwn.h>
 
 #include <dawn/native/DawnNative.h>
 #include <webgpu/webgpu.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <string>
 #include <string_view>
 
+namespace {
+
+// Standard DXC COM identifiers from dxcapi.h (kept inline to avoid SDK drift).
+constexpr GUID kClsidDxcCompiler = {
+    0x73e22d93, 0xe6ce, 0x47f3, { 0xb5, 0xbf, 0xf0, 0x66, 0x4f, 0x39, 0xc1, 0xb0 }
+};
+constexpr GUID kClsidDxcValidator = {
+    0x8ca3e215, 0xf728, 0x4cf3, { 0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1 }
+};
+constexpr GUID kIidUnknown = {
+    0x00000000, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 }
+};
+constexpr GUID kIidDxcVersionInfo = {
+    0xb04f5b50, 0x2059, 0x4f12, { 0xa8, 0xff, 0xa1, 0xe0, 0xcd, 0xe1, 0xcc, 0x7e }
+};
+
+struct BdDxcVersionInfo : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetVersion(UINT32 *major, UINT32 *minor) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetFlags(UINT32 *flags) = 0;
+};
+
+using DxcCreateInstanceFn = HRESULT(WINAPI *)(REFCLSID, REFIID, LPVOID *);
+
+// Pinned Dawn v20261208.191541 (without Agility SDK) queries up to SM 6.9,
+// which requires DXC/DXIL 1.9+. (Bundled v1.10.2611 is 1.10 and covers SM 6.10.)
+constexpr UINT32 kMinDxcMajor = 1u;
+constexpr UINT32 kMinDxcMinor = 9u;
+
+constexpr uint64_t ver_key(UINT32 major, UINT32 minor) {
+    return (static_cast<uint64_t>(major) << 32) | static_cast<uint64_t>(minor);
+}
+
+bool get_exe_dir_w(std::wstring *out) {
+    DWORD cap = MAX_PATH;
+    while (cap <= 32768u) {
+        std::wstring buf(cap, L'\0');
+        DWORD n = GetModuleFileNameW(nullptr, buf.data(), cap);
+        if (n == 0) return false;
+        if (n < cap) {
+            while (n > 0 && buf[n - 1] != L'\\' && buf[n - 1] != L'/') n--;
+            if (n == 0) return false;
+            buf.resize(n);
+            *out = std::move(buf);
+            return true;
+        }
+        cap *= 2u;
+    }
+    return false;
+}
+
+// Dawn's DynamicLib::Open loads runtime DLLs via LoadLibraryExA (active code page).
+bool wide_to_acp_exact(const std::wstring &w, std::string *out) {
+    if (w.empty()) return false;
+    UINT acp = GetACP();
+    bool is_utf8 = (acp == CP_UTF8);
+    DWORD flags = is_utf8 ? 0u : WC_NO_BEST_FIT_CHARS;
+    BOOL used_default = FALSE;
+    BOOL *used_ptr = is_utf8 ? nullptr : &used_default;
+    int len = WideCharToMultiByte(acp, flags, w.data(), static_cast<int>(w.size()),
+                                  nullptr, 0, nullptr, used_ptr);
+    if (len <= 0 || used_default) return false;
+    std::string s(static_cast<size_t>(len), '\0');
+    used_default = FALSE;
+    int wrote = WideCharToMultiByte(acp, flags, w.data(), static_cast<int>(w.size()),
+                                    s.data(), len, nullptr, used_ptr);
+    if (wrote != len || used_default) return false;
+    *out = std::move(s);
+    return true;
+}
+
+bool is_regular_file(const std::wstring &path) {
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+bool query_dxc_version(HMODULE mod, const GUID &clsid, UINT32 *major, UINT32 *minor) {
+    FARPROC raw = GetProcAddress(mod, "DxcCreateInstance");
+    if (!raw) return false;
+    auto create = reinterpret_cast<DxcCreateInstanceFn>(reinterpret_cast<void *>(raw));
+    void *unk_raw = nullptr;
+    if (FAILED(create(clsid, kIidUnknown, &unk_raw)) || !unk_raw) return false;
+    auto *unk = static_cast<IUnknown *>(unk_raw);
+    void *ver_raw = nullptr;
+    HRESULT hr = unk->QueryInterface(kIidDxcVersionInfo, &ver_raw);
+    unk->Release();
+    if (FAILED(hr) || !ver_raw) return false;
+    auto *ver = static_cast<BdDxcVersionInfo *>(ver_raw);
+    UINT32 maj = 0, min = 0;
+    hr = ver->GetVersion(&maj, &min);
+    ver->Release();
+    if (FAILED(hr) || maj == 0) return false;
+    *major = maj;
+    *minor = min;
+    return true;
+}
+
+}  // namespace
+
+extern "C" int bd_dawn_has_valid_local_dxc_win(void) {
+    static int s_cached = -1;
+    if (s_cached >= 0) return s_cached;
+
+    std::wstring exe_dir;
+    if (!get_exe_dir_w(&exe_dir)) {
+        s_cached = 0;
+        return 0;
+    }
+    std::wstring dxc_path = exe_dir + L"dxcompiler.dll";
+    std::wstring dxil_path = exe_dir + L"dxil.dll";
+    bool has_dxc = is_regular_file(dxc_path);
+    bool has_dxil = is_regular_file(dxil_path);
+    if (!has_dxc || !has_dxil) {
+        if (has_dxc != has_dxil) {
+            std::fprintf(stderr, "bleed-dawn: incomplete local DXC pair (dxcompiler.dll=%d, dxil.dll=%d); falling back to FXC\n",
+                         has_dxc ? 1 : 0, has_dxil ? 1 : 0);
+        }
+        s_cached = 0;
+        return 0;
+    }
+
+    std::string exe_dir_a;
+    if (!wide_to_acp_exact(exe_dir, &exe_dir_a)) {
+        std::fprintf(stderr, "bleed-dawn: install path is not representable in the active code page; falling back to FXC\n");
+        s_cached = 0;
+        return 0;
+    }
+
+    constexpr DWORD kLoadFlags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    HMODULE hv = LoadLibraryExW(dxil_path.c_str(), nullptr, kLoadFlags);
+    HMODULE hc = hv ? LoadLibraryExW(dxc_path.c_str(), nullptr, kLoadFlags) : nullptr;
+    UINT32 cmp_maj = 0, cmp_min = 0, val_maj = 0, val_min = 0;
+    bool ok = hv && hc &&
+              query_dxc_version(hv, kClsidDxcValidator, &val_maj, &val_min) &&
+              query_dxc_version(hc, kClsidDxcCompiler, &cmp_maj, &cmp_min);
+    if (!ok) {
+        std::fprintf(stderr, "bleed-dawn: failed to query local DXC/DXIL versions; falling back to FXC\n");
+    } else if (ver_key(val_maj, val_min) < ver_key(cmp_maj, cmp_min)) {
+        std::fprintf(stderr, "bleed-dawn: disabling DXC (dxil.dll validator %u.%u < dxcompiler.dll %u.%u); falling back to FXC\n",
+                     val_maj, val_min, cmp_maj, cmp_min);
+        ok = false;
+    } else if (ver_key(cmp_maj, cmp_min) < ver_key(kMinDxcMajor, kMinDxcMinor)) {
+        std::fprintf(stderr, "bleed-dawn: disabling DXC (dxcompiler.dll %u.%u < required %u.%u); falling back to FXC\n",
+                     cmp_maj, cmp_min, kMinDxcMajor, kMinDxcMinor);
+        ok = false;
+    }
+
+    if (!ok) {
+        if (hc) FreeLibrary(hc);
+        if (hv) FreeLibrary(hv);
+        s_cached = 0;
+        return 0;
+    }
+    // Keep both validated modules pinned in-process so Dawn and dxcompiler.dll
+    // reuse this exact pair without unloading and reloading them.
+    s_cached = 1;
+    return 1;
+}
+
 extern "C" WGPUInstance bd_dawn_create_instance_win(const WGPUInstanceDescriptor *desc) {
+    // Dawn prepends additionalRuntimeSearchPaths ahead of GetExecutableDirectory(),
+    // so list the executable directory before System32 to stop a stray System32
+    // dxcompiler.dll from shadowing the bundled pair.
+    std::string_view paths[2];
+    size_t count = 0;
+
+    std::wstring exe_dir_w;
+    std::string exe_dir_a;
+    if (get_exe_dir_w(&exe_dir_w) && wide_to_acp_exact(exe_dir_w, &exe_dir_a)) {
+        paths[count++] = std::string_view(exe_dir_a);
+    }
+
     char sys_dir[MAX_PATH + 2] = {};
     UINT n = GetSystemDirectoryA(sys_dir, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) {
+    if (n > 0 && n < MAX_PATH) {
+        if (sys_dir[n - 1] != '\\') {
+            sys_dir[n++] = '\\';
+            sys_dir[n] = '\0';
+        }
+        paths[count++] = std::string_view(sys_dir, n);
+    }
+
+    if (count == 0) {
         return wgpuCreateInstance(desc);
     }
-    if (sys_dir[n - 1] != '\\') {
-        sys_dir[n++] = '\\';
-        sys_dir[n] = '\0';
-    }
-    std::string_view paths[1] = { std::string_view(sys_dir, n) };
     dawn::native::DawnInstanceDescriptor dawn_desc;
-    dawn_desc.additionalRuntimeSearchPaths = paths;
+    dawn_desc.additionalRuntimeSearchPaths = { paths, count };
     dawn_desc.nextInChain = desc ? reinterpret_cast<wgpu::ChainedStruct *>(
                                        const_cast<WGPUChainedStruct *>(desc->nextInChain))
                                  : nullptr;
