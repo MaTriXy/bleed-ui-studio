@@ -1,0 +1,225 @@
+diff --git a/pkg/ui/linux/shell_linux.h b/pkg/ui/linux/shell_linux.h
+index 7d1373e..40da5ea 100644
+--- a/pkg/ui/linux/shell_linux.h
++++ b/pkg/ui/linux/shell_linux.h
+@@ -184,6 +184,8 @@ typedef struct LinuxShell {
+     bool                  pending_full;
+     bool                  acked_full; // the last acked configure was fullscreen
+     double                ptr_x, ptr_y;
++    double                axis_dx, axis_dy;
++    bool                  axis_pending;
+     bool                  axis_fine;
+ 
+     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
+diff --git a/pkg/ui/linux/wayland_linux.c b/pkg/ui/linux/wayland_linux.c
+index c0696bc..cda526d 100644
+--- a/pkg/ui/linux/wayland_linux.c
++++ b/pkg/ui/linux/wayland_linux.c
+@@ -672,6 +672,9 @@ static void pointer_left(LinuxShell *s) {
+     bool dragging = s->ptr_buttons != 0u;
+     s->ptr_inside = false;
+     s->ptr_buttons = 0u;
++    s->axis_dx = 0.0;
++    s->axis_dy = 0.0;
++    s->axis_pending = false;
+     if (!dragging) push_point(s, EV_MOVE, xkb_mods(s->xkb_st), -1.0, -1.0);
+ }
+ static void ptr_leave(void *d, struct wl_pointer *p, uint32_t ser, struct wl_surface *sf) {
+@@ -709,15 +712,46 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t,
+         push_point(s, pressed ? EV_DOWN : EV_UP, xkb_mods(s->xkb_st) | (btn << UI_BUTTON_SHIFT), s->ptr_x, s->ptr_y);
+     }
+ }
+-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
++static void flush_wl_axis(LinuxShell *s) {
++    if (!s->axis_pending) return;
++    double scale = s->axis_fine ? 1.0 : 2.4;
++    int32_t dx_fp = clamp_fp16(-s->axis_dx * scale);
++    int32_t dy_fp = clamp_fp16(-s->axis_dy * scale);
++    s->axis_dx = 0.0;
++    s->axis_dy = 0.0;
++    s->axis_pending = false;
++    if (dx_fp == 0 && dy_fp == 0) return;
++    ui_linux_push(s, (HostEvent){
++        .kind = EV_SCROLL,
++        .mods = xkb_mods(s->xkb_st),
++        .a = dx_fp,
++        .b = dy_fp,
++        .t_ns = mono_ns(),
++    });
++}
++// Wayland scrolls right/down by positive points; EV_SCROLL uses content-motion sign
++// (+a content right, +b content down), with a wheel notch at 24.
+ static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
+     (void)p; (void)t;
+     LinuxShell *s = d;
+-    if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
+-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = xkb_mods(s->xkb_st), .b = clamp_fp16(dy), .t_ns = mono_ns() });
++    double dv = wl_fixed_to_double(v);
++    if (!isfinite(dv)) return;
++    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) {
++        s->axis_dy += dv;
++    } else if (axis == WL_POINTER_AXIS_HORIZONTAL_SCROLL) {
++        s->axis_dx += dv;
++    } else {
++        return;
++    }
++    s->axis_pending = true;
++    // wl_pointer v5+ groups both axes and axis_source into one frame event;
++    // older seats never send frame, so emit each axis immediately.
++    if (s->wl_seat_ver < 5u) flush_wl_axis(s);
++}
++static void ptr_frame(void *d, struct wl_pointer *p) {
++    (void)p;
++    flush_wl_axis((LinuxShell *)d);
+ }
+-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+ static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
+     (void)p;
+     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
+@@ -740,6 +774,10 @@ static void release_wl_keyboard(LinuxShell *s) {
+ static void release_wl_pointer(LinuxShell *s) {
+     // An unplugged mouse sends no leave.
+     if (s->ptr_inside) pointer_left(s);
++    s->axis_dx = 0.0;
++    s->axis_dy = 0.0;
++    s->axis_pending = false;
++    s->axis_fine = false;
+     if (s->cur_dev) { wp_cursor_shape_device_v1_destroy(s->cur_dev); s->cur_dev = NULL; }
+     if (!s->wl_ptr) return;
+     if (s->wl_seat_ver >= 3u) wl_pointer_release(s->wl_ptr);
+diff --git a/pkg/ui/linux/x11_linux.c b/pkg/ui/linux/x11_linux.c
+index 2ac47ef..16a5c96 100644
+--- a/pkg/ui/linux/x11_linux.c
++++ b/pkg/ui/linux/x11_linux.c
+@@ -1362,17 +1362,20 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
+                 if (x11_button_code(bp->detail, &btn)) {
+                     push_point(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, x11_pointer_mods(s, bp->state) | (btn << UI_BUTTON_SHIFT),
+                         bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
+-                } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
++                } else if (type == XCB_BUTTON_PRESS && bp->detail >= 4 && bp->detail <= 7) {
+                     // EV_SCROLL carries no point; emit EV_MOVE first with the same timestamp so
+                     // the wheel hits the event's logical position with no tick in between.
++                    // Buttons 4/5 scroll up/down (+b/-b); 6/7 scroll left/right (+a/-a).
+                     uint32_t mods = x11_pointer_mods(s, bp->state);
+                     float es = effective_scale(s);
+                     uint64_t ts = mono_ns();
++                    int32_t dx_fp = bp->detail == 6 ? 24 * 16 : (bp->detail == 7 ? -24 * 16 : 0);
++                    int32_t dy_fp = bp->detail == 4 ? 24 * 16 : (bp->detail == 5 ? -24 * 16 : 0);
+                     ui_linux_push(s, (HostEvent){ .kind = EV_MOVE, .mods = mods,
+                                                   .a = clamp_fp16(bp->event_x / es),
+                                                   .b = clamp_fp16(bp->event_y / es), .t_ns = ts });
+                     ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = mods,
+-                                                  .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = ts });
++                                                  .a = dx_fp, .b = dy_fp, .t_ns = ts });
+                 }
+             }
+         } else if (type == XCB_SELECTION_CLEAR) {
+diff --git a/pkg/ui/linux_shell_tests.blood b/pkg/ui/linux_shell_tests.blood
+index 2e9ece2..cb2a0cd 100644
+--- a/pkg/ui/linux_shell_tests.blood
++++ b/pkg/ui/linux_shell_tests.blood
+@@ -2731,14 +2731,34 @@ static void check_x11(void) {
+     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_OPT && sc.b == 24 * 16);
+     assert(mv.t_ns == sc.t_ns);
+ 
+-    // Wheel release, unhandled horizontal buttons, and ignores_mouse emit nothing.
++    // Horizontal wheel buttons 6 (left -> +a) and 7 (right -> -a) emit EV_MOVE then EV_SCROLL.
++    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 150);
++    mv = pop_ev(&s);
++    sc = pop_ev(&s);
++    assert(s.head == s.tail);
++    assert(mv.kind == EV_MOVE && mv.mods == 0u && mv.a == 40 * 16 && mv.b == 60 * 16);
++    assert(sc.kind == EV_SCROLL && sc.mods == 0u && sc.a == 24 * 16 && sc.b == 0);
++    assert(mv.t_ns == sc.t_ns);
++    send_x11(&s, XCB_BUTTON_PRESS, 7, XCB_MOD_MASK_SHIFT, 200, 250);
++    mv = pop_ev(&s);
++    sc = pop_ev(&s);
++    assert(s.head == s.tail);
++    assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 80 * 16 && mv.b == 100 * 16);
++    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == -24 * 16 && sc.b == 0);
++    assert(mv.t_ns == sc.t_ns);
++
++    // Wheel releases, extra buttons (8/9), and ignores_mouse emit nothing.
+     send_x11(&s, XCB_BUTTON_RELEASE, 4, 0, 100, 100);
+     send_x11(&s, XCB_BUTTON_RELEASE, 5, 0, 100, 100);
+-    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 100);
+-    send_x11(&s, XCB_BUTTON_PRESS, 7, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_RELEASE, 6, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_RELEASE, 7, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_PRESS, 8, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_PRESS, 9, 0, 100, 100);
+     assert(s.head == s.tail);
+     s.ignores_mouse = true;
+     send_x11(&s, XCB_BUTTON_PRESS, 4, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_PRESS, 6, 0, 100, 100);
++    send_x11(&s, XCB_BUTTON_PRESS, 7, 0, 100, 100);
+     assert(s.head == s.tail);
+     s.ignores_mouse = false;
+ 
+@@ -2830,24 +2850,63 @@ static void check_wayland(void) {
+     // Enter without motion emits EV_MOVE divided by ui_scale only (not buffer scale), then axis.
+     ptr_l.enter(&s, s.wl_ptr, 4, s.wl_surf, wl_fixed_from_int(100), wl_fixed_from_int(50));
+     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(10));
++    ptr_l.frame(&s, s.wl_ptr);
+     HostEvent mv = pop_ev(&s);
+     HostEvent sc = pop_ev(&s);
+     assert(s.ptr_inside && s.head == s.tail);
+     assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 80 * 16 && mv.b == 40 * 16);
+     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == -24 * 16);
+ 
+-    // Leave moves outside; re-enter at a second pane updates position before the next scroll.
++    // Leave moves outside and drops any unflushed axis; re-enter updates position before next scroll.
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(12));
+     ptr_l.leave(&s, s.wl_ptr, 5, s.wl_surf);
++    ptr_l.frame(&s, s.wl_ptr);
+     HostEvent left = pop_ev(&s);
+-    assert(left.kind == EV_MOVE && left.a == -16 && left.b == -16 && !s.ptr_inside);
++    assert(left.kind == EV_MOVE && left.a == -16 && left.b == -16 && !s.ptr_inside && s.head == s.tail);
+     ptr_l.enter(&s, s.wl_ptr, 6, s.wl_surf, wl_fixed_from_int(250), wl_fixed_from_int(150));
+     ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_int(-10));
++    ptr_l.frame(&s, s.wl_ptr);
+     mv = pop_ev(&s);
+     sc = pop_ev(&s);
+     assert(s.ptr_inside && s.head == s.tail);
+     assert(mv.kind == EV_MOVE && mv.mods == UI_MOD_SHIFT && mv.a == 200 * 16 && mv.b == 120 * 16);
+     assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == 0 && sc.b == 24 * 16);
+ 
++    // Horizontal and diagonal touchpad scrolling coalesce per v5 frame (even if axis_source follows axis).
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_double(7.5));
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_VERTICAL_SCROLL, wl_fixed_from_double(-3.25));
++    ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_FINGER);
++    assert(s.head == s.tail);
++    ptr_l.frame(&s, s.wl_ptr);
++    sc = pop_ev(&s);
++    assert(sc.kind == EV_SCROLL && sc.mods == UI_MOD_SHIFT && sc.a == -120 && sc.b == 52 && s.head == s.tail);
++
++    // Pure horizontal touchpad scroll left (+a) and discrete horizontal wheel right (-a * 2.4).
++    ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_FINGER);
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(-10));
++    ptr_l.frame(&s, s.wl_ptr);
++    sc = pop_ev(&s);
++    assert(sc.kind == EV_SCROLL && sc.a == 10 * 16 && sc.b == 0 && s.head == s.tail);
++    ptr_l.axis_source(&s, s.wl_ptr, WL_POINTER_AXIS_SOURCE_WHEEL);
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(10));
++    ptr_l.frame(&s, s.wl_ptr);
++    sc = pop_ev(&s);
++    assert(sc.kind == EV_SCROLL && sc.a == -24 * 16 && sc.b == 0 && s.head == s.tail);
++
++    // Zero-delta and unknown axes emit nothing.
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, 0);
++    ptr_l.axis(&s, s.wl_ptr, 0, 99u, wl_fixed_from_int(5));
++    ptr_l.frame(&s, s.wl_ptr);
++    assert(s.head == s.tail);
++
++    // Pre-v5 seats have no wl_pointer.frame and emit horizontal axis immediately.
++    uint32_t saved_ver = s.wl_seat_ver;
++    s.wl_seat_ver = 4u;
++    ptr_l.axis(&s, s.wl_ptr, 0, WL_POINTER_AXIS_HORIZONTAL_SCROLL, wl_fixed_from_int(-5));
++    sc = pop_ev(&s);
++    assert(sc.kind == EV_SCROLL && sc.a == 12 * 16 && sc.b == 0 && s.head == s.tail);
++    s.wl_seat_ver = saved_ver;
++
+     teardown_wayland(&s);
+     xkb_context_unref(s.xkb_ctx);
+     pthread_mutex_destroy(&s.mu);

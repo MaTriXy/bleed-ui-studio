@@ -163,7 +163,7 @@ rm -f "$archive"
 trap - EXIT
 # Prevent git from walking up into the enclosing repo (which causes git apply to
 # skip paths that do not start with the stage subdirectory prefix).
-for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch; do
+for patch_name in pkg-ui-external-tex.patch pkg-ui-magnify.patch pkg-ui-hscroll.patch; do
     GIT_CEILING_DIRECTORIES="$(dirname "$STAGE_ABS")" git -C "$STAGE_ABS" apply --unsafe-paths "${ROOT}/apps/desktop/patches/${patch_name}"
 done
 grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
@@ -172,6 +172,10 @@ grep -q "note_external_bound" "${STAGE_ABS}/pkg/ui/window/shell.blood" || {
 }
 grep -q "EV_MAGNIFY" "${STAGE_ABS}/pkg/ui/host/abi.blood" || {
     echo "error: pkg-ui-magnify.patch did not apply cleanly" >&2
+    exit 1
+}
+grep -q "WL_POINTER_AXIS_HORIZONTAL_SCROLL" "${STAGE_ABS}/pkg/ui/linux/wayland_linux.c" || {
+    echo "error: pkg-ui-hscroll.patch did not apply cleanly" >&2
     exit 1
 }
 

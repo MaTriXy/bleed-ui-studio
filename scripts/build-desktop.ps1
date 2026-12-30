@@ -147,7 +147,8 @@ Remove-Item -LiteralPath $archTar -Force
 
 $patches = @(
     (Join-Path $Root 'apps\desktop\patches\pkg-ui-external-tex.patch'),
-    (Join-Path $Root 'apps\desktop\patches\pkg-ui-magnify.patch')
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-magnify.patch'),
+    (Join-Path $Root 'apps\desktop\patches\pkg-ui-hscroll.patch')
 )
 $stageAbs = [System.IO.Path]::GetFullPath($StageDir)
 $prevCeil = $env:GIT_CEILING_DIRECTORIES
@@ -166,6 +167,9 @@ if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\window\shel
 }
 if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\host\abi.blood') -SimpleMatch 'EV_MAGNIFY')) {
     throw 'build-desktop: UI magnify patch was skipped'
+}
+if (!(Select-String -Quiet -LiteralPath (Join-Path $stageAbs 'pkg\ui\linux\wayland_linux.c') -SimpleMatch 'WL_POINTER_AXIS_HORIZONTAL_SCROLL')) {
+    throw 'build-desktop: UI hscroll patch was skipped'
 }
 $uiPkg = Join-Path $StageDir 'pkg\ui\package.blood'
 $uiTxt = [System.IO.File]::ReadAllText($uiPkg, $Utf8NoBom)
