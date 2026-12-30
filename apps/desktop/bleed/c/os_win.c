@@ -280,5 +280,3 @@ uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap) {
 }
 
 void bd_os_titlebar_action(uint64_t ui_host) { (void)ui_host; }
-
-uint32_t bd_os_set_custom_cursor(uint32_t kind) { (void)kind; return 0; }

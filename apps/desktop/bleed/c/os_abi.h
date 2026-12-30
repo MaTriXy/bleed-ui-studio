@@ -21,8 +21,6 @@ void bd_os_set_ui_host(uint64_t ui_host);
 uint32_t bd_os_titlebar_poll(uint64_t ui_host, float *out, size_t cap);
 // Performs the user's AppleActionOnDoubleClick window action (zoom, minimize, or none).
 void bd_os_titlebar_action(uint64_t ui_host);
-// Sets a native custom cursor when supported (0 = clear, 1 = comment bubble). Returns 1 if applied.
-uint32_t bd_os_set_custom_cursor(uint32_t kind);
 #ifdef _WIN32
 uint32_t bd_os_replace(uint64_t root, uint64_t source, const uint8_t *leaf, size_t n);
 uint32_t bd_os_make_private(uint64_t source);
