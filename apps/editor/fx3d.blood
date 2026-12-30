@@ -1,0 +1,416 @@
+/// Transient runtime cache for non-destructive 3D (`doc.Node.fx_3d`) renders and decoded image
+/// textures. Rendered straight-RGBA8 buffers live in `App.photo` as `transient = true` sparse
+/// `TileSurface`s and draw through `scene.OP_PIXEL_LAYER` on WebGPU, WebGL2, and native desktop.
+namespace editor
+
+priv const FX3D_MAX_SURFACES: u64 = 32u64
+priv const FX3D_MAX_TEX_CACHE: u64 = 8u64
+priv const FX3D_TEX_MAX_DIM: u64 = 1024u64
+priv const FX3D_DRAFT_MAX_DIM: u32 = 420u32
+priv const FX3D_FINAL_MAX_DIM: u32 = 1024u32
+priv const FX3D_EXPORT_MAX_DIM: u32 = 1024u32
+priv const FX3D_SETTLE_MS: u64 = 120u64
+
+@derive(Copy)
+pub struct Fx3dEntry {
+    pub id: geom.NodeId
+    pub surface_id: u64
+    pub key: u64
+    pub w: u32
+    pub h: u32
+    pub bounds: geom.Rect
+    pub is_draft: bool
+    pub last_used: u64
+}
+
+pub struct Fx3dTex {
+    pub hash: str
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+    pub last_used: u64
+}
+
+pub struct Fx3dCache {
+    pub entries: Vec<Fx3dEntry> = []
+    pub tex_cache: Vec<Fx3dTex> = []
+    pub pending_tex: Map<u32, str> = Map.new<u32, str>()
+    pub inflight_hashes: Set<str> = Set.new<str>()
+    pub failed_hashes: Set<str> = Set.new<str>()
+    pub doc_id: str = ""
+    pub tick: u64 = 0u64
+    pub has_draft: bool = false
+    pub last_edit_ms: u64 = 0u64
+}
+
+pub fn Fx3dCache.new() -> Fx3dCache { Fx3dCache {} }
+
+/// Returns the active image-texture asset hash for a 3D node (explicit `tex_asset`, else topmost
+/// visible `.Image` fill on the node), or `""` when not using an image texture.
+pub fn fx3d_image_hash(n: doc.Node, fx: doc.Fx3D) -> str {
+    if fx.texture != "image" { return "" }
+    if !fx.tex_asset.is_empty() { return fx.tex_asset.clone() }
+    let i = n.fills.len()
+    while i > 0u64 {
+        i -= 1u64
+        if n.fills[i].visible && n.fills[i].kind is .Image && !n.fills[i].asset_hash.is_empty() {
+            return n.fills[i].asset_hash.clone()
+        }
+    }
+    ""
+}
+
+/// Computes the world-space export bounds for `n`, expanding for a visible `fx_3d` projection.
+pub fn fx3d_node_world_bounds(d: doc.Doc, n: doc.Node) -> geom.Rect {
+    let wb = n.world_bounds
+    if n.fx_3d is .Some(fx) && fx.visible && vector.node_shape_path_3d(d, n) is .Some(vd) {
+        let b3 = vector.bounds_3d(vd, vector.params_3d_from_doc(fx))
+        if b3.is_valid() && b3.w > 0.0 && b3.h > 0.0 {
+            let w3 = n.world_xf.transform_rect(b3)
+            return if wb.is_valid() { wb.union(w3) } else { w3 }
+        }
+    }
+    wb
+}
+
+priv fn fx3d_hash_mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15u64)
+    x ^ (x >> 30u64)
+}
+
+priv fn fx3d_quant_dim(b: geom.Rect, ppu: f64, cap: u32) -> u32 {
+    let span = geom.max_f64(b.w, b.h)
+    let raw = geom.clamp_f64(std.f64.ceil(span * ppu), 64.0, cap.to_f64()).to_u32()
+    // Bucket to 64 px steps so tiny zoom ticks reuse the cached 3D surface.
+    let q = ((raw + 63u32) / 64u32) * 64u32
+    std.num.min(cap, std.num.max(64u32, q))
+}
+
+priv fn fx3d_clear_all(mut c: Fx3dCache, mut store: photo.PhotoStore) {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].surface_id != 0u64 {
+            store.delete_surface(c.entries[i].surface_id)
+        }
+    }
+    c.entries.clear()
+    c.tex_cache.clear()
+    c.pending_tex.clear()
+    c.inflight_hashes.clear()
+    c.failed_hashes.clear()
+    c.has_draft = false
+}
+
+priv fn fx3d_collect_nodes(d: doc.Doc, root: geom.NodeId, depth: u32, mut out: Vec<geom.NodeId>, mut visited: u64) {
+    if depth > 64u32 || visited >= 200_000u64 || out.len() >= FX3D_MAX_SURFACES { return }
+    let .Some(ni) = d.idx_of(root) else { return }
+    let n = d.nodes[ni]
+    if n.deleted || !n.visible { return }
+    visited += 1u64
+    if n.kind.supports_fx3d() && n.fx_3d is .Some(fx) && fx.visible {
+        out.push(n.id)
+        return
+    }
+    for i in 0u64..n.children.len() {
+        fx3d_collect_nodes(d, n.children[i], depth + 1u32, mut out, mut visited)
+        if out.len() >= FX3D_MAX_SURFACES { return }
+    }
+}
+
+priv fn fx3d_find_tex(c: Fx3dCache, hash: str) -> Option<u64> {
+    if hash.is_empty() { return .None }
+    for i in 0u64..c.tex_cache.len() {
+        if c.tex_cache[i].hash == hash { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fx3d_request_tex(mut rt: EditorRuntime, hash: str, mut cmds: web.Cmds<Msg>) -> bool {
+    if hash.is_empty() { return false }
+    if fx3d_find_tex(rt.fx3d, hash) is .Some(_) { return false }
+    if rt.fx3d.failed_hashes.contains(hash) { return false }
+    if rt.fx3d.inflight_hashes.contains(hash) { return true }
+    let raw_url = match rt.app.d.assets.lookup_str(hash) {
+        .Some(m) => m.url.clone(),
+        .None => "",
+    }
+    let url = if doc.is_safe_asset_url(raw_url) { raw_url } else { "" }
+    if url.is_empty() && !rt.blob_upload_allowed.contains(hash) && !rt.blob_have_local.contains(hash) {
+        return false
+    }
+    let rid = hi_next_req(mut rt)
+    rt.fx3d.pending_tex.insert(rid, hash.clone())
+    let _ = rt.fx3d.inflight_hashes.insert(hash.clone())
+    let b = std.bytes.Bytes.with_capacity(96u64 + hash.len() + url.len())
+    b.push_str("{\"op\":\"img.rgba\",\"reqId\":")
+    b.push_u64(rid.to_u64())
+    hi_push_kv_str(mut b, true, "hash", hash)
+    hi_push_kv_str(mut b, true, "url", url)
+    hi_push_kv_u64(mut b, true, "maxDim", FX3D_TEX_MAX_DIM)
+    b.push_byte('}')
+    cmds.ext(rid, std.bytes.Bytes.into_str_lossy(move b))
+    true
+}
+
+/// Handles an `img.rgba` response for a 3D image texture. Returns `true` if `rid` belonged to 3D.
+pub fn hi_on_fx3d_tex_rgba(mut rt: EditorRuntime, rid: u32, w: u32, h: u32, rgba: [u8], mut cmds: web.Cmds<Msg>) -> bool {
+    let .Some(hash) = rt.fx3d.pending_tex.remove(rid) else { return false }
+    let _ = rt.fx3d.inflight_hashes.remove(hash)
+    let need = w.to_u64() * h.to_u64() * 4u64
+    if w == 0u32 || h == 0u32 || w > 2048u32 || h > 2048u32 || rgba.len() < need {
+        let _ = rt.fx3d.failed_hashes.insert(hash)
+        return true
+    }
+    rt.fx3d.tick = rt.fx3d.tick.wrapping_add(1u64)
+    let buf: Vec<u8> = Vec.with_capacity(need)
+    for i in 0u64..need { buf.push(rgba[i]) }
+    if fx3d_find_tex(rt.fx3d, hash) is .Some(ti) {
+        rt.fx3d.tex_cache[ti] = Fx3dTex { hash, w, h, rgba: move buf, last_used: rt.fx3d.tick }
+    } else {
+        if rt.fx3d.tex_cache.len() >= FX3D_MAX_TEX_CACHE {
+            let oldest: u64 = 0u64
+            for i in 1u64..rt.fx3d.tex_cache.len() {
+                if rt.fx3d.tex_cache[i].last_used < rt.fx3d.tex_cache[oldest].last_used { oldest = i }
+            }
+            let _ = rt.fx3d.tex_cache.try_remove(oldest)
+        }
+        rt.fx3d.tex_cache.push(Fx3dTex { hash, w, h, rgba: move buf, last_used: rt.fx3d.tick })
+    }
+    rt.app.scene_dirty = true
+    hi_emit_frame(mut cmds, false)
+    true
+}
+
+/// Ensures every visible 3D node under `root` has an up-to-date transient `TileSurface` in
+/// `rt.app.photo`. Returns `(surfaces, changed, waiting_tex)`.
+pub fn fx3d_sync(
+    mut rt: EditorRuntime,
+    root: geom.NodeId,
+    ppu_in: f64,
+    is_export: bool,
+    force_final: bool,
+    mut cmds: web.Cmds<Msg>,
+) -> (Vec<scene.Fx3dSurface>, bool, bool) {
+    if rt.fx3d.doc_id != rt.app.d.id {
+        fx3d_clear_all(mut rt.fx3d, mut rt.app.photo)
+        rt.fx3d.doc_id = rt.app.d.id.clone()
+    }
+    let ids: Vec<geom.NodeId> = []
+    let visited: u64 = 0u64
+    fx3d_collect_nodes(rt.app.d, root, 0u32, mut ids, mut visited)
+
+    let changed = false
+    if ids.is_empty() {
+        if !rt.fx3d.entries.is_empty() && !is_export {
+            for i in 0u64..rt.fx3d.entries.len() {
+                if rt.fx3d.entries[i].surface_id != 0u64 {
+                    rt.app.photo.delete_surface(rt.fx3d.entries[i].surface_id)
+                }
+            }
+            rt.fx3d.entries.clear()
+            rt.fx3d.has_draft = false
+            changed = true
+        }
+        return ([], changed, false)
+    }
+
+    let now = rt.app.now_ms
+    let interactive = !is_export && !force_final && !rt.app.qa_mode
+        && (rt.app.ui_drag.kind != 0u32
+            || rt.app.is_canvas_dragging
+            || (rt.fx3d.last_edit_ms > 0u64 && now >= rt.fx3d.last_edit_ms && now - rt.fx3d.last_edit_ms < FX3D_SETTLE_MS))
+    let ppu = geom.clamp_f64(geom.finite_or(ppu_in, 1.0), 0.25, 4.0)
+    let out: Vec<scene.Fx3dSurface> = Vec.with_capacity(ids.len())
+    let waiting_tex = false
+    let any_draft = false
+    let active: Set<geom.NodeId> = Set.new()
+    rt.fx3d.tick = rt.fx3d.tick.wrapping_add(1u64)
+    let tick = rt.fx3d.tick
+
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        let .Some(ni) = rt.app.d.idx_of(id) else { continue }
+        let n = rt.app.d.nodes[ni].clone()
+        let .Some(fx) = n.fx_3d else { continue }
+        if !fx.visible { continue }
+        let .Some(vd) = vector.node_shape_path_3d(rt.app.d, n) else { continue }
+        let _ = active.insert(id)
+
+        let params = vector.params_3d_from_doc(fx)
+        let base_col = vector.node_base_color_3d(rt.app.d, n)
+        let thash = fx3d_image_hash(n, fx)
+        let tex_ready = false
+        if !thash.is_empty() {
+            if fx3d_request_tex(mut rt, thash, mut cmds) { waiting_tex = true }
+            if fx3d_find_tex(rt.fx3d, thash) is .Some(ti) {
+                rt.fx3d.tex_cache[ti].last_used = tick
+                tex_ready = true
+            }
+        }
+
+        let b3 = vector.bounds_3d(vd, params)
+        if !b3.is_valid() || b3.w <= 0.0 || b3.h <= 0.0 { continue }
+        let cap = if is_export { FX3D_EXPORT_MAX_DIM } else if interactive { FX3D_DRAFT_MAX_DIM } else { FX3D_FINAL_MAX_DIM }
+        let qdim = if interactive { std.num.min(cap, fx3d_quant_dim(b3, ppu, cap)) } else { fx3d_quant_dim(b3, geom.max_f64(ppu, 1.5), cap) }
+        let ssaa: u32 = if interactive { 1u32 } else { 2u32 }
+
+        let key = fx3d_hash_mix(n.rev, base_col.to_rgba_u32().to_u64())
+        key = fx3d_hash_mix(key, qdim.to_u64())
+        key = fx3d_hash_mix(key, ssaa.to_u64())
+        key = fx3d_hash_mix(key, if tex_ready { std.hash.wyhash(thash, 0x3d3du64) } else { 0u64 })
+        if n.kind is .Boolean { key = fx3d_hash_mix(key, rt.app.d.rev) }
+
+        let found: Option<u64> = .None
+        for ei in 0u64..rt.fx3d.entries.len() {
+            if rt.fx3d.entries[ei].id == id { found = .Some(ei); break }
+        }
+        let reuse = false
+        if found is .Some(ei) {
+            let e = rt.fx3d.entries[ei]
+            if e.surface_id != 0u64 && rt.app.photo.surface_idx(e.surface_id) is .Some(_) {
+                // Keep an already-final render if only moving the node (rev unchanged) or exact key matches.
+                if e.key == key { reuse = true }
+            }
+        }
+        if reuse {
+            let ei = found ?? 0u64
+            rt.fx3d.entries[ei].last_used = tick
+            if rt.fx3d.entries[ei].is_draft { any_draft = true }
+            out.push(scene.Fx3dSurface {
+                id,
+                surface_id: rt.fx3d.entries[ei].surface_id,
+                w: rt.fx3d.entries[ei].w,
+                h: rt.fx3d.entries[ei].h,
+                bounds: rt.fx3d.entries[ei].bounds,
+            })
+            continue
+        }
+
+        let rp = params
+        if interactive && rp.mode is .Revolve && rp.steps > 28u32 { rp.steps = 28u32 }
+        let span = geom.max_f64(1.0, geom.max_f64(b3.w, b3.h))
+        let render_ppu = qdim.to_f64() / span
+        let empty_tex: Vec<u8> = []
+        let r3 = if tex_ready && fx3d_find_tex(rt.fx3d, thash) is .Some(ti) {
+            vector.render_3d_rgba(
+                vd, base_col, rp, render_ppu, qdim, ssaa,
+                rt.fx3d.tex_cache[ti].rgba.view_of(), rt.fx3d.tex_cache[ti].w, rt.fx3d.tex_cache[ti].h,
+            )
+        } else {
+            vector.render_3d_rgba(vd, base_col, rp, render_ppu, qdim, ssaa, empty_tex.view_of(), 0u32, 0u32)
+        }
+        if r3.width == 0u32 || r3.height == 0u32 || r3.rgba.is_empty() { continue }
+
+        let sid = rt.app.photo.create_from_rgba(r3.width, r3.height, r3.rgba.view_of())
+        if rt.app.photo.surface_idx(sid) is .Some(si) {
+            rt.app.photo.surfaces[si].transient = true
+        }
+        let is_draft = interactive
+        if is_draft { any_draft = true }
+        let entry = Fx3dEntry {
+            id, surface_id: sid, key, w: r3.width, h: r3.height,
+            bounds: r3.bounds, is_draft, last_used: tick,
+        }
+        if found is .Some(ei) {
+            let old_sid = rt.fx3d.entries[ei].surface_id
+            rt.fx3d.entries[ei] = entry
+            if old_sid != 0u64 { rt.app.photo.delete_surface(old_sid) }
+        } else {
+            rt.fx3d.entries.push(entry)
+        }
+        out.push(scene.Fx3dSurface { id, surface_id: sid, w: r3.width, h: r3.height, bounds: r3.bounds })
+        changed = true
+    }
+
+    if !is_export {
+        let kept: Vec<Fx3dEntry> = Vec.with_capacity(rt.fx3d.entries.len())
+        let old = std.mem.replace(mut rt.fx3d.entries, [])
+        for i in 0u64..old.len() {
+            if active.contains(old[i].id) {
+                kept.push(old[i])
+            } else {
+                if old[i].surface_id != 0u64 { rt.app.photo.delete_surface(old[i].surface_id) }
+                changed = true
+            }
+        }
+        rt.fx3d.entries = move kept
+        rt.fx3d.has_draft = any_draft
+    }
+    (out, changed, waiting_tex)
+}
+
+/// Returns `true` when any visible node on `page_id` carries an active `fx_3d` (fast check so
+/// documents without 3D skip `fx3d_sync` when the cache is empty).
+pub fn fx3d_doc_has_any(d: doc.Doc) -> bool {
+    for i in 0u64..d.nodes.len() {
+        if !d.nodes[i].deleted && d.nodes[i].fx_3d is .Some(fx) && fx.visible { return true }
+    }
+    false
+}
+
+/// Bakes a node's `fx_3d` into an editable `.Group` of flat-shaded `.Vector` facets (or wireframe
+/// strokes), returning the new group's `NodeId` (caller records undo and removes/keeps original).
+pub fn fx3d_expand_to_group(mut d: doc.Doc, id: geom.NodeId, max_facets: u32) -> Option<geom.NodeId> {
+    let .Some(ni) = d.idx_of(id) else { return .None }
+    let n = d.nodes[ni].clone()
+    let .Some(fx) = n.fx_3d else { return .None }
+    let .Some(vd) = vector.node_shape_path_3d(d, n) else { return .None }
+    let base = vector.node_base_color_3d(d, n)
+    let facets = vector.project_3d_facets(vd, base, vector.params_3d_from_doc(fx), max_facets)
+    if facets.is_empty() { return .None }
+
+    let bb = geom.Rect.empty()
+    for i in 0u64..facets.len() {
+        for k in 0u64..facets[i].pts.len() {
+            bb = bb.include_pt(facets[i].pts[k])
+        }
+    }
+    if !bb.is_valid() { return .None }
+
+    let parent = n.parent
+    let grp = doc.Node.new(geom.NodeId.none(), .Group, "${n.name} 3D")
+    grp.x = n.x + bb.x
+    grp.y = n.y + bb.y
+    grp.w = geom.max_f64(1.0, bb.w)
+    grp.h = geom.max_f64(1.0, bb.h)
+    grp.rotation = n.rotation
+    grp.flip_x = n.flip_x
+    grp.flip_y = n.flip_y
+    grp.opacity = n.opacity
+    grp.blend = n.blend
+    let gid = d.add_node(parent, move grp)
+
+    let added: u64 = 0u64
+    for i in 0u64..facets.len() {
+        let fc = facets[i]
+        if fc.pts.len() < 2u64 { continue }
+        let pb = vector.PathBuilder.new()
+        pb.move_to(fc.pts[0u64].x - bb.x, fc.pts[0u64].y - bb.y)
+        for k in 1u64..fc.pts.len() {
+            pb.line_to(fc.pts[k].x - bb.x, fc.pts[k].y - bb.y)
+        }
+        let is_poly = !fc.is_wire && fc.pts.len() >= 3u64
+        if is_poly { pb.close() }
+        let (fvd, fb) = vector.normalize_path(pb.build())
+        let cn = doc.Node.new(geom.NodeId.none(), .Vector, if is_poly { "Facet ${added + 1u64}" } else { "Edge ${added + 1u64}" })
+        cn.x = fb.x
+        cn.y = fb.y
+        cn.w = geom.max_f64(0.5, fb.w)
+        cn.h = geom.max_f64(0.5, fb.h)
+        cn.vector = .Some(move fvd)
+        if is_poly {
+            cn.fills.push(doc.Paint.solid(fc.color))
+        } else {
+            cn.strokes.push(doc.Stroke { paint: doc.Paint.solid(fc.color), weight: 1.0, sides: geom.Insets.all(1.0), align: .Center })
+        }
+        let _ = d.add_node(gid, move cn)
+        added += 1u64
+    }
+    if added == 0u64 {
+        let _ = d.delete_node(gid)
+        return .None
+    }
+    d.rebuild_tree()
+    d.recompute_subtree_transforms(gid)
+    d.bump_layout()
+    .Some(gid)
+}
