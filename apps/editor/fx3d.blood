@@ -15,7 +15,13 @@ priv const FX3D_SETTLE_MS: u64 = 120u64
 pub struct Fx3dEntry {
     pub id: geom.NodeId
     pub surface_id: u64
+    /// Everything the picture depends on, at one size and quality.
     pub key: u64
+    /// The same without size and quality. A match means the picture is right, if maybe coarse.
+    pub content: u64
+    /// Hash of the shape and the 3D settings alone. While it holds, `local` holds too.
+    pub geo: u64
+    pub local: geom.Rect
     pub w: u32
     pub h: u32
     pub bounds: geom.Rect
@@ -37,10 +43,11 @@ pub struct Fx3dCache {
     pub pending_tex: Map<u32, str> = Map.new<u32, str>()
     pub inflight_hashes: Set<str> = Set.new<str>()
     pub failed_hashes: Set<str> = Set.new<str>()
+    /// Images asked back from local storage, once each.
+    pub stored_hashes: Set<str> = Set.new<str>()
     pub doc_id: str = ""
     pub tick: u64 = 0u64
     pub has_draft: bool = false
-    pub last_edit_ms: u64 = 0u64
 }
 
 pub fn Fx3dCache.new() -> Fx3dCache { Fx3dCache {} }
@@ -78,6 +85,31 @@ priv fn fx3d_hash_mix(h: u64, v: u64) -> u64 {
     x ^ (x >> 30u64)
 }
 
+priv fn fx3d_hash_f64(h: u64, v: f64) -> u64 { fx3d_hash_mix(h, std.f64.to_bits(v)) }
+
+priv fn fx3d_hash_color(h: u64, c: geom.Color) -> u64 { fx3d_hash_mix(h, c.to_rgba_u32().to_u64()) }
+
+/// Hashes the flat shape and every 3D setting. It leaves out where the layer sits, so moving,
+/// turning or renaming a 3D layer never draws it again.
+priv fn fx3d_geo_hash(vd: doc.VectorData, fx: doc.Fx3D) -> u64 {
+    let h = fx3d_hash_mix(0x6278_3364u64, vd.verbs.len())
+    h = fx3d_hash_mix(h, if vd.fill_rule is .NonZero { 1u64 } else { 2u64 })
+    for i in 0u64..vd.verbs.len() { h = fx3d_hash_mix(h, vd.verbs[i].to_u64()) }
+    for i in 0u64..vd.pts.len() {
+        h = fx3d_hash_f64(h, vd.pts[i].x)
+        h = fx3d_hash_f64(h, vd.pts[i].y)
+    }
+    let tags = "${fx.mode}|${fx.bevel}|${fx.axis}|${fx.shading}|${fx.texture}|${fx.cap}|${fx.steps}"
+    h = fx3d_hash_mix(h, std.hash.wyhash(tags, 0x3d3du64))
+    let nums = [
+        fx.depth, fx.bevel_size, fx.bevel_depth, fx.angle_deg, fx.offset, fx.rot_x, fx.rot_y, fx.rot_z,
+        fx.perspective, fx.roughness, fx.metallic, fx.light_azimuth, fx.light_elevation, fx.light_intensity,
+        fx.ambient, fx.tex_scale, fx.tex_strength, fx.tex_bump,
+    ]
+    for i in 0u64..nums.len() { h = fx3d_hash_f64(h, nums[i]) }
+    fx3d_hash_color(fx3d_hash_color(h, fx.light_color), fx.tex_color)
+}
+
 priv fn fx3d_quant_dim(b: geom.Rect, ppu: f64, cap: u32) -> u32 {
     let span = geom.max_f64(b.w, b.h)
     let raw = geom.clamp_f64(std.f64.ceil(span * ppu), 64.0, cap.to_f64()).to_u32()
@@ -97,6 +129,7 @@ priv fn fx3d_clear_all(mut c: Fx3dCache, mut store: photo.PhotoStore) {
     c.pending_tex.clear()
     c.inflight_hashes.clear()
     c.failed_hashes.clear()
+    c.stored_hashes.clear()
     c.has_draft = false
 }
 
@@ -134,8 +167,21 @@ priv fn fx3d_request_tex(mut rt: EditorRuntime, hash: str, mut cmds: web.Cmds<Ms
         .None => "",
     }
     let url = if doc.is_safe_asset_url(raw_url) { raw_url } else { "" }
-    if url.is_empty() && !rt.blob_upload_allowed.contains(hash) && !rt.blob_have_local.contains(hash) {
-        return false
+    if url.is_empty() && !rt.blob_have_local.contains(hash) {
+        if !rt.blob_upload_allowed.contains(hash) {
+            hi_request_missing_blob(mut rt, hash, mut cmds)
+            return false
+        }
+        // After a reload the bytes are only in local storage. Their arrival draws a frame, which
+        // comes back here with the image at hand.
+        if rt.app.qa_mode { return false }
+        if !rt.fx3d.stored_hashes.contains(hash) && rt.app.d.assets.lookup_str(hash) is .Some(m) {
+            let path = codec.asset_rel_path(hash, m.ext)
+            let mime = m.mime.clone()
+            let _ = rt.fx3d.stored_hashes.insert(hash.clone())
+            let _ = hi_emit_sto_read(mut rt, mut cmds, path, HI_STO_ASSET, hash, mime)
+        }
+        return true
     }
     let rid = hi_next_req(mut rt)
     rt.fx3d.pending_tex.insert(rid, hash.clone())
@@ -217,7 +263,12 @@ pub fn fx3d_sync(
     let interactive = !is_export && !force_final && !rt.app.qa_mode
         && (rt.app.ui_drag.kind != 0u32
             || rt.app.is_canvas_dragging
-            || (rt.fx3d.last_edit_ms > 0u64 && now >= rt.fx3d.last_edit_ms && now - rt.fx3d.last_edit_ms < FX3D_SETTLE_MS))
+            || (rt.app.fx3d_edit_ms > 0u64 && now >= rt.app.fx3d_edit_ms && now - rt.app.fx3d_edit_ms < FX3D_SETTLE_MS))
+    // While the view or a drag is moving, a picture with the right content stays up even at another
+    // size. The settle frame then draws the exact one.
+    let motion_ms = rt.app.now_ms.to_f64() - rt.app.last_motion_ms
+    let busy = interactive || (!is_export && !force_final && !rt.app.qa_mode
+        && (rt.app.cam.animating || (rt.app.last_motion_ms > 0.0 && motion_ms >= 0.0 && motion_ms < FX3D_SETTLE_MS.to_f64())))
     let ppu = geom.clamp_f64(geom.finite_or(ppu_in, 1.0), 0.25, 4.0)
     let out: Vec<scene.Fx3dSurface> = Vec.with_capacity(ids.len())
     let waiting_tex = false
@@ -247,34 +298,35 @@ pub fn fx3d_sync(
             }
         }
 
-        let b3 = vector.bounds_3d(vd, params)
+        let found: Option<u64> = .None
+        for ei in 0u64..rt.fx3d.entries.len() {
+            if rt.fx3d.entries[ei].id == id { found = .Some(ei); break }
+        }
+        let geo = fx3d_geo_hash(vd, fx)
+        let b3 = match found {
+            .Some(ei) => if rt.fx3d.entries[ei].geo == geo { rt.fx3d.entries[ei].local } else { vector.bounds_3d(vd, params) },
+            .None => vector.bounds_3d(vd, params),
+        }
         if !b3.is_valid() || b3.w <= 0.0 || b3.h <= 0.0 { continue }
         let cap = if is_export { FX3D_EXPORT_MAX_DIM } else if interactive { FX3D_DRAFT_MAX_DIM } else { FX3D_FINAL_MAX_DIM }
         let qdim = if interactive { std.num.min(cap, fx3d_quant_dim(b3, ppu, cap)) } else { fx3d_quant_dim(b3, geom.max_f64(ppu, 1.5), cap) }
         let ssaa: u32 = if interactive { 1u32 } else { 2u32 }
 
-        let key = fx3d_hash_mix(n.rev, base_col.to_rgba_u32().to_u64())
-        key = fx3d_hash_mix(key, qdim.to_u64())
-        key = fx3d_hash_mix(key, ssaa.to_u64())
-        key = fx3d_hash_mix(key, if tex_ready { std.hash.wyhash(thash, 0x3d3du64) } else { 0u64 })
-        if n.kind is .Boolean { key = fx3d_hash_mix(key, rt.app.d.rev) }
+        let content = fx3d_hash_color(geo, base_col)
+        content = fx3d_hash_mix(content, if tex_ready { std.hash.wyhash(thash, 0x3d3du64) } else { 0u64 })
+        let key = fx3d_hash_mix(fx3d_hash_mix(content, qdim.to_u64()), ssaa.to_u64())
 
-        let found: Option<u64> = .None
-        for ei in 0u64..rt.fx3d.entries.len() {
-            if rt.fx3d.entries[ei].id == id { found = .Some(ei); break }
-        }
         let reuse = false
         if found is .Some(ei) {
             let e = rt.fx3d.entries[ei]
             if e.surface_id != 0u64 && rt.app.photo.surface_idx(e.surface_id) is .Some(_) {
-                // Keep an already-final render if only moving the node (rev unchanged) or exact key matches.
-                if e.key == key { reuse = true }
+                reuse = e.key == key || (busy && e.content == content)
             }
         }
         if reuse {
             let ei = found ?? 0u64
             rt.fx3d.entries[ei].last_used = tick
-            if rt.fx3d.entries[ei].is_draft { any_draft = true }
+            if rt.fx3d.entries[ei].is_draft || rt.fx3d.entries[ei].key != key { any_draft = true }
             out.push(scene.Fx3dSurface {
                 id,
                 surface_id: rt.fx3d.entries[ei].surface_id,
@@ -307,7 +359,7 @@ pub fn fx3d_sync(
         let is_draft = interactive
         if is_draft { any_draft = true }
         let entry = Fx3dEntry {
-            id, surface_id: sid, key, w: r3.width, h: r3.height,
+            id, surface_id: sid, key, content, geo, local: b3, w: r3.width, h: r3.height,
             bounds: r3.bounds, is_draft, last_used: tick,
         }
         if found is .Some(ei) {
@@ -345,72 +397,4 @@ pub fn fx3d_doc_has_any(d: doc.Doc) -> bool {
         if !d.nodes[i].deleted && d.nodes[i].fx_3d is .Some(fx) && fx.visible { return true }
     }
     false
-}
-
-/// Bakes a node's `fx_3d` into an editable `.Group` of flat-shaded `.Vector` facets (or wireframe
-/// strokes), returning the new group's `NodeId` (caller records undo and removes/keeps original).
-pub fn fx3d_expand_to_group(mut d: doc.Doc, id: geom.NodeId, max_facets: u32) -> Option<geom.NodeId> {
-    let .Some(ni) = d.idx_of(id) else { return .None }
-    let n = d.nodes[ni].clone()
-    let .Some(fx) = n.fx_3d else { return .None }
-    let .Some(vd) = vector.node_shape_path_3d(d, n) else { return .None }
-    let base = vector.node_base_color_3d(d, n)
-    let facets = vector.project_3d_facets(vd, base, vector.params_3d_from_doc(fx), max_facets)
-    if facets.is_empty() { return .None }
-
-    let bb = geom.Rect.empty()
-    for i in 0u64..facets.len() {
-        for k in 0u64..facets[i].pts.len() {
-            bb = bb.include_pt(facets[i].pts[k])
-        }
-    }
-    if !bb.is_valid() { return .None }
-
-    let parent = n.parent
-    let grp = doc.Node.new(geom.NodeId.none(), .Group, "${n.name} 3D")
-    grp.x = n.x + bb.x
-    grp.y = n.y + bb.y
-    grp.w = geom.max_f64(1.0, bb.w)
-    grp.h = geom.max_f64(1.0, bb.h)
-    grp.rotation = n.rotation
-    grp.flip_x = n.flip_x
-    grp.flip_y = n.flip_y
-    grp.opacity = n.opacity
-    grp.blend = n.blend
-    let gid = d.add_node(parent, move grp)
-
-    let added: u64 = 0u64
-    for i in 0u64..facets.len() {
-        let fc = facets[i]
-        if fc.pts.len() < 2u64 { continue }
-        let pb = vector.PathBuilder.new()
-        pb.move_to(fc.pts[0u64].x - bb.x, fc.pts[0u64].y - bb.y)
-        for k in 1u64..fc.pts.len() {
-            pb.line_to(fc.pts[k].x - bb.x, fc.pts[k].y - bb.y)
-        }
-        let is_poly = !fc.is_wire && fc.pts.len() >= 3u64
-        if is_poly { pb.close() }
-        let (fvd, fb) = vector.normalize_path(pb.build())
-        let cn = doc.Node.new(geom.NodeId.none(), .Vector, if is_poly { "Facet ${added + 1u64}" } else { "Edge ${added + 1u64}" })
-        cn.x = fb.x
-        cn.y = fb.y
-        cn.w = geom.max_f64(0.5, fb.w)
-        cn.h = geom.max_f64(0.5, fb.h)
-        cn.vector = .Some(move fvd)
-        if is_poly {
-            cn.fills.push(doc.Paint.solid(fc.color))
-        } else {
-            cn.strokes.push(doc.Stroke { paint: doc.Paint.solid(fc.color), weight: 1.0, sides: geom.Insets.all(1.0), align: .Center })
-        }
-        let _ = d.add_node(gid, move cn)
-        added += 1u64
-    }
-    if added == 0u64 {
-        let _ = d.delete_node(gid)
-        return .None
-    }
-    d.rebuild_tree()
-    d.recompute_subtree_transforms(gid)
-    d.bump_layout()
-    .Some(gid)
 }

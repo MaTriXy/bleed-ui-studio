@@ -1006,6 +1006,147 @@ pub fn delete_segment(anchors: [Anchor], i0: u64, i1: u64) -> Option<Vec<Anchor>
     .Some(out)
 }
 
+/// Deletes every selected segment in one pass, so indices never shift between deletions.
+/// - A closed contour opens at its first removed segment; each later one splits it.
+/// - Open contours split at every removed segment.
+/// - Isolated 1-anchor remnants are dropped, and `contour` IDs are renumbered `0..k`.
+/// Returns `.None` when no `segs` entry is a real segment of `anchors`.
+pub fn delete_segments(anchors: [Anchor], segs: [SegRef]) -> Option<Vec<Anchor>> {
+    let n = anchors.len()
+    if n < 2u64 || segs.len() == 0u64 { return .None }
+    let ranges = contour_ranges(anchors)
+    let picked: Vec<bool> = Vec.filled(n, false)
+    let any = false
+    for i in 0u64..segs.len() {
+        if op_resolve_seg(ranges.view_of(), segs[i].i0, segs[i].i1) is .Some(res) {
+            let (_, _, _, _, a, _) = res
+            picked[a] = true
+            any = true
+        }
+    }
+    if !any { return .None }
+
+    let out: Vec<Anchor> = Vec.with_capacity(n)
+    let next_cid: u32 = 0u32
+    for ci in 0u64..ranges.len() {
+        let (s, e, closed) = ranges[ci]
+        let len = e - s
+        let nseg = if len < 2u64 { 0u64 } else if closed { len } else { len - 1u64 }
+        let first = nseg
+        for k in 0u64..nseg {
+            if picked[s + k] { first = k; break }
+        }
+        if first == nseg {
+            op_push_contour(mut out, anchors[s..e], closed, mut next_cid)
+            continue
+        }
+        // Start right after the first cut on a closed contour, so the run across the seam stays whole.
+        let base = if closed { first + 1u64 } else { 0u64 }
+        let run: Vec<Anchor> = []
+        for step in 0u64..len {
+            let k = (base + step) % len
+            run.push(anchors[s + k])
+            if step + 1u64 == len || picked[s + k] {
+                if run.len() >= 2u64 { op_push_contour(mut out, run.view_of(), false, mut next_cid) }
+                run.clear()
+            }
+        }
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. Layers made from paths
+// ---------------------------------------------------------------------------
+
+/// Moves and sizes `n` so that `b`, given in the space of `xf`, stays where it is on the page.
+/// `n` already has the turn and flips that `xf` was made with. A box turns around its center, so a
+/// new size alone would shift a turned layer.
+pub fn put_box(mut n: doc.Node, xf: geom.Affine, b: geom.Rect) {
+    let at = xf.apply(b.origin())
+    n.x = 0.0
+    n.y = 0.0
+    n.w = geom.max_f64(1.0, b.w)
+    n.h = geom.max_f64(1.0, b.h)
+    let zero = n.local_transform().apply(geom.Pt.zero())
+    n.x = at.x - zero.x
+    n.y = at.y - zero.y
+}
+
+/// Places `n` over the part `b` of `src`, turned and flipped like it.
+pub fn place_box(mut n: doc.Node, src: doc.Node, b: geom.Rect) {
+    n.rotation = src.rotation
+    n.flip_x = src.flip_x
+    n.flip_y = src.flip_y
+    put_box(mut n, src.local_transform(), b)
+}
+
+/// Gives a layer a new path, drawn in the layer's own space, without moving it on the page.
+pub fn set_local_path(mut n: doc.Node, move path: doc.VectorData) -> bool {
+    let (norm, b) = normalize_path(path)
+    if !b.is_valid() { return false }
+    let xf = n.local_transform()
+    // A plain shape's path already has its round corners in it. A vector still gets them drawn.
+    if !(n.kind is .Vector) { n.radii = geom.Radii.zero() }
+    n.kind = .Vector
+    n.vector = .Some(move norm)
+    put_box(mut n, xf, b)
+    n.rev += 1u64
+    true
+}
+
+/// Moves `id` right above `below` in the same parent.
+pub fn stack_above(mut d: doc.Doc, id: geom.NodeId, below: geom.NodeId) {
+    let .Some(bi) = d.idx_of(below) else { return }
+    let parent = d.nodes[bi].parent
+    let .Some(pi) = d.idx_of(parent) else { return }
+    for i in 0u64..d.nodes[pi].children.len() {
+        if d.nodes[pi].children[i] == below {
+            let _ = d.reparent(id, parent, .Some(i + 1u64), false)
+            return
+        }
+    }
+}
+
+/// Copies segments of `src_id`, whose points are `anchors`, into a new vector right above it.
+/// The copy keeps the visible strokes. Without any it gets a 1.5 px stroke in the source's fill
+/// color, since an open path would show nothing else.
+pub fn copy_segments(mut d: doc.Doc, src_id: geom.NodeId, anchors: [Anchor], segs: [SegRef], name: str) -> Option<geom.NodeId> {
+    let .Some(si) = d.idx_of(src_id) else { return .None }
+    let .Some((vd, b)) = extract_segments_path(anchors, segs) else { return .None }
+    let src = d.nodes[si].clone()
+    let n = doc.Node.new(geom.NodeId.none(), .Vector, name)
+    place_box(mut n, src, b)
+    n.opacity = src.opacity
+    n.blend = src.blend
+    let open = !vd.closed
+    n.vector = .Some(move vd)
+    for i in 0u64..src.strokes.len() {
+        if !src.strokes[i].paint.visible { continue }
+        let st = src.strokes[i].clone()
+        // An open path has no inside to keep the stroke in.
+        if open { st.align = .Center }
+        n.strokes.push(move st)
+    }
+    if n.strokes.is_empty() {
+        let ink = geom.Color.rgb_u32(0xe12631u32)
+        let k = src.fills.len()
+        while k > 0u64 {
+            k -= 1u64
+            if src.fills[k].visible && src.fills[k].kind is .Solid {
+                ink = d.resolve_paint_color(src.fills[k], src.id).with_alpha(1.0f32)
+                break
+            }
+        }
+        n.strokes.push(doc.Stroke.solid(ink, 1.5, .Center))
+    }
+    if d.idx_of(src.parent) is .Some(pi) && !(d.nodes[pi].layout.mode is .Free) { n.layout.abs_in_flow = true }
+    let nid = d.add_node(src.parent, move n)
+    stack_above(mut d, nid, src_id)
+    d.recompute_subtree_transforms(nid)
+    .Some(nid)
+}
+
 // ---------------------------------------------------------------------------
 // Inline tests
 // ---------------------------------------------------------------------------
@@ -1241,4 +1382,28 @@ test "ops: segment list, extract, chain, move, and delete" {
             assert trimmed.len() == 3u64 && contour_ranges(trimmed.view_of()).len() == 1u64
         } else { assert false }
     } else { assert false }
+}
+
+test "ops: delete several segments in one pass" {
+    let sq = extract_anchors(parse_svg_d("M0 0 L10 0 L10 10 L0 10 Z"))
+    assert sq.len() == 4u64
+    let two: Vec<SegRef> = [SegRef { i0: 0u64, i1: 1u64, contour: 0u32 }, SegRef { i0: 2u64, i1: 3u64, contour: 0u32 }]
+    let .Some(cut) = delete_segments(sq.view_of(), two.view_of()) else { assert false; return }
+    let r = contour_ranges(cut.view_of())
+    assert r.len() == 2u64 && !r[0u64].2 && !r[1u64].2 && cut.len() == 4u64
+    // One segment matches the single-segment path.
+    let one: Vec<SegRef> = [SegRef { i0: 1u64, i1: 2u64, contour: 0u32 }]
+    let .Some(d1) = delete_segments(sq.view_of(), one.view_of()) else { assert false; return }
+    let .Some(d2) = delete_segment(sq.view_of(), 1u64, 2u64) else { assert false; return }
+    assert d1 == d2
+    // Removing every segment leaves nothing.
+    let all = list_segments(sq.view_of())
+    let .Some(none) = delete_segments(sq.view_of(), all.view_of()) else { assert false; return }
+    assert none.is_empty()
+    let open = extract_anchors(parse_svg_d("M0 0 L10 0 L20 0 L30 0"))
+    let mid: Vec<SegRef> = [SegRef { i0: 1u64, i1: 2u64, contour: 0u32 }]
+    let .Some(split) = delete_segments(open.view_of(), mid.view_of()) else { assert false; return }
+    assert contour_ranges(split.view_of()).len() == 2u64 && split.len() == 4u64
+    let bad: Vec<SegRef> = [SegRef { i0: 0u64, i1: 3u64, contour: 0u32 }]
+    assert delete_segments(open.view_of(), bad.view_of()) is .None
 }

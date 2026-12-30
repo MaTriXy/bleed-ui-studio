@@ -27,6 +27,8 @@ pub enum DragKind {
     VectorAnchor
     VectorIn
     VectorOut
+    VectorSegment
+    VectorMarquee
     PenDrag
     Pencil
     BendDrag
@@ -152,6 +154,18 @@ pub struct ToolSession {
     pub bend_t: f64
     pub bend_c1: geom.Pt
     pub bend_c2: geom.Pt
+    /// Points at the press, so a drag is measured from there. See `vector_ops.blood`.
+    pub vec_anchors0: Vec<vector.Anchor>
+    pub vec_peers0: Vec<scene.VectorEditPeer>
+    pub vec_sel0: Vec<u64>
+    pub vec_main0: geom.NodeId
+    pub vec_idx: u64
+    pub vec_seg: (u64, u64)
+    /// What a click without a drag narrows the selection to: 1 = `vec_idx`, 2 = `vec_seg`.
+    pub vec_narrow: u8
+    /// The shape under a press that may still become a marquee.
+    pub vec_target: geom.NodeId
+    pub vec_cands: Vec<geom.NodeId>
     pub draw_hit_ids: Vec<geom.NodeId>
     pub luts: Map<str, photo.CubeLut>
     pub last_mods: u32
@@ -243,6 +257,15 @@ pub fn ToolSession.new() -> ToolSession {
         bend_t: 0.5,
         bend_c1: z,
         bend_c2: z,
+        vec_anchors0: [],
+        vec_peers0: [],
+        vec_sel0: [],
+        vec_main0: none,
+        vec_idx: 0u64,
+        vec_seg: (0u64, 0u64),
+        vec_narrow: 0u8,
+        vec_target: none,
+        vec_cands: [],
         draw_hit_ids: [],
         luts: Map.new(),
         last_mods: 0u32,
@@ -293,7 +316,7 @@ priv fn tl_pack(bits: u32, cursor: u32) -> u32 {
 priv fn tl_cursor_for_tool(t: Tool, space_pan: bool) -> u32 {
     if space_pan { return scene.CUR_GRAB }
     match t {
-        .Move | .Scale => scene.CUR_DEFAULT,
+        .Move | .DirectSelect | .Scale => scene.CUR_DEFAULT,
         .Hand => scene.CUR_GRAB,
         .Text => scene.CUR_TEXT,
         .Comment => scene.CUR_POINTER,
@@ -444,43 +467,59 @@ priv fn tl_hit_comment_pin(a: App, wp: geom.Pt) -> geom.NodeId {
     geom.NodeId.none()
 }
 
+/// The point or tangent handle under the pointer. Points win ties, and only handles that are drawn
+/// can be hit.
 priv fn tl_hit_vector_handle(a: App, wp: geom.Pt) -> scene.HandleHit {
     if a.vector_edit_id.is_none() || a.vector_anchors.is_empty() { return .None }
     let vxf = match a.d.idx_of(a.vector_edit_id) {
         .Some(ni) => a.d.nodes[ni].world_xf,
         .None => geom.Affine.identity(),
     }
-    let tol = 8.0 / geom.max_f64(0.01, a.cam.zoom)
-    let tol2 = tol * tol
-    // Check tangent handles first on selected/neighbor anchors.
+    let px = 1.0 / geom.max_f64(0.01, a.cam.zoom)
+    let tol2 = 64.0 * px * px
+    let best: scene.HandleHit = .None
+    let best_d2 = tol2
     for i in 0u64..a.vector_anchors.len() {
+        let d2 = vxf.apply(a.vector_anchors[i].pos).dist_sq(wp)
+        if d2 <= best_d2 { best_d2 = d2; best = .VectorAnchor(i.to_u32()) }
+    }
+    let (_, show) = scene.vector_handle_visibility(
+        a.vector_anchors.view_of(), a.vector_sel.view_of(), a.vector_sel_idx, a.vector_sel_segs.view_of(), true,
+    )
+    for i in 0u64..a.vector_anchors.len() {
+        if !show[i] { continue }
         let an = a.vector_anchors[i]
+        let at = vxf.apply(an.pos)
         if an.has_out {
             let p = vxf.apply(an.out_h)
-            if p.dist_sq(wp) <= tol2 { return .VectorOut(i.to_u32()) }
+            let d2 = p.dist_sq(wp)
+            // A handle lying on its own point cannot be told apart from it.
+            if d2 < best_d2 && p.dist_sq(at) > 9.0 * px * px { best_d2 = d2; best = .VectorOut(i.to_u32()) }
         }
         if an.has_in {
             let p = vxf.apply(an.in_h)
-            if p.dist_sq(wp) <= tol2 { return .VectorIn(i.to_u32()) }
+            let d2 = p.dist_sq(wp)
+            if d2 < best_d2 && p.dist_sq(at) > 9.0 * px * px { best_d2 = d2; best = .VectorIn(i.to_u32()) }
         }
     }
-    for i in 0u64..a.vector_anchors.len() {
-        let p = vxf.apply(a.vector_anchors[i].pos)
-        if p.dist_sq(wp) <= tol2 { return .VectorAnchor(i.to_u32()) }
-    }
-    .None
+    best
 }
 
-/// Hit-tests edges between consecutive anchors (including the closing edge of a closed contour)
-/// in `a.vector_anchors`. Returns `(i0, i1, t, c1_init, c2_init)` in local space.
-priv fn tl_hit_vector_edge(a: App, wp: geom.Pt) -> Option<(u32, u32, f64, geom.Pt, geom.Pt)> {
-    let n = a.vector_anchors.len()
-    if a.vector_edit_id.is_none() || n < 2u64 { return .None }
+/// Hit-tests the edited vector's edges, `tol_px` screen pixels wide. See `tl_nearest_edge`.
+priv fn tl_hit_vector_edge(a: App, wp: geom.Pt, tol_px: f64 = 10.0) -> Option<(u32, u32, f64, geom.Pt, geom.Pt)> {
+    if a.vector_edit_id.is_none() { return .None }
     let vxf = match a.d.idx_of(a.vector_edit_id) {
         .Some(ni) => a.d.nodes[ni].world_xf,
         .None => geom.Affine.identity(),
     }
-    let tol = 10.0 / geom.max_f64(0.01, a.cam.zoom)
+    tl_nearest_edge(a.vector_anchors.view_of(), vxf, wp, tol_px / geom.max_f64(0.01, a.cam.zoom))
+}
+
+/// Hit-tests edges between consecutive anchors (including the closing edge of a closed contour)
+/// in `anchors`. Returns `(i0, i1, t, c1_init, c2_init)` in local space.
+priv fn tl_nearest_edge(anchors: [vector.Anchor], vxf: geom.Affine, wp: geom.Pt, tol: f64) -> Option<(u32, u32, f64, geom.Pt, geom.Pt)> {
+    let n = anchors.len()
+    if n < 2u64 { return .None }
     let best_d2 = tol * tol
     let found = false
     let best_i0: u32 = 0u32
@@ -491,11 +530,11 @@ priv fn tl_hit_vector_edge(a: App, wp: geom.Pt) -> Option<(u32, u32, f64, geom.P
 
     let s: u64 = 0u64
     while s < n {
-        let cid = a.vector_anchors[s].contour
+        let cid = anchors[s].contour
         let e = s + 1u64
-        let closed = a.vector_anchors[s].closed
-        while e < n && a.vector_anchors[e].contour == cid {
-            if a.vector_anchors[e].closed { closed = true }
+        let closed = anchors[s].closed
+        while e < n && anchors[e].contour == cid {
+            if anchors[e].closed { closed = true }
             e += 1u64
         }
         let cnt = e - s
@@ -504,8 +543,8 @@ priv fn tl_hit_vector_edge(a: App, wp: geom.Pt) -> Option<(u32, u32, f64, geom.P
             for k in 0u64..segs {
                 let i0 = s + k
                 let i1 = if k + 1u64 < cnt { s + k + 1u64 } else { s }
-                let u = a.vector_anchors[i0]
-                let w = a.vector_anchors[i1]
+                let u = anchors[i0]
+                let w = anchors[i1]
                 let p0 = u.pos
                 let p3 = w.pos
                 if !u.has_out && !w.has_in {
@@ -550,7 +589,7 @@ priv fn tl_hit_vector_edge(a: App, wp: geom.Pt) -> Option<(u32, u32, f64, geom.P
 }
 
 priv fn tl_begin_bend_edge(mut a: App, mut ts: ToolSession, i0: u32, i1: u32, t: f64, c1: geom.Pt, c2: geom.Pt) {
-    a.vector_sel_idx = i0.to_i32()
+    vop_select_one(mut a, i0.to_i32())
     ts.before_nodes = snapshot_nodes(a.d, [a.vector_edit_id])
     ts.bend_i0 = i0
     ts.bend_i1 = i1
@@ -596,11 +635,12 @@ priv fn tl_draw_erase_at(mut a: App, mut ts: ToolSession, wp: geom.Pt) -> bool {
 priv fn tl_sync_vector_from_anchors(mut a: App) {
     if a.vector_edit_id.is_none() { return }
     let .Some(ni) = a.d.idx_of(a.vector_edit_id) else { return }
-    let rule = match a.d.nodes[ni].vector {
-        .Some(vd) => vd.fill_rule,
-        .None => doc.FillRule.NonZero,
+    let (rule, op) = match a.d.nodes[ni].vector {
+        .Some(vd) => (vd.fill_rule, vd.bool_op),
+        .None => (doc.FillRule.NonZero, doc.BoolOp.Union),
     }
     let vd = vector.anchors_to_path(a.vector_anchors.view_of(), rule)
+    vd.bool_op = op
     a.d.nodes[ni].vector = .Some(move vd)
     a.d.nodes[ni].rev += 1u64
     a.d.bump()
@@ -759,7 +799,7 @@ priv fn tl_try_insert_vector_point(mut a: App, wp: geom.Pt, tol_world: f64) -> b
     a.d.nodes[ni].rev += 1u64
     a.d.bump()
     a.vector_anchors = move new_anchors
-    a.vector_sel_idx = sel_i
+    vop_select_one(mut a, sel_i)
     record_doc_undo(mut a, "Add anchor point", before)
     a.mark_doc_changed()
     true
@@ -1121,9 +1161,7 @@ priv fn tl_apply_knife_cut(mut a: App, wp0: geom.Pt, wp1: geom.Pt) -> bool {
         a.d.bump()
         up_record_undo_full(mut a, "Cut path", move before, created.view_of(), "")
         if a.vector_edit_id == id {
-            a.vector_edit_id = geom.NodeId.none()
-            a.vector_anchors.clear()
-            a.vector_sel_idx = -1i32
+            vop_end(mut a)
         }
         a.selection = move new_sel
         a.mark_doc_changed()
@@ -1141,7 +1179,7 @@ priv fn tl_apply_knife_cut(mut a: App, wp0: geom.Pt, wp1: geom.Pt) -> bool {
     a.d.bump()
     if a.vector_edit_id == id {
         a.vector_anchors = vector.extract_anchors(split_vd)
-        a.vector_sel_idx = -1i32
+        vop_clear_sel(mut a)
     }
     record_doc_undo(mut a, "Cut path", before)
     a.mark_doc_changed()
@@ -1155,7 +1193,7 @@ priv fn tl_finish_pen(mut a: App, mut ts: ToolSession, close: bool) -> bool {
         ts.pen_points.clear()
         a.preview_poly.clear()
         a.vector_anchors.clear()
-        a.vector_sel_idx = -1i32
+        vop_clear_sel(mut a)
         a.overlay_dirty = true
         return false
     }
@@ -1185,7 +1223,7 @@ priv fn tl_finish_pen(mut a: App, mut ts: ToolSession, close: bool) -> bool {
     ts.pen_points.clear()
     ts.pen_node = geom.NodeId.none()
     a.vector_anchors.clear()
-    a.vector_sel_idx = -1i32
+    vop_clear_sel(mut a)
     a.preview_poly.clear()
     a.tool = .Move
     a.cursor_id = scene.CUR_DEFAULT
@@ -1554,7 +1592,13 @@ priv fn tl_handle_dblclick(mut a: App, mut ts: ToolSession, wp: geom.Pt, mut req
         _ => {}
     }
 
+    // Direct select has done its work on the presses themselves, and so have clicks on edited points.
+    if a.tool is .DirectSelect { return tl_pack(TL_RET_PREVENT, a.cursor_id) }
+    if a.vector_edit_id.is_some() && (vop_has_sel(a) || !(tl_hit_vector_handle(a, wp) is .None)) {
+        return tl_pack(TL_RET_PREVENT, a.cursor_id)
+    }
     let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, false, a.scope_parent, a.selection.view_of())
+    if a.vector_edit_id.is_some() && hit == a.vector_edit_id { return tl_pack(TL_RET_PREVENT, a.cursor_id) }
     if hit.is_none() {
         if a.vector_edit_id.is_some() {
             up_exit_vector_edit(mut a)
@@ -1813,48 +1857,27 @@ priv fn tl_handle_down(
         }
     }
 
-    // Active vector edit mode handles take priority for Move/Pen/Bend.
-    if !(a.mode is .Dev) && a.vector_edit_id.is_some() && (a.tool is .Move || a.tool is .Bend || (a.tool is .Pen && ts.pen_points.is_empty())) {
+    // Direct select, and Move while points are being edited.
+    if !(a.mode is .Dev) && button == 0u32 && vop_down(mut a, mut ts, wp, shift) is .Some(r) { return r }
+
+    // Points and handles come first for Pen and Bend too.
+    if !(a.mode is .Dev) && a.vector_edit_id.is_some() && (a.tool is .Bend || (a.tool is .Pen && ts.pen_points.is_empty())) {
         let vh = tl_hit_vector_handle(a, wp)
-        match vh {
-            .VectorAnchor(i) => {
-                a.vector_sel_idx = i.to_i32()
-                ts.before_nodes = snapshot_nodes(a.d, [a.vector_edit_id])
-                ts.active_handle = vh
-                ts.drag = if a.tool is .Bend { .BendDrag } else { .VectorAnchor }
-                a.is_canvas_dragging = true
-                a.overlay_dirty = true
-                return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_MOVE)
-            }
-            .VectorIn(i) => {
-                a.vector_sel_idx = i.to_i32()
-                ts.before_nodes = snapshot_nodes(a.d, [a.vector_edit_id])
-                ts.active_handle = vh
-                ts.drag = .VectorIn
-                a.is_canvas_dragging = true
-                a.overlay_dirty = true
-                return tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
-            }
-            .VectorOut(i) => {
-                a.vector_sel_idx = i.to_i32()
-                ts.before_nodes = snapshot_nodes(a.d, [a.vector_edit_id])
-                ts.active_handle = vh
-                ts.drag = .VectorOut
-                a.is_canvas_dragging = true
-                a.overlay_dirty = true
-                return tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
-            }
-            _ => {
-                if a.tool is .Bend {
-                    if tl_hit_vector_edge(a, wp) is .Some((i0, i1, et, c1, c2)) {
-                        tl_begin_bend_edge(mut a, mut ts, i0, i1, et, c1, c2)
-                        return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
-                    }
-                } else if a.tool is .Move {
-                    up_exit_vector_edit(mut a)
-                    chrome = true
-                }
-            }
+        let grab: Option<(DragKind, u32)> = match vh {
+            .VectorAnchor(i) => .Some((if a.tool is .Bend { DragKind.BendDrag } else { DragKind.VectorAnchor }, i)),
+            .VectorIn(i) => .Some((DragKind.VectorIn, i)),
+            .VectorOut(i) => .Some((DragKind.VectorOut, i)),
+            _ => .None,
+        }
+        if grab is .Some((kind, i)) {
+            vop_select_one(mut a, i.to_i32())
+            ts.active_handle = vh
+            vop_begin(mut a, mut ts, kind, i.to_u64())
+            return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_MOVE)
+        }
+        if a.tool is .Bend && tl_hit_vector_edge(a, wp) is .Some((i0, i1, et, c1, c2)) {
+            tl_begin_bend_edge(mut a, mut ts, i0, i1, et, c1, c2)
+            return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
         }
     }
 
@@ -1879,7 +1902,7 @@ priv fn tl_handle_down(
     }
 
     match a.tool {
-        .Move | .Scale => {
+        .Move | .DirectSelect | .Scale => {
             if !(a.mode is .Dev) {
                 let show_proto = a.right_tab is .Prototype
                 let show_rad = a.tool is .Move && a.selection.len() == 1u64
@@ -2079,7 +2102,7 @@ priv fn tl_handle_down(
             ts.pen_points.push(an)
             a.vector_edit_id = geom.NodeId.none()
             a.vector_anchors = ts.pen_points.clone()
-            a.vector_sel_idx = (ts.pen_points.len() - 1u64).to_i32()
+            vop_select_one(mut a, (ts.pen_points.len() - 1u64).to_i32())
             ts.drag = .PenDrag
             a.is_canvas_dragging = true
             a.overlay_dirty = true
@@ -2104,9 +2127,10 @@ priv fn tl_handle_down(
                     if a.vector_edit_id.is_some() {
                         match tl_hit_vector_handle(a, wp) {
                             .VectorAnchor(i) => {
-                                a.vector_sel_idx = i.to_i32()
+                                vop_select_one(mut a, i.to_i32())
                                 ts.before_nodes = snapshot_nodes(a.d, [a.vector_edit_id])
                                 ts.active_handle = .VectorAnchor(i)
+                                ts.vec_idx = i.to_u64()
                                 ts.drag = .BendDrag
                                 a.is_canvas_dragging = true
                                 a.overlay_dirty = true
@@ -2734,9 +2758,18 @@ priv fn tl_handle_move(
                 a.cursor_id = cur
                 return tl_pack(if frame { TL_RET_FRAME } else { 0u32 }, cur)
             }
-            if !a.space_pan && (a.tool is .Move || a.tool is .Scale || a.tool is .Measure) {
+            if !a.space_pan && (a.tool is .Move || a.tool is .DirectSelect || a.tool is .Scale || a.tool is .Measure) {
+                let direct = a.tool is .DirectSelect
                 let on_handle = false
-                if !(a.mode is .Dev) {
+                if a.vector_edit_id.is_some() && (direct || a.tool is .Move) {
+                    cur = vop_hover_cursor(a, wp)
+                    on_handle = !direct || cur != scene.CUR_DEFAULT
+                    if on_handle && a.hovered.is_some() {
+                        a.hovered = geom.NodeId.none()
+                        a.overlay_dirty = true
+                        frame = true
+                    }
+                } else if !(a.mode is .Dev) && !direct {
                     let hh = scene.hit_test_selection_handles(a.d, a.selection.view_of(), wp, a.cam.zoom, a.right_tab is .Prototype, a.selection.len() == 1u64)
                     if !(hh is .None) {
                         let rot = if a.single_selected() is .Some(ni) { a.d.nodes[ni].rotation } else { 0.0 }
@@ -2745,7 +2778,7 @@ priv fn tl_handle_move(
                     }
                 }
                 if !on_handle {
-                    let nh = scene.hit_test_with_bvh(mut a.bvh, a.d, a.page_id, wp, a.cam.zoom, cmd || a.mode is .Dev, a.scope_parent, a.selection.view_of())
+                    let nh = scene.hit_test_with_bvh(mut a.bvh, a.d, a.page_id, wp, a.cam.zoom, cmd || direct || a.mode is .Dev, a.scope_parent, a.selection.view_of())
                     if nh != a.hovered {
                         a.hovered = nh
                         a.overlay_dirty = true
@@ -3195,42 +3228,26 @@ priv fn tl_handle_move(
             }
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_MOVE)
         }
-        .VectorAnchor | .VectorIn | .VectorOut | .BendDrag => {
-            let lp = match a.d.idx_of(a.vector_edit_id) {
-                .Some(ni) => match a.d.nodes[ni].world_xf.invert() { .Some(inv) => inv.apply(wp), .None => wp },
-                .None => wp,
+        .VectorAnchor | .VectorIn | .VectorOut | .VectorSegment | .VectorMarquee => {
+            if ts.drag is .VectorSegment && ts.moved && alt && !ts.alt_duped && vop_drag_copy(mut a, mut ts) {
+                return tl_handle_move(mut a, mut ts, sx, sy, wp, pressure, mods, ptype, mut reqs) | TL_RET_CHROME
             }
-            if a.vector_sel_idx >= 0i32 {
-                let i = a.vector_sel_idx.to_u64()
-                if i < a.vector_anchors.len() {
-                    let an = a.vector_anchors[i]
-                    match ts.drag {
-                        .VectorAnchor => {
-                            let d = lp.sub(an.pos)
-                            an.pos = lp
-                            if an.has_in { an.in_h = an.in_h.add(d) }
-                            if an.has_out { an.out_h = an.out_h.add(d) }
-                        }
-                        .VectorIn => {
-                            an.in_h = lp
-                            an.has_in = true
-                            if !alt && an.has_out {
-                                an.out_h = an.pos.add(an.pos.sub(lp))
-                            }
-                        }
-                        .VectorOut | .BendDrag => {
-                            an.out_h = lp
-                            an.has_out = true
-                            if !alt {
-                                an.in_h = an.pos.add(an.pos.sub(lp))
-                                an.has_in = true
-                            }
-                        }
-                        _ => {}
-                    }
-                    a.vector_anchors[i] = an
-                    tl_sync_vector_from_anchors(mut a)
+            let marquee = ts.drag is .VectorMarquee
+            vop_drag(mut a, mut ts, wp, shift, alt)
+            tl_pack(TL_RET_FRAME | TL_RET_PREVENT, if marquee { scene.CUR_DEFAULT } else { scene.CUR_MOVE })
+        }
+        .BendDrag => {
+            if ts.moved && ts.vec_idx < a.vector_anchors.len() {
+                let lp = vop_inv(a.d, a.vector_edit_id).apply(wp)
+                let an = a.vector_anchors[ts.vec_idx]
+                an.out_h = lp
+                an.has_out = true
+                if !alt {
+                    an.in_h = an.pos.add(an.pos.sub(lp))
+                    an.has_in = true
                 }
+                a.vector_anchors[ts.vec_idx] = an
+                tl_sync_vector_from_anchors(mut a)
             }
             tl_pack(TL_RET_FRAME | TL_RET_PREVENT, scene.CUR_CROSSHAIR)
         }
@@ -3772,14 +3789,8 @@ priv fn tl_handle_up(
                 }
             }
         }
-        .VectorAnchor | .VectorIn | .VectorOut | .BendDrag | .BendEdge => {
-            if ts.moved {
-                let before = std.mem.replace(mut ts.before_nodes, [])
-                let lbl = if dk is .BendEdge { "Bend edge" } else { "Edit vector" }
-                record_doc_undo(mut a, lbl, before)
-                a.mark_doc_changed()
-                chrome = true
-            }
+        .VectorAnchor | .VectorIn | .VectorOut | .VectorSegment | .VectorMarquee | .BendDrag | .BendEdge => {
+            if vop_up(mut a, mut ts, dk, (mods & scene.MOD_SHIFT) != 0u32) { chrome = true }
         }
         .DrawEraser => {
             if !ts.before_nodes.is_empty() {
@@ -4189,6 +4200,11 @@ pub fn handle_pointer(
         ts.last_pressure = pressure
         ts.last_ptype = ptype
         ts.edge_pan_armed = tl_edge_pan_init_armed(a.cam, sx, sy)
+        // A press on the canvas ends a warp preview and does nothing else. Panning leaves it open.
+        if a.warp_active && button != 1u32 && !a.space_pan && (mods & scene.MOD_SPACE) == 0u32 && !(a.tool is .Hand) {
+            let _ = vop_cancel_warp(mut a, mut reqs)
+            return tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_DEFAULT)
+        }
         return tl_handle_down(mut a, mut ts, sx, sy, wp, pressure, button, mods, pid, ptype, mut reqs)
     }
     if kind == scene.PTR_MOVE {
@@ -4216,6 +4232,19 @@ pub fn handle_pointer(
         a.is_canvas_dragging = false
         a.overlay_dirty = true
         return tl_pack(TL_RET_FRAME, a.cursor_id)
+    }
+    if kind == scene.PTR_CANCEL && (ts.drag is .VectorAnchor | .VectorIn | .VectorOut | .VectorSegment | .VectorMarquee) {
+        vop_drag_cancel(mut a, mut ts)
+        ts.drag = .None
+        ts.dbl_armed = false
+        ts.click_count = 0u32
+        ts.vec_narrow = 0u8
+        ts.before_nodes.clear()
+        ts.active_handle = .None
+        a.is_canvas_dragging = false
+        a.overlay_dirty = true
+        a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
+        return tl_pack(TL_RET_FRAME | TL_RET_CHROME, a.cursor_id)
     }
     if kind == scene.PTR_CANCEL && (ts.drag is .Resize | .ScaleDrag | .Rotate | .Radius | .Move) {
         let was_resize = ts.drag is .Resize
@@ -4331,7 +4360,7 @@ priv const TL_EDGE_BOTTOM: u32 = 8u32
 priv fn tl_edge_pan_drag_ok(k: DragKind) -> bool {
     match k {
         .Move | .Marquee | .Resize | .ScaleDrag | .CreateShape | .CreateText
-        | .ProtoNoodle | .GradHandle | .VectorAnchor | .VectorIn | .VectorOut
+        | .ProtoNoodle | .GradHandle | .VectorAnchor | .VectorIn | .VectorOut | .VectorSegment | .VectorMarquee
         | .PenDrag | .BendDrag | .BendEdge | .KnifeDrag | .MeasureDrag
         | .DrawLasso | .PhotoMarquee | .PhotoObjectBox | .PhotoLasso => true,
         _ => false,
@@ -4586,6 +4615,9 @@ pub fn build_overlay_input(a: App, ts: ToolSession) -> scene.OverlayInput {
         vector_edit_id: a.vector_edit_id,
         vector_anchors: a.vector_anchors.clone(),
         vector_sel_idx: a.vector_sel_idx,
+        vector_sel: a.vector_sel.clone(),
+        vector_sel_segs: a.vector_sel_segs.clone(),
+        vector_peers: a.vector_peers.clone(),
         preview_poly: a.preview_poly.clone(),
         preview_poly_closed: a.preview_poly_closed,
         preview_poly_dashed: a.preview_poly_dashed,
@@ -4602,7 +4634,8 @@ pub fn build_overlay_input(a: App, ts: ToolSession) -> scene.OverlayInput {
         show_auto_layout_hints: a.mode is .Design && a.selection.len() == 1u64 && !eff_dragging && a.editing_text.is_none(),
         active_guide_id: ts.active_guide_id,
         dark_theme: a.dark,
-        read_only: a.mode is .Dev,
+        // Direct select never resizes, so it shows the box without its handles.
+        read_only: a.mode is .Dev || a.tool is .DirectSelect,
         hide_selection_chrome: hide_sel,
     }
     te_populate_overlay(a, mut inp)

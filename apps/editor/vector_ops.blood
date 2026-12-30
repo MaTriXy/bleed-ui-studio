@@ -1,0 +1,1944 @@
+/// Vector editing past a single point: direct selection, marquees over points, moving, lining up,
+/// joining, duplicating and deleting points and segments, plus the live warp and 3D edits.
+/// `tools.blood` routes the pointer here and `update.blood` the messages.
+namespace editor
+
+/// Other vectors that can hold selected points at once.
+priv const VOP_MAX_PEERS: u64 = 8u64
+priv const VOP_ANCHOR_TOL_PX: f64 = 8.0
+priv const VOP_SEG_TOL_PX: f64 = 7.0
+priv const VOP_EXPAND_FACETS: u32 = 2048u32
+
+// ── Boxes ────────────────────────────────────────────────────────────────────
+
+/// Fits a vector's box to its path. Returns how far the path's own coordinates shifted.
+priv fn vop_fit_box(mut d: doc.Doc, id: geom.NodeId) -> geom.Pt {
+    let none = geom.Pt.zero()
+    let .Some(ni) = d.idx_of(id) else { return none }
+    let .Some(vd) = d.nodes[ni].vector else { return none }
+    let (norm, b) = vector.normalize_path(vd)
+    if !b.is_valid() { return none }
+    let same = std.f64.abs(b.x) <= 1.0e-6 && std.f64.abs(b.y) <= 1.0e-6
+        && std.f64.abs(d.nodes[ni].w - geom.max_f64(1.0, b.w)) <= 1.0e-6
+        && std.f64.abs(d.nodes[ni].h - geom.max_f64(1.0, b.h)) <= 1.0e-6
+    if same { return none }
+    let xf = d.nodes[ni].local_transform()
+    let nv = norm
+    nv.bool_op = vd.bool_op
+    d.nodes[ni].vector = .Some(move nv)
+    vector.put_box(mut d.nodes[ni], xf, b)
+    d.nodes[ni].rev += 1u64
+    d.recompute_subtree_transforms(id)
+    d.bump()
+    b.origin()
+}
+
+priv fn vop_shift_anchors(mut list: Vec<vector.Anchor>, by: geom.Pt) {
+    if by.x == 0.0 && by.y == 0.0 { return }
+    for i in 0u64..list.len() {
+        let an = list[i]
+        an.pos = an.pos.sub(by)
+        an.in_h = an.in_h.sub(by)
+        an.out_h = an.out_h.sub(by)
+        list[i] = an
+    }
+}
+
+/// Fits the boxes of every vector in the edit. The points keep their indices.
+priv fn vop_refit(mut a: App) {
+    if a.vector_edit_id.is_some() {
+        let by = vop_fit_box(mut a.d, a.vector_edit_id)
+        vop_shift_anchors(mut a.vector_anchors, by)
+    }
+    for k in 0u64..a.vector_peers.len() {
+        let by = vop_fit_box(mut a.d, a.vector_peers[k].id)
+        vop_shift_anchors(mut a.vector_peers[k].anchors, by)
+    }
+}
+
+/// Fits the boxes and records one undo step. Fitting first keeps the box and the path in the same
+/// step, so undo brings both back.
+priv fn vop_commit(mut a: App, label: str, move before: Vec<doc.Node>, key: str) {
+    vop_refit(mut a)
+    up_record_undo_full(mut a, label, move before, [], key)
+    a.mark_doc_changed()
+}
+
+// ── Selection ────────────────────────────────────────────────────────────────
+
+priv fn vop_sync_idx(mut a: App) {
+    let n = a.vector_sel.len()
+    a.vector_sel_idx = if n == 0u64 { -1i32 } else { a.vector_sel[n - 1u64].to_i32() }
+}
+
+pub fn vop_clear_sel(mut a: App) {
+    a.vector_sel.clear()
+    a.vector_sel_segs.clear()
+    a.vector_peers.clear()
+    a.vector_sel_idx = -1i32
+}
+
+/// Selects these points of the edited vector and nothing else.
+pub fn vop_select(mut a: App, move sel: Vec<u64>) {
+    vop_clear_sel(mut a)
+    a.vector_sel = move sel
+    vop_sync_idx(mut a)
+}
+
+pub fn vop_select_one(mut a: App, i: i32) {
+    if i < 0i32 { vop_clear_sel(mut a); return }
+    vop_select(mut a, [i.to_u64()])
+}
+
+/// Drops the whole edit without touching the layer.
+pub fn vop_end(mut a: App) {
+    a.vector_edit_id = geom.NodeId.none()
+    a.vector_anchors.clear()
+    vop_clear_sel(mut a)
+}
+
+/// Back to the Move tool, in the belt too.
+pub fn vop_use_move(mut a: App) {
+    a.tool = .Move
+    if a.slot_move is .DirectSelect { a.slot_move = .Move }
+    if a.slot_draw_move is .DirectSelect { a.slot_draw_move = .Move }
+    a.cursor_id = tl_cursor_for_app(a, a.tool, a.space_pan)
+}
+
+pub fn vop_has_sel(a: App) -> bool { !a.vector_sel.is_empty() || !a.vector_sel_segs.is_empty() || !a.vector_peers.is_empty() }
+
+/// The edited vector's points that move together: selected ones and the ends of selected segments.
+priv fn vop_points(a: App) -> Vec<u64> {
+    let n = a.vector_anchors.len()
+    let on: Vec<bool> = Vec.filled(n, false)
+    for i in 0u64..a.vector_sel.len() { if a.vector_sel[i] < n { on[a.vector_sel[i]] = true } }
+    for i in 0u64..a.vector_sel_segs.len() {
+        let (p, q) = a.vector_sel_segs[i]
+        if p < n { on[p] = true }
+        if q < n { on[q] = true }
+    }
+    let out: Vec<u64> = []
+    for i in 0u64..n { if on[i] { out.push(i) } }
+    out
+}
+
+/// How many points line up or spread out together, on all vectors in the edit.
+pub fn vop_point_count(a: App) -> u64 {
+    if a.vector_edit_id.is_none() { return 0u64 }
+    let n = vop_points(a).len()
+    for i in 0u64..a.vector_peers.len() { n += a.vector_peers[i].sel.len() }
+    n
+}
+
+/// Reads points back from the document after undo, redo or a remote change.
+pub fn vop_reload(mut a: App) {
+    if a.vector_edit_id.is_none() { return }
+    let main: Option<Vec<vector.Anchor>> = match a.d.idx_of(a.vector_edit_id) {
+        .Some(ni) => if a.d.nodes[ni].deleted { .None } else { match a.d.nodes[ni].vector { .Some(vd) => .Some(vector.extract_anchors(vd)), .None => .None } },
+        .None => .None,
+    }
+    let .Some(fresh) = main else { vop_end(mut a); return }
+    let n = fresh.len()
+    a.vector_anchors = move fresh
+    a.vector_sel.retain({ i => i < n })
+    a.vector_sel_segs.retain({ s => s.0 < n && s.1 < n })
+    let peers = std.mem.replace(mut a.vector_peers, [])
+    for k in 0u64..peers.len() {
+        let id = peers[k].id
+        if a.d.idx_of(id) is .Some(pi) && !a.d.nodes[pi].deleted && a.d.nodes[pi].vector is .Some(vd) {
+            let anchors = vector.extract_anchors(vd)
+            let pn = anchors.len()
+            let sel: Vec<u64> = []
+            for i in 0u64..peers[k].sel.len() { if peers[k].sel[i] < pn { sel.push(peers[k].sel[i]) } }
+            if !sel.is_empty() { a.vector_peers.push(scene.VectorEditPeer { id, anchors, sel }) }
+        }
+    }
+    vop_sync_idx(mut a)
+    a.overlay_dirty = true
+}
+
+priv fn vop_toggle(mut list: Vec<u64>, i: u64) -> bool {
+    if list.contains(i) {
+        list.retain({ x => x != i })
+        return false
+    }
+    list.push(i)
+    true
+}
+
+priv fn vop_xf(d: doc.Doc, id: geom.NodeId) -> geom.Affine {
+    match d.idx_of(id) { .Some(ni) => d.nodes[ni].world_xf, .None => geom.Affine.identity() }
+}
+
+priv fn vop_inv(d: doc.Doc, id: geom.NodeId) -> geom.Affine { vop_xf(d, id).invert() ?? geom.Affine.identity() }
+
+// ── Shapes under the pointer ─────────────────────────────────────────────────
+
+/// A shape whose points can be edited. Photos stay boxes, so a click on one never turns it into a path.
+priv fn vop_can_edit(d: doc.Doc, id: geom.NodeId) -> bool {
+    let .Some(ni) = d.idx_of(id) else { return false }
+    let n = d.nodes[ni]
+    if n.deleted || n.locked || !n.visible { return false }
+    match n.kind {
+        .Vector => n.vector is .Some(_),
+        .Rect | .Ellipse | .Polygon | .Star | .Line | .Arrow => !n.has_image_fill(),
+        _ => false,
+    }
+}
+
+/// A layer's outline in its own space, without changing the layer.
+priv fn vop_flat_path(n: doc.Node) -> Option<doc.VectorData> {
+    match n.vector {
+        .Some(vd) => .Some(vd.clone()),
+        .None => match n.kind {
+            .Rect | .Ellipse | .Polygon | .Star | .Line | .Arrow => .Some(vector.shape_to_path(n.kind, n.w, n.h, n.radii, n.shape)),
+            _ => .None,
+        },
+    }
+}
+
+priv fn vop_near_anchor(anchors: [vector.Anchor], xf: geom.Affine, wp: geom.Pt, zoom: f64) -> Option<u64> {
+    let tol = VOP_ANCHOR_TOL_PX / geom.max_f64(0.01, zoom)
+    let best = tol * tol
+    let hit: Option<u64> = .None
+    for i in 0u64..anchors.len() {
+        let d2 = xf.apply(anchors[i].pos).dist_sq(wp)
+        if d2 <= best { best = d2; hit = .Some(i) }
+    }
+    hit
+}
+
+/// Every vector on show and unlocked under `id`, front to back. `lines` adds plain lines and arrows.
+priv fn vop_walk(d: doc.Doc, id: geom.NodeId, lines: bool, depth: u32, mut out: Vec<geom.NodeId>) {
+    if depth > 64u32 { return }
+    let .Some(pi) = d.idx_of(id) else { return }
+    let k = d.nodes[pi].children.len()
+    while k > 0u64 {
+        k -= 1u64
+        let cid = d.nodes[pi].children[k]
+        let .Some(ci) = d.idx_of(cid) else { continue }
+        let c = d.nodes[ci]
+        if c.deleted || !c.visible || c.locked { continue }
+        if (c.kind is .Vector && c.vector is .Some(_)) || (lines && (c.kind is .Line || c.kind is .Arrow)) { out.push(cid) }
+        if !c.children.is_empty() { vop_walk(d, cid, lines, depth + 1u32, mut out) }
+    }
+}
+
+/// The point of another vector under the pointer.
+priv fn vop_other_anchor(a: App, wp: geom.Pt) -> Option<(geom.NodeId, u64)> {
+    let pad = VOP_ANCHOR_TOL_PX / geom.max_f64(0.01, a.cam.zoom)
+    let ids: Vec<geom.NodeId> = []
+    vop_walk(a.d, a.page_id, true, 0u32, mut ids)
+    for i in 0u64..ids.len() {
+        if ids[i] == a.vector_edit_id { continue }
+        let .Some(ni) = a.d.idx_of(ids[i]) else { continue }
+        if !a.d.nodes[ni].world_bounds.expand(pad).contains(wp) { continue }
+        let .Some(vd) = vop_flat_path(a.d.nodes[ni]) else { continue }
+        if vop_near_anchor(vector.extract_anchors(vd).view_of(), a.d.nodes[ni].world_xf, wp, a.cam.zoom) is .Some(k) {
+            return .Some((ids[i], k))
+        }
+    }
+    .None
+}
+
+/// Turns a plain shape into a vector in place, as one undo step.
+priv fn vop_to_vector(mut a: App, id: geom.NodeId) -> bool {
+    let .Some(ni) = a.d.idx_of(id) else { return false }
+    if a.d.nodes[ni].vector is .Some(_) { return true }
+    let .Some(p) = vop_flat_path(a.d.nodes[ni]) else { return false }
+    let before = snapshot_nodes(a.d, [id])
+    a.d.nodes[ni].kind = .Vector
+    a.d.nodes[ni].vector = .Some(move p)
+    // The path already has the round corners in it.
+    a.d.nodes[ni].radii = geom.Radii.zero()
+    a.d.nodes[ni].rev += 1u64
+    a.d.bump()
+    record_doc_undo(mut a, "Convert to vector", before)
+    a.mark_doc_changed()
+    true
+}
+
+priv fn vop_toggle_peer(mut a: App, id: geom.NodeId, i: u64) {
+    for k in 0u64..a.vector_peers.len() {
+        if a.vector_peers[k].id != id { continue }
+        let _ = vop_toggle(mut a.vector_peers[k].sel, i)
+        if a.vector_peers[k].sel.is_empty() { let _ = a.vector_peers.try_remove(k) }
+        return
+    }
+    if a.vector_peers.len() >= VOP_MAX_PEERS || !vop_to_vector(mut a, id) { return }
+    if a.d.idx_of(id) is .Some(ni) && a.d.nodes[ni].vector is .Some(vd) {
+        a.vector_peers.push(scene.VectorEditPeer { id, anchors: vector.extract_anchors(vd), sel: [i] })
+    }
+}
+
+/// Starts editing `id` with nothing selected.
+priv fn vop_enter(mut a: App, id: geom.NodeId) -> bool {
+    if a.vector_edit_id.is_some() { up_exit_vector_edit(mut a) }
+    a.selection = [id]
+    let ok = up_enter_vector_edit(mut a)
+    vop_clear_sel(mut a)
+    a.rebuild_flat_layers()
+    ok
+}
+
+// ── Pointer ──────────────────────────────────────────────────────────────────
+
+priv fn vop_edit_ids(a: App) -> Vec<geom.NodeId> {
+    let ids: Vec<geom.NodeId> = [a.vector_edit_id]
+    for i in 0u64..a.vector_peers.len() { ids.push(a.vector_peers[i].id) }
+    ids
+}
+
+/// Keeps the points as they are now, so every move is measured from the press and nothing drifts.
+priv fn vop_begin(mut a: App, mut ts: ToolSession, kind: DragKind, i: u64) {
+    let ids = vop_edit_ids(a)
+    ts.before_nodes = snapshot_nodes(a.d, ids.view_of())
+    ts.vec_anchors0 = a.vector_anchors.clone()
+    ts.vec_peers0 = a.vector_peers.clone()
+    ts.vec_idx = i
+    ts.drag = kind
+    a.is_canvas_dragging = true
+    a.overlay_dirty = true
+}
+
+priv fn vop_begin_marquee(mut a: App, mut ts: ToolSession, wp: geom.Pt, shift: bool, target: geom.NodeId) {
+    ts.vec_sel0 = if shift { a.vector_sel.clone() } else { [] }
+    ts.vec_peers0 = if shift { a.vector_peers.clone() } else { [] }
+    ts.vec_main0 = a.vector_edit_id
+    ts.vec_target = target
+    ts.vec_cands.clear()
+    ts.before_nodes.clear()
+    ts.drag = .VectorMarquee
+    a.marquee = .Some(geom.Rect.new(wp.x, wp.y, 0.0, 0.0))
+    a.is_canvas_dragging = true
+    a.overlay_dirty = true
+}
+
+/// Selects what is under the pointer on the edited vector and starts dragging it.
+priv fn vop_press_own(mut a: App, mut ts: ToolSession, wp: geom.Pt, shift: bool) -> bool {
+    match tl_hit_vector_handle(a, wp) {
+        .VectorAnchor(i) => {
+            let ix = i.to_u64()
+            if shift {
+                if !vop_toggle(mut a.vector_sel, ix) {
+                    vop_sync_idx(mut a)
+                    a.overlay_dirty = true
+                    return true
+                }
+            } else if a.vector_sel.contains(ix) {
+                // Keep the others, so they all move. A click without a drag narrows to this one.
+                ts.vec_narrow = 1u8
+            } else {
+                vop_select(mut a, [ix])
+            }
+            vop_sync_idx(mut a)
+            ts.active_handle = .VectorAnchor(i)
+            vop_begin(mut a, mut ts, .VectorAnchor, ix)
+            return true
+        }
+        .VectorIn(i) => {
+            if !a.vector_sel.contains(i.to_u64()) { vop_select(mut a, [i.to_u64()]) }
+            ts.active_handle = .VectorIn(i)
+            vop_begin(mut a, mut ts, .VectorIn, i.to_u64())
+            return true
+        }
+        .VectorOut(i) => {
+            if !a.vector_sel.contains(i.to_u64()) { vop_select(mut a, [i.to_u64()]) }
+            ts.active_handle = .VectorOut(i)
+            vop_begin(mut a, mut ts, .VectorOut, i.to_u64())
+            return true
+        }
+        _ => {}
+    }
+    if shift && vop_other_anchor(a, wp) is .Some((id, k)) {
+        vop_toggle_peer(mut a, id, k)
+        a.overlay_dirty = true
+        return true
+    }
+    let .Some((i0, i1, _, _, _)) = tl_hit_vector_edge(a, wp, VOP_SEG_TOL_PX) else { return false }
+    let seg = (i0.to_u64(), i1.to_u64())
+    let on = a.vector_sel_segs.contains(seg)
+    if shift {
+        if on {
+            a.vector_sel_segs.retain({ s => s != seg })
+            a.overlay_dirty = true
+            return true
+        }
+        a.vector_sel_segs.push(seg)
+    } else if on {
+        ts.vec_narrow = 2u8
+    } else {
+        vop_clear_sel(mut a)
+        a.vector_sel_segs.push(seg)
+    }
+    ts.vec_seg = seg
+    vop_begin(mut a, mut ts, .VectorSegment, seg.0)
+    true
+}
+
+/// A press with Direct select, or with Move while points are being edited. `.None` leaves the press
+/// to the normal tools.
+priv fn vop_down(mut a: App, mut ts: ToolSession, wp: geom.Pt, shift: bool) -> Option<u32> {
+    let direct = a.tool is .DirectSelect
+    let editing = a.vector_edit_id.is_some()
+    if !direct && !(a.tool is .Move && editing) { return .None }
+    ts.vec_narrow = 0u8
+    ts.vec_target = geom.NodeId.none()
+    let ret = tl_pack(TL_RET_FRAME | TL_RET_CHROME | TL_RET_PREVENT, scene.CUR_DEFAULT)
+    if editing && vop_press_own(mut a, mut ts, wp, shift) { return .Some(ret) }
+
+    let hit = scene.hit_test(a.d, a.page_id, wp, a.cam.zoom, true, geom.NodeId.none(), [])
+    let own = hit.is_some() && editing && (hit == a.vector_edit_id || a.d.is_ancestor(hit, a.vector_edit_id))
+    if !direct {
+        // With Move, another layer means the user is done with these points.
+        if hit.is_some() && !own {
+            up_exit_vector_edit(mut a)
+            if !shift { a.selection.clear() }
+            a.chrome_dirty = true
+            return .None
+        }
+        vop_begin_marquee(mut a, mut ts, wp, shift, geom.NodeId.none())
+        return .Some(ret)
+    }
+    if hit.is_some() && hit != a.vector_edit_id && vop_can_edit(a.d, hit) && !(shift && editing) {
+        // On an edge or a corner the press grabs it at once. Inside the shape it waits, since it may
+        // be the start of a marquee over whatever lies on top of the shape.
+        if a.d.idx_of(hit) is .Some(ni) && vop_flat_path(a.d.nodes[ni]) is .Some(vd) {
+            let anchors = vector.extract_anchors(vd)
+            let xf = a.d.nodes[ni].world_xf
+            let near = vop_near_anchor(anchors.view_of(), xf, wp, a.cam.zoom) is .Some(_)
+                || tl_nearest_edge(anchors.view_of(), xf, wp, VOP_SEG_TOL_PX / geom.max_f64(0.01, a.cam.zoom)) is .Some(_)
+            if near && vop_enter(mut a, hit) {
+                let _ = vop_press_own(mut a, mut ts, wp, false)
+                return .Some(ret)
+            }
+        }
+        vop_begin_marquee(mut a, mut ts, wp, shift, hit)
+        return .Some(ret)
+    }
+    vop_begin_marquee(mut a, mut ts, wp, shift, geom.NodeId.none())
+    .Some(ret)
+}
+
+priv fn vop_write_peer(mut a: App, k: u64) {
+    let .Some(ni) = a.d.idx_of(a.vector_peers[k].id) else { return }
+    let .Some(old) = a.d.nodes[ni].vector else { return }
+    let vd = vector.anchors_to_path(a.vector_peers[k].anchors.view_of(), old.fill_rule)
+    vd.bool_op = old.bool_op
+    a.d.nodes[ni].vector = .Some(move vd)
+    a.d.nodes[ni].rev += 1u64
+    a.d.bump()
+}
+
+/// Moves the selected points by a page distance from where `own` and `peers` had them.
+priv fn vop_move_from(mut a: App, own: [vector.Anchor], peers: [scene.VectorEditPeer], dx: f64, dy: f64) {
+    let by = geom.Pt.new(dx, dy)
+    let pts = vop_points(a)
+    let list: Vec<vector.Anchor> = Vec.with_capacity(own.len())
+    for i in 0u64..own.len() { list.push(own[i]) }
+    let l = vop_inv(a.d, a.vector_edit_id).apply_vec(by)
+    let _ = vector.move_anchors(mut list, pts.view_of(), l.x, l.y)
+    a.vector_anchors = move list
+    tl_sync_vector_from_anchors(mut a)
+    for k in 0u64..std.num.min(a.vector_peers.len(), peers.len()) {
+        let pl = peers[k].anchors.clone()
+        let lp = vop_inv(a.d, peers[k].id).apply_vec(by)
+        let _ = vector.move_anchors(mut pl, peers[k].sel.view_of(), lp.x, lp.y)
+        a.vector_peers[k].anchors = move pl
+        vop_write_peer(mut a, k)
+    }
+}
+
+priv fn vop_marquee_move(mut a: App, mut ts: ToolSession, wp: geom.Pt, shift: bool) {
+    let r = geom.Rect.from_points(ts.start_world, wp)
+    a.marquee = .Some(r)
+    a.overlay_dirty = true
+    let main = ts.vec_main0
+    if main.is_some() {
+        let next = ts.vec_sel0.clone()
+        let hits = vector.anchors_in_rect(a.vector_anchors.view_of(), vop_xf(a.d, main), r)
+        let had: Vec<bool> = Vec.filled(a.vector_anchors.len(), false)
+        for i in 0u64..next.len() { if next[i] < had.len() { had[next[i]] = true } }
+        for i in 0u64..hits.len() { if !had[hits[i]] { next.push(hits[i]) } }
+        a.vector_sel = move next
+        if !shift { a.vector_sel_segs.clear() }
+    }
+    if a.tool is .DirectSelect {
+        if ts.vec_cands.is_empty() { vop_walk(a.d, a.page_id, false, 0u32, mut ts.vec_cands) }
+        let found = ts.vec_peers0.clone()
+        for c in 0u64..ts.vec_cands.len() {
+            let id = ts.vec_cands[c]
+            if id == main || found.len() > VOP_MAX_PEERS { continue }
+            let .Some(ni) = a.d.idx_of(id) else { continue }
+            if !a.d.nodes[ni].world_bounds.expand(1.0).intersects(r) { continue }
+            let .Some(vd) = a.d.nodes[ni].vector else { continue }
+            let anchors = vector.extract_anchors(vd)
+            let hits = vector.anchors_in_rect(anchors.view_of(), a.d.nodes[ni].world_xf, r)
+            if hits.is_empty() { continue }
+            let at = found.len()
+            for k in 0u64..found.len() { if found[k].id == id { at = k } }
+            if at == found.len() { found.push(scene.VectorEditPeer { id, anchors, sel: [] }) }
+            for h in 0u64..hits.len() { if !found[at].sel.contains(hits[h]) { found[at].sel.push(hits[h]) } }
+        }
+        // Coming from outside an edit, the first vector caught becomes the one being edited.
+        if main.is_none() {
+            if found.is_empty() {
+                vop_end(mut a)
+                a.selection.clear()
+            } else {
+                let first = found[0u64].clone()
+                let _ = found.try_remove(0u64)
+                a.vector_edit_id = first.id
+                a.vector_anchors = first.anchors.clone()
+                a.vector_sel = first.sel.clone()
+                a.selection = [first.id]
+            }
+        }
+        if found.len() > VOP_MAX_PEERS { found.truncate(VOP_MAX_PEERS) }
+        a.vector_peers = move found
+    }
+    vop_sync_idx(mut a)
+}
+
+/// One pointer move of a point, handle, segment or marquee drag. Returns the drag it became.
+priv fn vop_drag(mut a: App, mut ts: ToolSession, wp: geom.Pt, shift: bool, alt: bool) {
+    if !ts.moved { return }
+    if ts.drag is .VectorMarquee { vop_marquee_move(mut a, mut ts, wp, shift); return }
+    let dx = wp.x - ts.start_world.x
+    let dy = wp.y - ts.start_world.y
+    if shift {
+        if std.f64.abs(dx) >= std.f64.abs(dy) { dy = 0.0 } else { dx = 0.0 }
+    }
+    match ts.drag {
+        .VectorAnchor | .VectorSegment => {
+            let own = ts.vec_anchors0.clone()
+            let peers = ts.vec_peers0.clone()
+            vop_move_from(mut a, own.view_of(), peers.view_of(), dx, dy)
+        }
+        .VectorIn | .VectorOut => {
+            let i = ts.vec_idx
+            if i >= ts.vec_anchors0.len() || i >= a.vector_anchors.len() { return }
+            let by = vop_inv(a.d, a.vector_edit_id).apply_vec(geom.Pt.new(dx, dy))
+            let an = ts.vec_anchors0[i]
+            let mirror = !alt
+            if ts.drag is .VectorIn {
+                an.in_h = an.in_h.add(by)
+                an.has_in = true
+                if mirror && an.has_out { an.out_h = an.pos.add(an.pos.sub(an.in_h)) }
+            } else {
+                an.out_h = an.out_h.add(by)
+                an.has_out = true
+                if mirror { an.in_h = an.pos.add(an.pos.sub(an.out_h)); an.has_in = true }
+            }
+            a.vector_anchors[i] = an
+            tl_sync_vector_from_anchors(mut a)
+        }
+        _ => {}
+    }
+}
+
+/// Option-dragging a segment pulls a copy off as its own layer and carries on as a normal move.
+priv fn vop_drag_copy(mut a: App, mut ts: ToolSession) -> bool {
+    let src = a.vector_edit_id
+    vop_restore(mut a, mut ts)
+    let .Some(nid) = vop_copy_segments(mut a) else { return false }
+    up_exit_vector_edit(mut a)
+    a.selection = [nid]
+    vop_use_move(mut a)
+    tl_capture_selection(a, mut ts)
+    ts.before_nodes.clear()
+    ts.alt_duped = true
+    ts.alt_orig_sel = [src]
+    ts.drag = .Move
+    a.rebuild_flat_layers()
+    true
+}
+
+/// Puts the points back where they were at the press.
+priv fn vop_restore(mut a: App, mut ts: ToolSession) {
+    if a.vector_edit_id.is_none() || ts.vec_anchors0.len() != a.vector_anchors.len() { return }
+    a.vector_anchors = ts.vec_anchors0.clone()
+    tl_sync_vector_from_anchors(mut a)
+    for k in 0u64..std.num.min(a.vector_peers.len(), ts.vec_peers0.len()) {
+        a.vector_peers[k].anchors = ts.vec_peers0[k].anchors.clone()
+        vop_write_peer(mut a, k)
+    }
+}
+
+priv fn vop_drag_cancel(mut a: App, mut ts: ToolSession) {
+    if ts.drag is .VectorMarquee {
+        a.marquee = .None
+        if ts.vec_main0.is_none() { vop_end(mut a); a.selection.clear() }
+        else {
+            a.vector_sel = ts.vec_sel0.clone()
+            a.vector_peers = ts.vec_peers0.clone()
+            vop_sync_idx(mut a)
+        }
+    } else if ts.moved {
+        vop_restore(mut a, mut ts)
+    }
+}
+
+/// The end of a drag that `vop_down` started. Returns true when the panels need a redraw.
+priv fn vop_up(mut a: App, mut ts: ToolSession, dk: DragKind, shift: bool) -> bool {
+    if dk is .VectorMarquee {
+        a.marquee = .None
+        a.overlay_dirty = true
+        if ts.moved {
+            vop_sync_idx(mut a)
+        } else if ts.vec_target.is_some() {
+            let _ = vop_enter(mut a, ts.vec_target)
+        } else if a.vector_edit_id.is_some() {
+            // The first click on nothing drops the points, the next one leaves the edit.
+            if vop_has_sel(a) { if !shift { vop_clear_sel(mut a) } } else { up_exit_vector_edit(mut a) }
+        } else {
+            a.selection.clear()
+        }
+        a.rebuild_flat_layers()
+        return true
+    }
+    if ts.moved {
+        let label = match dk { .BendEdge => "Bend edge", .VectorSegment => "Move segment", .VectorAnchor => "Move points", _ => "Edit vector" }
+        let before = std.mem.replace(mut ts.before_nodes, [])
+        vop_commit(mut a, label, move before, "")
+    } else if ts.vec_narrow == 1u8 {
+        vop_select(mut a, [ts.vec_idx])
+    } else if ts.vec_narrow == 2u8 {
+        let seg = ts.vec_seg
+        vop_clear_sel(mut a)
+        a.vector_sel_segs.push(seg)
+    }
+    ts.vec_narrow = 0u8
+    true
+}
+
+/// Hovering while points are being edited: the pointer says what a press would grab.
+priv fn vop_hover_cursor(a: App, wp: geom.Pt) -> u32 {
+    match tl_hit_vector_handle(a, wp) {
+        .None => if tl_hit_vector_edge(a, wp, VOP_SEG_TOL_PX) is .Some(_) { scene.CUR_POINTER } else { scene.CUR_DEFAULT },
+        _ => scene.CUR_MOVE,
+    }
+}
+
+// ── Commands on points and segments ──────────────────────────────────────────
+
+/// Redraws after a command. A layer placed by its parent may have changed size.
+priv fn vop_done(mut a: App, mut reqs: Vec<SideReq>) {
+    let flows = match a.d.idx_of(a.vector_edit_id) { .Some(ni) => vr_parent_flows(a, ni), .None => true }
+    up_after_doc_edit(mut a, flows, mut reqs)
+}
+
+pub fn vop_select_all(mut a: App) -> bool {
+    if a.vector_edit_id.is_none() { return false }
+    let all: Vec<u64> = []
+    for i in 0u64..a.vector_anchors.len() { all.push(i) }
+    vop_select(mut a, move all)
+    a.overlay_dirty = true
+    true
+}
+
+/// Moves the selected points. False when there are none, so the arrow keys can move the layer.
+pub fn vop_nudge(mut a: App, dx: f64, dy: f64, mut reqs: Vec<SideReq>) -> bool {
+    if a.vector_edit_id.is_none() || !vop_has_sel(a) { return false }
+    let ids = vop_edit_ids(a)
+    let before = snapshot_nodes(a.d, ids.view_of())
+    let own = a.vector_anchors.clone()
+    let peers = a.vector_peers.clone()
+    vop_move_from(mut a, own.view_of(), peers.view_of(), dx, dy)
+    vop_commit(mut a, "Nudge points", move before, "nudge-points")
+    vop_done(mut a, mut reqs)
+    true
+}
+
+/// Lines up or spreads out the selected points as they sit on the page, on every vector in the edit.
+pub fn vop_align(mut a: App, mode: vector.AnchorAlign, mut reqs: Vec<SideReq>) -> bool {
+    if a.vector_edit_id.is_none() { return false }
+    let spread = mode is .DistributeH || mode is .DistributeV
+    if vop_point_count(a) < (if spread { 3u64 } else { 2u64 }) {
+        a.push_toast(if spread { "Select three or more points" } else { "Select two or more points" }, .Warning)
+        return true
+    }
+    let flat: Vec<vector.Anchor> = []
+    // Where each point came from: 0 for the edited vector, then the others.
+    let from: Vec<(u64, u64)> = []
+    let mine = vop_points(a)
+    let xf = vop_xf(a.d, a.vector_edit_id)
+    for i in 0u64..mine.len() {
+        let p = xf.apply(a.vector_anchors[mine[i]].pos)
+        flat.push(vector.Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: 0u32, closed: false })
+        from.push((0u64, mine[i]))
+    }
+    for k in 0u64..a.vector_peers.len() {
+        let pxf = vop_xf(a.d, a.vector_peers[k].id)
+        for i in 0u64..a.vector_peers[k].sel.len() {
+            let p = pxf.apply(a.vector_peers[k].anchors[a.vector_peers[k].sel[i]].pos)
+            flat.push(vector.Anchor { pos: p, in_h: p, out_h: p, has_in: false, has_out: false, contour: 0u32, closed: false })
+            from.push((k + 1u64, a.vector_peers[k].sel[i]))
+        }
+    }
+    let start = flat.clone()
+    let all: Vec<u64> = []
+    for i in 0u64..flat.len() { all.push(i) }
+    if !vector.align_anchors(mut flat, all.view_of(), mode) { return true }
+    let ids = vop_edit_ids(a)
+    let before = snapshot_nodes(a.d, ids.view_of())
+    for i in 0u64..flat.len() {
+        let by = flat[i].pos.sub(start[i].pos)
+        let (k, ix) = from[i]
+        if k == 0u64 {
+            let l = vop_inv(a.d, a.vector_edit_id).apply_vec(by)
+            let _ = vector.move_anchors(mut a.vector_anchors, [ix], l.x, l.y)
+        } else {
+            let l = vop_inv(a.d, a.vector_peers[k - 1u64].id).apply_vec(by)
+            let _ = vector.move_anchors(mut a.vector_peers[k - 1u64].anchors, [ix], l.x, l.y)
+        }
+    }
+    tl_sync_vector_from_anchors(mut a)
+    for k in 0u64..a.vector_peers.len() { vop_write_peer(mut a, k) }
+    vop_commit(mut a, mode.label(), move before, "")
+    vop_done(mut a, mut reqs)
+    true
+}
+
+priv fn vop_seg_refs(a: App) -> Vec<vector.SegRef> {
+    let out: Vec<vector.SegRef> = []
+    for i in 0u64..a.vector_sel_segs.len() {
+        let (i0, i1) = a.vector_sel_segs[i]
+        if i0 < a.vector_anchors.len() { out.push(vector.SegRef { i0, i1, contour: a.vector_anchors[i0].contour }) }
+    }
+    out
+}
+
+/// Deletes the selected segments, or else the selected points. A vector left with nothing goes too.
+pub fn vop_delete(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    if a.vector_edit_id.is_none() || !vop_has_sel(a) { return false }
+    let segs = vop_seg_refs(a)
+    let ids = vop_edit_ids(a)
+    let before = snapshot_nodes(a.d, ids.view_of())
+    let label = if segs.is_empty() { "Delete points" } else { "Delete segment" }
+    let id = a.vector_edit_id
+    let left = if !segs.is_empty() {
+        vector.delete_segments(a.vector_anchors.view_of(), segs.view_of()) ?? a.vector_anchors.clone()
+    } else {
+        vector.delete_anchors(a.vector_anchors.view_of(), a.vector_sel.view_of())
+    }
+    if segs.is_empty() {
+        for k in 0u64..a.vector_peers.len() {
+            let pl = vector.delete_anchors(a.vector_peers[k].anchors.view_of(), a.vector_peers[k].sel.view_of())
+            if pl.is_empty() {
+                let _ = a.d.delete_node(a.vector_peers[k].id)
+            } else {
+                a.vector_peers[k].anchors = move pl
+                vop_write_peer(mut a, k)
+                let _ = vop_fit_box(mut a.d, a.vector_peers[k].id)
+            }
+        }
+    }
+    vop_clear_sel(mut a)
+    if left.is_empty() {
+        vop_end(mut a)
+        let _ = a.d.delete_node(id)
+        a.selection.retain({ x => x != id })
+    } else {
+        a.vector_anchors = move left
+        tl_sync_vector_from_anchors(mut a)
+    }
+    vop_commit(mut a, label, move before, "")
+    vop_done(mut a, mut reqs)
+    true
+}
+
+/// Adds the selected segments as a layer of their own, right above the vector they come from.
+priv fn vop_copy_segments(mut a: App) -> Option<geom.NodeId> {
+    let segs = vop_seg_refs(a)
+    vector.copy_segments(mut a.d, a.vector_edit_id, a.vector_anchors.view_of(), segs.view_of(), "Segment")
+}
+
+pub fn vop_duplicate_segment(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    if a.vector_edit_id.is_none() || a.vector_sel_segs.is_empty() {
+        a.push_toast("Select a segment first", .Warning)
+        return true
+    }
+    let .Some(nid) = vop_copy_segments(mut a) else { return false }
+    up_exit_vector_edit(mut a)
+    a.selection = [nid]
+    vop_use_move(mut a)
+    up_record_created(mut a, "Duplicate segment", [nid])
+    a.push_toast("Segment duplicated", .Success)
+    up_after_doc_edit(mut a, true, mut reqs)
+    true
+}
+
+// ── Join ─────────────────────────────────────────────────────────────────────
+
+priv fn vop_ends(anchors: [vector.Anchor]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let runs = vector.contour_ranges(anchors)
+    for i in 0u64..runs.len() {
+        let (s, e, closed) = runs[i]
+        if closed { continue }
+        out.push(s)
+        if e - s >= 2u64 { out.push(e - 1u64) }
+    }
+    out
+}
+
+/// The two ends, one from each list, that are closest on the page.
+priv fn vop_closest(a_pts: [geom.Pt], b_pts: [geom.Pt]) -> (u64, u64, f64) {
+    let best = (0u64, 0u64, 1.0e300)
+    for i in 0u64..a_pts.len() {
+        for j in 0u64..b_pts.len() {
+            let d2 = a_pts[i].dist_sq(b_pts[j])
+            if d2 < best.2 { best = (i, j, d2) }
+        }
+    }
+    best
+}
+
+/// Gives a layer a path that is already in its parent's space.
+priv fn vop_set_parent_path(mut n: doc.Node, move vd: doc.VectorData) {
+    let (norm, b) = vector.normalize_path(vd)
+    n.kind = .Vector
+    n.rotation = 0.0
+    n.flip_x = false
+    n.flip_y = false
+    n.x = b.x
+    n.y = b.y
+    n.w = geom.max_f64(1.0, b.w)
+    n.h = geom.max_f64(1.0, b.h)
+    n.vector = .Some(move norm)
+    n.rev += 1u64
+}
+
+/// Joins an end of the edited vector to an end of another one, which becomes part of it.
+priv fn vop_join_peer(mut a: App, k: u64, mode: vector.JoinMode, mut reqs: Vec<SideReq>) -> bool {
+    let id = a.vector_edit_id
+    let pid = a.vector_peers[k].id
+    let .Some(ni) = a.d.idx_of(id) else { return false }
+    let .Some(pi) = a.d.idx_of(pid) else { return false }
+    let .Some(va) = a.d.nodes[ni].vector else { return false }
+    let .Some(vb) = a.d.nodes[pi].vector else { return false }
+    // The selected ends, or every open end when the selection holds none.
+    let ea: Vec<u64> = []
+    for i in 0u64..a.vector_sel.len() { if vector.is_open_endpoint(a.vector_anchors.view_of(), a.vector_sel[i]) { ea.push(a.vector_sel[i]) } }
+    if ea.is_empty() { ea = vop_ends(a.vector_anchors.view_of()) }
+    let eb: Vec<u64> = []
+    for i in 0u64..a.vector_peers[k].sel.len() {
+        if vector.is_open_endpoint(a.vector_peers[k].anchors.view_of(), a.vector_peers[k].sel[i]) { eb.push(a.vector_peers[k].sel[i]) }
+    }
+    if ea.is_empty() || eb.is_empty() { return false }
+    let pa: Vec<geom.Pt> = []
+    let pb: Vec<geom.Pt> = []
+    for i in 0u64..ea.len() { pa.push(a.d.nodes[ni].world_xf.apply(a.vector_anchors[ea[i]].pos)) }
+    for i in 0u64..eb.len() { pb.push(a.d.nodes[pi].world_xf.apply(a.vector_peers[k].anchors[eb[i]].pos)) }
+    let (ia, ib, _) = vop_closest(pa.view_of(), pb.view_of())
+    let own_xf = a.d.nodes[ni].local_transform()
+    let to_parent = own_xf.mul(vop_inv(a.d, id)).mul(a.d.nodes[pi].world_xf)
+    let left = vector.transform_path(va, own_xf)
+    let right = vector.transform_path(vb, to_parent)
+    let .Some(joined) = vector.join_two_paths(left, right, .Some(ea[ia]), .Some(eb[ib]), mode) else { return false }
+    let before = snapshot_nodes(a.d, [id, pid])
+    vop_set_parent_path(mut a.d.nodes[ni], move joined)
+    let _ = a.d.delete_node(pid)
+    a.d.recompute_subtree_transforms(id)
+    let xf = a.d.nodes[ni].world_xf
+    vop_joined(mut a, xf, pa[ia], pb[ib])
+    record_doc_undo(mut a, vop_join_label(mode), before)
+    vop_done(mut a, mut reqs)
+    true
+}
+
+priv fn vop_join_label(mode: vector.JoinMode) -> str { if mode is .Blended { "Blend join" } else { "Join" } }
+
+/// Reads the joined path back and selects the new segment, given its two ends on the page.
+priv fn vop_joined(mut a: App, xf: geom.Affine, p: geom.Pt, q: geom.Pt) {
+    vop_clear_sel(mut a)
+    if a.d.idx_of(a.vector_edit_id) is .Some(ni) && a.d.nodes[ni].vector is .Some(vd) {
+        a.vector_anchors = vector.extract_anchors(vd)
+    }
+    let segs = vector.list_segments(a.vector_anchors.view_of())
+    for i in 0u64..segs.len() {
+        let u = xf.apply(a.vector_anchors[segs[i].i0].pos)
+        let w = xf.apply(a.vector_anchors[segs[i].i1].pos)
+        let fwd = u.dist_sq(p) < 1.0e-6 && w.dist_sq(q) < 1.0e-6
+        let back = u.dist_sq(q) < 1.0e-6 && w.dist_sq(p) < 1.0e-6
+        if fwd || back { a.vector_sel_segs.push((segs[i].i0, segs[i].i1)); break }
+    }
+    a.overlay_dirty = true
+}
+
+/// Joins ends within the edited vector: the two selected ones, or the closest pair.
+priv fn vop_join_own(mut a: App, mode: vector.JoinMode, mut reqs: Vec<SideReq>) -> bool {
+    let sel = a.vector_sel.clone()
+    let .Some(next) = vector.join_open_paths_auto(a.vector_anchors.view_of(), sel.view_of(), mode) else {
+        let none_open = vop_ends(a.vector_anchors.view_of()).is_empty()
+        a.push_toast(if none_open { "This path is already closed" } else { "Select two open endpoints to join" }, .Warning)
+        return true
+    }
+    let before = snapshot_nodes(a.d, [a.vector_edit_id])
+    let pts: Vec<geom.Pt> = []
+    for i in 0u64..sel.len() {
+        if vector.is_open_endpoint(a.vector_anchors.view_of(), sel[i]) { pts.push(a.vector_anchors[sel[i]].pos) }
+    }
+    a.vector_anchors = move next
+    tl_sync_vector_from_anchors(mut a)
+    if pts.len() == 2u64 { vop_joined(mut a, geom.Affine.identity(), pts[0u64], pts[1u64]) } else { vop_clear_sel(mut a) }
+    vop_commit(mut a, vop_join_label(mode), move before, "")
+    vop_done(mut a, mut reqs)
+    true
+}
+
+/// True for a layer with at least one path that has open ends.
+priv fn vop_is_open(n: doc.Node) -> bool {
+    if n.deleted || n.locked { return false }
+    match n.kind {
+        .Line | .Arrow => true,
+        .Vector => match n.vector { .Some(vd) => !vop_ends(vector.extract_anchors(vd).view_of()).is_empty(), .None => false },
+        _ => false,
+    }
+}
+
+/// The selected layers with open ends, in selection order.
+priv fn vop_open_layers(a: App) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    for i in 0u64..std.num.min(a.selection.len(), 256u64) {
+        if a.d.idx_of(a.selection[i]) is .Some(ni) && vop_is_open(a.d.nodes[ni]) { out.push(a.selection[i]) }
+    }
+    out
+}
+
+/// True when joining the selected layers would connect open ends.
+pub fn vop_can_join(a: App) -> bool { vop_open_layers(a).len() >= 2u64 }
+
+priv fn vop_end_pts(vd: doc.VectorData) -> Vec<geom.Pt> {
+    let anchors = vector.extract_anchors(vd)
+    let ends = vop_ends(anchors.view_of())
+    let out: Vec<geom.Pt> = []
+    for i in 0u64..ends.len() { out.push(anchors[ends[i]].pos) }
+    out
+}
+
+/// Joins whole layers at their closest ends, one after the other, into the first of them.
+priv fn vop_join_layers(mut a: App, ids: Vec<geom.NodeId>, mode: vector.JoinMode, mut reqs: Vec<SideReq>) -> bool {
+    let first = ids[0u64]
+    let .Some(ni) = a.d.idx_of(first) else { return false }
+    let rest: Vec<doc.VectorData> = []
+    for i in 1u64..ids.len() {
+        if a.d.idx_of(ids[i]) is .Some(k) && up_node_to_world_path(a.d.nodes[k]) is .Some(p) { rest.push(move p) }
+    }
+    let .Some(acc) = up_node_to_world_path(a.d.nodes[ni]) else { return false }
+    while !rest.is_empty() {
+        let ends = vop_end_pts(acc)
+        let at: u64 = 0u64
+        let best = 1.0e300
+        for i in 0u64..rest.len() {
+            let theirs = vop_end_pts(rest[i])
+            let (_, _, d2) = vop_closest(ends.view_of(), theirs.view_of())
+            if d2 < best { best = d2; at = i }
+        }
+        let .Some(next) = vector.join_two_paths(acc, rest[at], .None, .None, mode) else { return false }
+        acc = move next
+        let _ = rest.try_remove(at)
+    }
+    let before = snapshot_nodes(a.d, ids.view_of())
+    let inv = a.d.nodes[ni].local_transform().mul(vop_inv(a.d, first))
+    let local = vector.transform_path(acc, inv)
+    let baked = !(a.d.nodes[ni].kind is .Vector)
+    vop_set_parent_path(mut a.d.nodes[ni], move local)
+    if baked { a.d.nodes[ni].radii = geom.Radii.zero() }
+    for i in 1u64..ids.len() { let _ = a.d.delete_node(ids[i]) }
+    a.d.recompute_subtree_transforms(first)
+    record_doc_undo(mut a, vop_join_label(mode), before)
+    a.selection.retain({ x => a.d.contains(x) })
+    up_after_doc_edit(mut a, true, mut reqs)
+    true
+}
+
+/// How many of these points are selected open ends.
+priv fn vop_sel_ends(anchors: [vector.Anchor], sel: [u64]) -> u64 {
+    let n: u64 = 0u64
+    for i in 0u64..sel.len() { if vector.is_open_endpoint(anchors, sel[i]) { n += 1u64 } }
+    n
+}
+
+/// When only other vectors hold the selected ends, one of them becomes the edited vector. The one
+/// edited so far has no part in the join and stays as it is.
+priv fn vop_lead_with_peer(mut a: App) {
+    if vop_sel_ends(a.vector_anchors.view_of(), a.vector_sel.view_of()) > 0u64 { return }
+    let ends: u64 = 0u64
+    let lead: Option<u64> = .None
+    for k in 0u64..a.vector_peers.len() {
+        let n = vop_sel_ends(a.vector_peers[k].anchors.view_of(), a.vector_peers[k].sel.view_of())
+        if n > 0u64 && lead is .None { lead = .Some(k) }
+        ends += n
+    }
+    let .Some(k) = lead else { return }
+    if ends < 2u64 { return }
+    let p = a.vector_peers[k].clone()
+    let _ = a.vector_peers.try_remove(k)
+    a.vector_edit_id = p.id
+    a.vector_anchors = p.anchors.clone()
+    a.vector_sel = p.sel.clone()
+    a.vector_sel_segs.clear()
+    vop_sync_idx(mut a)
+    a.selection = [p.id]
+    a.rebuild_flat_layers()
+}
+
+/// Join and Blend join. Points come first, then whole layers.
+pub fn vop_join(mut a: App, mode: vector.JoinMode, mut reqs: Vec<SideReq>) -> bool {
+    a.menu = .None
+    if a.vector_edit_id.is_some() {
+        vop_lead_with_peer(mut a)
+        for k in 0u64..a.vector_peers.len() { if vop_join_peer(mut a, k, mode, mut reqs) { return true } }
+        if !a.vector_peers.is_empty() && vop_sel_ends(a.vector_anchors.view_of(), a.vector_sel.view_of()) < 2u64 {
+            a.push_toast("Select two open endpoints to join", .Warning)
+            return true
+        }
+        return vop_join_own(mut a, mode, mut reqs)
+    }
+    let open = vop_open_layers(a)
+    if open.len() >= 2u64 { return vop_join_layers(mut a, open, mode, mut reqs) }
+    if open.len() == 1u64 && a.selection.len() == 1u64 {
+        // One open path closes on itself.
+        let id = open[0u64]
+        let .Some(ni) = a.d.idx_of(id) else { return false }
+        if a.d.nodes[ni].kind is .Vector && a.d.nodes[ni].vector is .Some(vd) {
+            let none: Vec<u64> = []
+            if vector.join_open_paths_auto(vector.extract_anchors(vd).view_of(), none.view_of(), mode) is .Some(next) {
+                let before = snapshot_nodes(a.d, [id])
+                let nvd = vector.anchors_to_path(next.view_of(), vd.fill_rule)
+                a.d.nodes[ni].vector = .Some(move nvd)
+                a.d.nodes[ni].rev += 1u64
+                let _ = vop_fit_box(mut a.d, id)
+                record_doc_undo(mut a, vop_join_label(mode), before)
+                up_after_doc_edit(mut a, true, mut reqs)
+                return true
+            }
+        }
+    }
+    if mode is .Blended || a.selection.len() < 2u64 {
+        a.push_toast("Select two open paths to join", .Warning)
+        return true
+    }
+    up_do_flatten(mut a, mut reqs)
+}
+
+// ── Warp and distort ─────────────────────────────────────────────────────────
+
+/// The selected layers that warp and 3D work on.
+priv fn vop_shape_ids(a: App) -> Vec<geom.NodeId> {
+    let out: Vec<geom.NodeId> = []
+    for i in 0u64..a.selection.len() {
+        if a.d.idx_of(a.selection[i]) is .Some(ni) {
+            let n = a.d.nodes[ni]
+            if !n.deleted && !n.locked && n.kind.supports_fx3d() { out.push(n.id) }
+        }
+    }
+    out
+}
+
+/// True when every selected layer is a shape or a vector.
+pub fn vop_all_shapes(a: App) -> bool { !a.selection.is_empty() && vop_shape_ids(a).len() == a.selection.len() }
+
+pub fn vop_warp_idle(p: vector.WarpParams) -> bool { p.bend == 0.0 && p.distort_h == 0.0 && p.distort_v == 0.0 }
+
+pub fn vop_distort_idle(p: vector.DistortParams) -> bool {
+    match p.kind {
+        .PuckerBloat | .Roughen | .ZigZag | .Twist => p.amount == 0.0,
+        .Tweak => (p.amount == 0.0 && p.amount_v == 0.0) || (!p.move_anchors && !p.move_handles),
+        .FreeDistort => p.tl.len_sq() + p.tr.len_sq() + p.br.len_sq() + p.bl.len_sq() == 0.0,
+    }
+}
+
+pub fn vop_distort_kinds() -> Vec<vector.DistortKind> { [.PuckerBloat, .Roughen, .ZigZag, .Twist, .Tweak, .FreeDistort] }
+
+/// An effect starts at a strength that shows, so choosing it already changes the shape.
+priv fn vop_distort_start(k: vector.DistortKind) -> vector.DistortParams {
+    match k {
+        .PuckerBloat => vector.DistortParams { kind: k, amount: 35.0 },
+        .Roughen => vector.DistortParams { kind: k, amount: 4.0, detail: 10.0, relative: true },
+        .ZigZag => vector.DistortParams { kind: k, amount: 5.0, detail: 4.0, relative: true },
+        .Twist => vector.DistortParams { kind: k, amount: 60.0 },
+        .Tweak => vector.DistortParams { kind: k, amount: 8.0, amount_v: 8.0, relative: true },
+        .FreeDistort => vector.DistortParams { kind: k },
+    }
+}
+
+/// The path of a layer as drawn. `.None` for a Boolean group, whose parts stay editable.
+priv fn vop_warp_path(n: doc.Node) -> Option<doc.VectorData> { if n.children.is_empty() { vop_flat_path(n) } else { .None } }
+
+/// Opens the popover next to the inspector, clear of the shape it changes. `tall` is its height at
+/// its longest: with room for that below, its top stays put while tabs and effects change.
+priv fn vop_open_beside(mut a: App, k: PopoverKind, y: f64, tall: f64) {
+    a.popover = k
+    a.popover_x = a.cam.win_w
+    let want = if y > 0.0 { y - 40.0 } else { a.cam.stage_y + 64.0 }
+    a.popover_y = geom.max_f64(8.0, geom.min_f64(want, a.cam.win_h - 68.0 - tall))
+    a.menu = .None
+    a.menu_sub = 0u32
+    a.chrome_dirty = true
+}
+
+/// `what` is 0 for the warp tab, or one more than an index into `vop_distort_kinds`.
+pub fn vop_open_warp(mut a: App, what: u32, y: f64, mut reqs: Vec<SideReq>) -> bool {
+    let _ = vop_cancel_warp(mut a, mut reqs)
+    if a.vector_edit_id.is_some() {
+        up_exit_vector_edit(mut a)
+        vop_use_move(mut a)
+    }
+    let ids: Vec<geom.NodeId> = []
+    let all = vop_shape_ids(a)
+    for i in 0u64..all.len() {
+        if a.d.idx_of(all[i]) is .Some(ni) && vop_warp_path(a.d.nodes[ni]) is .Some(_) { ids.push(all[i]) }
+    }
+    if ids.is_empty() {
+        a.menu = .None
+        a.push_toast("Select a shape or vector first", .Warning)
+        return true
+    }
+    a.warp_before = snapshot_nodes(a.d, ids.view_of())
+    a.warp_active = true
+    a.warp_was_dirty = a.dirty_save
+    a.dirty_save = false
+    let kinds = vop_distort_kinds()
+    a.warp_params = vector.WarpParams {}
+    a.warp_tab = if what == 0u32 { 0u8 } else { 1u8 }
+    a.distort_params = vop_distort_start(if what == 0u32 { .PuckerBloat } else { kinds[std.num.min((what - 1u32).to_u64(), kinds.len() - 1u64)] })
+    vop_open_beside(mut a, .VectorWarp, y, 336.0)
+    vop_warp_preview(mut a, mut reqs)
+    true
+}
+
+priv fn vop_warp_is_idle(a: App) -> bool { if a.warp_tab == 0u8 { vop_warp_idle(a.warp_params) } else { vop_distort_idle(a.distort_params) } }
+
+/// Puts a layer back into the document under its own id, as a new revision.
+priv fn vop_put_node(mut d: doc.Doc, move n: doc.Node) {
+    let .Some(ni) = d.idx_of(n.id) else { return }
+    if d.nodes[ni].deleted { return }
+    let id = n.id
+    n.rev = d.nodes[ni].rev + 1u64
+    d.nodes[ni] = move n
+    d.recompute_subtree_transforms(id)
+}
+
+/// Draws the warp from the layers as they were, so settings never pile up. Several layers warp as
+/// one, inside the box around them all.
+priv fn vop_warp_preview(mut a: App, mut reqs: Vec<SideReq>) {
+    if !a.warp_active { return }
+    let before = a.warp_before.clone()
+    let many = before.len() > 1u64
+    let idle = vop_warp_is_idle(a)
+    let box = geom.Rect.empty()
+    if many && !idle {
+        for i in 0u64..before.len() {
+            if vop_warp_path(before[i]) is .Some(p) {
+                let b = vector.path_bounds(vector.transform_path(p, before[i].world_xf))
+                if b.is_valid() { box = if box.is_valid() { box.union(b) } else { b } }
+            }
+        }
+    }
+    for i in 0u64..before.len() {
+        let n = before[i].clone()
+        if !idle && vop_warp_path(before[i]) is .Some(p) {
+            let bent = if many {
+                let w = vector.transform_path(p, before[i].world_xf)
+                let out = if a.warp_tab == 0u8 { vector.warp_path_in_bounds(w, box, a.warp_params) } else { vector.distort_path_in_bounds(w, box, a.distort_params) }
+                vector.transform_path(out, before[i].world_xf.invert() ?? geom.Affine.identity())
+            } else if a.warp_tab == 0u8 {
+                vector.warp_path(p, a.warp_params)
+            } else {
+                vector.distort_path(p, a.distort_params)
+            }
+            let _ = vector.set_local_path(mut n, move bent)
+        }
+        vop_put_node(mut a.d, move n)
+    }
+    a.d.bump()
+    a.fx3d_edit_ms = a.now_ms
+    a.scene_dirty = true
+    a.overlay_dirty = true
+    a.chrome_dirty = true
+    reqs.push(.RequestFrame(true))
+}
+
+priv fn vop_warp_close(mut a: App) {
+    a.warp_active = false
+    a.warp_before.clear()
+    a.dirty_save = a.dirty_save || a.warp_was_dirty
+    a.warp_was_dirty = false
+    if a.popover is .VectorWarp { a.popover = .None }
+    a.chrome_dirty = true
+}
+
+/// Forgets the preview without touching the document, for when another file takes its place.
+pub fn vop_drop_warp(mut a: App) {
+    a.warp_active = false
+    a.warp_before.clear()
+    a.warp_was_dirty = false
+}
+
+/// Puts the layers back as they were. Returns true when there was a preview to end.
+pub fn vop_cancel_warp(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    if !a.warp_active { return false }
+    let before = std.mem.replace(mut a.warp_before, [])
+    for i in 0u64..before.len() { vop_put_node(mut a.d, before[i].clone()) }
+    a.d.bump()
+    vop_warp_close(mut a)
+    a.scene_dirty = true
+    a.overlay_dirty = true
+    reqs.push(.RequestFrame(true))
+    true
+}
+
+/// Keeps the preview as one undo step.
+pub fn vop_apply_warp(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    if !a.warp_active { return false }
+    if vop_warp_is_idle(a) { return vop_cancel_warp(mut a, mut reqs) }
+    let before = std.mem.replace(mut a.warp_before, [])
+    let label = if a.warp_tab == 0u8 { "Warp" } else { a.distort_params.kind.label() }
+    vop_warp_close(mut a)
+    record_doc_undo(mut a, label, before)
+    up_after_doc_edit(mut a, true, mut reqs)
+    true
+}
+
+/// True once the preview no longer belongs to what is selected or open.
+pub fn vop_warp_stale(a: App) -> bool {
+    if !a.warp_active { return false }
+    if !(a.popover is .VectorWarp) { return true }
+    for i in 0u64..a.warp_before.len() {
+        if !a.is_selected(a.warp_before[i].id) || !a.d.contains(a.warp_before[i].id) { return true }
+    }
+    false
+}
+
+/// Messages that leave a preview running. Any other command ends it first.
+pub fn vop_warp_keeps(m: Msg) -> bool {
+    match m {
+        .OpenVectorWarp(_) | .SetVectorWarp(_, _) | .ResetVectorWarp | .ApplyVectorWarp
+        | .Noop | .SetTooltip(_) | .ClearTooltip | .HoverLayer(_) | .UnhoverLayer | .LayersScroll
+        | .PauseToast(_) | .ResumeToast(_) | .DismissToast(_)
+        | .ZoomIn | .ZoomOut | .ZoomTo(_) | .ZoomFit | .ZoomSelection
+        | .ToggleTheme | .SetTheme(_) | .StartResizePanel(_) | .ResetPanelWidth(_) => true,
+        .CommitNum(f) | .KeyNum(f) | .StartScrub(f) => f is .WarpNum(_),
+        _ => false,
+    }
+}
+
+pub fn vop_warp_num(a: App, idx: u32) -> f64 {
+    let p = a.distort_params
+    match idx {
+        0u32 => a.warp_params.bend, 1u32 => a.warp_params.distort_h, 2u32 => a.warp_params.distort_v,
+        3u32 => p.amount, 4u32 => p.amount_v, 5u32 => p.detail, 6u32 => p.seed.to_f64(),
+        7u32 => p.tl.x, 8u32 => p.tl.y, 9u32 => p.tr.x, 10u32 => p.tr.y,
+        11u32 => p.bl.x, 12u32 => p.bl.y, 13u32 => p.br.x, _ => p.br.y,
+    }
+}
+
+pub fn vop_set_warp_num(mut a: App, idx: u32, x: f64, mut reqs: Vec<SideReq>) -> bool {
+    if !a.warp_active || !std.f64.is_finite(x) { return false }
+    let far = geom.clamp_f64(x, -4000.0, 4000.0)
+    match idx {
+        0u32 => { a.warp_params.bend = geom.clamp_f64(x, -100.0, 100.0) }
+        1u32 => { a.warp_params.distort_h = geom.clamp_f64(x, -100.0, 100.0) }
+        2u32 => { a.warp_params.distort_v = geom.clamp_f64(x, -100.0, 100.0) }
+        3u32 => {
+            let (lo, hi): (f64, f64) = match a.distort_params.kind { .PuckerBloat => (-100.0f64, 100.0f64), .Twist => (-720.0f64, 720.0f64), _ => (0.0f64, 100.0f64) }
+            a.distort_params.amount = geom.clamp_f64(x, lo, hi)
+        }
+        4u32 => { a.distort_params.amount_v = geom.clamp_f64(x, 0.0, 100.0) }
+        5u32 => { a.distort_params.detail = geom.clamp_f64(std.f64.round(x), 1.0, 30.0) }
+        6u32 => { a.distort_params.seed = geom.clamp_f64(std.f64.round(x), 0.0, 99999.0).to_u32() }
+        7u32 => { a.distort_params.tl.x = far }
+        8u32 => { a.distort_params.tl.y = far }
+        9u32 => { a.distort_params.tr.x = far }
+        10u32 => { a.distort_params.tr.y = far }
+        11u32 => { a.distort_params.bl.x = far }
+        12u32 => { a.distort_params.bl.y = far }
+        13u32 => { a.distort_params.br.x = far }
+        14u32 => { a.distort_params.br.y = far }
+        _ => return false,
+    }
+    vop_warp_preview(mut a, mut reqs)
+    true
+}
+
+/// Everything in the popover that is not a number: 0 tab, 1 style, 2 direction, 3 effect, 4 smooth,
+/// 5 relative, 6 anchors, 7 handles, 8 shuffle.
+pub fn vop_set_warp(mut a: App, key: u32, val: u32, mut reqs: Vec<SideReq>) -> bool {
+    if !a.warp_active { return false }
+    match key {
+        0u32 => { a.warp_tab = if val == 0u32 { 0u8 } else { 1u8 } }
+        1u32 => {
+            let kinds = vector.all_warp_kinds()
+            if val.to_u64() < kinds.len() { a.warp_params.kind = kinds[val.to_u64()] }
+        }
+        2u32 => { a.warp_params.vertical = val != 0u32 }
+        3u32 => {
+            let kinds = vop_distort_kinds()
+            if val.to_u64() < kinds.len() { a.distort_params = vop_distort_start(kinds[val.to_u64()]) }
+        }
+        4u32 => { a.distort_params.smooth = !a.distort_params.smooth }
+        5u32 => { a.distort_params.relative = !a.distort_params.relative }
+        6u32 => { a.distort_params.move_anchors = !a.distort_params.move_anchors }
+        7u32 => { a.distort_params.move_handles = !a.distort_params.move_handles }
+        8u32 => { a.distort_params.seed = (a.distort_params.seed.wrapping_mul(7919u32).wrapping_add(104729u32)) % 100000u32 }
+        _ => return false,
+    }
+    vop_warp_preview(mut a, mut reqs)
+    true
+}
+
+/// Back to the shape as it was, keeping the chosen style or effect.
+pub fn vop_reset_warp(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    if !a.warp_active { return false }
+    if a.warp_tab == 0u8 {
+        a.warp_params = vector.WarpParams { kind: a.warp_params.kind, bend: 0.0, vertical: a.warp_params.vertical }
+    } else {
+        let p = vop_distort_start(a.distort_params.kind)
+        p.amount = 0.0
+        p.amount_v = 0.0
+        a.distort_params = p
+    }
+    vop_warp_preview(mut a, mut reqs)
+    true
+}
+
+// ── 3D ───────────────────────────────────────────────────────────────────────
+
+pub fn vop_modes_3d() -> Vec<vector.Mode3D> { [.Extrude, .Revolve] }
+pub fn vop_bevels() -> Vec<vector.BevelKind> { [.None, .Classic, .Round, .Step, .Chisel] }
+pub fn vop_axes() -> Vec<vector.RevolveAxis> { [.Left, .Center, .Right] }
+pub fn vop_shadings() -> Vec<vector.Shading3D> { [.Matte, .Glossy, .Metallic, .Flat, .Wireframe] }
+pub fn vop_textures() -> Vec<vector.Texture3D> { [.None, .Checker, .Grid, .Stripes, .Dots, .Brushed, .Wood, .Marble, .Stone, .Image] }
+
+/// The turns behind the view buttons, as degrees around X, Y and Z.
+priv fn vop_view(i: u32) -> (f64, f64, f64) {
+    match i { 0u32 => (-22.0, 28.0, 0.0), 1u32 => (0.0, 0.0, 0.0), 2u32 => (-35.264, 45.0, 0.0), _ => (-80.0, 0.0, 0.0) }
+}
+
+/// Which view button matches the turn, or 4 for none.
+pub fn vop_view_at(fx: doc.Fx3D) -> u32 {
+    for i in 0u32..4u32 {
+        let (x, y, z) = vop_view(i)
+        if geom.approx_eq(fx.rot_x, x, 0.5) && geom.approx_eq(fx.rot_y, y, 0.5) && geom.approx_eq(fx.rot_z, z, 0.5) { return i }
+    }
+    4u32
+}
+
+/// The first selected layer's 3D settings.
+pub fn vop_fx3d(a: App) -> Option<doc.Fx3D> {
+    let ids = vop_shape_ids(a)
+    for i in 0u64..ids.len() {
+        if a.d.idx_of(ids[i]) is .Some(ni) && a.d.nodes[ni].fx_3d is .Some(fx) { return .Some(fx.clone()) }
+    }
+    .None
+}
+
+/// Changes the 3D settings of every selected layer that has them. `key` merges quick changes into
+/// one undo step.
+priv fn vop_edit_fx3d(mut a: App, label: str, key: str, edit: (mut doc.Fx3D) -> (), mut reqs: Vec<SideReq>) -> bool {
+    let ids: Vec<geom.NodeId> = []
+    let all = vop_shape_ids(a)
+    for i in 0u64..all.len() { if a.d.idx_of(all[i]) is .Some(ni) && a.d.nodes[ni].fx_3d is .Some(_) { ids.push(all[i]) } }
+    if ids.is_empty() { return false }
+    let before = snapshot_nodes(a.d, ids.view_of())
+    for i in 0u64..ids.len() {
+        let .Some(ni) = a.d.idx_of(ids[i]) else { continue }
+        let .Some(old) = a.d.nodes[ni].fx_3d else { continue }
+        let fx = old.clone()
+        edit(mut fx)
+        a.d.nodes[ni].fx_3d = .Some(move fx)
+        a.d.nodes[ni].rev += 1u64
+        up_record_instance_override(mut a.d, ids[i], "effects", "1")
+    }
+    a.fx3d_edit_ms = a.now_ms
+    up_record_undo_full(mut a, label, move before, [], key)
+    up_after_doc_edit(mut a, false, mut reqs)
+    true
+}
+
+/// Turns 3D on for selected shapes that lack it and opens its settings.
+pub fn vop_open_fx3d(mut a: App, y: f64, mut reqs: Vec<SideReq>) -> bool {
+    if a.vector_edit_id.is_some() {
+        up_exit_vector_edit(mut a)
+        vop_use_move(mut a)
+    }
+    let ids = vop_shape_ids(a)
+    if ids.is_empty() {
+        a.menu = .None
+        a.push_toast("Select a shape or vector first", .Warning)
+        return true
+    }
+    let bare: Vec<geom.NodeId> = []
+    for i in 0u64..ids.len() { if a.d.idx_of(ids[i]) is .Some(ni) && a.d.nodes[ni].fx_3d is .None { bare.push(ids[i]) } }
+    if !bare.is_empty() {
+        let before = snapshot_nodes(a.d, bare.view_of())
+        // A selection that already has 3D shares its look with the rest.
+        let look = vop_fx3d(a) ?? doc.Fx3D {}
+        for i in 0u64..bare.len() {
+            if a.d.idx_of(bare[i]) is .Some(ni) {
+                a.d.nodes[ni].fx_3d = .Some(look.clone())
+                a.d.nodes[ni].rev += 1u64
+                up_record_instance_override(mut a.d, bare[i], "effects", "1")
+            }
+        }
+        a.fx3d_tab = 0u8
+        record_doc_undo(mut a, "Add 3D", before)
+        up_after_doc_edit(mut a, false, mut reqs)
+    }
+    vop_open_beside(mut a, .Vector3D, y, 522.0)
+    true
+}
+
+pub fn vop_remove_fx3d(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    let ids = vop_shape_ids(a)
+    let before = snapshot_nodes(a.d, ids.view_of())
+    let any = false
+    for i in 0u64..ids.len() {
+        if a.d.idx_of(ids[i]) is .Some(ni) && a.d.nodes[ni].fx_3d is .Some(_) {
+            a.d.nodes[ni].fx_3d = .None
+            a.d.nodes[ni].rev += 1u64
+            up_record_instance_override(mut a.d, ids[i], "effects", "1")
+            any = true
+        }
+    }
+    if a.popover is .Vector3D { a.popover = .None }
+    if !any { return false }
+    record_doc_undo(mut a, "Remove 3D", before)
+    up_after_doc_edit(mut a, false, mut reqs)
+    true
+}
+
+pub fn vop_toggle_fx3d(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    let on = match vop_fx3d(a) { .Some(fx) => !fx.visible, .None => return false }
+    vop_edit_fx3d(mut a, if on { "Show 3D" } else { "Hide 3D" }, "", { fx => fx.visible = on }, mut reqs)
+}
+
+/// The number behind a slider, in the units people see.
+pub fn vop_fx3d_num(fx: doc.Fx3D, idx: u32) -> f64 {
+    match idx {
+        0u32 => fx.depth, 1u32 => fx.bevel_size, 2u32 => fx.bevel_depth, 3u32 => fx.angle_deg, 4u32 => fx.offset,
+        5u32 => fx.steps.to_f64(), 6u32 => fx.rot_x, 7u32 => fx.rot_y, 8u32 => fx.rot_z, 9u32 => fx.perspective,
+        10u32 => fx.roughness * 100.0, 11u32 => fx.metallic * 100.0, 12u32 => fx.tex_scale, 13u32 => fx.tex_strength * 100.0,
+        14u32 => fx.tex_bump * 100.0, 15u32 => fx.light_azimuth, 16u32 => fx.light_elevation,
+        17u32 => fx.light_intensity * 100.0, _ => fx.ambient * 100.0,
+    }
+}
+
+/// The least and most a slider goes to.
+pub fn vop_fx3d_span(idx: u32) -> (f64, f64) {
+    match idx {
+        0u32 => (0.0, 400.0), 1u32 | 2u32 => (0.0, 60.0), 3u32 => (1.0, 360.0), 4u32 => (0.0, 300.0), 5u32 => (8.0, 96.0),
+        6u32 | 7u32 | 8u32 | 15u32 => (-180.0, 180.0), 10u32 => (4.0, 100.0), 12u32 => (0.1, 16.0),
+        16u32 => (-85.0, 85.0), 17u32 => (0.0, 250.0), _ => (0.0, 100.0),
+    }
+}
+
+priv fn vop_put_fx3d_num(mut fx: doc.Fx3D, idx: u32, raw: f64) {
+    let (lo, hi) = vop_fx3d_span(idx)
+    let x = geom.clamp_f64(raw, lo, hi)
+    match idx {
+        0u32 => { fx.depth = x }
+        1u32 => { fx.bevel_size = x }
+        2u32 => { fx.bevel_depth = x }
+        3u32 => { fx.angle_deg = x }
+        4u32 => { fx.offset = x }
+        5u32 => { fx.steps = std.f64.round(x).to_u32() }
+        6u32 => { fx.rot_x = x }
+        7u32 => { fx.rot_y = x }
+        8u32 => { fx.rot_z = x }
+        9u32 => { fx.perspective = x }
+        10u32 => { fx.roughness = x / 100.0 }
+        11u32 => { fx.metallic = x / 100.0 }
+        12u32 => { fx.tex_scale = x }
+        13u32 => { fx.tex_strength = x / 100.0 }
+        14u32 => { fx.tex_bump = x / 100.0 }
+        15u32 => { fx.light_azimuth = x }
+        16u32 => { fx.light_elevation = x }
+        17u32 => { fx.light_intensity = x / 100.0 }
+        _ => { fx.ambient = x / 100.0 }
+    }
+}
+
+pub fn vop_set_fx3d_num(mut a: App, idx: u32, x: f64, key: str, mut reqs: Vec<SideReq>) -> bool {
+    if !std.f64.is_finite(x) { return false }
+    vop_edit_fx3d(mut a, "Edit 3D", if key.is_empty() { "" } else { "fx3d-$idx-$key" }, { fx => vop_put_fx3d_num(mut fx, idx, x) }, mut reqs)
+}
+
+pub fn vop_set_fx3d_color(mut a: App, light: bool, c: geom.Color, key: str, mut reqs: Vec<SideReq>) -> bool {
+    vop_edit_fx3d(mut a, if light { "Light color" } else { "Pattern color" }, key, { fx =>
+        if light { fx.light_color = c.with_alpha(1.0f32) } else { fx.tex_color = c.with_alpha(1.0f32) }
+    }, mut reqs)
+}
+
+/// Everything in the 3D popover that is not a number: 0 tab, 1 extrude or revolve, 2 bevel, 3 cap,
+/// 4 axis, 5 view, 6 shading, 7 texture, 8 pattern color, 9 image, 10 light color, 11 choose an image.
+pub fn vop_set_fx3d(mut a: App, key: u32, val: u32, text: str, mut reqs: Vec<SideReq>) -> bool {
+    match key {
+        0u32 => { a.fx3d_tab = std.num.min(val, 2u32).to_u8(); true }
+        1u32 => {
+            let to = if val == 0u32 { vector.Mode3D.Extrude } else { vector.Mode3D.Revolve }
+            vop_edit_fx3d(mut a, to.label(), "", { fx => fx.mode = to.tag() }, mut reqs)
+        }
+        2u32 => {
+            let kinds = vop_bevels()
+            if val.to_u64() >= kinds.len() { return false }
+            let to = kinds[val.to_u64()]
+            vop_edit_fx3d(mut a, "Bevel", "", { fx => fx.bevel = to.tag() }, mut reqs)
+        }
+        3u32 => vop_edit_fx3d(mut a, "3D caps", "", { fx => fx.cap = !fx.cap }, mut reqs),
+        4u32 => {
+            let kinds = vop_axes()
+            if val.to_u64() >= kinds.len() { return false }
+            let to = kinds[val.to_u64()]
+            vop_edit_fx3d(mut a, "Revolve axis", "", { fx => fx.axis = to.tag() }, mut reqs)
+        }
+        5u32 => {
+            let (x, y, z) = vop_view(val)
+            vop_edit_fx3d(mut a, "3D view", "", { fx => fx.rot_x = x; fx.rot_y = y; fx.rot_z = z }, mut reqs)
+        }
+        6u32 => {
+            let kinds = vop_shadings()
+            if val.to_u64() >= kinds.len() { return false }
+            let to = kinds[val.to_u64()]
+            vop_edit_fx3d(mut a, "3D shading", "", { fx => fx.shading = to.tag() }, mut reqs)
+        }
+        7u32 => {
+            let kinds = vop_textures()
+            if val.to_u64() >= kinds.len() { return false }
+            let to = kinds[val.to_u64()]
+            vop_edit_fx3d(mut a, "3D texture", "", { fx => fx.texture = to.tag() }, mut reqs)
+        }
+        8u32 | 10u32 => {
+            let .Some(c) = geom.Color.parse_hex(text) else { return false }
+            vop_set_fx3d_color(mut a, key == 10u32, c, "", mut reqs)
+        }
+        9u32 => {
+            let hash = text.trim()
+            if !hash.is_empty() && a.d.assets.lookup_str(hash) is .None { return false }
+            vop_edit_fx3d(mut a, "3D image", "", { fx => fx.texture = "image"; fx.tex_asset = hash.clone() }, mut reqs)
+        }
+        11u32 => {
+            a.fx3d_pick_image = true
+            reqs.push(.PickImage)
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Takes a picked image as the 3D texture. False when it should be placed on the canvas as usual.
+pub fn vop_take_image(mut a: App, hash: str) -> bool {
+    if !a.fx3d_pick_image { return false }
+    a.fx3d_pick_image = false
+    if !(a.popover is .Vector3D) { return false }
+    let reqs: Vec<SideReq> = []
+    vop_edit_fx3d(mut a, "3D image", "", { fx => fx.texture = "image"; fx.tex_asset = hash.clone() }, mut reqs)
+}
+
+/// The images in the file, by name, for the texture list.
+pub fn vop_images(a: App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let keys = a.d.assets.keys_view()
+    for i in 0u64..keys.len() {
+        if out.len() >= 64u64 { break }
+        if a.d.assets.lookup_str(keys[i]) is .Some(m) && m.mime.starts_with("image/") {
+            out.push((keys[i].clone(), if m.name.is_empty() { "Image" } else { m.name.clone() }))
+        }
+    }
+    out.sort_by { x, y => if x.1 < y.1 { .Less } else if x.1 > y.1 { .Greater } else if x.0 < y.0 { .Less } else { .Greater } }
+    out
+}
+
+/// Replaces 3D layers with groups of flat vector faces, as one undo step.
+pub fn vop_expand_fx3d(mut a: App, mut reqs: Vec<SideReq>) -> bool {
+    a.menu = .None
+    let ids: Vec<geom.NodeId> = []
+    let all = vop_shape_ids(a)
+    for i in 0u64..all.len() { if a.d.idx_of(all[i]) is .Some(ni) && a.d.nodes[ni].fx_3d is .Some(_) { ids.push(all[i]) } }
+    if ids.is_empty() {
+        a.push_toast("Select a layer with 3D first", .Warning)
+        return true
+    }
+    let before = up_snapshot_subtrees(a.d, ids.view_of())
+    let created: Vec<geom.NodeId> = []
+    let next: Vec<geom.NodeId> = []
+    for i in 0u64..a.selection.len() { if !ids.contains(a.selection[i]) { next.push(a.selection[i]) } }
+    for i in 0u64..ids.len() {
+        let .Some(gid) = vector.expand_3d_to_group(mut a.d, ids[i], VOP_EXPAND_FACETS) else { continue }
+        let sub = up_collect_subtree_ids(a.d, gid)
+        for k in 0u64..sub.len() { created.push(sub[k]) }
+        next.push(gid)
+    }
+    if created.is_empty() {
+        a.push_toast("Nothing to expand", .Warning)
+        return true
+    }
+    a.selection = move next
+    if a.popover is .Vector3D { a.popover = .None }
+    layout.layout_page(mut a.d, a.page_id)
+    a.last_layout_rev = a.d.layout_rev
+    up_record_undo_full(mut a, "Expand 3D", move before, created.view_of(), "")
+    up_after_doc_edit(mut a, false, mut reqs)
+    true
+}
+
+/// The 3D popover closes once nothing selected has 3D, for example after undo.
+pub fn vop_fx3d_stale(a: App) -> bool { a.popover is .Vector3D && vop_fx3d(a) is .None }
+
+/// The move tool the belt shows. Photo and Code have no paths to edit, so there it is never Direct
+/// select, even when that was the last one used.
+pub fn vop_slot_move(a: App) -> Tool {
+    if a.slot_move is .DirectSelect && (a.mode is .Photo || a.mode is .Dev) { .Move } else { a.slot_move }
+}
+
+/// The point buttons, in the order the panel and the bar show them.
+pub fn vop_align_h(i: u32) -> Msg { .VectorAlign(match i { 0u32 => .Left, 1u32 => .CenterH, _ => .Right }) }
+pub fn vop_align_v(i: u32) -> Msg { .VectorAlign(match i { 0u32 => .Top, 1u32 => .CenterV, _ => .Bottom }) }
+pub fn vop_average(i: u32) -> Msg { .VectorAlign(match i { 0u32 => .AverageX, 1u32 => .AverageY, _ => .AverageBoth }) }
+pub fn vop_spread(i: u32) -> Msg { .VectorAlign(if i == 0u32 { .DistributeH } else { .DistributeV }) }
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+priv fn vop_t_app() -> App {
+    let a = App.new(1u64, doc.Doc.new("t_vop", "Vectors", 1u64))
+    a.cam.set_viewport(1000.0, 800.0, 0.0, 0.0, 1000.0, 800.0, 1.0, false)
+    a.snap_enabled = false
+    a.snap_pixels = false
+    a
+}
+
+/// Adds a vector whose path keeps its own coordinates on the page.
+priv fn vop_t_add(mut a: App, name: str, d: str) -> geom.NodeId {
+    let (vd, b) = vector.normalize_path(vector.parse_svg_d(d))
+    let n = doc.Node.new(geom.NodeId.none(), .Vector, name)
+    n.x = b.x; n.y = b.y
+    n.w = geom.max_f64(1.0, b.w); n.h = geom.max_f64(1.0, b.h)
+    n.vector = .Some(move vd)
+    let id = a.d.add_node(a.page_id, move n)
+    a.d.recompute_subtree_transforms(id)
+    id
+}
+
+priv fn vop_t_ptr(mut a: App, mut ts: ToolSession, kind: u32, x: f64, y: f64, mods: u32) {
+    let reqs: Vec<SideReq> = []
+    let s = a.cam.world_to_screen(x, y)
+    // Presses far apart in time, so two of them never make a double click.
+    if kind == scene.PTR_DOWN { a.now_ms += 2000u64 }
+    let _ = handle_pointer(mut a, mut ts, kind, s.x, s.y, 0.5f32, 0u32, 1u32, mods, 1u32, 1u32, mut reqs)
+}
+
+priv fn vop_t_click(mut a: App, mut ts: ToolSession, x: f64, y: f64, mods: u32) {
+    vop_t_ptr(mut a, mut ts, scene.PTR_DOWN, x, y, mods)
+    vop_t_ptr(mut a, mut ts, scene.PTR_UP, x, y, mods)
+}
+
+priv fn vop_t_drag(mut a: App, mut ts: ToolSession, x0: f64, y0: f64, x1: f64, y1: f64, mods: u32) {
+    vop_t_ptr(mut a, mut ts, scene.PTR_DOWN, x0, y0, mods)
+    vop_t_ptr(mut a, mut ts, scene.PTR_MOVE, (x0 + x1) * 0.5, (y0 + y1) * 0.5, mods)
+    vop_t_ptr(mut a, mut ts, scene.PTR_MOVE, x1, y1, mods)
+    vop_t_ptr(mut a, mut ts, scene.PTR_UP, x1, y1, mods)
+}
+
+priv fn vop_t_msg(mut a: App, mut ts: ToolSession, m: Msg) -> bool {
+    let reqs: Vec<SideReq> = []
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    handle_msg(mut a, mut ts, m, web.Event.empty(), mut cmds, mut reqs)
+}
+
+priv fn vop_t_key(mut a: App, mut ts: ToolSession, key: str, mods: u32) -> bool {
+    let reqs: Vec<SideReq> = []
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    handle_key(mut a, mut ts, false, "$key\t\t$mods\t0\t0\t0", mut cmds, mut reqs)
+}
+
+/// The page position of a point of the edited vector.
+priv fn vop_t_at(a: App, i: u64) -> geom.Pt { vop_xf(a.d, a.vector_edit_id).apply(a.vector_anchors[i].pos) }
+
+priv fn vop_t_near(p: geom.Pt, x: f64, y: f64) -> bool { std.f64.abs(p.x - x) < 1.0e-6 && std.f64.abs(p.y - y) < 1.0e-6 }
+
+priv fn vop_t_node(a: App, id: geom.NodeId) -> doc.Node { a.d.nodes[a.d.idx_of(id) ?? 0u64].clone() }
+
+test "direct select: A, marquee, shift-click, drag, nudge, align and undo" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let id = vop_t_add(mut a, "Path", "M100 100 L200 120 L300 100 L300 200 L100 200 Z")
+    assert vop_t_key(mut a, mut ts, "a", 0u32) && a.tool is .DirectSelect && a.slot_move is .DirectSelect
+    // A drag over nothing catches points and opens the vector they belong to.
+    vop_t_drag(mut a, mut ts, 80.0, 80.0, 320.0, 140.0, 0u32)
+    assert a.vector_edit_id == id && a.vector_sel.len() == 3u64 && a.vector_peers.is_empty() && a.marquee is .None
+    assert a.vector_sel_idx >= 0i32
+    // Shift-click takes a point out and puts it back.
+    vop_t_click(mut a, mut ts, 200.0, 120.0, scene.MOD_SHIFT)
+    assert a.vector_sel.len() == 2u64
+    vop_t_click(mut a, mut ts, 200.0, 120.0, scene.MOD_SHIFT)
+    assert a.vector_sel.len() == 3u64
+    // Dragging one of them moves them all.
+    vop_t_drag(mut a, mut ts, 100.0, 100.0, 104.0, 60.0, 0u32)
+    assert vop_t_near(vop_t_at(a, 0u64), 104.0, 60.0) && vop_t_near(vop_t_at(a, 1u64), 204.0, 80.0) && vop_t_near(vop_t_at(a, 4u64), 100.0, 200.0)
+    assert std.f64.abs(vop_t_node(a, id).y - 60.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    assert vop_t_near(vop_t_at(a, 0u64), 100.0, 100.0) && a.vector_sel.len() == 3u64 && std.f64.abs(vop_t_node(a, id).y - 100.0) < 1.0e-6
+    // A click without a drag narrows to one point.
+    vop_t_click(mut a, mut ts, 200.0, 120.0, 0u32)
+    assert a.vector_sel.len() == 1u64 && a.vector_sel[0u64] == 1u64
+    // Arrow keys move points, not the layer.
+    assert vop_t_key(mut a, mut ts, "ArrowDown", scene.MOD_SHIFT)
+    assert vop_t_near(vop_t_at(a, 1u64), 200.0, 130.0) && vop_t_near(vop_t_at(a, 0u64), 100.0, 100.0)
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    // Lining up, each time from the same start.
+    assert vop_t_key(mut a, mut ts, "a", scene.MOD_META) && a.vector_sel.len() == 5u64
+    vop_select(mut a, [0u64, 1u64, 2u64])
+    assert vop_t_msg(mut a, mut ts, .VectorAlign(.Left))
+    assert vop_t_near(vop_t_at(a, 1u64), 100.0, 120.0) && vop_t_near(vop_t_at(a, 2u64), 100.0, 100.0)
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    vop_select(mut a, [0u64, 1u64, 2u64])
+    assert vop_t_msg(mut a, mut ts, .Align(.HCenter))
+    assert vop_t_near(vop_t_at(a, 0u64), 200.0, 100.0) && vop_t_near(vop_t_at(a, 2u64), 200.0, 100.0)
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    vop_select(mut a, [0u64, 1u64])
+    assert vop_t_msg(mut a, mut ts, .VectorAlign(.CenterBoth))
+    assert vop_t_near(vop_t_at(a, 0u64), 150.0, 110.0) && vop_t_near(vop_t_at(a, 1u64), 150.0, 110.0)
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    vop_select(mut a, [0u64, 1u64, 2u64])
+    assert vop_t_msg(mut a, mut ts, .VectorAlign(.AverageBoth))
+    assert std.f64.abs(vop_t_at(a, 0u64).x - 200.0) < 1.0e-6 && std.f64.abs(vop_t_at(a, 0u64).y - 320.0 / 3.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    // The first click on nothing drops the points, the second leaves the edit.
+    vop_t_click(mut a, mut ts, 700.0, 700.0, 0u32)
+    assert a.vector_edit_id == id && !vop_has_sel(a)
+    vop_t_click(mut a, mut ts, 700.0, 700.0, 0u32)
+    assert a.vector_edit_id.is_none()
+    // An interrupted drag puts the points back.
+    vop_t_ptr(mut a, mut ts, scene.PTR_DOWN, 300.0, 200.0, 0u32)
+    vop_t_ptr(mut a, mut ts, scene.PTR_MOVE, 380.0, 260.0, 0u32)
+    assert vop_t_near(vop_t_at(a, 3u64), 380.0, 260.0)
+    vop_t_ptr(mut a, mut ts, scene.PTR_CANCEL, 380.0, 260.0, 0u32)
+    assert vop_t_near(vop_t_at(a, 3u64), 300.0, 200.0) && ts.drag is .None
+    // Photo and Code have no Direct select on the A key.
+    let _ = vop_t_msg(mut a, mut ts, .SetMode(.Photo))
+    assert a.vector_edit_id.is_none() && !vop_t_key(mut a, mut ts, "a", 0u32) && !(a.tool is .DirectSelect)
+}
+
+test "direct select: a rotated vector keeps its place, and a shape only converts on a click" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let id = vop_t_add(mut a, "Turned", "M100 100 L300 100 L300 200 L100 200 Z")
+    let ni = a.d.idx_of(id) ?? 0u64
+    a.d.nodes[ni].rotation = 30.0
+    a.d.recompute_subtree_transforms(id)
+    a.selection = [id]
+    assert vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect)) && a.vector_edit_id == id && !vop_has_sel(a)
+    let p = vop_t_at(a, 0u64)
+    let q = vop_t_at(a, 2u64)
+    vop_t_drag(mut a, mut ts, p.x, p.y, p.x - 50.0, p.y + 10.0, 0u32)
+    // The box grew and turns around a new center, yet nothing else on the page moved.
+    assert vop_t_near(vop_t_at(a, 0u64), p.x - 50.0, p.y + 10.0) && vop_t_near(vop_t_at(a, 2u64), q.x, q.y)
+    assert vop_t_msg(mut a, mut ts, .ExitVectorEdit) && a.tool is .Move
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    let back = vop_t_node(a, id)
+    let .Some(vd) = back.vector else { assert false; return }
+    assert vop_t_near(back.world_xf.apply(vector.extract_anchors(vd)[0u64].pos), p.x, p.y)
+
+    let r = doc.Node.new(geom.NodeId.none(), .Rect, "Box")
+    r.x = 500.0; r.y = 100.0; r.w = 100.0; r.h = 80.0
+    let rid = a.d.add_node(a.page_id, move r)
+    a.d.recompute_subtree_transforms(rid)
+    a.selection = [rid]
+    assert vop_t_key(mut a, mut ts, "a", 0u32)
+    assert vop_t_node(a, rid).kind is .Rect && a.vector_edit_id.is_none()
+    vop_t_drag(mut a, mut ts, 600.0, 180.0, 640.0, 220.0, 0u32)
+    assert vop_t_node(a, rid).kind is .Vector && a.vector_edit_id == rid && a.vector_sel.len() == 1u64
+    assert std.f64.abs(vop_t_node(a, rid).w - 140.0) < 1.0e-6
+}
+
+test "segments: select, move, copy off, duplicate and delete" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let id = vop_t_add(mut a, "Square", "M100 100 L200 100 L200 200 L100 200 Z")
+    let ni = a.d.idx_of(id) ?? 0u64
+    a.d.nodes[ni].fills.push(doc.Paint.solid(geom.Color.rgb_u32(0x2080ffu32)))
+    a.selection = [id]
+    assert vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_click(mut a, mut ts, 150.0, 100.0, 0u32)
+    assert a.vector_sel_segs.len() == 1u64 && a.vector_sel_segs[0u64] == (0u64, 1u64) && a.vector_sel.is_empty()
+    vop_t_drag(mut a, mut ts, 150.0, 100.0, 160.0, 70.0, 0u32)
+    assert vop_t_near(vop_t_at(a, 0u64), 110.0, 70.0) && vop_t_near(vop_t_at(a, 1u64), 210.0, 70.0) && vop_t_near(vop_t_at(a, 2u64), 200.0, 200.0)
+    assert vop_t_msg(mut a, mut ts, .Undo) && vop_t_near(vop_t_at(a, 0u64), 100.0, 100.0) && a.vector_sel_segs.len() == 1u64
+    // The source has only a fill, so the open copy gets a stroke in that color.
+    assert vop_t_key(mut a, mut ts, "d", scene.MOD_META)
+    assert a.vector_edit_id.is_none() && a.selection.len() == 1u64 && a.selection[0u64] != id
+    let copy = vop_t_node(a, a.selection[0u64])
+    assert copy.fills.is_empty() && copy.strokes.len() == 1u64 && copy.strokes[0u64].weight == 1.5
+    assert copy.strokes[0u64].paint.color.to_rgba_u32() == 0x2080ffffu32 && std.f64.abs(copy.x - 100.0) < 1.0e-6 && std.f64.abs(copy.w - 100.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo) && !a.d.contains(copy.id)
+    // Option-drag pulls a copy off and leaves the square alone.
+    a.selection = [id]
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_click(mut a, mut ts, 150.0, 200.0, 0u32)
+    vop_t_drag(mut a, mut ts, 150.0, 200.0, 150.0, 260.0, scene.MOD_ALT)
+    assert a.selection.len() == 1u64 && a.selection[0u64] != id && std.f64.abs(vop_t_node(a, a.selection[0u64]).y - 260.0) < 1.0e-6
+    assert std.f64.abs(vop_t_node(a, id).h - 100.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo)
+    // Deleting a side opens the path.
+    a.selection = [id]
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_click(mut a, mut ts, 150.0, 100.0, 0u32)
+    assert vop_t_key(mut a, mut ts, "Backspace", 0u32)
+    assert a.vector_anchors.len() == 4u64 && !a.vector_anchors[0u64].closed && !vop_has_sel(a)
+    // Deleting every point removes the layer.
+    assert vop_t_key(mut a, mut ts, "a", scene.MOD_META) && vop_t_key(mut a, mut ts, "Delete", 0u32)
+    assert !a.d.contains(id) && a.vector_edit_id.is_none()
+    assert vop_t_msg(mut a, mut ts, .Undo) && a.d.contains(id)
+}
+
+test "join: inside one vector, across two, and whole layers" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let two = vop_t_add(mut a, "Two", "M100 100 L200 100 M260 100 L360 100")
+    a.selection = [two]
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_select(mut a, [1u64, 2u64])
+    assert vop_t_key(mut a, mut ts, "j", scene.MOD_META)
+    assert vector.contour_ranges(a.vector_anchors.view_of()).len() == 1u64 && a.vector_anchors.len() == 4u64 && !a.vector_anchors[1u64].has_out
+    assert a.vector_sel_segs.len() == 1u64 && a.vector_sel_segs[0u64] == (1u64, 2u64)
+    assert vop_t_msg(mut a, mut ts, .Undo) && vector.contour_ranges(a.vector_anchors.view_of()).len() == 2u64
+    // Too few ends is a hint, not an edit.
+    vop_select(mut a, [1u64])
+    let rev = a.d.rev
+    assert vop_t_msg(mut a, mut ts, .VectorJoinBlend) && a.d.rev == rev && a.toasts.len() > 0u64
+    assert vop_t_msg(mut a, mut ts, .ExitVectorEdit)
+
+    // One marquee over the facing ends of two layers, then a blend join.
+    let left = vop_t_add(mut a, "Left", "M100 300 L200 350")
+    let right = vop_t_add(mut a, "Right", "M300 350 L400 300")
+    let _ = vop_t_msg(mut a, mut ts, .DeselectAll)
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_drag(mut a, mut ts, 180.0, 330.0, 320.0, 370.0, 0u32)
+    assert a.vector_edit_id.is_some() && a.vector_sel.len() == 1u64 && a.vector_peers.len() == 1u64 && a.vector_peers[0u64].sel.len() == 1u64
+    assert vop_point_count(a) == 2u64
+    let keep = a.vector_edit_id
+    let gone = a.vector_peers[0u64].id
+    assert vop_t_key(mut a, mut ts, "J", scene.MOD_META | scene.MOD_SHIFT)
+    assert a.vector_edit_id == keep && !a.d.contains(gone) && a.vector_peers.is_empty() && a.vector_anchors.len() == 4u64
+    let bridge = a.vector_sel_segs[0u64]
+    assert a.vector_anchors[bridge.0].has_out && a.vector_anchors[bridge.1].has_in
+    let box = vop_t_node(a, keep).world_bounds
+    assert std.f64.abs(box.x - 100.0) < 1.0e-6 && std.f64.abs(box.right() - 400.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo) && a.d.contains(left) && a.d.contains(right)
+    assert std.f64.abs(vop_t_node(a, keep).w - 100.0) < 1.0e-6
+    let _ = vop_t_msg(mut a, mut ts, .ExitVectorEdit)
+
+    // Shift-click adds an end of another layer.
+    a.selection = [left]
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_click(mut a, mut ts, 200.0, 350.0, 0u32)
+    vop_t_click(mut a, mut ts, 300.0, 350.0, scene.MOD_SHIFT)
+    assert a.vector_peers.len() == 1u64 && a.vector_peers[0u64].id == right
+    assert vop_t_msg(mut a, mut ts, .VectorAlign(.AverageX)) && std.f64.abs(vop_t_at(a, 1u64).x - 250.0) < 1.0e-6
+    assert vop_t_msg(mut a, mut ts, .Undo) && vop_t_msg(mut a, mut ts, .ExitVectorEdit)
+
+    // Both ends on other layers than the edited one, which stays out of the join.
+    a.selection = [two]
+    let _ = vop_t_msg(mut a, mut ts, .SetTool(.DirectSelect))
+    vop_t_drag(mut a, mut ts, 180.0, 330.0, 320.0, 370.0, 0u32)
+    assert a.vector_edit_id == two && a.vector_sel.is_empty() && a.vector_peers.len() == 2u64
+    assert vop_t_msg(mut a, mut ts, .VectorJoinBlend) && a.d.contains(two) && a.d.contains(left) != a.d.contains(right)
+    assert a.vector_edit_id != two && a.vector_anchors.len() == 4u64 && a.vector_sel_segs.len() == 1u64
+    assert vop_t_msg(mut a, mut ts, .Undo) && a.d.contains(left) && a.d.contains(right)
+    assert vop_t_msg(mut a, mut ts, .ExitVectorEdit)
+
+    // Two whole layers join at their closest ends.
+    a.selection = [left, right]
+    assert vop_can_join(a) && vop_t_msg(mut a, mut ts, .VectorJoin)
+    assert a.selection.len() == 1u64 && a.selection[0u64] == left && !a.d.contains(right)
+    let .Some(vd) = vop_t_node(a, left).vector else { assert false; return }
+    assert vector.extract_anchors(vd).len() == 4u64 && std.f64.abs(vop_t_node(a, left).w - 300.0) < 1.0e-6
+}
+
+test "warp: live preview, cancel, apply as one step" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let r = doc.Node.new(geom.NodeId.none(), .Rect, "Box")
+    r.x = 100.0; r.y = 100.0; r.w = 200.0; r.h = 80.0
+    r.radii = geom.Radii { tl: 12.0, tr: 12.0, br: 12.0, bl: 12.0, smoothing: 0.0 }
+    let id = a.d.add_node(a.page_id, move r)
+    a.d.recompute_subtree_transforms(id)
+    a.selection = [id]
+    let old = doc.encode_node(vop_t_node(a, id))
+    let steps = a.history.undo_stack.len()
+    a.dirty_save = true
+    assert vop_t_msg(mut a, mut ts, .OpenVectorWarp(0u32)) && a.warp_active && a.popover is .VectorWarp
+    let bent = vop_t_node(a, id)
+    assert bent.kind is .Vector && bent.h > 90.0 && !a.dirty_save && a.history.undo_stack.len() == steps
+    // Settings replace each other, they never add up.
+    assert vop_t_msg(mut a, mut ts, .SetVectorWarp(2u32, 1u32)) && vop_t_msg(mut a, mut ts, .SetVectorWarp(2u32, 0u32))
+    assert std.f64.abs(vop_t_node(a, id).h - bent.h) < 1.0e-9
+    // Escape, and with it any click outside, brings back the exact rectangle.
+    assert vop_t_key(mut a, mut ts, "Escape", 0u32)
+    assert !a.warp_active && a.popover is .None && doc.encode_node(vop_t_node(a, id)) == old && a.dirty_save
+    // Another command ends it as well, and undo does not reach past it.
+    assert vop_t_msg(mut a, mut ts, .OpenVectorWarp(1u32)) && a.warp_tab == 1u8 && vop_t_node(a, id).kind is .Vector
+    assert vop_t_msg(mut a, mut ts, .Undo) && doc.encode_node(vop_t_node(a, id)) == old
+    let _ = vop_t_msg(mut a, mut ts, .OpenVectorWarp(1u32))
+    assert vop_t_msg(mut a, mut ts, .DeselectAll) && !a.warp_active && doc.encode_node(vop_t_node(a, id)) == old
+    // Reset shows the original but keeps the popover, and applying that changes nothing.
+    a.selection = [id]
+    let _ = vop_t_msg(mut a, mut ts, .OpenVectorWarp(0u32))
+    assert vop_t_msg(mut a, mut ts, .ResetVectorWarp) && a.warp_active && vop_t_node(a, id).kind is .Rect
+    assert vop_t_msg(mut a, mut ts, .ApplyVectorWarp) && a.history.undo_stack.len() == steps
+    // Apply is one step.
+    let _ = vop_t_msg(mut a, mut ts, .OpenVectorWarp(0u32))
+    assert vop_t_msg(mut a, mut ts, .ApplyVectorWarp) && !a.warp_active && a.popover is .None
+    assert a.history.undo_stack.len() == steps + 1u64 && vop_t_node(a, id).kind is .Vector
+    assert vop_t_msg(mut a, mut ts, .Undo) && doc.encode_node(vop_t_node(a, id)) == old
+}
+
+test "3D: add, edit, hide, expand and remove, each undone" {
+    let a = vop_t_app()
+    let ts = ToolSession.new()
+    let s = doc.Node.new(geom.NodeId.none(), .Star, "Star")
+    s.x = 100.0; s.y = 100.0; s.w = 120.0; s.h = 120.0; s.rotation = 20.0
+    s.fills.push(doc.Paint.solid(geom.Color.rgb_u32(0xe12631u32)))
+    let id = a.d.add_node(a.page_id, move s)
+    a.d.recompute_subtree_transforms(id)
+    a.selection = [id]
+    assert vop_t_msg(mut a, mut ts, .OpenFx3d) && a.popover is .Vector3D && vop_t_node(a, id).fx_3d is .Some(_)
+    let steps = a.history.undo_stack.len()
+    // A slider's steps make one undo step.
+    let reqs: Vec<SideReq> = []
+    let cmds: web.Cmds<Msg> = web.Cmds.new()
+    a.now_ms += 5000u64
+    for i in 1u64..6u64 {
+        a.now_ms += 16u64
+        assert handle_msg(mut a, mut ts, .CommitNum(.Fx3dNum(0u32)), web.Event.text(web.EVENT_INPUT, "${i * 20u64}"), mut cmds, mut reqs)
+    }
+    let .Some(fx) = vop_fx3d(a) else { assert false; return }
+    assert fx.depth == 100.0 && a.history.undo_stack.len() == steps + 1u64 && a.fx3d_edit_ms == a.now_ms
+    assert vop_t_msg(mut a, mut ts, .SetFx3d(1u32, 1u32)) && vop_t_msg(mut a, mut ts, .SetFx3d(7u32, 3u32))
+    let .Some(fy) = vop_fx3d(a) else { assert false; return }
+    assert fy.mode == "revolve" && fy.texture == "stripes"
+    assert handle_msg(mut a, mut ts, .SetFx3d(8u32, uikit.NONE), web.Event.text(web.EVENT_CHANGE, "#00ff00"), mut cmds, mut reqs)
+    assert vop_t_msg(mut a, mut ts, .ToggleFx3d)
+    let .Some(fz) = vop_fx3d(a) else { assert false; return }
+    assert !fz.visible && fz.tex_color.to_rgba_u32() == 0x00ff00ffu32
+    assert vop_t_msg(mut a, mut ts, .Undo) && vop_t_msg(mut a, mut ts, .SetFx3d(1u32, 0u32))
+    // Expanding leaves a group of faces over the same spot, and one undo brings the 3D star back.
+    let c = vop_t_node(a, id).world_bounds.center()
+    assert vop_t_msg(mut a, mut ts, .ExpandFx3d) && a.popover is .None && !a.d.contains(id)
+    let g = vop_t_node(a, a.selection[0u64])
+    assert g.kind is .Group && g.children.len() > 4u64 && g.rotation == 20.0 && g.world_bounds.contains(c)
+    assert vop_t_msg(mut a, mut ts, .Undo) && a.d.contains(id) && !a.d.contains(g.id) && vop_t_node(a, id).fx_3d is .Some(_)
+    a.selection = [id]
+    assert vop_t_msg(mut a, mut ts, .OpenFx3d) && vop_t_msg(mut a, mut ts, .RemoveFx3d) && a.popover is .None && vop_t_node(a, id).fx_3d is .None
+    assert vop_t_msg(mut a, mut ts, .Undo) && vop_t_node(a, id).fx_3d is .Some(_)
+    // A picked image becomes the texture instead of a new layer.
+    let _ = vop_t_msg(mut a, mut ts, .OpenFx3d)
+    let _ = vop_t_msg(mut a, mut ts, .SetFx3d(11u32, 0u32))
+    let layers = a.d.nodes.len()
+    assert handle_asset_placed(mut a, "cafe01", "wood.png", "image/png", "png", 8u32, 8u32, 0.0, 0.0, "") && a.d.nodes.len() == layers
+    let .Some(fi) = vop_fx3d(a) else { assert false; return }
+    assert fi.texture == "image" && fi.tex_asset == "cafe01" && !a.fx3d_pick_image
+}
